@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
-from functools import cached_property, lru_cache
+from functools import cached_property, lru_cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -15,7 +16,9 @@ from tree_sitter import Language, Node, Query, QueryCursor
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, places_of
+from code_intel.review.model import Evidence, Finding
 from code_intel.review.snapshot import laid_out
+from code_intel.review.ts_types import _is_optional
 from code_intel.review.word_search import lines_with
 from pipeline import ts_import_resolver
 from pipeline.languages.ts_calls import (
@@ -26,6 +29,8 @@ from pipeline.languages.ts_calls import (
     _arguments,
     _at,
     _fixed_text,
+    _is_static,
+    _member_name,
     _On,
     _options,
     _parameters,
@@ -44,7 +49,7 @@ from pipeline.ts_scopes import member_key
 from pipeline.workspace_graph import FRONTEND
 
 if TYPE_CHECKING:
-    from code_intel.review.checks import Context
+    from code_intel.review.checks import Context, Index
     from code_intel.review.linemap import FileDiff
     from code_intel.review.sources import Snapshot
 
@@ -434,7 +439,7 @@ def observe_members(
     type_sources: Callable[[], set[str]] | None = None,
 ) -> None:
     tracer = _MemberTracer(graph, root, type_sources) if type_sources is not None else TsCallTracer(graph, root)
-    try:
+    with _type_lookup(tracer):
         for path, names in sorted(wanted.items()):
             owners: dict[str, dict[str, ClassInfo]] = {name: {} for name in names}
             for name, ids in names.items():
@@ -444,12 +449,247 @@ def observe_members(
                             owners[name][id_] = info
             if (module := tracer.module(path)) is not None:
                 _MemberWalker(tracer, module).observe(owners, sites[path], observer, narrow)
+
+
+@contextmanager
+def _type_lookup(tracer: TsCallTracer) -> Iterator[TsCallTracer]:
+    try:
+        yield tracer
     finally:
         PARSED.clear()
         TsCallTracer.is_shadowed.cache_clear()
         for cache in (_parameters, _type_parameter, _type_parameters_in, _types_declared_in, names_from_react):
             cache.cache_clear()
         ts_import_resolver.LOADED.clear()
+
+
+def _snapshots_available(ctx: Context) -> bool:
+    return all(snap.root.is_dir() or (snap.repo is not None and snap.root.parent.is_dir()) for snap in (ctx.base, ctx.head))
+
+
+def _class_paths(index: Index, owner: str) -> dict[str, set[str | None]]:
+    """Derived classes and their directly implemented types on the path to this contract."""
+    seen: set[tuple[str, str | None]] = {(owner, None)}
+    pending: list[tuple[str, str | None]] = [(owner, None)]
+    classes: dict[str, set[str | None]] = defaultdict(set)
+    while pending:
+        current, contract = pending.pop()
+        for edge in index.incoming.get(current, ()):
+            if edge.type not in (EdgeType.EXTENDS, EdgeType.IMPLEMENTS) or (edge.metadata or {}).get("by_shape"):
+                continue
+            target = index.nodes.get(edge.source_id)
+            if target is None or target.kind not in _TYPES:
+                continue
+            state = (target.id, current if edge.type == EdgeType.IMPLEMENTS else contract)
+            if state not in seen:
+                seen.add(state)
+                if target.kind == NodeKind.CLASS:
+                    classes[target.id].add(state[1])
+                if state[1] is None or target.kind != NodeKind.CLASS:
+                    pending.append(state)
+    return classes
+
+
+def _type_at(tracer: TsCallTracer, id_: str) -> ClassInfo | None:
+    node = tracer.graph.get_node(_FRONT + id_)
+    module = tracer.module(node.file_path) if node is not None else None
+    if node is None or module is None:
+        return None
+    return tracer.class_of(node.id) or module.classes.get(node.name)
+
+
+def _members_of(info: ClassInfo) -> dict[str, Node]:
+    body = info.body
+    if body is None and info.declaration is not None:
+        body = info.declaration.child_by_field_name("body") or info.declaration.child_by_field_name("value")
+    if body is None:
+        return info.typed
+    members = dict(info.typed)
+    for member in body.named_children:
+        if _is_static(member):
+            continue
+        name = _member_name(member)
+        if name == "constructor":
+            for parameter in _parameters(member):
+                name = _text(parameter.child_by_field_name("pattern"))
+                if info.declares(name) and any(
+                    child.type == "accessibility_modifier" or child.type == "readonly" for child in parameter.children
+                ):
+                    members.setdefault(name, parameter)
+        elif name:
+            members[name] = member
+    return members
+
+
+def _is_abstract(member: Node) -> bool:
+    return member.type == "abstract_method_signature" or any(child.type == "abstract" for child in member.children)
+
+
+def _merged_interfaces(tracer: TsCallTracer, cls: ClassInfo) -> list[ClassInfo]:
+    """Same-scope interfaces augment a named class's instance side, including their bases."""
+    declaration = cls.declaration
+    if cls.whose is not None or declaration is None or declaration.type not in ("class_declaration", "abstract_class_declaration"):
+        return []
+    outer = declaration.parent
+    while outer is not None and outer.type in ("export_statement", "ambient_declaration"):
+        outer = outer.parent
+    if outer is None:
+        return []
+    interfaces = []
+    for statement in outer.named_children:
+        candidate = statement.child_by_field_name("declaration") if statement.type == "export_statement" else statement
+        if candidate is not None and candidate.type == "interface_declaration" and _text(candidate.child_by_field_name("name")) == cls.name:
+            if (interface := tracer.shape_info(cls.module, candidate)) is not None:
+                interfaces.append(interface)
+    return interfaces
+
+
+def _class_member_ways(tracer: TsCallTracer, cls: ClassInfo, name: str) -> list[list[ClassInfo]] | None:
+    ways = tracer._ways(cls, name)
+    if ways or cls.whose is not None:
+        return ways
+    seen: set[ClassInfo] = set()
+    current: ClassInfo | None = cls
+    while current is not None and current not in seen:
+        seen.add(current)
+        interfaces = tracer.worked_out((current, "merged contract interfaces"), partial(_merged_interfaces, tracer, current)) or ()
+        for interface in interfaces:
+            inherited = tracer._ways(interface, name)
+            if inherited:
+                return inherited
+            if inherited is None:
+                ways = None
+        current = tracer.base_of(current)
+    return ways
+
+
+def _missing_requirements(
+    tracer: TsCallTracer,
+    cls: ClassInfo,
+    owner: ClassInfo,
+    previous: ClassInfo,
+    old_name: str,
+    implemented: list[ClassInfo],
+    extends: bool,
+) -> tuple[list[str], bool]:
+    before, after = _members_of(previous), _members_of(owner)
+    if old_name not in before or tracer._ways(owner, old_name):
+        return [], False
+    abstract = cls.declaration is not None and cls.declaration.type == "abstract_class_declaration"
+    missing, unknown = [], False
+    for name in sorted(after):
+        declaration = after[name]
+        was = before.get(name)
+        if _is_optional(declaration) or _is_static(declaration) or (was is not None and not _is_optional(was)):
+            continue
+        implements = any(
+            not path[-1].hides(name) and ((required := _members_of(path[-1]).get(name)) is None or not _is_optional(required))
+            for contract in implemented
+            for path in tracer._ways(contract, name) or ()
+        )
+        if not implements and not (extends and not abstract and _is_abstract(declaration)):
+            continue
+        ways = _class_member_ways(tracer, cls, name)
+        if ways is None:
+            unknown = True
+        elif not any(_supplies_requirement(way[-1], name, abstract, implements) for way in ways):
+            missing.append(name)
+    return missing, unknown
+
+
+def _supplies_requirement(owner: ClassInfo, name: str, abstract: bool, implements: bool) -> bool:
+    member = _members_of(owner).get(name)
+    if implements and owner.hides(name):
+        return False
+    return member is None or (not _is_optional(member) and (abstract or not _is_abstract(member)))
+
+
+def recheck_member_declarations(ctx: Context, owners: Mapping[str, tuple[str, str]]) -> tuple[list[Finding], set[tuple[str, str]]]:
+    """A retained declaration can fail a class contract without referring to the removed member."""
+    from code_intel.review.checks import _now  # the existing snapshot correspondence for moved types
+
+    base_paths = {owner: _class_paths(ctx.bix, owner) for owner in {old for old, _ in owners.values()}}
+    if not any(base_paths.values()) or not _snapshots_available(ctx):
+        return [], set()
+    head_paths = {owner: _class_paths(ctx.hix, owner) for owner in {current for _, current in owners.values()}}
+    findings: dict[tuple[str, int], Finding] = {}
+    uncertain: set[tuple[str, str]] = set()
+    with (
+        _type_lookup(TsCallTracer(ts_alone(ctx.base.graph), laid_out(ctx.base))) as base,
+        _type_lookup(TsCallTracer(ts_alone(ctx.head.graph), laid_out(ctx.head))) as head,
+    ):
+        for sid, (old, current) in owners.items():
+            if not base_paths[old] or not head_paths[current]:
+                continue
+            old_type, new_type = _type_at(base, old), _type_at(head, current)
+            if old_type is None or new_type is None:
+                continue
+            name = ctx.bix.nodes[sid].name
+            for old_class in sorted(base_paths[old]):
+                if (new_class := _now(ctx, ctx.bix.nodes[old_class])) is None:
+                    continue
+                direct = head_paths[current].get(new_class)
+                if not direct or (cls := _type_at(head, new_class)) is None or (previous := _type_at(base, old_class)) is None:
+                    continue
+                if cls.declaration is None or not _module_is_checked(cls.module):
+                    continue
+                path = ctx.hix.nodes[new_class].file_path
+                extends = None in direct
+                if extends and cls.body is not None:
+                    for kept in cls.body.named_children:
+                        if _member_name(kept) != name or not any(child.type == "override_modifier" for child in kept.children):
+                            continue
+                        side = "static" if _is_static(kept) else "class"
+                        parent = head.base_of(cls.side(side))
+                        inherited = _class_member_ways(head, parent, name) if parent is not None else None
+                        if inherited is None:
+                            uncertain.add((sid, old_class))
+                        elif not inherited:
+                            base_parent = base.base_of(previous.side(side))
+                            if base_parent is not None and _class_member_ways(base, base_parent, name):
+                                _declaration_error(
+                                    ctx, findings, sid, path, cls.module, kept, f"`{cls.name}` has no inherited member `{name}` to override"
+                                )
+                if not _class_member_ways(base, previous, name) or not _class_member_ways(head, cls, name):
+                    continue
+                implemented = [
+                    contract
+                    for type_id in sorted(id_ for id_ in direct if id_ is not None)
+                    if (contract := _type_at(head, type_id)) is not None
+                ]
+                missing, unknown = _missing_requirements(head, cls, new_type, old_type, name, implemented, extends)
+                if unknown:
+                    uncertain.add((sid, old_class))
+                if missing:
+                    names = ", ".join(f"`{missing_name}`" for missing_name in missing)
+                    _declaration_error(ctx, findings, sid, path, cls.module, cls.declaration, f"`{cls.name}` lacks required member {names}")
+    return list(findings.values()), uncertain
+
+
+def _declaration_error(
+    ctx: Context, findings: dict[tuple[str, int], Finding], sid: str, path: str, module: Module, at: Node, problem: str
+) -> None:
+    line = (at.start_point.row if module.code is None else module.code.written_at(at.start_byte)[0]) + 1
+    if _SUPPRESSED.match(ctx.head.line(path, line - 1)):
+        return
+    site = Evidence(
+        path,
+        line,
+        problem,
+        ctx.head.line(path, line).strip()[:160],
+        "RIGHT",
+        "the TypeScript contract changed while this class kept the old member",
+        ctx.in_diff(path, line),
+    )
+    # The declaration has its own location and remedy, even when callers of the old member also break.
+    context = f"The TypeScript contract changed when `{ctx.bix.nodes[sid].name}` was removed."
+    if (existing := findings.get((path, line))) is None:
+        findings[path, line] = Finding(
+            "removed-still-referenced", "error", 0.95, problem, context, path, line, evidence=[site], facts={"member": sid}
+        )
+    elif all(proof.note != problem for proof in existing.evidence):
+        existing.evidence.append(site)
+    ctx.told.setdefault(ctx.bix.nodes[sid].name, {}).setdefault(sid, []).append((path, line))
 
 
 class _Use(NamedTuple):
@@ -494,7 +734,7 @@ def recheck_members(
     legacy: Mapping[str, set[tuple[str, int]]],
 ) -> dict[str, MemberUses]:
     """Ask again at the mapped head sites of named base uses, grouped by source file."""
-    if not owners or any(not snap.root.is_dir() and (snap.repo is None or not snap.root.parent.is_dir()) for snap in (ctx.base, ctx.head)):
+    if not owners or not _snapshots_available(ctx):
         # The checks also run on a retained graph after its snapshot folders have closed.
         return {}
     before = ctx.diff.by_old()

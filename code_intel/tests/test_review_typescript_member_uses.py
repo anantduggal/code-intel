@@ -450,3 +450,170 @@ def test_a_file_cue_keeps_an_existing_method_error(tmp_path: Path) -> None:
     [finding] = [f for f in report.findings if f.rule == "removed-still-referenced"]
     assert finding.severity == "error"
     assert [(place.path, place.line) for place in finding.places] == [("pay.ts", 2)]
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "declaration", "kept", "error_line", "missing"),
+    [
+        (
+            "interface Order { total(): number }",
+            "interface Order { sum(): number }",
+            "class Paid implements Order",
+            "total() { return 2; }",
+            2,
+            "sum",
+        ),
+        (
+            "interface Order { total: () => number }",
+            "interface Order { sum: () => number }",
+            "class Paid implements Order",
+            "total = () => 2;",
+            2,
+            "sum",
+        ),
+        (
+            "abstract class Order { abstract total(): number }",
+            "abstract class Order { abstract sum(): number }",
+            "class Paid extends Order",
+            "total() { return 2; }",
+            2,
+            "sum",
+        ),
+        (
+            "class Order { total() { return 1; } }",
+            "class Order {}",
+            "class Paid extends Order",
+            "override total() { return 2; }",
+            3,
+            "total",
+        ),
+        (
+            "class Order { total() { return 1; } }",
+            "class Order { sum() { return 1; } }",
+            "class Paid extends Order",
+            "override total() { return 2; }",
+            3,
+            "total",
+        ),
+        ("class Order { total = 1; }", "class Order {}", "class Paid extends Order", "override total = 2;", 3, "total"),
+        (
+            "class Order { total() { return 1; } }",
+            "class Order {}",
+            "class Paid extends Order",
+            "override total() { return 2; }\n  static total() { return 3; }",
+            3,
+            "total",
+        ),
+        (
+            "interface Order { total(): number; sum?: number }",
+            "interface Order { sum: number }",
+            "class Paid implements Order",
+            "constructor(public sum?: number) {}\n  total() { return 2; }",
+            2,
+            "sum",
+        ),
+        (
+            "interface Order { id: number; total(): number }",
+            "interface Order { id: number }",
+            "class Paid implements Order",
+            "total() { return 2; }",
+            None,
+            "",
+        ),
+        (
+            "interface Order { id: number; total?(): number }",
+            "interface Order { id: number; sum?(): number }",
+            "class Paid implements Order",
+            "total() { return 2; }",
+            None,
+            "",
+        ),
+        ("class Order { total() { return 1; } }", "class Order {}", "class Paid extends Order", "total() { return 2; }", None, ""),
+        (
+            "abstract class Order { abstract total(): number }",
+            "abstract class Order { abstract sum(): number }",
+            "abstract class Paid extends Order",
+            "total() { return 2; }",
+            None,
+            "",
+        ),
+    ],
+    ids=(
+        "interface-method",
+        "interface-callable-field",
+        "abstract-method",
+        "removed-override",
+        "renamed-override",
+        "override-field",
+        "instance-override-with-same-static-name",
+        "optional-constructor-property-is-not-required",
+        "removed-obligation",
+        "optional-replacement",
+        "unmarked-method",
+        "abstract-defers",
+    ),
+)
+def test_a_kept_declaration_can_have_a_broken_typescript_contract(
+    tmp_path: Path,
+    before: str,
+    after: str,
+    declaration: str,
+    kept: str,
+    error_line: int | None,
+    missing: str,
+) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": f"export {before}\n",
+            "paid.ts": f'import {{ Order }} from "./order";\nexport {declaration} {{\n  {kept}\n  id = 1;\n}}\n',
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text(f"export {after}\n", encoding="utf-8")
+    git(root, "commit", "-qam", "change the contract")
+    report = review(root, "HEAD~1..HEAD")
+
+    errors = {
+        site.line: f"{finding.title} {site.note}"
+        for finding in report.findings
+        if finding.severity == "error"
+        for site in finding.places
+        if site.path == "paid.ts"
+    }
+    if error_line is None:
+        assert not errors
+    else:
+        assert set(errors) == {error_line}
+        assert f"`{missing}`" in errors[error_line]
+
+
+@pytest.mark.parametrize(
+    ("contract_base", "merged_interface", "expected"),
+    [
+        ("import { Base } from 'lib';\n", "", True),
+        ("", "interface Has { sum(): number }\nexport interface Paid extends Has {}\n", False),
+    ],
+    ids=("unknown-parent-of-contract", "inherited-from-merged-interface"),
+)
+def test_required_member_is_checked_against_the_full_class_type(
+    tmp_path: Path,
+    contract_base: str,
+    merged_interface: str,
+    expected: bool,
+) -> None:
+    contract = contract_base + "export interface Order" + (" extends Base" if contract_base else "")
+    paid = f'import {{ Order }} from "./order";\n{merged_interface}export class Paid implements Order {{ total() {{ return 2; }} }}\n'
+    root = write_repo(tmp_path / "repo", {"order.ts": contract + " { total(): number }\n", "paid.ts": paid})
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text(contract + " { sum(): number }\n", encoding="utf-8")
+    git(root, "commit", "-qam", "rename the required member")
+
+    report = review(root, "HEAD~1..HEAD")
+    errors = [f for f in report.findings if f.severity == "error" and f.rule == "removed-still-referenced"]
+    if expected:
+        [error] = errors
+        assert error.path == "paid.ts"
+        assert "`sum`" in error.title
+    else:
+        assert errors == []
