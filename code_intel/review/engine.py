@@ -276,6 +276,7 @@ def _not_seen(ctx: Context, checks) -> list[str]:
     names, outside = _not_on_this_disk(ctx), _behind_a_link(ctx)
     notes = (
         *ctx.parsed.notes,
+        *ctx.ignored_use_notes(),
         cut_history_note(ctx) if check_undoes_recent_fix in checks else "",
         missing_tags_note(ctx),
         "signature checks cover Python and Go; removed-symbol and dead-code checks cover every indexed language" if _has_non_python_code(ctx) else "",

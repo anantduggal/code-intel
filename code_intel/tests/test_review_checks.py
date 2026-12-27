@@ -2052,7 +2052,9 @@ def test_the_name_of_a_file_in_an_import_is_no_use_of_the_function_with_that_nam
     if now:
         repo.write(f"src/{now}", size)
     findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
-    assert sorted(e.line or 0 for f in findings for e in f.evidence) == told
+    constants = [f for f in findings if f.symbol == f"src/{was}:size:Constant"]
+    assert sorted(e.line or 0 for f in constants for e in f.evidence) == ([1, 6] if now is None else [])
+    assert sorted(e.line or 0 for f in findings if f not in constants for e in f.evidence) == told
 
 
 def test_a_new_unreached_class_is_one_dead_code_finding_with_its_methods(shop):

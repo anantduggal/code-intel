@@ -169,18 +169,53 @@ def test_each_place_that_still_uses_a_constant_that_is_gone_is_told(git_repo, be
 
 
 @pytest.mark.parametrize(
-    ("after", "raised"),
+    ("after", "raised", "told", "unclear"),
     [
-        ({"core.ts": None, ".gitignore": "/core.ts\n"}, False),
-        ({"core.ts": None, "limits.ts": LEFT + STAYS, "pay.ts": PAY.replace("./core", "./limits")}, True),
+        ({"core.ts": None}, True, True, False),
+        ({"core.ts": None, ".gitignore": "/core.ts\n"}, False, False, True),
+        ({"core.ts": None, "limits.ts": LEFT + STAYS, "pay.ts": PAY.replace("./core", "./limits")}, True, True, False),
+        ({"core.ts": None, "limits.ts": CORE + STAYS}, False, False, False),
     ],
-    ids=["an install step makes it now", "it has another name now and no such constant"],
+    ids=["deleted", "ignored", "renamed and constant deleted", "renamed and old import remains"],
 )
-def test_an_error_is_only_raised_where_the_file_of_the_constant_is_still_there(git_repo, after, raised):
-    """A generated file left git, and the import that found it as before was told to be broken."""
+def test_errors_follow_proven_uses_of_a_constant_whose_file_left_git(git_repo, after, raised, told, unclear):
     report = _left(git_repo("shop"), {"core.ts": CORE + STAYS, "pay.ts": PAY}, after)
-    assert {place for places in report.context.told["LIMIT"].values() for place in places} == {("pay.ts", 1), ("pay.ts", 4)}
+    assert report.context is not None
+    expected = {("pay.ts", 1), ("pay.ts", 4)}
+    assert {place for places in report.context.told.get("LIMIT", {}).values() for place in places} == (expected if told else set())
     assert [f.rule for f in report.findings] == ["removed-still-referenced"] * raised
+    if raised:
+        assert report.findings[0].severity == "error"
+    assert any(note.startswith("Unclear use") and "`core.ts`" in note for note in report.notes) is unclear
+
+
+def test_a_rust_constant_whose_file_was_deleted_is_told_without_an_error(git_repo):
+    report = _left(git_repo("shop"), {"src/core.rs": RUST, "src/pay.rs": RUST_PAY}, {"src/core.rs": None})
+    assert report.context is not None
+    assert not [f for f in report.findings if f.rule == "removed-still-referenced" and f.severity == "error"]
+    assert {place for places in report.context.told["LIMIT"].values() for place in places} == {("src/pay.rs", 4)}
+
+
+@pytest.mark.parametrize(
+    ("path", "specifier", "declaration", "raised"),
+    [
+        ("core.d.ts", "./core", "export declare const LIMIT: number;\n", False),
+        ("core/index.d.ts", "./core", "export declare const LIMIT: number;\n", False),
+        ("core.d.ts", "./core.js", "export declare const LIMIT: number;\n", False),
+        ("core.d.ts", "./core", 'export * from "./types";\n', False),
+        ("core.d.ts", "./core", "export declare const OTHER: number;\n", True),
+        ("core.d.ts", "./core", "declare const LIMIT: number;\nexport declare const OTHER: number;\n", False),
+    ],
+    ids=["same stem", "index", "compiled path", "re-export", "unrelated name", "without export"],
+)
+def test_a_declaration_can_supply_the_name_of_a_constant_whose_file_was_deleted(git_repo, path, specifier, declaration, raised):
+    report = _left(
+        git_repo("shop"),
+        {"core.ts": CORE, "pay.ts": PAY.replace("./core", specifier)},
+        {"core.ts": None, path: declaration, "types.d.ts": "export declare const LIMIT: number;\n"},
+    )
+    errors = [f for f in report.findings if f.rule == "removed-still-referenced" and f.severity == "error"]
+    assert [f.symbol for f in errors] == (["core.ts:LIMIT:Constant"] if raised else [])
 
 
 @pytest.mark.parametrize(

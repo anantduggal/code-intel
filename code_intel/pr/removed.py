@@ -14,6 +14,7 @@ from code_intel.pr.bases import NOTHING_LOST, Lost
 from code_intel.pr.diff import symbols_in_files
 from code_intel.review.checks import qual_of
 from code_intel.review.go_uses import ReadOfGo
+from code_intel.review.ignored_paths import ignored_deleted
 from code_intel.review.linemap import Diff
 from code_intel.review.removed_uses import Use, Verdict, passed_on_uses, removed_uses, runs_unnamed
 
@@ -39,10 +40,12 @@ def removed_impact(
     somebody still takes from there. *lost*: what a class had from a base that is none of it any more, each as a member of that class: told only
     where something uses it. *go*: what is read of Go for the same diff.
     """
-    passed = passed_on_uses(adapter, Path(repo), diff, removed, go)
+    root = Path(repo)
+    ignored = ignored_deleted(root, diff)
+    passed = passed_on_uses(adapter, root, diff, removed, go, ignored=ignored)
     if not removed and not passed and not lost.nodes:
         return RemovedImpact([], {}, {}, {})
-    uses = removed_uses(adapter, Path(repo), diff, [*removed, *lost.nodes], go) | {n.id: found for n, found in passed}
+    uses = removed_uses(adapter, root, diff, [*removed, *lost.nodes], go, ignored=ignored) | {n.id: found for n, found in passed}
     gone = _defined_nowhere(adapter, sorted({n.name for n in removed}))
     removed = [*removed, *(n for n, _ in passed), *lost.nodes]
     listed = []
