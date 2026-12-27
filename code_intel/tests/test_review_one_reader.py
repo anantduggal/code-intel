@@ -18,6 +18,7 @@ from code_intel.pr import breaking
 from code_intel.review import alone, around, flows, one_reader, scratch
 from code_intel.review import graph_tools as gt
 from code_intel.review.alone import near_the_change, numbered
+from code_intel.review.children import current
 from code_intel.review.code_of import is_taken_away
 from code_intel.review.coverage import READ_BY_A_MODEL, UNREAD
 from code_intel.review.describe import check_description, parse
@@ -506,10 +507,11 @@ def test_nobody_waits_for_what_is_looked_up_when_the_agent_is_through(change, mo
     own.mkdir()
 
     def slow(*_of):
-        with tempfile.TemporaryDirectory(dir=own):
+        children = current.get()
+        assert children is not None
+        with children.using_scratch(), tempfile.TemporaryDirectory(dir=own):
             begun.set()
-            for _ in range(2_400):
-                time.sleep(0.05)
+            children.pause(120)
 
     def ask(*_args, **_how):
         assert begun.wait(20)

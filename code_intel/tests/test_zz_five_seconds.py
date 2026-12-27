@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import queue
 import selectors
@@ -20,9 +21,13 @@ from code_intel.review import around, latency
 from code_intel.review import children as child_processes
 from code_intel.review.around import GRACE
 from code_intel.review.fix_history import MAX_WORKERS
+from code_intel.review.ignored_paths import ignored_deleted
+from code_intel.review.linemap import Diff, FileDiff
+from code_intel.review.one_reader import LookUp
 from code_intel.review.scratch import scratch_folder, stop_waits
+from code_intel.review.snapshot import WORKTREE
 from code_intel.review.sources import read_blob
-from code_intel.tests.test_review_flows_ends import ANSWER, program  # noqa: F401
+from code_intel.tests.test_review_flows_ends import ANSWER, STOP, program  # noqa: F401
 
 
 @pytest.mark.parametrize(("pickaxe", "frozen"), [(False, False), (True, False), (True, True)])
@@ -166,7 +171,7 @@ _WATCH_A_WAIT = r"""
 import selectors, signal, threading, sys, os
 original_condition_wait = threading.Condition.wait
 original_select = selectors.DefaultSelector.select
-original_wait = one.wait
+original_wait = getattr(one, "wait", None)
 condition_to_enter = None
 announced = in_target_wait = False
 
@@ -216,7 +221,8 @@ def watch_wait(wait, modern):
 threading.Condition.wait = condition_wait
 selectors.DefaultSelector.select = selector_wait
 f._end_with_the_input = watch
-one.wait = watch_wait(original_wait, False)
+if original_wait is not None:
+    one.wait = watch_wait(original_wait, False)
 if hasattr(one, "wait_heard"):
     one.wait_heard = watch_wait(one.wait_heard, True)
 if phase in ("checks", "grace"):
@@ -362,3 +368,167 @@ def test_wait_restores_the_signal_handler_and_the_pipe_when_stopped_during_setup
         pending.set_result(None)
     finally:
         set_wakeup_fd(host)
+
+
+@pytest.mark.parametrize("mode", ["answer", "limit", "stop"])
+def test_a_review_ends_while_the_second_half_of_a_lookup_keeps_computing(program, git_repo, tmp_path, monkeypatch, mode):  # noqa: F811
+    """A held lookup leaves time for the review to end and for available findings to be returned."""
+    repo = git_repo("shop")
+    repo.write("cart.py", "def total(items, day):\n    return sum(items) + day\n")
+    repo.git("add", "cart.py")
+    repo.git("commit", "--amend", "--no-edit", "-q")
+    monkeypatch.setenv("CODE_INTEL_TEST_WORDS", "You have hit your usage limit")
+    mark, go, temp, trace = (tmp_path / name for name in ("ready", "go", "temp", "trace"))
+    os.mkfifo(mark)
+    os.mkfifo(go)
+    temp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(temp))
+    monkeypatch.setenv(
+        "CODE_INTEL_TEST_ASKED_FOR_ITS_TOOLS",
+        f"open({str(mark)!r}, 'w').write('probe ' + str(os.getpid()) + '\\n'); open({str(go)!r}).read(1)",
+    )
+    setup = f"""
+from code_intel.review.latency import in_order, together
+one.LAST_LOOK = 0
+def calculate():
+    with open({str(mark)!r}, "w") as ready:
+        ready.write("look\\n")
+    while True:
+        pass
+one.candidates = lambda _ctx: together(lambda: None, lambda: in_order([calculate, lambda: None], 2))[1]
+"""
+
+    with ExitStack() as close, selectors.DefaultSelector() as ready:
+        mark_fd, go_fd = (os.open(path, os.O_RDWR | os.O_NONBLOCK) for path in (mark, go))
+        close.callback(os.close, mark_fd)
+        close.callback(os.close, go_fd)
+        ready.register(mark_fd, selectors.EVENT_READ)
+        process = program(STOP if mode == "limit" else ANSWER, own_group=True, stop_trace=trace, setup=setup)
+        probe = None
+        try:
+            gathered = b""
+            deadline = time.monotonic() + 15
+            while b"look" not in gathered.splitlines() or probe is None:
+                assert ready.select(max(0, deadline - time.monotonic())), trace.read_text()
+                gathered += os.read(mark_fd, 128)
+                probe = next((int(line.split()[1]) for line in gathered.splitlines() if line.startswith(b"probe ")), None)
+            if mode == "stop":
+                assert process.stdin is not None
+                process.stdin.close()
+                assert process.wait(GRACE) == 143, trace.read_text()
+            else:
+                os.write(go_fd, b"x")
+                assert process.wait(30) == (2 if mode == "limit" else 0), trace.read_text()
+                assert process.stdout is not None
+                result = json.load(process.stdout)
+                assert "broken-call" in [found["rule"] for found in result["examined"]["findings"]]
+                if mode == "limit":
+                    assert not result["issues"]
+                    assert "usage limit" in result["left"]
+                else:
+                    assert [issue["path"] for issue in result["issues"]] == ["pay.py"]
+                    assert (
+                        "Nobody has looked whether the project has some of the new code already: the agent was through before"
+                        in result["notes"]
+                    )
+            with pytest.raises(ProcessLookupError):
+                os.kill(probe, 0)
+            assert not list(temp.iterdir())
+        finally:
+            if process.poll() is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=2)
+
+
+def test_lookup_end_does_not_wait_for_a_future_that_is_handing_over_its_result():
+    replay = """
+import ctypes, threading
+from concurrent.futures import Future
+from code_intel.review.children import Children
+from code_intel.review.one_reader import LookUp
+
+publishing, release = threading.Event(), threading.Event()
+set_result = Future.set_result
+inject = ctypes.pythonapi.PyThreadState_SetAsyncExc
+
+def held_result(future, value):
+    publishing.set()
+    release.wait()
+    set_result(future, value)
+
+def inject_then_release(thread, error):
+    changed = inject(thread, error)
+    release.set()
+    return changed
+
+Future.set_result = held_result
+ctypes.pythonapi.PyThreadState_SetAsyncExc = inject_then_release
+look = LookUp(Children())
+future = look.submit(lambda: 7)
+publishing.wait()
+look.end()
+release.set()
+assert future.result() == 7
+"""
+    subprocess.run([sys.executable, "-c", replay], check=True, timeout=GRACE)
+
+
+def test_stopping_a_lookup_reaps_the_git_using_its_scratch_folder(git_repo, tmp_path, monkeypatch):
+    repo = git_repo("ignored")
+    repo.write(".gitignore", "old.py\n")
+    repo.commit("ignore old path")
+    mark, temp = tmp_path / "ready", tmp_path / "temp"
+    os.mkfifo(mark)
+    temp.mkdir()
+    monkeypatch.setattr("tempfile.tempdir", str(temp))
+    git = shutil.which("git")
+    assert git is not None
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    shim = bin_dir / "git"
+    shim.write_text(
+        f"#!{sys.executable}\n"
+        "import os, signal, sys\n"
+        "if 'check-ignore' in sys.argv[1:]:\n"
+        f"    open({str(mark)!r}, 'w').write(str(os.getpid()))\n"
+        "    signal.pause()\n"
+        f"os.execv({git!r}, [{git!r}, *sys.argv[1:]])\n"
+    )
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    with ExitStack() as close, selectors.DefaultSelector() as ready:
+        fd = os.open(mark, os.O_RDWR | os.O_NONBLOCK)
+        close.callback(os.close, fd)
+        ready.register(fd, selectors.EVENT_READ)
+        lookup = LookUp(child_processes.Children())
+        lookup.submit(ignored_deleted, repo.path, Diff("HEAD", WORKTREE, [FileDiff("old.py", None)]))
+        assert ready.select(GRACE), "the scratch Git process did not start"
+        pid = int(os.read(fd, 64))
+        assert list(temp.iterdir()), "the lookup must have its scratch folder open"
+        ending = threading.Thread(target=lookup.end, daemon=True)
+        ending.start()
+        try:
+            ending.join(GRACE)
+            assert not ending.is_alive()
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+            assert not list(temp.iterdir())
+        finally:
+            with suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+            ending.join(GRACE)
+
+
+def test_wait_counts_a_cancelled_future_before_any_worker_observes_it(monkeypatch):
+    cancelled: Future[None] = Future()
+    pending: Future[None] = Future()
+    assert cancelled.cancel()
+
+    def must_not_sleep(*_args):
+        pytest.fail("the cancelled future is already done")
+
+    monkeypatch.setattr(selectors.DefaultSelector, "select", must_not_sleep)
+    result = latency.wait_heard([cancelled, pending], return_when=FIRST_COMPLETED)
+    assert result.done == {cancelled}
+    assert result.not_done == {pending}
