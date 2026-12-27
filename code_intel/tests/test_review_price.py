@@ -14,6 +14,7 @@ from code_intel.cli import cli
 from code_intel.review import backend
 from code_intel.review.folder_tools import Head
 from code_intel.review.price import Reply, Use, api_price, counted, load_prices, price_line
+from code_intel.tests.test_review_issues import plays
 
 ASTRA, OPUS = backend.CODEX_MODEL, backend.CLAUDE_MODEL
 ISSUE = {
@@ -115,7 +116,7 @@ def asked(git_repo, monkeypatch):
     repo.write("a.py", "def total(xs):\n    return sum(xs) if xs else None\n")
     repo.commit("two")
     run = subprocess.run
-    monkeypatch.setattr(backend.subprocess, "run", lambda argv, **kw: (_said if argv[0] in ("codex", "claude") else run)(argv, **kw))
+    plays(monkeypatch, lambda argv, **kw: (_said if argv[0] in ("codex", "claude") else run)(argv, **kw))
     monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.setenv("CODEX_API_KEY", "made-up")  # a login, on every machine
@@ -159,7 +160,7 @@ def test_an_answer_without_its_token_counts_has_no_price(asked, monkeypatch, eve
             proc.stdout = json.dumps({"result": json.dumps({"issues": [ISSUE]})})
         return proc
 
-    monkeypatch.setattr(backend.subprocess, "run", silent)
+    plays(monkeypatch, silent)
     for who in ("codex", "claude"):
         out = asked("--backend", who, "--checker", "none", "--draws", "1")
         assert out.endswith("\n  Estimated API price: not known, 1 of 1 call(s) did not say what they took\n"), out
@@ -188,7 +189,7 @@ def test_a_check_by_codex_and_the_api_say_what_they_took(asked, monkeypatch):
 def test_a_codex_that_fails_says_why_in_its_own_words(tmp_path, monkeypatch):
     events = [{"type": "thread.started"}, {"type": "turn.failed", "error": {"message": "You have hit your usage limit."}}]
     failed = SimpleNamespace(returncode=1, stdout="\n".join(map(json.dumps, events)), stderr="noise")
-    monkeypatch.setattr(backend.subprocess, "run", lambda argv, **_kw: _said(argv) if "features" in argv else failed)
+    plays(monkeypatch, lambda argv, **_kw: _said(argv) if "features" in argv else failed)
     monkeypatch.setenv("CODEX_API_KEY", "none")
     with pytest.raises(RuntimeError, match="You have hit your usage limit"):
         backend.codex_review_complete(Head(tmp_path, "HEAD"))("review", ASTRA)

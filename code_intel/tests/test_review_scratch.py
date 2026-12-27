@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -14,7 +15,9 @@ from types import SimpleNamespace
 import pytest
 
 import code_intel
-from code_intel.review.scratch import LOCK, PREFIX, ScratchDir, sweep
+from code_intel.review.graph_tools import GraphTools
+from code_intel.review.model import Report
+from code_intel.review.scratch import LOCK, PREFIX, ScratchDir, stop_waits, sweep
 from code_intel.tests import conftest
 
 ROOT = Path(code_intel.__file__).resolve().parents[1]
@@ -142,6 +145,42 @@ def test_sigterm_ends_the_process_only_while_a_scratch_folder_exists(tmp_path, d
     assert signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL  # the second folder still needs it
     second.remove()
     assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+
+
+def test_ctrl_c_does_not_come_between_what_ends_the_programs():
+    """Somebody presses it twice: the second one left a program running that takes its time to end."""
+    ended = []
+    with pytest.raises(KeyboardInterrupt), stop_waits():
+        signal.raise_signal(signal.SIGINT)
+        ended.append("the program")
+    assert ended and signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+def test_a_stop_while_a_scratch_folder_is_deleted_leaves_nothing_of_it(tmp_path, default_sigterm, monkeypatch):
+    deletes = shutil.rmtree
+
+    def struck(path, **more):
+        signal.raise_signal(signal.SIGTERM)
+        deletes(path, **more)
+
+    folder = ScratchDir.create(tmp_path)
+    monkeypatch.setattr(shutil, "rmtree", struck)
+    with pytest.raises(SystemExit):
+        folder.remove()
+    assert not list(tmp_path.iterdir()) and signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+
+
+def test_ctrl_c_while_the_graph_tools_end_leaves_nothing_of_them(tmp_path, monkeypatch):
+    """Their folder is no scratch folder, so no later review removes it."""
+    deletes = shutil.rmtree
+
+    def struck(path, **more):
+        signal.raise_signal(signal.SIGINT)
+        deletes(path, **more)
+
+    with pytest.raises(KeyboardInterrupt), GraphTools(Report("one", "two", "1", "2"), tmp_path) as tools:
+        monkeypatch.setattr(shutil, "rmtree", struck)
+    assert tools.folder is not None and not tools.folder.exists()
 
 
 def test_a_host_that_handles_sigterm_keeps_its_own_handler(tmp_path):

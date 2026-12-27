@@ -19,8 +19,9 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from code_intel.review.backend import UnreadAnswer, apart, in_a_report
 from code_intel.review.cited import sides
-from code_intel.review.latency import in_order
+from code_intel.review.latency import heard, in_order
 from code_intel.review.sources import as_lines
 
 if TYPE_CHECKING:
@@ -246,7 +247,7 @@ class _Asked:
     retries: int
     seconds: float
     errors: int = 0  # calls that raised and were made once more
-    failed: list[str] = field(default_factory=list)  # each draw left with no answer, and why
+    failed: list[Exception] = field(default_factory=list)  # why, for each draw left with no answer
 
 
 class UnitsFailed(RuntimeError):
@@ -263,7 +264,7 @@ UNIT_RETRY_WAIT = 10.0
 
 def _wait(seconds: float) -> None:
     """The pause before a unit call is made once more (its own name, so a spec can stand in for it alone)."""
-    time.sleep(seconds)
+    heard(lambda stopped: stopped.pause(seconds))
 
 
 def _ask_unit(prompt: str, unit_id: str, complete: Callable[[str, str], str], model: str, draws: int) -> _Asked:
@@ -274,7 +275,7 @@ def _ask_unit(prompt: str, unit_id: str, complete: Callable[[str, str], str], mo
 
     started = time.perf_counter()
     replies: list[str] = []
-    failed: list[str] = []
+    failed: list[Exception] = []
     calls = retries = errors = 0
 
     def ask() -> str:
@@ -294,10 +295,10 @@ def _ask_unit(prompt: str, unit_id: str, complete: Callable[[str, str], str], mo
                 text = ask()
                 calls, retries = calls + 1, retries + 1
                 if not _answered(_answer_object(text)):
-                    failed.append(f"no readable answer for the unit {unit_id}, asked twice: {text.strip()[:120]!r}")
+                    failed.append(UnreadAnswer(f"no readable answer for the unit {unit_id}, asked twice: {text.strip()[:120]!r}"))
                     continue
         except Exception as exc:  # noqa: BLE001 -- the call failed twice: this draw is left out, and why kept
-            failed.append(f"the call for the unit {unit_id} failed twice: {type(exc).__name__}: {str(exc)[:160]}")
+            failed.append(exc)
             continue
         replies.append(text)
     return _Asked(replies, calls, retries, time.perf_counter() - started, errors, failed)
@@ -337,6 +338,7 @@ def run(
     log(f"unit review: {len(units)} unit(s), {draws} draw(s) each, {workers} at a time")
     prompts = [render_unit(unit, graph=graph) for unit in units]
     asked = in_order([partial(_ask_unit, p, u.id, complete, model, draws) for u, p in zip(units, prompts, strict=True)], workers)
+    apart(*(exc for got in asked for exc in got.failed))
     for unit, got in zip(units, asked, strict=True):
         _fold(out, unit, got)
     out.seconds = time.perf_counter() - started
@@ -372,7 +374,7 @@ def _fold(out: UnitRun, unit: Any, got: _Asked) -> None:
         raised += [_claim(claim, unit) for claim in parse_issues(text)]
     out.calls, out.retries, out.call_errors = out.calls + got.calls, out.retries + got.retries, out.call_errors + got.errors
     if got.failed and not got.replies:  # no draw answered: the unit is left out, and said so; the others go on
-        out.failed.append({"unit": unit.id, "path": getattr(unit, "path", ""), "reason": got.failed[0]})
+        out.failed.append({"unit": unit.id, "path": getattr(unit, "path", ""), "reason": in_a_report(got.failed[0])})
     out.issues += raised
     out.records.append(
         {
@@ -387,7 +389,7 @@ def _fold(out: UnitRun, unit: Any, got: _Asked) -> None:
         }
         | ({"answers": answers} if answers else {})  # one per answered draw, in draw order; a draw left out is in "failed"
         | ({"call_errors": got.errors} if got.errors else {})
-        | ({"failed": got.failed} if got.failed else {})
+        | ({"failed": [in_a_report(exc) for exc in got.failed]} if got.failed else {})
     )
 
 
@@ -563,7 +565,7 @@ def _ask_verify(prompt: str, complete: Callable[[str, str], str], model: str) ->
     try:
         return _answer_object(complete(prompt, model))
     except Exception as exc:  # noqa: BLE001 -- a verify call that fails keeps its finding, marked
-        return {"wrong_at_this_commit": "unsure", "proof": f"verify failed: {type(exc).__name__}"}
+        return {"wrong_at_this_commit": "unsure", "proof": f"verify failed: {apart(exc)}"}
 
 
 def _judge(issue: Issue, answer: dict[str, Any], shown: str, model: str) -> dict[str, Any]:

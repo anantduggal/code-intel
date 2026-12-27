@@ -25,6 +25,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -39,8 +40,9 @@ from urllib.parse import quote, urlsplit
 from code_intel.extras import EXTRA_PACKAGES, how_to_add
 from code_intel.review import folder_tools
 from code_intel.review.children import Children, current
+from code_intel.review.latency import heard
 from code_intel.review.price import Reply, Use, counted, today, what_a_speed_costs
-from code_intel.review.scratch import ScratchDir, stop_waits
+from code_intel.review.scratch import ScratchDir, scratch_folder, stop_waits
 
 if TYPE_CHECKING:
     from code_intel.review.graph_tools import GraphTools
@@ -286,6 +288,10 @@ def _writes(said: object) -> int:
 
 
 def api_complete(prompt: str, model: str) -> str:
+    return heard(lambda stopped: stopped.wait_for(lambda: _over_the_net(prompt, model)))
+
+
+def _over_the_net(prompt: str, model: str) -> str:
     from code_intel.extras import require
 
     sdk = require("synthesis", "anthropic")
@@ -379,7 +385,7 @@ def _claude(prompt: str, model: str, cwd: str, *, turns: int, tools: str, timeou
         "dontAsk",
     ]
     env = os.environ | ISOLATION_ENV | (ONE_TURN_ENV if turns == 1 else MORE_TURNS_ENV)
-    proc = subprocess.run(argv, input=prompt, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env, check=False)
+    proc = _run(argv, prompt, cwd, env, timeout)
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
@@ -486,6 +492,7 @@ class Checking:
         self.why = why  # why the same family answers ("" while the other one does)
         self.calls = {"other": 0, "same": 0}
         self.errors: list[str] = []
+        self._heard: set[str] = set()  # why, each once: units are checked side by side, and all fail alike
         self._lock = threading.Lock()
 
     @property
@@ -503,9 +510,9 @@ class Checking:
                 out = other[1](prompt, other[2])
             except Exception as exc:  # the same family answers instead, and the run says why
                 with self._lock:
-                    self.errors.append(why_there_is_none(exc) if is_a_stop(exc) else f"{type(exc).__name__}: {str(exc)[:200]}")
-                    # code-intel's own words only: a service's error can hold a piece of a key or an inner address, and this
-                    # line can go into a pull request's comment. The error itself is in ``errors``.
+                    said = in_a_report(exc) if str(exc) in self._heard else apart(exc)
+                    self._heard.add(str(exc))
+                    self.errors.append(said if is_a_stop(exc) else f"{type(exc).__name__}: {said}")
                     reason = exc.ended if is_a_stop(exc) else str(exc) if isinstance(exc, NoBackend) else type(exc).__name__
                     self.why = self.why or f"the {other[0]} check failed: {reason}"
                 if self.same is None:
@@ -605,6 +612,7 @@ def _run_while(
         with children.model(lambda: subprocess.Popen(argv, stdin=given, stdout=said, stderr=errors, cwd=cwd, env=env)) as proc:
             try:
                 if not children.wait_for_model(proc, left):
+                    children.check()  # a call that was stopped is none that failed: nobody asks it again, or somebody else
                     raise subprocess.TimeoutExpired(argv[:2], 0)
             except BaseException:
                 with stop_waits():
@@ -616,6 +624,16 @@ def _run_while(
                 raise
             errors.seek(0)
             return subprocess.CompletedProcess(argv, proc.returncode, events.read_text(errors="replace"), errors.read())
+
+
+def _run(argv: list[str], prompt: str, cwd: str | Path, env: dict[str, str], seconds: int) -> subprocess.CompletedProcess[str]:
+    """``subprocess.run`` for a model's program: it ends with the review, whichever thread asks (:func:`code_intel.review.latency.heard`)."""
+    until = time.monotonic() + seconds
+    with scratch_folder() as folder:
+        try:
+            return heard(lambda _stopped: _run_while(argv, prompt, cwd, env, lambda: until - time.monotonic(), folder / "said"))
+        except subprocess.TimeoutExpired as exc:
+            raise subprocess.TimeoutExpired(exc.cmd, seconds) from None
 
 
 def _codex_exec(
@@ -642,7 +660,7 @@ def _codex_exec(
     if callable(timeout):
         proc = _run_while(argv, prompt, cwd, env, timeout, events or Path(out, "events.jsonl"))
     else:
-        proc = subprocess.run(argv, input=prompt, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
+        proc = _run(argv, prompt, cwd, env, timeout)
         if events is not None:
             events.write_text(proc.stdout or "")
     text = open(answer).read() if os.path.exists(answer) else ""
@@ -856,7 +874,7 @@ def _hands_left(env: dict[str, str], cwd: str, left: Callable[[], float] | None 
     still waits; it is asked again and again, so a review that is ended does not wait for this."""
     argv = ["codex", "features", "list"]  # a line each: the name, its stage, whether it is on
     if left is None:
-        said = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False)
+        said = _run(argv, "", cwd, env, 60)
     else:
         until = time.monotonic() + 60
         said = _run_while(argv, "", cwd, env, lambda: min(until - time.monotonic(), left()), Path(cwd, "features.txt"))
@@ -1086,10 +1104,33 @@ def why_there_is_none(exc: Exception) -> str:
     return f"{exc.ended}. {exc.why}" if is_a_stop(exc) else why_it_ended(exc)
 
 
-def in_short(exc: Exception, most: int = 300) -> str:
-    """Why a call failed, for a note: its kind and what it says, at *most* characters in all. An end by a safety check is told whole: it is short already, and the
-    service's words stand at its end."""
-    return why_there_is_none(exc) if is_a_stop(exc) else f"{type(exc).__name__}: {exc}"[:most]
+def in_a_report(exc: Exception) -> str:
+    """What a report says of a call without an answer. A service's error can hold a piece of a key or an inner address, and a report is posted: it has our own
+    words alone, and those of an end by a safety check, which can stand in both. What else was said is for the error output (:func:`apart`)."""
+    if is_a_stop(exc) or isinstance(exc, NoBackend):
+        return why_there_is_none(exc)
+    return (
+        "its answer could not be read, and the error output has more"
+        if isinstance(exc, UnreadAnswer)
+        else "the error output has the reason"
+    )
+
+
+#: Before the words of a call without an answer, on the error output; :mod:`code_intel.review.around` hands on such a line of the program that it runs.
+NO_ANSWER = "Note: a model gave no answer: "
+
+
+def on_the_error_output(line: str) -> None:
+    """Without one, Python would print *line* to the standard output, into the report."""
+    if sys.stderr is not None:
+        print(line, file=sys.stderr, flush=True)
+
+
+def apart(*failed: Exception) -> str:
+    """Write why each of these calls *failed* to the error output, and give what a report says in place of it (:func:`in_a_report`)."""
+    for why in dict.fromkeys(why_it_ended(exc) for exc in failed if in_a_report(exc) != why_there_is_none(exc)):
+        on_the_error_output(f"{NO_ANSWER}{why}")
+    return "; ".join(dict.fromkeys(map(in_a_report, failed)))
 
 
 def _both_ends(text: str) -> str:

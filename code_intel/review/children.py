@@ -6,7 +6,9 @@ import os
 import signal
 import subprocess
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import TypeVar
@@ -23,6 +25,7 @@ class Children:
         self._lock = threading.Lock()
         self._changed = threading.Condition(self._lock)
         self._stopped = False
+        self._scratch_users = 0
         self._git: dict[subprocess.Popen[bytes], bool] = {}
 
     def call(self, work: Callable[..., _T], *args: object) -> _T:
@@ -86,6 +89,24 @@ class Children:
             for proc in self._git:
                 self._kill_git(proc)
 
+    @contextmanager
+    def using_scratch(self) -> Iterator[None]:
+        """Keep shutdown waiting until the owner has removed its scratch directory."""
+        with self._lock:
+            if self._stopped:
+                raise SystemExit
+            self._scratch_users += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._scratch_users -= 1
+                self._changed.notify_all()
+
+    def wait_for_scratch(self) -> None:
+        with self._lock:
+            self._changed.wait_for(lambda: self._scratch_users == 0)
+
     def __enter__(self) -> Children:
         return self
 
@@ -116,6 +137,45 @@ class Children:
                 if seconds <= 0:
                     return False
                 self._changed.wait(min(seconds, 2.0))
+
+    def wait_for(self, call: Callable[[], _T]) -> _T:
+        """The result of *call* (:func:`on_its_own`): at the stop nobody waits for it any more."""
+
+        def ended(_result: Future[_T]) -> None:
+            with self._lock:
+                self._changed.notify_all()
+
+        result = on_its_own(call)
+        result.add_done_callback(ended)
+        with self._lock:
+            self._changed.wait_for(lambda: self._stopped or result.done())
+        self.check()
+        return result.result()
+
+    def pause(self, seconds: float) -> None:
+        with self._lock:
+            self._changed.wait_for(lambda: self._stopped, seconds)
+        self.check()
+
+
+def on_its_own(call: Callable[[], _T]) -> Future[_T]:
+    """*call* on a thread that the process does not wait for at its end: for what holds nothing that has to be given back, and cannot hear a stop."""
+    result = Future[_T]()
+
+    def run() -> None:
+        try:
+            result.set_result(call())
+        except BaseException as exc:  # noqa: BLE001 -- for who waits
+            result.set_exception(exc)
+
+    threading.Thread(target=run, daemon=True).start()
+    return result
+
+
+def end_if_stopped() -> None:
+    """For each step of a long walk: on a thread nothing else ends it when the review is stopped."""
+    if (children := current.get()) is not None:
+        children.check()
 
 
 def kill_group(proc: subprocess.Popen[bytes], signum: signal.Signals = signal.SIGKILL) -> None:

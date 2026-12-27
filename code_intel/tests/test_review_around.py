@@ -552,6 +552,26 @@ def test_a_model_that_is_asked_while_the_wait_ends_is_not_asked_again(shop, code
     assert codex.asked == [] and "the model gave no answer: it ended with 143" in done.stdout, done.output
 
 
+@pytest.mark.parametrize("fmt", ["text", "markdown", "json"])
+def test_why_a_call_failed_is_for_the_error_output_also_when_the_search_dies_after_it(shop, codex, graph, fmt):  # noqa: F811
+    """The last line of a program that died was taken for the reason, and this one is the service's."""
+    failed = f"{backend.NO_ANSWER}401 Unauthorized: sk-made-up"
+    says = (
+        f"import os, sys; print('asks the model', file=sys.stderr); print({failed!r}, file=sys.stderr, flush=True); os.kill(os.getpid(), 9)"
+    )
+    graph(instead=[sys.executable, "-c", says])
+    done = _review(shop, "--format", fmt, code=2)
+    assert "the model gave no answer: it ended with -9" in done.stdout and "sk-made-up" not in done.stdout, done.output
+    assert done.stderr.count(failed) == 1, done.output
+
+
+def test_what_is_for_the_error_output_goes_nowhere_when_there_is_none(monkeypatch, capsys):
+    """Python prints to the standard output then, where the report goes: its JSON could not be read any more."""
+    monkeypatch.setattr(sys, "stderr", None)
+    assert backend.apart(RuntimeError("401 Unauthorized: sk-made-up")) == "the error output has the reason"
+    assert capsys.readouterr().out == ""
+
+
 def test_why_there_was_no_graph_is_said_also_when_the_other_way_fails(shop, codex, graph, monkeypatch):  # noqa: F811
     graph(instead=["/no/such/program"])
     monkeypatch.setattr("code_intel.review.cli._answer", lambda *_a, **_k: sys.exit(2))
@@ -1054,8 +1074,8 @@ CUT = '{"issues": [{"path": "shop/cart.py", "line": 3, "what": "It is None.", "s
         ),
         ("It is fine.", False, 2, [], "its answer could not be read"),
         (CUT, True, 2, ["shop/api.py", "shop/cart.py"], "not read to the end: its answer is cut off or broken"),
-        (None, True, 2, ["shop/api.py"], "these it had by then. codex says why: You have hit your usage limit."),
-        (None, False, 2, [], "codex says why: You have hit your usage limit."),
+        (None, True, 2, ["shop/api.py"], "these it had by then: the error output has the reason"),
+        (None, False, 2, [], "it was ended before it had handed in anything: the error output has the reason"),
     ],
     ids=[
         "nothing can be read",
@@ -1076,6 +1096,7 @@ def test_what_was_handed_in_stands_whatever_the_answer_looks_like(shop, monkeypa
     assert sorted(i["path"] for i in data["issues"]) == places and told in done.stdout, done.output
     assert data["verdict"] == "incomplete" and ("Error: incomplete review: not read to the end" in done.stderr) == handed_in, done.output
     assert "NoRun" not in done.output, done.output  # a name of the program says nothing to a user
+    assert "usage limit" not in done.stdout and ("says why: You have hit your usage limit." in done.stderr) == (not answer), done.output
     assert not list((shop.path / ".code-intel" / "review-cache").glob("answer-*.json"))
     if answer:
         assert "did not say what" not in done.output and data["stats"]["api_price"]["silent"] == 0, done.output
@@ -1205,7 +1226,8 @@ def test_the_service_s_words_stand_whole_in_every_note(shop, monkeypatch):  # no
     _none, unchecked = verdicts_for(shop.path, report, answer.issues, stops, "m", "", [None])
     check = backend.Checking(("codex", stops, "m"), ("claude", lambda _prompt, _model: "{}", "m"))
     check.complete("is it so?", "m")
-    told = [answer.notes[0], unchecked, explain(answer.issues, shop.path, report, stops, "m")().missing, check.errors[0]]
+    with explain(answer.issues, shop.path, report, stops, "m") as fixes:
+        told = [answer.notes[0], unchecked, fixes().missing, check.errors[0]]
     assert not [one for one in told if FLAGGED not in one]
     longest = FLAGGED.ljust(600, ".")
     ended = backend.NoRun(flows._how_it_ended(backend.WasEnded("codex", longest), False), backend.Use("m"))

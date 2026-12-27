@@ -187,15 +187,16 @@ STOP = "tools.stdin.close(); tools.wait()\nstop()\n"
 @pytest.mark.parametrize("as_json", [False, True], ids=["words", "words in JSON"])
 @pytest.mark.parametrize("handed_in", [HAND_IN, ""], ids=["with something handed in", "with nothing handed in"])
 def test_an_end_is_told_in_the_words_that_codex_has_for_it_and_nobody_is_asked_after_it(program, tmp_path, monkeypatch, handed_in, as_json):
-    """A review said only that it "was ended", or had the last of the words and not the first, which say why."""
+    """A review said only that it "was ended", or had the last of the words and not the first, which say why. They are for the error output: a report is posted."""
     monkeypatch.setenv("CODE_INTEL_TEST_WORDS", json.dumps({"error": {"message": WORDS, "code": "stopped"}}) if as_json else WORDS)
     status, out, err = _end(program(handed_in + STOP))
     said = json.loads(out)
     [told] = said["problems"] if handed_in else [said["left"]]
     assert (status, len(said["issues"])) == ((0, 1) if handed_in else (2, 0)), err
     by_then = "written its answer, and these it had by then" if handed_in else "handed in anything"
-    why = f"it was ended before it had {by_then}. codex says why: This request was stopped by a check of the service. What it says"
-    assert why in told and "The end of it." not in told and (tmp_path / "bin" / "codex.starts").read_text() == "graph "
+    assert told.endswith(f"it was ended before it had {by_then}: the error output has the reason") and "stopped by a check" not in out
+    assert "says why: This request was stopped by a check of the service. What it says" in err and "The end of it." not in err
+    assert (tmp_path / "bin" / "codex.starts").read_text() == "graph "
 
 
 def test_codex_that_ends_by_itself_says_so(program):
@@ -204,7 +205,10 @@ def test_codex_that_ends_by_itself_says_so(program):
     status, out, err = _end(program(HAND_IN + warns + "tools.stdin.close(); tools.wait()\nsys.exit('it broke')\n"))
     said = json.loads(out)
     [why] = said["problems"]
-    assert status == 0 and "by then: codex ended by itself, with exit 1: " in why and why.endswith("it broke"), err
+    assert status == 0 and why.endswith(
+        "it ended before it had written its answer, and these it had by then: the error output has the reason"
+    )
+    assert "codex ended by itself, with exit 1: " in err and "it broke" in err and "it broke" not in out, err
     assert "says why" not in out and len(said["issues"]) == 1
 
 
@@ -213,9 +217,9 @@ def test_a_connection_that_was_lost_is_not_put_on_anybody(program, monkeypatch):
     monkeypatch.setenv("CODE_INTEL_TEST_WORDS", "stream disconnected before completion: error sending request")
     status, out, err = _end(program(HAND_IN + STOP))
     assert status == 0 and json.loads(out)["problems"] == [
-        "not read to the end: it was ended before it had written its answer, and these it had by then. "
-        "codex says why: stream disconnected before completion: error sending request"
+        "not read to the end: it was ended before it had written its answer, and these it had by then: the error output has the reason"
     ], err
+    assert "says why: stream disconnected before completion: error sending request" in err
 
 
 def test_closing_the_input_ends_it_and_the_model_with_it(program, tmp_path):

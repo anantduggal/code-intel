@@ -14,6 +14,7 @@ from code_intel.review import backend
 from code_intel.review.model import RULES
 from code_intel.review.severity import KEY, SEEN_BY_RULE, SEVERITIES, UNGRADED, ask, of_rule
 from code_intel.review.verify import load_findings
+from code_intel.tests.test_review_issues import plays
 
 API = "from shop.cart import total\n\n\ndef quote(items):\n    return total(items) + 1\n"
 CART = "def total(items):\n    return sum(items)\n"
@@ -49,7 +50,7 @@ def shop(git_repo, monkeypatch, tmp_path):
             Path(argv[argv.index("-o") + 1]).write_text(said)
         return type("Proc", (), {"stdout": json.dumps({"result": said}) if argv[0] == "claude" else "", "stderr": "", "returncode": 0})()
 
-    monkeypatch.setattr(backend.subprocess, "run", fake)
+    plays(monkeypatch, fake)
     monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}" if name in ("codex", "claude") else None)
     monkeypatch.setattr(backend, "_hands_left", lambda _env, _cwd: [])
     monkeypatch.setenv("CODEX_API_KEY", "made-up")

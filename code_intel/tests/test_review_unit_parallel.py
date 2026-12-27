@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import threading
+from concurrent.futures import ALL_COMPLETED, wait
 from typing import Any
 
 import pytest
@@ -89,14 +90,14 @@ def test_units_and_verify_calls_at_once_give_what_one_at_a_time_gives(change):
     assert many_kept[1][0] == "pre-existing"  # the base already had it
 
 
-def test_failed_units_are_left_out_in_unit_order_and_the_others_reviewed(change, monkeypatch):
+def test_failed_units_are_left_out_in_unit_order_and_the_others_reviewed(change, monkeypatch, capsys):
     repo, report, units = change
     monkeypatch.setattr(unit_pass, "_wait", lambda _s: None)
     # g comes before Order in unit order; Order fails first in time, g later
     complete = _reviewer(units, fail=("Order", "g"))
     ran = unit_pass.run(report, complete, "m", repo=repo.path, workers=unit_pass.UNIT_WORKERS)
     assert [f["unit"].split(":")[1] for f in ran.failed] == ["g", "Order"]  # unit order, not the order they failed in
-    assert all("model down for" in f["reason"] for f in ran.failed)
+    assert {f["reason"] for f in ran.failed} == {"the error output has the reason"} and "model down for" in capsys.readouterr().err
     verdicts = {r["id"].split(":")[1]: r["verdict"] for r in ran.records}
     assert verdicts["Order.double"] == verdicts["<module>"] == "bug" and ran.issues  # the others are reviewed
 
@@ -106,12 +107,12 @@ def test_after_a_failed_call_no_call_starts(monkeypatch):
     lock = threading.Lock()
     seen = threading.Event()
 
-    class Pool(latency.ThreadPoolExecutor):
-        def shutdown(self, *args, **kwargs):  # the pool closes after the failure was seen: until then the others run
+    def waits(futures, return_when=ALL_COMPLETED):  # for the running ones after the failure was seen: until then they run
+        if return_when == ALL_COMPLETED:
             seen.set()
-            super().shutdown(*args, **kwargs)
+        return wait(futures, return_when=return_when)
 
-    monkeypatch.setattr(latency, "ThreadPoolExecutor", Pool)
+    monkeypatch.setattr(latency, "wait_heard", waits)
 
     def call(n: int):
         def go() -> int:

@@ -61,6 +61,16 @@ MADE_UP = {
 }
 
 
+def plays(monkeypatch, program) -> None:
+    """*program* stands in for each program that the review starts, on the main thread and on others."""
+
+    def run(argv, prompt, cwd, env, seconds):
+        return program(argv, input=prompt, cwd=cwd, env=env, capture_output=True, text=True, timeout=seconds, check=False)
+
+    monkeypatch.setattr(backend.subprocess, "run", program)
+    monkeypatch.setattr(backend, "_run", run)
+
+
 @pytest.fixture(scope="module")
 def shop_template(git_template):
     repo = git_template("shop")
@@ -390,7 +400,7 @@ def test_the_review_model_runs_isolated_with_no_tools_no_mcp_and_no_instructions
         seen.update(argv=argv, env=kw["env"], cwd=kw["cwd"])
         return type("Proc", (), {"stdout": json.dumps({"result": "ok"}), "stderr": "", "returncode": 0})()
 
-    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    plays(monkeypatch, fake_run)
     assert backend.claude_complete("prompt", "m") == "ok"
     keys = (
         "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
@@ -417,7 +427,7 @@ def test_only_a_model_that_answers_in_many_turns_writes_a_prompt_cache_and_for_m
 
     for name in ("DISABLE_PROMPT_CACHING", "FORCE_PROMPT_CACHING_5M"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    plays(monkeypatch, fake_run)
     backend.claude_complete("prompt", "m")
     backend.agent_complete(tmp_path)("prompt", "m")
     assert [(e.get("DISABLE_PROMPT_CACHING"), e.get("FORCE_PROMPT_CACHING_5M")) for e in envs] == [("1", None), (None, "1")]
@@ -686,7 +696,7 @@ def test_the_agent_arm_gets_the_same_prompt_and_may_only_read_the_heads_files(sh
         )
         return type("Proc", (), {"stdout": json.dumps({"result": json.dumps({"issues": [CALLER]})}), "stderr": "", "returncode": 0})()
 
-    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    plays(monkeypatch, fake_run)
     monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}" if name == "claude" else None)
     one, agent = (run(shop, "--backend", b, "--checker", "none", "--draws", "1", "--format", "json") for b in ("claude", "claude-agent"))
     assert one[0] == 0, one[2]
@@ -740,7 +750,7 @@ def test_a_reviewed_repos_own_mcp_servers_and_settings_never_start_in_the_agents
         seen.update(argv=argv, mcp=(cwd / ".mcp.json").is_file(), settings=(cwd / ".claude/settings.json").is_file())
         return type("Proc", (), {"stdout": json.dumps({"result": json.dumps({"issues": []})}), "stderr": "", "returncode": 0})()
 
-    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    plays(monkeypatch, fake_run)
     monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}" if name == "claude" else None)
     assert run(repo, "--backend", "claude-agent", "--checker", "none", "--draws", "1")[0] == 0
     argv = seen["argv"]
@@ -770,7 +780,7 @@ def test_the_codex_checker_runs_read_only_with_no_shell_no_project_docs_and_no_a
         (Path(kw["cwd"]) / "answer.txt").write_text("ok")
         return type("Proc", (), {"stdout": "", "stderr": "", "returncode": 0})()
 
-    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    plays(monkeypatch, fake_run)
     assert backend.codex_complete("prompt", "m") == "ok"
     argv = seen["argv"]
     assert argv[argv.index("--sandbox") + 1] == "read-only" and "--ephemeral" in argv
@@ -806,7 +816,7 @@ def test_codex_is_told_how_hard_to_think(monkeypatch, tmp_path, way, model, effo
         Path(argv[argv.index("-o") + 1]).write_text("{}")
         return subprocess.CompletedProcess(argv, 0, "", "")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    plays(monkeypatch, fake_run)
     if way == "the review that runs code":
         (tmp_path / "python").write_text("")
         (tmp_path / "python").chmod(0o755)
@@ -844,7 +854,7 @@ def _codex_and_claude(monkeypatch, calls: list[dict[str, Any]], verdict: str = "
         result = {"verdicts": [{"id": k, **keys} for k in range(1, n + 1)]} if n else {"issues": [CALLER]}
         return type("Proc", (), {"stdout": json.dumps({"result": json.dumps(result)}), "stderr": "", "returncode": 0})()
 
-    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    plays(monkeypatch, fake_run)
     monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}" if name in ("codex", "claude") else None)
     monkeypatch.setenv("CODEX_API_KEY", "made-up")  # a login, on every machine
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -1211,7 +1221,7 @@ def test_the_line_names_whoever_checks_where_the_other_family_is_missing_or_fail
         calls.append({"cli": f"{model} at the address"})
         return '{"verdicts": []}'
 
-    monkeypatch.setattr(backend.subprocess, "run", codex_fails)
+    plays(monkeypatch, codex_fails)
     monkeypatch.setattr(backend, "api_complete", api)
     monkeypatch.setattr(backend, "find_spec", lambda _name: object())
     _machine(monkeypatch, tmp_path, codex=codex, claude=True)
@@ -1652,7 +1662,7 @@ def test_a_prompt_file_is_filled_and_sent_as_it_is_with_the_evidence_block_after
         Path(argv[argv.index("-o") + 1]).write_text("Found one.\n```json\n" + json.dumps([row]) + "\n```")
         return type("Proc", (), {"stdout": "", "stderr": "", "returncode": 0})()
 
-    monkeypatch.setattr(backend.subprocess, "run", findings_answer)
+    plays(monkeypatch, findings_answer)
     prompt_file = tmp_path / "prompt.txt"
     prompt_file.write_text(TEMPLATE)
     args = ("--backend", "codex", "--checker", "none", "--draws", "1", "--format", "json", "--prompt-file", str(prompt_file))
@@ -1910,7 +1920,7 @@ def test_codex_events_are_kept_per_call_only_when_asked_and_the_answer_still_com
             answer.write_text('{"issues": []}')
         return type("Proc", (), {"stdout": events + reply, "stderr": "", "returncode": 0})()
 
-    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    plays(monkeypatch, fake_run)
     monkeypatch.delenv(backend.EVENTS_ENV, raising=False)
     head = folder_tools.Head(tmp_path, "HEAD")
     complete = backend.codex_review_complete(head, note=False)
@@ -1937,7 +1947,7 @@ def test_codex_exec_lets_the_model_run_code_in_the_callers_env_named_by_absolute
         Path(argv[argv.index("-o") + 1]).write_text('{"issues": []}')
         return type("Proc", (), {"stdout": "", "stderr": "", "returncode": 0})()
 
-    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    plays(monkeypatch, fake_run)
     monkeypatch.delenv(backend.EVENTS_ENV, raising=False)
     monkeypatch.delenv(backend.EXEC_ENV, raising=False)
     with pytest.raises(TypeError):  # a folder is for a model that runs code: never a shell by mistake
@@ -2141,7 +2151,7 @@ def test_without_the_other_family_the_same_family_checks_and_the_review_says_so(
 @pytest.mark.parametrize(
     ("fails", "told", "whole"),
     [
-        (lambda: RuntimeError("usage limit reached"), "RuntimeError", "RuntimeError: usage limit reached"),
+        (lambda: RuntimeError("usage limit reached"), "RuntimeError", "RuntimeError: the error output has the reason"),
         (lambda: backend.WasEnded("codex", FLAGGED), "OpenAI's safety check ended the run", FLAGGED),
     ],
     ids=["a limit", "a safety check"],
@@ -2156,11 +2166,24 @@ def test_when_the_other_family_fails_the_same_family_answers_that_call_and_the_r
 
     monkeypatch.setattr(backend, "checker", lambda _name: ("codex", out_of_budget, "codex-x"))
     monkeypatch.setattr(backend, "same_family", lambda _r: ("fake-claude", _verdicts, "claude-x"))
-    data = json.loads(run(shop, "--format", "json")[1])
+    _code, out, err = run(shop, "--format", "json")
+    data = json.loads(out)
     assert len(other) == 1 and data["unchecked"] == "" and data["unverified"] == 0  # checked, not left unverified
     assert data["checked_by"] == f"claude-x (same family: the codex check failed: {told})"
     [error] = data["stats"]["checker"]["errors"]
-    assert whole in error
+    assert whole in error and "usage limit" not in out and ("usage limit" in err) == (told == "RuntimeError")
+
+
+def test_what_a_service_says_where_nobody_checks_is_for_the_error_output_alone(shop, model, monkeypatch):
+    model["issues"] = [CALLER]
+
+    def fails(_prompt: str, _model: str) -> str:
+        raise RuntimeError("401 Incorrect API key provided: made-up")
+
+    for family in ("checker", "same_family"):
+        monkeypatch.setattr(backend, family, lambda _name: ("fake", fails, "x"))
+    _code, out, err = run(shop, "--format", "json")
+    assert json.loads(out)["unchecked"] == "the error output has the reason" and "made-up" in err and "made-up" not in out
 
 
 def test_after_one_failure_the_other_family_is_not_asked_again():

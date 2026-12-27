@@ -526,7 +526,7 @@ def test_what_closes_a_gate_is_not_set_aside_for_what_another_part_says_there(lo
     assert out.exit_code == 1 and "closes" in [i["what"] for i in json.loads(out.stdout)["issues"]]
 
 
-def test_a_part_that_nobody_answered_for_makes_the_review_incomplete_and_is_named(long_change, monkeypatch):
+def test_a_part_that_nobody_answered_for_makes_the_review_incomplete_and_is_named(long_change, monkeypatch, capsys):
     monkeypatch.setattr(llm, "room", lambda _model: SIZE)
 
     def reads(prompt: str, _model: str) -> str:
@@ -538,7 +538,9 @@ def test_a_part_that_nobody_answered_for_makes_the_review_incomplete_and_is_name
     drafts = issues_pass(long_change.path, report, reads, facts=False)
     assert len(drafts.issues) == 1 and report.verdict() == "incomplete"
     [problem] = report.problems
-    assert problem.startswith("not read: pkg/c.py (") and "too many requests" in problem
+    assert (
+        problem.startswith("not read: pkg/c.py (") and "too many requests" not in problem and "too many requests" in capsys.readouterr().err
+    )
     with pytest.raises(RuntimeError, match="no network"):
         issues_pass(long_change.path, _report(long_change), lambda *_a: (_ for _ in ()).throw(RuntimeError("no network")), facts=False)
 
@@ -557,10 +559,10 @@ def test_of_a_part_that_is_read_twice_a_lost_answer_is_said(long_change, monkeyp
     out = _review(long_change, monkeypatch, reads, "--quick", "--format", "json")
     data = json.loads(out.stdout)
     assert out.exit_code == 0 and data["verdict"] != "incomplete"
-    assert any(
-        n.startswith("1 of 10 answers did not come, so some problems may be missing here") and "too many requests" in n
-        for n in data["notes"]
-    )
+    assert any(n.startswith("1 of 10 answers did not come, so some problems may be missing here") for n in data["notes"])
+    assert (
+        "too many requests" in out.stderr and "too many requests" not in out.stdout
+    )  # a report is posted, and these are the service's words
 
 
 def _review(repo, monkeypatch, reads, *options: str):

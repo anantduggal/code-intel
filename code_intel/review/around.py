@@ -24,8 +24,10 @@ from typing import IO, TYPE_CHECKING, Any, NamedTuple
 from code_intel.review import kept_answer
 from code_intel.review.accepted import Accepted
 from code_intel.review.after import one_row
+from code_intel.review.backend import NO_ANSWER, on_the_error_output
 from code_intel.review.issues import SAME_PLACE, SEVERITIES, UNGRADED, UNRANKED, Cite, Issue, as_one
 from code_intel.review.price import Use
+from code_intel.review.scratch import stop_waits
 from pipeline.frameworks.context import language_for_path
 
 if TYPE_CHECKING:
@@ -182,6 +184,8 @@ class Around:
         takes long."""
         if self._kept is None:
             self._wait(say)
+            for line in self._lines(NO_ANSWER):  # the user does not see its error output
+                on_the_error_output(line)
         try:
             said = self._kept[0] if self._kept is not None else self._answer()
             (issues, unread), (sure, more) = _issues(said["issues"]), _issues(said.get("certain") or [])
@@ -243,17 +247,20 @@ class Around:
         """What the user is to know before the answer is there: in how many parts a long change is read."""
         if self._kept is not None:
             return [f"Using the review made at {self._kept[1]} (nothing paid for this review)."]
-        lines = self._steps().decode(errors="replace").splitlines()
-        return [line.removeprefix(TELLS) for line in lines if line.startswith(TELLS)]
+        return [line.removeprefix(TELLS) for line in self._lines(TELLS)]
+
+    def _lines(self, begin: str) -> list[str]:
+        return [line for line in self._steps().decode(errors="replace").splitlines() if line.startswith(begin)]
 
     def end(self) -> None:
-        """Nobody waits for it any more."""
+        """Nobody waits for it any more. A stop, such as a second Ctrl-C, waits until it is gone, with the file that has the author's words."""
         if self._kept is not None:
             return
-        self._stop()
-        self._errors.close()
-        if self._words is not None:
-            self._words.close()
+        with stop_waits():
+            self._stop()
+            self._errors.close()
+            if self._words is not None:
+                self._words.close()
 
     def _stop(self) -> None:
         assert self._process.stdin is not None
@@ -271,9 +278,9 @@ class Around:
         return os.pread(self._errors.fileno(), os.fstat(self._errors.fileno()).st_size, 0)
 
     def _reason(self) -> str:
-        """The last line that it said, where that is one: that it asks is none."""
+        """The last line that it said, where that is one: that it asks is none, nor is why a call failed, which is for the error output."""
         last = self._steps().decode(errors="replace").strip().rpartition("\n")[2]
-        return "" if last == ASKS else last
+        return "" if last == ASKS or last.startswith(NO_ANSWER) else last
 
     def _wait(self, say: Callable[[], None] = lambda: None) -> None:
         """Until it ends, or has said nothing for too long."""

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from code_intel.review.backend import UnreadAnswer, in_short
+from code_intel.review.backend import UnreadAnswer, apart
 from code_intel.review.crosscheck import QUOTE_MIN
 from code_intel.review.replies import object_of
 from code_intel.review.sources import WORKTREE
@@ -88,7 +88,7 @@ def leave_out(answer: Answer, description: str, complete: Callable[[str, str], s
     try:
         rows = _rows(complete(question(answer.issues, said), model))
     except Exception as exc:  # noqa: BLE001 -- any model or network failure: say so, and leave nothing out
-        answer.notes.insert(0, f"THE DESCRIPTION WAS NOT READ: nothing is left out for what the author accepts ({in_short(exc)})")
+        answer.notes.insert(0, f"THE DESCRIPTION WAS NOT READ: nothing is left out for what the author accepts ({apart(exc)})")
         return
     kept, silent, unquoted = [], 0, 0
     for n, issue in enumerate(answer.issues, 1):

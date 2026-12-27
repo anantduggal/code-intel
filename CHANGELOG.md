@@ -512,6 +512,16 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A review no longer writes a service's own error message into the report.** Where one of several questions to a model failed and the review went on, its text, markdown and JSON had the
+  message as it came: it can hold a piece of a key, the name of your organization or an inner address, and a report is posted. So it was with `--draws 2`, `--units`, the fixes of `--quick`,
+  the checks, and the default review where Codex ended early. Now the report says that an answer is missing, and the error output has the reason. What a safety check says still stands in the report.
+- **A review can end while a graph lookup is still computing.** It keeps the model's
+  findings and says which lookups were unfinished. Git processes and scratch folders
+  from the lookup are cleaned up before exit.
+- **A `code-intel review` that is stopped no longer leaves a model running.** When a CI job with `--draws 2`, `--units` or `--backend claude` was cancelled, the programs that it had
+  asked went on, on your account, and their temporary folders stayed. After Ctrl-C the review could wait until every answer was there. Now they end with the review, a question to the
+  Anthropic API is given up, and nothing new is asked. The review by Codex as an agent ended its model already; it no longer
+  leaves the file with your description of the change behind.
 - **A large Python project gets its first graph in less time, where one package gives many names or one file has many functions.** The folder of a package
   was listed again for each name that is imported from it, a file was hashed again for each function in it, and a long table was copied again for each
   text in it. Each is done once now.

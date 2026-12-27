@@ -13,12 +13,10 @@ review, and the last line of the standard error says why; where the model was as
 
 from __future__ import annotations
 
-import ctypes
 import json
-import threading
 import time
 from collections.abc import Callable, Collection, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import Future
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from functools import partial
@@ -30,10 +28,10 @@ from code_intel.review import alone, graph_tools, kept_answer
 from code_intel.review.after import one_row
 from code_intel.review.already_there import candidates
 from code_intel.review.around import ASKS, TELLS
-from code_intel.review.backend import CODEX_REVIEW_OFF, MOST_OF_AN_ANSWER, NoRun, _without_a_shell, codex_review_argv, head_of
+from code_intel.review.backend import CODEX_REVIEW_OFF, MOST_OF_AN_ANSWER, NoRun, _without_a_shell, codex_review_argv, head_of, why_it_ended
 from code_intel.review.certain import certain
 from code_intel.review.checks import Context, is_test_path
-from code_intel.review.children import Children, current
+from code_intel.review.children import Children
 from code_intel.review.describe import parse
 from code_intel.review.engine import examined
 from code_intel.review.flows import (
@@ -46,7 +44,6 @@ from code_intel.review.flows import (
     Flows,
     Unread,
     _apart,
-    _beside,
     _by_tools,
     _checked,
     _effort,
@@ -67,11 +64,11 @@ from code_intel.review.flows import (
 )
 from code_intel.review.graph_tools import Clock, GraphTools
 from code_intel.review.issues import Issue, as_one
-from code_intel.review.latency import wait_heard
+from code_intel.review.latency import DaemonWorkers, beside, wait_heard
 from code_intel.review.llm import AT_ONCE, _answer_object, in_parts, unread_in
 from code_intel.review.model import Report
 from code_intel.review.price import Use
-from code_intel.review.scratch import scratch_folder
+from code_intel.review.scratch import scratch_folder, stop_waits
 from code_intel.review.snapshot import WORKTREE
 from code_intel.review.start import MOST_LEADS, Lead, altered, front, tried
 from code_intel.review.too_large import Read, is_too_large, most_lines, read_of
@@ -141,37 +138,27 @@ NOT_COMPARED = "Nobody has looked whether the project has some of the new code a
 
 
 class LookUp:
-    """A thread for what is looked up while an agent works. When he is through nobody reads it any more: what has not begun is not done, and what is at work is ended at its next
-    step, by an exception, so it removes what it has made. The stop also ends Git reads that are still in progress."""
+    """Run lookups in order beside the agent. Stopping cancels queued work and ends owned Git reads."""
 
     def __init__(self, children: Children) -> None:
         self._children = children
-        self._thread: list[int] = []
         self._asked: list[Future[Any]] = []
-        self._pool = ThreadPoolExecutor(1, initializer=self._start)
-
-    def _start(self) -> None:
-        current.set(self._children)
-        self._thread.append(threading.get_ident())
+        self._pool = DaemonWorkers(1)
 
     def submit(self, look: Callable[..., _T], *of: object) -> Future[_T]:
-        def begin() -> _T:
-            self._children.check()
-            return look(*of)
-
-        self._asked.append(future := self._pool.submit(begin))
+        self._asked.append(future := self._pool.submit(partial(self._children.call, look, *of)))
         return future
 
     def end(self, seconds: float = 0, last: Future[Any] | None = None) -> None:
-        """*seconds*: how long it may go on. *last*: what was asked for last, which is waited for to its end where all else is through by then."""
-        if not wait_heard([one for one in self._asked if one is not last], seconds).not_done and last is not None:
-            wait_heard([last])
-        self._children.stop()
-        self._pool.shutdown(wait=False, cancel_futures=True)
-        while running := [one for one in self._asked if one.running()]:
-            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(self._thread[0]), ctypes.py_object(SystemExit))
-            wait(running, 1)
-        self._pool.shutdown()
+        """Give normal lookups their grace. Once stopped, wait for owned scratch to be removed."""
+        try:
+            if not wait_heard([one for one in self._asked if one is not last], seconds).not_done and last is not None:
+                wait_heard([last])
+        finally:
+            with stop_waits():
+                self._children.stop()
+                self._pool.shutdown(cancel_futures=True, timeout=0.1)
+                self._children.wait_for_scratch()
 
 
 def is_there(future: Future[Any]) -> bool:
@@ -321,7 +308,7 @@ def review(
         scratch_folder() as scratch,
         ExitStack() as end,
         stopped,
-        _beside(stopped, AT_ONCE) as pool,
+        beside(stopped, AT_ONCE) as pool,
     ):  # who asks the graph ends before it goes
 
         def at_once(report: Report, change: str) -> None:
@@ -468,7 +455,7 @@ def _found(
     says: str,
 ) -> Flows:
     """One list of what the runs gave."""
-    problems, notes = unread_in(asked.whole, [[one.answer if isinstance(one, Run) else one for one in runs]])
+    problems, notes = unread_in(asked.whole, [[one.answer if isinstance(one, Run) else one for one in runs]], why_it_ended)
     for one, paths in zip(runs, asked.whole.paths, strict=True):
         if isinstance(one, Run) and one.is_ended:  # else a gate opens for what nobody read to its end
             of = "" if len(runs) == 1 else f"{', '.join(paths)}: "

@@ -20,7 +20,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.review import accepted, after, backend, llm
 from code_intel.review import cli as command
-from code_intel.tests.test_review_issues import API, CART, CART_HEAD, FLAGGED, _no_shell
+from code_intel.tests.test_review_issues import API, CART, CART_HEAD, FLAGGED, _no_shell, plays
 
 EMPTY = {"path": "shop/cart.py", "line": 3, "what": "An empty cart gives None.", "severity": "high", "confidence": 9, "new": True}
 EMPTY["evidence"] = ["caller shop/api.py:5 checkout"]
@@ -88,7 +88,7 @@ def codex(monkeypatch) -> Codex:
             argv, bool(ended), json.dumps({"type": "turn.failed", "error": {"message": ended}}) if ended else "", ""
         )
 
-    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    plays(monkeypatch, fake_run)
     monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}" if name == "codex" else None)
     monkeypatch.setenv("CODEX_API_KEY", "made-up")
     return it
@@ -278,6 +278,12 @@ def test_without_the_fixes_the_problems_stand_and_a_gate_is_the_same(shop, codex
     )
     data = json.loads(_run(shop, *QUICK, "--format", "json"))
     assert len(data["issues"]) == 2
+
+
+def test_what_the_service_says_of_fixes_that_did_not_come_is_for_the_error_output_alone(shop, codex):
+    codex.before_fixes, codex.ends = lambda: False, "401 Incorrect API key provided: made-up"
+    done = CliRunner().invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), *QUICK])
+    assert "No fixes are suggested" in done.stdout and "made-up" in done.stderr and "made-up" not in done.stdout, done.output
 
 
 @pytest.mark.parametrize("turned", [False, True])

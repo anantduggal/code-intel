@@ -22,14 +22,14 @@ import posixpath
 import re
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
 from code_intel.review import cited, severity
-from code_intel.review.backend import UnreadAnswer, in_short, why_there_is_none
-from code_intel.review.latency import together
+from code_intel.review.backend import UnreadAnswer, apart, in_a_report
+from code_intel.review.latency import all_at_once, together
 from code_intel.review.linemap import new_file_text, new_files, parse_unified
 from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
 from code_intel.review.outside import lines_in_programs, lines_that_name
@@ -272,33 +272,36 @@ def _ask(
     to; if every call fails, the first error is raised."""
     if draws <= 1 and len(prompts) == 1:
         return [[complete(prompts[0], model)]], []
-    with ThreadPoolExecutor(max_workers=max(draws, min(AT_ONCE, draws * len(prompts)))) as pool:
-        rounds = [[pool.submit(complete, prompt, model) for prompt in prompts] for _ in range(max(draws, 1))]
-    said: list[list[str | Exception]] = [[f.exception() or f.result() for f in futures] for futures in rounds]  # type: ignore[misc]
+    calls = [partial(complete, prompt, model) for _ in range(max(draws, 1)) for prompt in prompts]
+    asked = [f.exception() or f.result() for f in all_at_once(calls, max(draws, min(AT_ONCE, len(calls))))]
+    said: list[list[str | Exception]] = [asked[n : n + len(prompts)] for n in range(0, len(calls), len(prompts))]  # type: ignore[misc]
     answered = [answers for answers in said if any(isinstance(a, str) for a in answers)]
     failed = [(n, a) for answers in said for n, a in enumerate(answers) if isinstance(a, Exception)]
     if not answered:
         raise next((error for _, error in failed), RuntimeError("no question was asked"))
+    apart(*(error for _, error in failed))
     return answered, [error for n, error in failed if any(isinstance(answers[n], str) for answers in answered)]
 
 
 def _say_unread(report: Report, whole: Whole, answers: list[list[str | Exception]]) -> None:
     """What of the change no model has read stands in the review."""
-    problems, notes = unread_in(whole, answers)
+    problems, notes = unread_in(whole, answers, in_a_report)
     report.problems += problems + cut_in(whole, answers)
     report.notes += notes
 
 
-def unread_in(whole: Whole, answers: Sequence[Sequence[str | Exception]]) -> tuple[list[str], list[str]]:
+def unread_in(
+    whole: Whole, answers: Sequence[Sequence[str | Exception]], reason: Callable[[Exception], str]
+) -> tuple[list[str], list[str]]:
     """What of the change no model has read: a problem for each part that nobody answered for, which makes the review incomplete, and a note that names
-    the files which no part holds."""
+    the files which no part holds. *reason*: what a report says of a call that failed."""
     problems, notes = list[str](), list[str]()
     for n, paths in enumerate(whole.paths):
         if not any(isinstance(draw[n], str) for draw in answers):
             why = next(one for draw in answers if isinstance(one := draw[n], Exception))
             cut = {path for k, others in enumerate(whole.paths) if k != n for path in others}  # its other lines are in another part
             names = [f"{path} lines {lines_in(whole.parts[n], path)}" if path in cut else path for path in paths]
-            problems.append(f"not read: {', '.join(names)} (the model could not answer for this part: {why_there_is_none(why)})")
+            problems.append(f"not read: {', '.join(names)} (the model could not answer for this part: {reason(why)})")
     if whole.unread:
         names = ", ".join(f"{path} ({why})" for path, why in whole.unread.items())
         notes.append(f"Not read, or not to the end: {names}")
@@ -874,7 +877,7 @@ def issues_pass(
     finally:
         timings["model_s"] = time.perf_counter() - start
     if lost:
-        why = "; ".join(dict.fromkeys(in_short(error, 200) for error in lost))
+        why = "; ".join(dict.fromkeys(map(in_a_report, lost)))
         asked = draws * len(prompts)
         report.notes.insert(0, f"{len(lost)} of {asked} answers did not come, so some problems may be missing here ({why})")
     _say_unread(report, whole, answers)

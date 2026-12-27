@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import functools
 import itertools
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from code_intel.review.accepted import Accepted
-from code_intel.review.backend import UnreadAnswer, in_short
+from code_intel.review.backend import UnreadAnswer, apart
 from code_intel.review.cited import sides
 from code_intel.review.issues import SAME_PLACE, Answer, Issue, as_one
 from code_intel.review.latency import meanwhile
@@ -108,26 +109,29 @@ class After:
         answer.issues = [rows[n] for n in sorted(rows)]
 
 
-def explain(issues: list[Issue], repo: Path, report: Report, complete: Callable[[str, str], str], model: str) -> Callable[[], After]:
-    """Ask how each issue comes about and for its fix. The code is read now; the function returned waits for the answer and puts it into the
-    issues."""
+@contextmanager
+def explain(
+    issues: list[Issue], repo: Path, report: Report, complete: Callable[[str, str], str], model: str
+) -> Iterator[Callable[[], After]]:
+    """Ask how each issue comes about and for its fix. The code is read now; the function given waits for the answer and puts it into the
+    issues. When the block is left before that, nobody waits for it and it ends (:func:`code_intel.review.latency.meanwhile`)."""
     issues = list(issues)  # the numbers of the question, whatever is sorted meanwhile
     named = {path for i in issues for path in (i.path, *(c.path for c in i.evidence)) if path}
     try:
         diff = about(report.change, named, room(model))
         question = FIXES.format(remarks=_shown(issues, repo, report), diff=diff, fence=fence_for(diff))
     except Exception as exc:  # noqa: BLE001 -- the problems stand without it
-        nobody = After(in_short(exc))
-        return lambda: nobody
-    answered = meanwhile(functools.partial(complete, question, model))
+        nobody = After(apart(exc))
+        yield lambda: nobody
+        return
 
-    def put_in() -> After:
+    def put_in(answered: Callable[[], str]) -> After:
         try:
             rows = _object(answered()).get("problems")
             if not isinstance(rows, list):
                 raise UnreadAnswer("the answer is not the JSON object that was asked for")
         except Exception as exc:  # noqa: BLE001 -- any model or network failure: the problems stand without it
-            return After(in_short(exc))
+            return After(apart(exc))
         out = After()
         for row in rows:
             n, same = (_number(row.get("id")), _number(row.get("same_as"))) if isinstance(row, dict) else (0, 0)
@@ -144,7 +148,8 @@ def explain(issues: list[Issue], repo: Path, report: Report, complete: Callable[
                 mine.how, mine.fix = mine.how or issues[twin - 1].how, mine.fix or issues[twin - 1].fix
         return out
 
-    return put_in
+    with meanwhile(functools.partial(complete, question, model)) as answered:
+        yield functools.partial(put_in, answered)
 
 
 def _number(said: object) -> int:
