@@ -108,6 +108,7 @@ def altered(ctx: Context, of: Front, *, without: Collection[str] = ()) -> str:
         if called := list(_through(ctx, of.links, thing.node)):
             more[thing.node.id] += called
     said = _altered(ctx, of, failed, more, without)
+    said += "".join(f"\n- {note}" for note in ctx.ignored_use_notes(without))
     if rest := _ways(more[""], 40):
         said += "\n- Places that it touches without a link to one of these\n" + "\n".join(rest)
     said = said.lstrip("\n")

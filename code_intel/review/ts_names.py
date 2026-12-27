@@ -12,7 +12,7 @@ import posixpath
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field
-from functools import cache
+from functools import cache, partial
 from pathlib import PurePosixPath
 from typing import Any, Literal
 
@@ -22,7 +22,7 @@ from code_intel.review.checks import qual_of
 from pipeline.languages.of_file import as_text_says, suffix
 from pipeline.languages.ts_builtins import SAME_MEMBERS
 from pipeline.ts_components import COMPONENT_EXTENSIONS
-from pipeline.ts_file_walker import _TS_EXTENSIONS
+from pipeline.ts_file_walker import _TS_EXTENSIONS, _is_declaration
 from pipeline.ts_modules import relative_import
 from pipeline.ts_parser import parse_file
 from pipeline.ts_scopes import FUNCTIONS, binder, is_rebound, parameters, pattern_names
@@ -135,13 +135,14 @@ class TsFiles:
             return
         file = self._file(path)
         member = gone.kind == NodeKind.METHOD
+        follow = partial(self._follow, declarations=gone.kind == NodeKind.CONSTANT and home not in self.files)
         if not member:
             for line, there, specifier in file.named:
                 if there in names:
-                    yield from self._answer(line, self._follow(path, specifier, there, homes))
+                    yield from self._answer(line, follow(path, specifier, there, homes))
             if DEFAULT in names:  # taken off the module itself
                 for line, specifier in file.defaults:
-                    yield from self._answer(line, self._follow(path, specifier, DEFAULT, homes))
+                    yield from self._answer(line, follow(path, specifier, DEFAULT, homes))
                 for (
                     line,
                     specifier,
@@ -149,19 +150,19 @@ class TsFiles:
                 ) in file.handed_on:  # who gets it reads its default, if anything: no other name is said here
                     if under_a_key and with_names:
                         continue  # a router reads names it knows itself: ``{ path: "/", lazy: () => import("./page") }``
-                    if self._follow(path, specifier, DEFAULT, homes) in ("broken", "value"):
+                    if follow(path, specifier, DEFAULT, homes) in ("broken", "value"):
                         yield line, "unclear"
                 for at, _on in file.used.get(DEFAULT, ()):
                     if specifier := _module_read(file, at):
                         yield from self._answer(
-                            at.start_point[0] + 1, self._follow(path, specifier, DEFAULT, homes), called=_is_called(at.parent)
+                            at.start_point[0] + 1, follow(path, specifier, DEFAULT, homes), called=_is_called(at.parent)
                         )
         for local, (specifier, there) in file.imports.items():
             if there in names and not member:
                 for at, on in file.used.get(local, ()):
                     line = at.start_point[0] + 1
                     if on is None and (line, specifier) not in file.defaults:
-                        found = self._follow(path, specifier, there, homes)
+                        found = follow(path, specifier, there, homes)
                         in_doubt = found in ("broken", "value") and local in file.declared
                         yield from self._answer(line, "unclear" if in_doubt else found, called=_is_called(at))
         for each, line, on in ((one, *use) for one in sorted(names - {DEFAULT}) for use in _lines(file, one)):
@@ -170,7 +171,7 @@ class TsFiles:
                 if member or not specifier:
                     yield from self._answer(line, "unclear" if member else None)
                 elif there == "*":
-                    found = self._follow(path, specifier, each, homes)
+                    found = follow(path, specifier, each, homes)
                     yield from self._answer(line, "unclear" if found == "broken" and on in file.declared else found)
             elif each == name and name not in file.imports and not member and path == home and name not in file.declared:
                 yield line, "unclear"  # the platform or a declaration file may give a global of that name
@@ -376,7 +377,9 @@ class TsFiles:
         if found is not None:
             yield line, found if found != "value" else "broken" if called else "unclear"
 
-    def _follow(self, path: str, specifier: str, name: str, homes: frozenset[str], seen: frozenset[str] = frozenset()) -> Found | None:
+    def _follow(
+        self, path: str, specifier: str, name: str, homes: frozenset[str], seen: frozenset[str] = frozenset(), *, declarations: bool = False
+    ) -> Found | None:
         """What *name* is in the module that *specifier* names in *path*: "found" where it leads to a definition or out of the
         repository, "broken" where it came from one of *homes* and nothing gives it any more, None where neither is known."""
         if specifier.startswith("."):
@@ -384,7 +387,9 @@ class TsFiles:
         elif (target := self.leads(path, specifier)) is None:
             return "found" if self._outside(specifier) else "unclear"
         if target is None:
-            return "broken" if any(self._meant(path, specifier, home) for home in homes) else None
+            if not any(self._meant(path, specifier, home) for home in homes):
+                return None
+            return "unclear" if declarations and self._declaration_offers(path, specifier, name) else "broken"
         if target in seen:
             return None
         file, seen = self._file(target), seen | {target}
@@ -393,14 +398,14 @@ class TsFiles:
             if not onward and there in file.imports:
                 onward, there = file.imports[there]
             if onward:
-                return "found" if there == "*" else self._follow(target, onward, there, homes, seen)
+                return "found" if there == "*" else self._follow(target, onward, there, homes, seen, declarations=declarations)
             return "found" if there in file.declared else None
         if name in file.given:
             return "value" if name == DEFAULT and _is_nothing_to_call(file) else "found"
         if name == DEFAULT and file.sets_more:
             return "found"  # what the file sets as a whole
         stars = file.stars if name != DEFAULT else ()  # a star gives all but the default
-        found = [self._follow(target, star, name, homes, seen) for star in stars]
+        found = [self._follow(target, star, name, homes, seen, declarations=declarations) for star in stars]
         if "found" in found:
             return "found"
         if "value" in found:
@@ -410,6 +415,28 @@ class TsFiles:
             here = here and (file.sets_more or not file.says_all)
             return "unclear" if here or "unclear" in found else "broken"
         return "broken" if "broken" in found else "unclear" if "unclear" in found else None
+
+    def _declaration_offers(self, path: str, specifier: str, name: str) -> bool:
+        """A tracked declaration absent from the runtime graph can describe the source that Git lost."""
+        there = posixpath.normpath(posixpath.join(posixpath.dirname(path), specifier))
+        stem, ending = posixpath.splitext(there)
+        if _is_declaration(there):
+            paths = (there,)
+        elif ending in (".js", ".jsx", ".ts", ".tsx"):
+            paths = (f"{stem}.d.ts",)
+        elif ending in (".mjs", ".mts", ".cjs", ".cts"):
+            paths = (f"{stem}.d.{ending[1]}ts",)
+        elif specifier.endswith("/"):
+            paths = (f"{there}/index.d.ts",)
+        else:
+            paths = (f"{there}.d.ts", f"{there}/index.d.ts")
+        for declaration in paths:
+            file = self._file(declaration)
+            if name in file.given or name in file.exports or (name != DEFAULT and file.stars):
+                return True
+            if any(map(_is_at_the_top, file.declared.get(name, ()))):
+                return True
+        return False
 
     def imported(self, path: str, name: str) -> tuple[str, str]:
         """What a file has by an import under a name: the specifier, and the name in that module, "*" for the module itself. Nothing: "" for both."""

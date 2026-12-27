@@ -13,7 +13,7 @@ import re
 import textwrap
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property, lru_cache, partial
 from pathlib import Path, PurePosixPath
@@ -508,7 +508,22 @@ class Context:
     told: dict[str, dict[str, list[tuple[str, int]]]] = field(default_factory=dict)  # name -> id of what is gone -> each place found that uses it, or may
     had: set[tuple[str, str, int]] = field(default_factory=set)  # (id, path, line) of those in `told` that only a link of before the change leads from
     constants: set[str] = field(default_factory=set)  # the ids in `told` of constants: no link leads from some of their uses, so `told` is not all
+    ignored_uses: dict[str, set[tuple[str, int]]] = field(default_factory=dict)  # ignored source path -> remaining uses
     _ancestry: dict[Path, Ancestry] = field(default_factory=dict, repr=False)
+
+    def ignored_use_notes(self, without: Collection[str] = ()) -> list[str]:
+        """Where the remaining callers may depend on a source file generated outside Git."""
+        notes = []
+        for path, uses in sorted(self.ignored_uses.items()):
+            if path in without:
+                continue
+            places = [f"{file}:{line}" for file, line in sorted(uses)]
+            more = f" and {len(places) - IN_A_REPORT} more" if len(places) > IN_A_REPORT else ""
+            notes.append(
+                f"Unclear use: `{path}` left Git and is ignored by the head's .gitignore. "
+                f"Check whether it is generated for these remaining uses: {', '.join(places[:IN_A_REPORT])}{more}."
+            )
+        return notes
 
     def ancestry(self, repo: str | Path) -> Ancestry:
         """The history behind the base in *repo*: one for all checks of this review, so that git is asked each thing once."""
@@ -1400,14 +1415,24 @@ def check_removed_references(ctx: Context) -> list[Finding]:
                 asked = meant if class_id_of(bn) is not None and (site.path, site.line) not in with_it else None
                 (sites if asked is None or site.line is None or asked.at(site.path, site.line) else may_be).append(site)
                 lost_where.update([where] if in_go else [])
+        if bn.file_path in ctx.names.ignored_removed:
+            may_be.extend(
+                _broken_use(ctx, bn, use.path, use.line)
+                for use in left.get(sid, ())
+                if use.verdict is Verdict.UNCLEAR and (use.path, use.line) not in seen_sites
+            )
         if not sites and not may_be:
             continue
-        ctx.told.setdefault(bn.name, {}).setdefault(sid, []).extend((s.path, s.line) for s in (*sites, *may_be) if s.line is not None)
+        places = [(s.path, s.line) for s in (*sites, *may_be) if s.line is not None]
+        if bn.file_path in ctx.names.ignored_removed:
+            ctx.ignored_uses.setdefault(bn.file_path, set()).update(places)
+            continue
+        ctx.told.setdefault(bn.name, {}).setdefault(sid, []).extend(places)
         if sid in constants:  # for who asks for them. A crate, a macro or a package can give the name there now, and no link says so
             ctx.constants.add(sid)
-            ctx.had |= {(sid, s.path, s.line) for s in (*sites, *may_be) if s.line is not None and (s.path, s.line) not in broken}
-            if not broken or ctx.names.moved.get(bn.file_path, bn.file_path) not in ctx.names.files:
-                continue  # an error is only what the look-up by name calls one; and a file that git has no more can be made by an install step
+            ctx.had |= {(sid, path, line) for path, line in places if (path, line) not in broken}
+            if not broken:
+                continue  # a constant's use is an error only when name resolution proves it
             sites, may_be, doubtful = [s for s in sites if (s.path, s.line) in broken], [], []
         graph_sites = [s for s in sites if not s.fact.startswith("text")]
         if value is not None:
@@ -1452,6 +1477,11 @@ def check_removed_references(ctx: Context) -> list[Finding]:
              and _is_a_default(ctx.bix.nodes[f.symbol]) and f.symbol not in stays}
     # of a definition that is gone, the look-up is asked above for Python alone: elsewhere its links have told who calls it
     for gone, uses in passed_on(ctx.names, [n for sid in sorted(ctx.removed_ids - ctx.member_values.keys()) if is_python(n := ctx.bix.symbols[sid])]):
+        if gone.file_path in ctx.names.ignored_removed:
+            places = [(u.path, u.line) for u in uses if u.verdict is Verdict.UNCLEAR]
+            if places:
+                ctx.ignored_uses.setdefault(gone.file_path, set()).update(places)
+            continue
         ctx.told.setdefault(gone.name, {}).setdefault(gone.id, []).extend((u.path, u.line) for u in uses if u.verdict is Verdict.BROKEN)
         if _is_a_default(gone) and gone.file_path in files:
             continue  # told with the definition that was it

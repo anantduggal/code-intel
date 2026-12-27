@@ -38,6 +38,7 @@ from code_intel.review.bound_again import can_be_none, comes_straight, given_for
 from code_intel.review.checks import Index, class_id_of, code_uses, qual_of
 from code_intel.review.decorated import Decorators, Home, Stands
 from code_intel.review.go_uses import GoJudge, ReadOfGo
+from code_intel.review.ignored_paths import ignored_deleted
 from code_intel.review.judges import Judge, SideFiles
 from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.listed import DEFS
@@ -120,6 +121,8 @@ class Queryable(Protocol):
 class _Side(Protocol):
     """The new side: its graph and its files."""
 
+    def ignored_removed(self, diff: Diff) -> set[str]: ...
+
     def files(self) -> set[str]: ...
 
     def imports(self) -> dict[str, list[PyImport]]:
@@ -166,6 +169,10 @@ class _Stored:
     repo: Path
     diff: Diff
     go: ReadOfGo | None = None
+    ignored: set[str] | None = None
+
+    def ignored_removed(self, diff: Diff) -> set[str]:
+        return self.ignored if self.ignored is not None else ignored_deleted(self.repo, diff)
 
     def files(self) -> set[str]:
         return {r[0] for r in self.adapter.query("SELECT file_path FROM CodeNode WHERE kind = 'File'")}
@@ -233,6 +240,9 @@ class _InMemory:
     base: Index
     go: ReadOfGo | None = None
 
+    def ignored_removed(self, diff: Diff) -> set[str]:
+        return ignored_deleted(self.folder(), diff, self.head.snap)
+
     def files(self) -> set[str]:
         return self.head.walked
 
@@ -272,17 +282,31 @@ class _InMemory:
         return made(self.base.snap, self.head.snap, self.go) if made is not None else None
 
 
-def removed_uses(adapter: Queryable, repo: Path, diff: Diff, removed: list[Node], go: ReadOfGo | None = None) -> dict[str, list[Use]]:
+def removed_uses(
+    adapter: Queryable,
+    repo: Path,
+    diff: Diff,
+    removed: list[Node],
+    go: ReadOfGo | None = None,
+    *,
+    ignored: set[str] | None = None,
+) -> dict[str, list[Use]]:
     """Those of :func:`uses_left`, on a graph in the database, that are or can be lost or go to another definition."""
-    left = uses_left(_Head(_Stored(adapter, repo, diff, go), diff, {n.id for n in removed}), removed)
+    left = uses_left(_Head(_Stored(adapter, repo, diff, go, ignored), diff, {n.id for n in removed}), removed)
     return {nid: [u for u in uses if u.verdict not in (Verdict.FOUND, Verdict.UNSEEN)] for nid, uses in left.items()}
 
 
 def passed_on_uses(
-    adapter: Queryable, repo: Path, diff: Diff, removed: list[Node], go: ReadOfGo | None = None
+    adapter: Queryable,
+    repo: Path,
+    diff: Diff,
+    removed: list[Node],
+    go: ReadOfGo | None = None,
+    *,
+    ignored: set[str] | None = None,
 ) -> list[tuple[Node, list[Use]]]:
     """:func:`passed_on`, on a graph in the database."""
-    return passed_on(_Head(_Stored(adapter, repo, diff, go), diff, {n.id for n in removed}), removed)
+    return passed_on(_Head(_Stored(adapter, repo, diff, go, ignored), diff, {n.id for n in removed}), removed)
 
 
 def uses_left(head: _Head, removed: list[Node]) -> dict[str, list[Use]]:
@@ -441,6 +465,13 @@ def _related(by_path: dict[str, dict[int, str]], gone: Node, text: Callable[[str
 
 
 def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[Use]:
+    uses = _use_verdicts(head, gone, hits)
+    if gone.file_path in head.ignored_removed:
+        return [replace(use, verdict=Verdict.UNCLEAR) if use.verdict is Verdict.BROKEN else use for use in uses]
+    return uses
+
+
+def _use_verdicts(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[Use]:
     """Not asked for a method whose class went too: an object of it can come only from code that uses the class, which is
     found by the class's own name."""
     hits = {p: lines for p, lines in hits.items() if p in head.files}
@@ -657,6 +688,10 @@ class _Head:
     _judges: dict[str, Judge | None] = field(default_factory=dict)  # by ending, see judge
     _had_below: dict[tuple[str, str], bool] = field(default_factory=dict)  # see one_below_has
     _making: set[tuple[str, int]] = field(default_factory=set)  # the expressions of which it is being worked out what makes them
+
+    @cached_property
+    def ignored_removed(self) -> set[str]:
+        return self.side.ignored_removed(self.diff)
 
     @cached_property
     def files(self) -> set[str]:
