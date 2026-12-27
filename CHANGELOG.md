@@ -512,6 +512,10 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **In a very large project an agent of a review by Codex gets each answer that it asked for, also one that takes long.** After 50 seconds it heard
+  that there is no answer yet, and worked on without the list of what the change alters, though that was ready soon after. What was not ready in
+  time comes with its next answer now. The review took such an answer for given: it was counted against what the agent may read, nobody was told that
+  the agent had worked without it, and the result could be used again as a whole review. If no later answer brings it, the review says so now.
 - **In a very large project a review by Codex gets to hear in time what the change alters.** `changes()`, which tells the agents who uses each thing
   that is altered or gone, went through the whole code graph, however small the change, and in some very large projects the answer came after the 50
   seconds that Codex waits for it. It looks at what the change touches now.
