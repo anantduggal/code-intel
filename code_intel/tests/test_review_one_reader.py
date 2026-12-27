@@ -17,6 +17,7 @@ from code_intel.pr import breaking
 from code_intel.review import alone, flows, one_reader, scratch
 from code_intel.review import graph_tools as gt
 from code_intel.review.alone import near_the_change, numbered
+from code_intel.review.code_of import is_taken_away
 from code_intel.review.engine import review
 from code_intel.review.issues import Issue
 from code_intel.review.price import Reply, Use
@@ -261,6 +262,98 @@ def test_what_the_program_is_certain_of_is_a_lead_and_counts_where_the_reader_co
     ask, _ = _model('{"issues": []}')  # no word on it: nobody is asked once more, and it is told
     said = _run(repo, monkeypatch, capsys, ask)
     assert said["again"] == 0 and any("noticed by the graph, not checked" in note for note in said["notes"])
+
+
+GONE = {
+    "typescript": (
+        "core.ts",
+        'import { LIMIT } from "./core";\n\nexport function pay(x: number) {\n',
+        "pay_{}.ts",
+        {"other.ts": "export class Shop {\n  LIMIT() {\n    return 1;\n  }\n}\n"},
+        {"late.ts": "export function late() {\n  const LIMIT = 3;\n  return LIMIT;\n}\n"},
+    ),
+    "rust": (
+        "src/core.rs",
+        "use crate::core::LIMIT;\npub fn pay(mut x: i64) {\n",
+        "src/pay_{}.rs",
+        {"src/other.rs": "pub struct Shop;\nimpl Shop {\n    pub fn LIMIT(&self) -> i64 {\n        1\n    }\n}\n"},
+        {"src/late.rs": "pub fn late() -> i64 {\n    const LIMIT: i64 = 3;\n    LIMIT\n}\n"},
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("language", "limit", "also"),
+    [
+        *(
+            (language, limit, also)
+            for language, limit in (
+                ("typescript", "export const LIMIT = 5;\n"),
+                ("typescript", "export const LIMIT: Record<\n  string,\n  number\n> = {};\n"),
+                ("rust", "pub const LIMIT: i64 = 5;\n"),
+                ("rust", "pub(crate) const LIMIT: i64 = 5;\n"),
+                ("rust", "pub static mut LIMIT: i64 = 5;\n"),
+            )
+            for also in ("", "another thing has the name")
+        ),
+        ("typescript", "export const { LIMIT } = { LIMIT: 5 };\n", ""),
+        ("typescript", "export interface ForLIMIT {\n  LIMIT: number;\n}\n", ""),
+    ],
+)
+def test_the_agent_that_asks_who_used_a_constant_that_is_gone_gets_each_line(git_repo, monkeypatch, capsys, language, limit, also):
+    """In these languages no link leads from a constant to its users, nor from a field. The agent got sixty lines at the most: 36 of 180 here, or 9 beside something else of that name. Nobody waits for what is looked up while
+    the agent reads, which is not through here before the answer is there. The change may say what is gone, and give the name to a thing of its own."""
+    core, head, path, other, late = GONE[language]
+    repo = git_repo("shop")
+    users = {path.format(n): head + "  x += LIMIT;\n" * 20 + "}\n" for n in range(9)}
+    crate = {"Cargo.toml": '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n'} if language == "rust" else {}
+    crate |= (
+        {"src/lib.rs": "".join(f"pub mod {name};\n" for name in ("core", "late", "other", *(f"pay_{n}" for n in range(9))))}
+        if crate
+        else {}
+    )
+    for name, text in {core: limit + limit.replace("LIMIT", "OTHER"), **crate, **users, **(other if also else {})}.items():
+        repo.write(name, text)
+    repo.commit("before")
+    for name, text in {
+        core: "// LIMIT was here\n" + limit.replace("LIMIT", "OTHER"),
+        "CHANGELOG.md": "- `LIMIT` is gone, use `OTHER`.\n",
+        **({} if also else late),
+    }.items():
+        repo.write(name, text)
+    repo.commit("after")
+    answered, looks = threading.Event(), one_reader.front
+    monkeypatch.setattr(one_reader, "front", lambda *args: looks(*args) if answered.wait(20) else pytest.fail("the answer waited for this"))
+    ask, seen = _model(EMPTY, [("callers", {"symbol": "LIMIT"})])
+
+    def asks(*args, **how):
+        said = ask(*args, **how)
+        answered.set()
+        return said
+
+    _run(repo, monkeypatch, capsys, asks)
+    assert seen["replies"][0].count("x += LIMIT;") == 180, seen["replies"][0]
+
+
+def test_a_name_is_taken_away_where_the_graph_of_now_has_not_all_that_had_it(git_repo):
+    """Not one that got another value, nor one that a function or a test has for itself, nor what a line that goes only used. One that moved is: who takes it from the
+    old place finds nothing there."""
+    repo = git_repo("shop")
+    repo.write("core.ts", "export const LIMIT = 5;\nexport const RATE = 2;\nexport const LAST = 1;\n")
+    repo.write("pay.ts", 'import { RATE } from "./core";\n\nexport function pay(x: number) {\n  const due = x * RATE;\n  return due;\n}\n')
+    repo.write("pay.test.ts", 'it("pays", () => {\n  const log = 1;\n  expect(log).toBe(1);\n});\nit("is there", () => {});\n')
+    repo.commit("before")
+    repo.write("pay.test.ts", 'it("is there", () => {});\n')
+    repo.write("core.ts", "export const RATE = 3;\n")
+    repo.write("limits.ts", "export const LIMIT = 5;\n")
+    repo.write("pay.ts", "export function pay(x: number) {\n  return x;\n}\n")
+    repo.commit("after")
+    ctx = review(repo.path, "HEAD~1..HEAD").context
+    assert [name for name in ("LIMIT", "RATE", "LAST", "core.ts:LAST", "pay", "due", "log", "x", "") if is_taken_away(ctx, name)] == [
+        "LIMIT",
+        "LAST",
+        "core.ts:LAST",
+    ]
 
 
 def test_what_the_program_noticed_is_told_where_nobody_answered(unfit, monkeypatch, capsys):  # noqa: F811
