@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
@@ -177,6 +178,7 @@ _METHOD_SIGNATURES = frozenset({"method_signature", "abstract_method_signature"}
 _CALLED = _FUNCTIONS | _METHOD_SIGNATURES | {"call_signature", "function_signature", "function_type"}  # each call says what their T is
 _TYPE_DECLARATIONS = _CLASSES | {"interface_declaration", "type_alias_declaration", "enum_declaration"}
 _LITERAL_TYPES = {"string": "string", "template_string": "string", "number": "number", "true": "boolean", "false": "boolean"}
+_SAME_OR_AWAITED = ("satisfies_expression", "non_null_expression", "parenthesized_expression", "await_expression")
 _MAX_DEPTH = 400
 _MAX_CHAIN = 12
 _COPIES = builtin.SAME_MEMBERS - {"NonNullable"}  # they make a type anew
@@ -186,6 +188,7 @@ _MAX_ROUNDS = 6  # how often the types of values that need one another are found
 _MAX_OPEN = 60  # values that need one another, one inside the other
 _MAX_HELD = 6  # and how many names of types, each for a list, map or promise of the next one
 _MAX_ASKED = 60  # types that need one another, one inside the other
+_MAX_FRAMES = 100 * _MAX_ASKED  # calls of Python that these take, one inside the other: 14 to 30 each were counted, and Python ends at 1,000
 _MAX_INSIDE_ITSELF = 20  # how often one ``Omit`` or ``Pick`` of an alias stands inside itself, ``Rest<Rest<Till>>``
 _MAX_PARTS_READ = 1000  # how many ``Omit`` and ``Pick`` are looked into for the ends of one type
 _MAX_CONDITIONS = 8  # one inside the other, that say which names a type has: each asks both of its ends
@@ -3609,6 +3612,7 @@ class _Walker:
         self.lines, self.kinds, self.functions_at = symbols.lines, symbols.kinds, symbols.functions_at
         self.outside = m.component or f"{m.path}:{Path(m.path).name}:File"  # whose code that is which stands in no other symbol
         self.receiver: tuple[Any, Any] | None = None  # see `type_of_receiver`
+        self.steps: dict[int, Any] = {}  # node of a step of ``a.b().c()`` -> its type, with the names that the scopes have now; see `forget`
         self.fields = FieldUses(self)
         self.places: dict[int, dict[int, int]] = {}  # the arguments of a call -> each of them, by its place, up to the first spread one
         self.accepted: dict[tuple[int, str, int], bool] = {}  # (the arguments of a call, a function) -> whether it can take them
@@ -3714,6 +3718,7 @@ class _Walker:
         for child in self.m.tree.root_node.children:
             if child.type not in ("ERROR", "import_statement"):
                 self.walk(child, 0)
+        self.steps = {}  # some stay for what the file gives to functions, see `ts_given`
 
     def store_of(self, name: Any) -> tuple | None:
         """Svelte: ``$items`` is what the store ``items`` holds."""
@@ -3983,12 +3988,12 @@ class _Walker:
 
     def standing_at(self, node: Any, compute: Callable[[], Any]) -> Any:
         """What *compute* finds with the names that are known where a node is written."""
-        before = self.scopes, self.classes
-        self.scopes, self.classes = [_Around(self, node)], [self.class_at(node)]
+        before = self.scopes, self.classes, self.steps
+        self.scopes, self.classes, self.steps = [_Around(self, node)], [self.class_at(node)], {}
         try:
             return compute()
         finally:
-            self.scopes, self.classes = before
+            self.scopes, self.classes, self.steps = before
 
     def class_at(self, place: Any) -> ClassInfo | None:
         """The class that a place is written in."""
@@ -4047,11 +4052,13 @@ class _Walker:
         if depth > _MAX_DEPTH or node.type == "ERROR":
             return
         if node.type in _BLOCKS:
+            known = len(self.steps)
             self.scopes.append(self.entered(node))
             try:
                 self.visit(node, depth)
             finally:
                 self.scopes.pop()
+                self.forget(known)
         else:
             self.visit(node, depth)
 
@@ -4201,6 +4208,7 @@ class _Walker:
                 self.hand_on(node, info.node_id)
             if info is not None:
                 self.link_bases(node, info)
+            known = len(self.steps)
             self.classes.append(info)
             if own := self.own_name(node, info):
                 self.scopes.append(own)
@@ -4210,6 +4218,7 @@ class _Walker:
             if own:
                 self.scopes.pop()
             self.classes.pop()
+            self.forget(known)
             return
         if t in _FUNCTIONS:
             self.function(node, depth)
@@ -4319,6 +4328,12 @@ class _Walker:
 
     def parameter_scope(self, node: Any) -> dict[str, Any]:
         """The names a function binds, with the types of its parameters: written, given by the call around it, or expected of it."""
+        known = len(self.steps)
+        scope = self._parameter_scope(node)
+        self.forget(known)  # ``({ box, open = box.lid().open }) => ...``: ``box`` was not known yet
+        return scope
+
+    def _parameter_scope(self, node: Any) -> dict[str, Any]:
         scope: dict[str, Any] = {}
         expected: list[tuple[Module, Node | None]] | None = None
         hinted = self.pending.get((node.start_byte, node.end_byte), [])
@@ -4484,7 +4499,7 @@ class _Walker:
         return self.matched(parameter, m, inner, ty[1]) if how and ty[0] == how else None
 
     def _function(self, node: Any, depth: int) -> None:
-        body = node.child_by_field_name("body")
+        body, known = node.child_by_field_name("body"), len(self.steps)
         self.scopes += [self.own_name(node), self.parameter_scope(node)]
         self.functions += 1
         try:
@@ -4497,6 +4512,7 @@ class _Walker:
         finally:
             self.functions -= 1
             del self.scopes[-2:]
+            self.forget(known)
 
     def destructured(self, pattern: Any, ty: Any) -> dict[str, Any]:
         """``{ a, b: c }`` of a value of type ``ty``: each name's field type (when known)."""
@@ -4670,6 +4686,50 @@ class _Walker:
         return self.classes[-1] if self.classes else None
 
     def infer(self, expr: Any, depth: int = 0) -> Any:
+        """The type of an expression. A chain, ``a.b().c().d()``, is gone through from its beginning, each step from the one before it, however long it
+        is. A step is found once: each call of the chain asks for all before it, and so does each function that one of them is given."""
+        if expr is None:
+            return None
+        if expr.id in self.steps:
+            return self.steps[expr.id]
+        steps, before = [expr], self.step_before(expr)
+        if before is None:
+            return self.infer_step(expr, depth)
+        while before is not None and before.id not in self.steps:
+            steps.append(before)
+            before = self.step_before(before)
+        for step in reversed(steps):
+            self.steps[step.id] = self.infer_step(step, depth)
+        found = self.steps[expr.id]
+        if depth:  # so far inside another expression some of its parts are not looked at any more, see `infer_operand`
+            for step in steps:
+                self.steps.pop(step.id, None)
+        return found
+
+    def forget(self, known: int) -> None:
+        """Lets the steps go that were found after the first *known* ones: where names come or go, those in them mean something else from here on."""
+        while len(self.steps) > known:
+            self.steps.popitem()
+
+    def step_before(self, expr: Any) -> Any:
+        """The expression that an expression goes on from: ``a.b()`` for ``a.b().c`` and for ``(a.b())``, ``a`` for ``await a`` and ``a[0]``."""
+        if expr is None or expr.type in _READS:
+            return None
+        if expr.type == "call_expression":
+            fn = self.callee(expr)
+            taken = _taken(fn) if fn is not None else None
+        elif expr.type in ("as_expression", "type_assertion"):
+            value, cast = _cast(expr)
+            return value if cast is None else None
+        elif expr.type in _SAME_OR_AWAITED:
+            return next(iter(expr.named_children), None)
+        elif expr.type == "subscript_expression":
+            return expr.child_by_field_name("object")
+        else:
+            taken = _taken(expr)
+        return taken[0] if taken is not None else None
+
+    def infer_step(self, expr: Any, depth: int) -> Any:
         ty = self.infer_operand(expr, depth)
         if self.m.prefixed and expr is not None:
             only_awaits = self.m.prefixed.get((expr.start_byte, expr.end_byte, expr.type))
@@ -4745,7 +4805,7 @@ class _Walker:
         return node is not None and node.child_by_field_name("left").end_byte <= expr.start_byte < node.end_byte
 
     def infer_operand(self, expr: Any, depth: int) -> Any:
-        """The type of an expression without an operator that the grammar puts inside it."""
+        """The type of an expression without an operator that the grammar puts inside it. *depth*: how many lists, objects and choices it stands in."""
         if expr is None or depth > 12:
             return None
         t = expr.type
@@ -4994,9 +5054,11 @@ class _Walker:
         if body is None or body.type == "statement_block":
             return None
         self.scopes.append(self.parameter_scope(function))
+        known = len(self.steps)
         try:
             return self.infer(body)
         finally:
+            self.forget(known)
             self.scopes.pop()
 
     def call_result(self, call: Any, depth: int) -> Any:
@@ -5346,10 +5408,13 @@ def trace_ts_calls(graph: KnowledgeGraph, frontend_root: Path, changed_files: se
     from pipeline.ts_parser import PARSED
 
     tracer = TsCallTracer(graph, Path(frontend_root))
+    frames = sys.getrecursionlimit()
+    sys.setrecursionlimit(max(frames, _MAX_FRAMES))
     try:
         added = tracer.run(changed_files)
         mark_public_api(tracer)
     finally:
+        sys.setrecursionlimit(frames)
         PARSED.clear()  # trees are only shared within one build
         TsCallTracer.is_shadowed.cache_clear()  # they hold the trees, too
         for kept in (_parameters, _type_parameter, _type_parameters_in, _types_declared_in, names_from_react):
