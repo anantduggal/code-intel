@@ -280,6 +280,12 @@ def test_without_the_fixes_the_problems_stand_and_a_gate_is_the_same(shop, codex
     assert len(data["issues"]) == 2
 
 
+def test_what_the_service_says_of_fixes_that_did_not_come_is_for_the_error_output_alone(shop, codex):
+    codex.before_fixes, codex.ends = lambda: False, "401 Incorrect API key provided: made-up"
+    done = CliRunner().invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), *QUICK])
+    assert "No fixes are suggested" in done.stdout and "made-up" in done.stderr and "made-up" not in done.stdout, done.output
+
+
 @pytest.mark.parametrize("turned", [False, True])
 def test_two_answers_about_one_place_are_one_problem_with_the_words_of_both(shop, codex, monkeypatch, turned):
     """Two lines apart is one place, three are two; what one answer names twice are two, however near. The nearest are one, whichever answer

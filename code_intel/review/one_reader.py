@@ -28,7 +28,7 @@ from code_intel.review import alone, graph_tools, kept_answer
 from code_intel.review.after import one_row
 from code_intel.review.already_there import candidates
 from code_intel.review.around import ASKS, TELLS
-from code_intel.review.backend import CODEX_REVIEW_OFF, MOST_OF_AN_ANSWER, NoRun, _without_a_shell, codex_review_argv, head_of
+from code_intel.review.backend import CODEX_REVIEW_OFF, MOST_OF_AN_ANSWER, NoRun, _without_a_shell, codex_review_argv, head_of, why_it_ended
 from code_intel.review.certain import certain
 from code_intel.review.checks import Context, is_test_path
 from code_intel.review.children import Children
@@ -455,7 +455,7 @@ def _found(
     says: str,
 ) -> Flows:
     """One list of what the runs gave."""
-    problems, notes = unread_in(asked.whole, [[one.answer if isinstance(one, Run) else one for one in runs]])
+    problems, notes = unread_in(asked.whole, [[one.answer if isinstance(one, Run) else one for one in runs]], why_it_ended)
     for one, paths in zip(runs, asked.whole.paths, strict=True):
         if isinstance(one, Run) and one.is_ended:  # else a gate opens for what nobody read to its end
             of = "" if len(runs) == 1 else f"{', '.join(paths)}: "

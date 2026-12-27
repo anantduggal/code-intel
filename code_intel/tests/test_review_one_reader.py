@@ -631,7 +631,7 @@ def test_what_was_handed_in_stands_when_the_run_is_ended(change, monkeypatch, ca
     ask, seen = _model(TimeoutError("too long"), [(gt.FOUND, ISSUE)])
     said = _run(repo, monkeypatch, capsys, ask, "--out", str(tmp_path))
     assert [one["path"] for one in said["issues"]] == [ISSUE["path"]]
-    why = "not read to the end: it ended before it had written its answer, and these it had by then: TimeoutError: too long"
+    why = "not read to the end: it ended before it had written its answer, and these it had by then: the error output has the reason"
     assert (said["problems"], said["left"]) == ([why], "") and why in said["open"]
     assert seen["record"] == tmp_path / "record" and 'model_reasoning_summary="detailed"' in seen["mcp"]  # what the run was like is kept
     assert (tmp_path / "question.txt").read_text() == seen["prompts"][0] and json.loads((tmp_path / "calls.json").read_text())

@@ -424,7 +424,7 @@ one.candidates = lambda _ctx: together(lambda: None, lambda: in_order([calculate
                 assert "broken-call" in [found["rule"] for found in result["examined"]["findings"]]
                 if mode == "limit":
                     assert not result["issues"]
-                    assert "usage limit" in result["left"]
+                    assert result["left"].endswith("the error output has the reason") and "usage limit" in trace.read_text()
                 else:
                     assert [issue["path"] for issue in result["issues"]] == ["pay.py"]
                     assert (

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from code_intel.review.accepted import Accepted
-from code_intel.review.backend import UnreadAnswer, in_short
+from code_intel.review.backend import UnreadAnswer, apart
 from code_intel.review.cited import sides
 from code_intel.review.issues import SAME_PLACE, Answer, Issue, as_one
 from code_intel.review.latency import meanwhile
@@ -121,7 +121,7 @@ def explain(
         diff = about(report.change, named, room(model))
         question = FIXES.format(remarks=_shown(issues, repo, report), diff=diff, fence=fence_for(diff))
     except Exception as exc:  # noqa: BLE001 -- the problems stand without it
-        nobody = After(in_short(exc))
+        nobody = After(apart(exc))
         yield lambda: nobody
         return
 
@@ -131,7 +131,7 @@ def explain(
             if not isinstance(rows, list):
                 raise UnreadAnswer("the answer is not the JSON object that was asked for")
         except Exception as exc:  # noqa: BLE001 -- any model or network failure: the problems stand without it
-            return After(in_short(exc))
+            return After(apart(exc))
         out = After()
         for row in rows:
             n, same = (_number(row.get("id")), _number(row.get("same_as"))) if isinstance(row, dict) else (0, 0)

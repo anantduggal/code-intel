@@ -2151,7 +2151,7 @@ def test_without_the_other_family_the_same_family_checks_and_the_review_says_so(
 @pytest.mark.parametrize(
     ("fails", "told", "whole"),
     [
-        (lambda: RuntimeError("usage limit reached"), "RuntimeError", "RuntimeError: usage limit reached"),
+        (lambda: RuntimeError("usage limit reached"), "RuntimeError", "RuntimeError: the error output has the reason"),
         (lambda: backend.WasEnded("codex", FLAGGED), "OpenAI's safety check ended the run", FLAGGED),
     ],
     ids=["a limit", "a safety check"],
@@ -2166,11 +2166,24 @@ def test_when_the_other_family_fails_the_same_family_answers_that_call_and_the_r
 
     monkeypatch.setattr(backend, "checker", lambda _name: ("codex", out_of_budget, "codex-x"))
     monkeypatch.setattr(backend, "same_family", lambda _r: ("fake-claude", _verdicts, "claude-x"))
-    data = json.loads(run(shop, "--format", "json")[1])
+    _code, out, err = run(shop, "--format", "json")
+    data = json.loads(out)
     assert len(other) == 1 and data["unchecked"] == "" and data["unverified"] == 0  # checked, not left unverified
     assert data["checked_by"] == f"claude-x (same family: the codex check failed: {told})"
     [error] = data["stats"]["checker"]["errors"]
-    assert whole in error
+    assert whole in error and "usage limit" not in out and ("usage limit" in err) == (told == "RuntimeError")
+
+
+def test_what_a_service_says_where_nobody_checks_is_for_the_error_output_alone(shop, model, monkeypatch):
+    model["issues"] = [CALLER]
+
+    def fails(_prompt: str, _model: str) -> str:
+        raise RuntimeError("401 Incorrect API key provided: made-up")
+
+    for family in ("checker", "same_family"):
+        monkeypatch.setattr(backend, family, lambda _name: ("fake", fails, "x"))
+    _code, out, err = run(shop, "--format", "json")
+    assert json.loads(out)["unchecked"] == "the error output has the reason" and "made-up" in err and "made-up" not in out
 
 
 def test_after_one_failure_the_other_family_is_not_asked_again():

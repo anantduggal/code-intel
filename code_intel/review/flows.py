@@ -30,6 +30,8 @@ from code_intel.review.backend import (
     CODEX_MODEL,
     UnreadAnswer,
     WasEnded,
+    apart,
+    is_a_stop,
     why_it_ended,
 )
 from code_intel.review.checks import Context, build_context, is_test_path, span
@@ -461,11 +463,14 @@ def _late_questions(calls: Iterable[dict[str, Any]]) -> str:
 def _how_it_ended(exc: Exception, had: bool) -> str:
     """How a run of the model ended, and why. *had*: it had handed in something by then, which is here."""
     if isinstance(exc, UnreadAnswer):
-        return f"its answer could not be read{', and what it had handed in by then is here' if had else ''}: {exc}"
+        apart(exc)
+        return f"its answer could not be read{', and what it had handed in by then is here' if had else ''}: the error output has more"
     by_then = f"before it had {'written its answer, and these it had by then' if had else 'handed in anything'}"
-    if isinstance(exc, WasEnded):
+    if is_a_stop(exc):
         return f"{exc.ended} {by_then}. {exc.why}"
-    return f"its time was over {by_then}" if isinstance(exc, subprocess.TimeoutExpired) else f"it ended {by_then}: {why_it_ended(exc)}"
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"its time was over {by_then}"
+    return f"{exc.ended if isinstance(exc, WasEnded) else 'it ended'} {by_then}: {apart(exc)}"
 
 
 class _Finished(NamedTuple):

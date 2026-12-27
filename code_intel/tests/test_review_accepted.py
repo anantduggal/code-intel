@@ -259,9 +259,10 @@ def test_an_issue_without_an_answer_stays_and_is_counted():
 
 
 @pytest.mark.parametrize("answer", ["", "I cannot say.", "{", '{"answers": 3}', '{"other": []}', "[]"])
-def test_an_answer_that_cannot_be_read_leaves_every_issue_in(answer):
+def test_an_answer_that_cannot_be_read_leaves_every_issue_in(answer, capsys):
     stay, out, [note] = _left_out(answer)
-    assert (stay, out) == ([1, 2, 3], []) and "not the JSON object that was asked for" in note
+    assert (stay, out) == ([1, 2, 3], []) and "its answer could not be read" in note
+    assert "not the JSON object that was asked for" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(("said", "issues"), [("", 1), (" \n<!-- what does this change? -->\n", 1), (SAYS, 0)])

@@ -494,7 +494,7 @@ def test_the_flags_a_verify_call_is_shown_are_those_on_the_findings_side():
     assert "contract-change" in at_head and "removed-still-referenced" not in at_head
 
 
-def test_a_unit_reply_with_no_answer_is_asked_once_more_and_twice_stops_the_review(shop, units):
+def test_a_unit_reply_with_no_answer_is_asked_once_more_and_twice_stops_the_review(shop, units, capsys):
     from code_intel.review.engine import review
 
     cut = '{"verdict": "bug", "issues": [{"path": "shop/cart.py", "line": 3, "what": "total() returns None"}, {"pa'
@@ -503,9 +503,10 @@ def test_a_unit_reply_with_no_answer_is_asked_once_more_and_twice_stops_the_revi
         review(shop.path, "HEAD~1..HEAD"), lambda _p, _m: replies.pop(0), "m", repo=shop.path, workers=1
     )  # replies in call order
     assert (ran.calls, ran.retries) == (3, 1) and [c["line"] for c in ran.issues] == [3]  # the second reply is read
-    with pytest.raises(RuntimeError, match="no readable answer for the unit total, asked twice"):
+    with pytest.raises(RuntimeError, match="every unit failed; the first: its answer could not be read"):
         unit_pass.run(review(shop.path, "HEAD~1..HEAD"), lambda _p, _m: "I could not finish.", "m", repo=shop.path)
-    with pytest.raises(RuntimeError, match="asked twice"):  # an object with neither a verdict nor issues is no answer
+    assert "no readable answer for the unit total, asked twice: 'I could not finish.'" in capsys.readouterr().err
+    with pytest.raises(RuntimeError, match="could not be read"):  # an object with neither a verdict nor issues is no answer
         unit_pass.run(review(shop.path, "HEAD~1..HEAD"), lambda _p, _m: '{"note": "see above"}', "m", repo=shop.path)
 
 
