@@ -512,6 +512,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Review reports a use of a removed TypeScript field, not only of a method.** When a class, interface or type loses or renames a member and a line still uses it, that line gets an error, also in a file that the change does not touch. Where the type of the object cannot be followed, it stays a warning.
 - **`code-intel review --units-only` no longer passes a change in another language than Python, a configuration, or what is past the 40th changed function, without a model having
   read it.** It asks about changed Python functions one by one, 40 at most. For a change in TypeScript, Go or Rust alone it asked nobody, said "No issues found" and ended with
   exit 0. Now the model is asked about the whole change, too, where the units leave something out: two more questions by default, and more for a very large change, besides the checks of
