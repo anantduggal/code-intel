@@ -480,7 +480,7 @@ class Flows:
     unread: dict[str, str] = field(default_factory=dict)  # every file of the change that was not read, or not whole, and why
     problems: list[str] = field(default_factory=list)  # a part of the change that nobody answered for: the review is incomplete
     notes: list[str] = field(default_factory=list)  # which files no question held
-    steps: int = 1  # how many of the two gave an answer; 0 where nobody was asked, for no file of the change can be read
+    steps: int = 1  # how often the model was asked; 0 where it was not, for no file of the change can be read
     opened: list[tuple[str, str, int, int]] = field(
         default_factory=list
     )  # what the reader with the graph opened itself: its name, file, first and last line
@@ -1531,7 +1531,7 @@ def _apart(
         for row in rows
     ]
     if (more := sum(row.get("by") != "reader" for row in unchecked) - _NOTED) > 0:
-        notes.append(f"noticed by the graph, not checked: {more} more (--format json: with_graph)")
+        notes.append(f"noticed by the graph, not checked: {more} more (--format json: stats.with_graph.leads)")
     if ctx is None:
         return notes
     around = _Around(ctx, change)

@@ -267,7 +267,7 @@ issues only. A review by Codex has no list of its own for bugs already there: th
   At most five are named; none for tests, generated or vendored files, for what only moved, or for one method for each class of an interface.
 
   What the graph notices by itself, such as a call that no longer fits, stands in the question, and the agent says of each whether it holds. It is an issue when the agent confirms it
-  by a line that is there; what got no word stands in the notes. (A change of which a model can read no file, such as one generated file, ends at once.) Where nothing was found
+  by a line that is there; what got no word stands in the notes. (A change of which a model can read no file, such as one long generated file, ends at once.) Where nothing was found
   around the change, a line says that no issue was found in the code checked there, or why none was checked; the JSON says how many places were looked at (`stats.with_graph`).
 
   A large change, of more than about 22,000 tokens with the code around it, is read by two or three such agents side by side, each a part of it with the room of a whole review: files that lie
