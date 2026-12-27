@@ -2091,6 +2091,9 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A bug that was there before your change is now one of the issues of `code-intel review` with Codex.** It stood under the bugs already there, behind all others, also where it was the worst that the review had found. Now it
+  stands where its severity puts it and says "It was so before this change." It still shuts no gate: `--fail-on`, and the last line of the markdown for CI, count only what is new. And what is wrong on a line that your change writes is new, whatever the
+  model says of it. It called such a bug older where the new line takes over a fault of the code before.
 - **`code-intel build --incremental` leaves a group alone when one of its members comes or goes.** The id of a group was made of all its members, and
   the text that `query` searches for each of them held the name of the group. So one function more wrote the links and the texts of the whole group
   again. Now the first member gives the id, no text names the group, and a text is made again when something that it reads has changed: the symbol,
@@ -2110,7 +2113,7 @@ list is under [Unreleased](#unreleased).
   change, with a list of what no longer fits, asks it for whatever else it needs, and names the line that breaks and the way that leads there. A point of
   the first step goes only by a line of the project that shows it does not hold. The first step does not wait for the graph and stands without it, also
   where the graph takes longer than 120 seconds. Both sides of the change are built as graphs and kept in `.code-intel`; `--quick` builds none.
-  What was wrong before your change stands apart. What you did on purpose is left out where the pull request says so itself, in its text, a comment or
+  What was wrong before your change stands among the issues and says so. What you did on purpose is left out where the pull request says so itself, in its text, a comment or
   the docs, but no issue of the grade high, no security hole, no secret that gets out and no lost data; with `--fail-on` it still counts. At most 2,000
   changed lines are read (`[review] most_lines` in `.code-intel.toml`), and what was not read is named. `gpt-6.2-sol` is asked, or `gpt-6.3-astra`
   where codex does not list that model for your account. When your change writes again what the project has already, `review` suggests sharing it: that is
