@@ -43,6 +43,7 @@ SURE = {"path": "shop/cart.py", "line": 3, "what": "`total` gives None now, and 
 SURE["evidence"] = [{"kind": "check", "text": "adds 1 to it", "path": "shop/api.py", "line": 5}]
 USES = [{"model": "gpt-6.2-sol", "input": 1000, "cached": 0, "output": 10}]
 NOTHING = "No issue found in the code checked around this pull request."
+STOPPED = "the model gave no answer on the code around this change: it was ended before it had written its answer. codex says why: This was stopped."
 UNCHECKED = "The code around this pull request was not checked: "
 
 
@@ -304,16 +305,16 @@ def test_what_was_done_around_the_change_is_said_where_nothing_was_found_there(s
     """And no more than that: which places were not looked at is in the JSON."""
     app, late = "who relies on app.yaml is not in the graph", "its time was over"
     for found, more, said in (
-        ([], {"looked": 3, "open": [app]}, [NOTHING]),
-        ([INSIDE], {"looked": 1}, [NOTHING]),
-        ([INSIDE | {"path": "", "line": None}], {"looked": 1}, [NOTHING]),  # a point without a file is none around the change
+        ([], {"open": [app]}, [NOTHING]),
+        ([INSIDE], {}, [NOTHING]),
+        ([INSIDE | {"path": "", "line": None}], {}, [NOTHING]),  # a point without a file is none around the change
         ([OUTSIDE], {"looked": 3}, []),
         ([INSIDE | {"also": ["It shows here. (shop/report.py:8)"]}], {"looked": 3}, []),
         ([], {"looked": 3, "certain": [OUTSIDE]}, []),
-        ([], {"looked": 0, "open": [app]}, [UNCHECKED + app]),
-        ([], {"looked": 0, "open": []}, [UNCHECKED + "the code graph knows none that this change touches"]),
-        ([], {"looked": 3, "left": late}, [f"The review was cut short, so there can be more: {late}", NOTHING]),
-        ([None], {"looked": 3, "certain": [None]}, ["2 of the issues could not be read, so there are more", NOTHING]),
+        ([], {"calls": 0, "open": [app]}, [UNCHECKED + app]),
+        ([], {"calls": 0, "open": []}, [UNCHECKED + "the model asked the code graph nothing"]),
+        ([], {"left": late}, [f"The review was cut short, so there can be more: {late}", NOTHING]),
+        ([None], {"certain": [None]}, ["2 of the issues could not be read, so there are more", NOTHING]),
     ):
         graph(found, **more)
         data = json.loads(_review(shop, "--format", "json").stdout)
@@ -326,8 +327,9 @@ def test_what_was_done_around_the_change_is_said_where_nothing_was_found_there(s
         ([INSIDE], {"notes": ["Not read, or not to the end: package-lock.json (a lock file)"]}, 0, "changes-requested"),
         ([], {"notes": ["Not read, or not to the end: shop/client.py (marked as generated)"], "uses": []}, 0, "not-reviewed"),
         ([INSIDE], {"problems": ["not read: shop/w5.py (the model could not answer for this part: its time was over)"]}, 2, "incomplete"),
+        ([INSIDE], {"problems": [STOPPED], "notes": ["noticed by the graph, not checked: shop/api.py:5 adds 1 to it"]}, 2, "incomplete"),
     ],
-    ids=["a file beside others", "the only file", "a part without an answer"],
+    ids=["a file beside others", "the only file", "a part without an answer", "a step that was ended"],
 )
 def test_what_nobody_read_is_named_and_what_was_found_beside_it_stands(shop, codex, graph, found, more, code, verdict):  # noqa: F811
     """A lock file without room was named in the JSON alone, a large generated file ended the review with 2, and so did a part without an answer, which
@@ -489,7 +491,7 @@ def _is_there(file: Path) -> str:
     return file.read_text()
 
 
-#: Plays codex: asked with the graph's tools it is the second half, which looks up who calls the changed function and names one of them.
+#: Plays codex: it looks up in the graph who calls the changed function, and hands in one of them.
 PLAYED = r"""
 import json, os, subprocess, sys, tomllib
 
@@ -510,17 +512,16 @@ if given:
     ask("initialize", 1, protocolVersion="2025-06-18", capabilities={}, clientInfo={"name": "codex", "version": "0"})
     ask("notifications/initialized")
     text = ask("tools/call", 2, name="callers", arguments={"symbol": "total"})["content"][0]["text"]
+    place = "5 |     return total(items) + 1"
+    issue = {"path": "shop/api.py", "line": 5, "what": "checkout() fails for an empty cart.", "severity": "high", "confidence": 9}
+    issue |= {"chain": "None now -> it adds 1 -> TypeError", "comes_from": "shop/cart.py:3", "evidence": ["caller shop/api.py:5 checkout"]}
+    if place in text:
+        ask("tools/call", 3, name="found", arguments=issue)
     tools.stdin.close()
     tools.wait()
-    place = "5 |     return total(items) + 1"
-    found = place in text and place in question
-    issue = {"path": "shop/api.py", "line": 5, "what": "checkout() fails for an empty cart.", "severity": "high", "confidence": 9}
-    issue |= {"chain": "None now -> it adds 1 -> TypeError", "from": "shop/cart.py:3", "evidence": ["caller shop/api.py:5 checkout"]}
-    answer = {"alters": [], "looked": [], "issues": [issue] if found else []}
-else:
-    answer = {"issues": []}
+answer = json.dumps({"issues": [], "withdrawn": [], "ruled_out": []})
 with open(out, "w") as file:
-    json.dump(answer, file)
+    file.write(answer)
 print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 10}}))
 """
 
@@ -536,57 +537,78 @@ def _plays_codex(program: str, monkeypatch, tmp_path) -> None:
 
 
 def test_the_whole_way_with_the_real_program_and_its_tools(shop, monkeypatch, tmp_path):  # noqa: F811
-    """Only codex is played: the second half builds the graph, serves its tools, is told how long it may look, and its issue is printed."""
+    """Only codex is played: the program builds the graph, serves its tools, and the issue that was handed in is printed."""
     _plays_codex(PLAYED, monkeypatch, tmp_path)
     done = _review(shop, "--format", "json")
     data = json.loads(done.stdout)
     assert [(i["path"], i["line"], i["how"]) for i in data["issues"]] == [("shop/api.py", 5, "None now -> it adds 1 -> TypeError")], (
         done.output
     )
-    # the pull request alone, the question with the graph, and what the program noticed once more, for the played answer has no word on it
-    assert data["stats"]["with_graph"]["calls"] == 2 and [c["input"] for c in data["stats"]["model_calls"]] == [1000] * 3
+    assert data["stats"]["with_graph"]["calls"] == 1 and [c["input"] for c in data["stats"]["model_calls"]] == [1000]
     assert not any("outside" in note for note in data["notes"]), data["notes"]
+
+
+@pytest.mark.parametrize(
+    ("words", "stands"),
+    [
+        ("# The cart is free when it is empty.", True),
+        ("Nobody wrote this sentence.", False),
+        (None, False),
+        (["The cart is free", "when it is empty."], True),
+    ],
+)
+def test_a_gate_counts_what_the_change_itself_calls_meant(shop, monkeypatch, tmp_path, words, stands):  # noqa: F811
+    """The agent hands it in with those words, the review does not show it, and --fail-on ends with 1. With words that stand nowhere it is an issue as any other."""
+    shop.write("shop/cart.py", f"# The cart is free when it is empty.\n{(shop.path / 'shop/cart.py').read_text()}")
+    shop.commit("said so")
+    _plays_codex(PLAYED.replace('"severity": "high"', f'"meant": {words!r}, "severity": "medium"'), monkeypatch, tmp_path)
+    done = _review(shop, "--format", "json", "--fail-on", "medium", code=1)
+    data = json.loads(done.stdout)
+    assert [i["path"] for i in data["issues"]] == ([] if stands else ["shop/api.py"]), done.output
+    assert (
+        "shop/api.py:5 (by shop/cart.py:1) is left out, since the change itself says that it is meant, and still counts here" in done.stderr
+    ) == stands, done.stderr
 
 
 CUT = '{"issues": [{"path": "shop/cart.py", "line": 3, "what": "It is None.", "severity": "low"}, {"path": "shop/cart.py", "what": "An em'
 
 
-UNREAD = "the answer of the model that reads the pull request alone could not be read, so only the one with the code graph has judged this change"
-
-
 @pytest.mark.parametrize(
-    ("answer", "found", "code", "places", "told"),
+    ("answer", "handed_in", "code", "places", "told"),
     [
-        ("It is fine.", "[issue]", 2, ["shop/api.py"], UNREAD),
-        ("It is fine.", "[]", 2, [], UNREAD),  # and this is no clean review
         (
-            CUT,
-            "[issue]",
-            0,
-            ["shop/api.py", "shop/cart.py"],
-            "is cut off or broken: one point is finished and stands here, there can be more",
+            "It is fine.",
+            True,
+            2,
+            ["shop/api.py"],
+            "not read to the end: its answer could not be read, and what it had handed in by then is here",
         ),
+        ("It is fine.", False, 2, [], "its answer could not be read"),
+        (CUT, True, 2, ["shop/api.py", "shop/cart.py"], "not read to the end: its answer is cut off or broken"),
+        (None, True, 2, ["shop/api.py"], "these it had by then. codex says why: You have hit your usage limit."),
+        (None, False, 2, [], "codex says why: You have hit your usage limit."),
     ],
-    ids=["nothing can be read", "nothing can be read, and the other one finds nothing", "one point is finished"],
+    ids=[
+        "nothing can be read",
+        "nothing can be read, and nothing was handed in",
+        "one point is finished",
+        "it was ended",
+        "it was ended with nothing handed in",
+    ],
 )
-def test_a_broken_first_answer_does_not_end_the_review(shop, monkeypatch, tmp_path, answer, found, code, places, told):  # noqa: F811
-    """The command ended with an error and no issue, though the reader with the graph had not been asked yet."""
-    played = PLAYED.replace('    answer = {"issues": []}\n', f"    answer = {answer!r}\n").replace("[issue] if found else []", found)
-    written = played.replace("    json.dump(answer, file)\n", "    file.write(answer if isinstance(answer, str) else json.dumps(answer))\n")
-    _plays_codex(written, monkeypatch, tmp_path)
-    done = _review(shop, "--format", "json", code=code)
+def test_what_was_handed_in_stands_whatever_the_answer_looks_like(shop, monkeypatch, tmp_path, answer, handed_in, code, places, told):  # noqa: F811
+    """The review ended with 0 after one small point, for whoever asks with --fail-on, too: nobody had read the change to its end, and the gate opened."""
+    played = PLAYED.replace("answer = json.dumps(", f"answer = {answer!r} or json.dumps(").replace("if place in text:", f"if {handed_in}:")
+    said = {"type": "turn.failed", "error": {"message": "You have hit your usage limit."}}
+    played = played if answer else played.replace("answer = None or", f"print(json.dumps({said!r}), flush=True)\nsys.exit(1)\nanswer = ")
+    _plays_codex(played.replace('"severity": "high"', '"severity": "low"'), monkeypatch, tmp_path)
+    done = _review(shop, "--format", "json", "--fail-on", "high", code=code)
     data = json.loads(done.stdout)
-    assert (data["verdict"], [i["path"] for i in data["issues"]]) == ("incomplete", places) and told in done.stdout, done.output
-
-
-def test_a_review_without_an_answer_on_the_code_around_is_not_clean(shop, monkeypatch, tmp_path):  # noqa: F811
-    """The reader of the pull request alone found nothing, the one with the graph said nothing that can be read, and the command ended with "no issues"."""
-    _plays_codex(PLAYED.replace("else:\n    answer = ", "    answer = 'It is fine.'\nelse:\n    answer = "), monkeypatch, tmp_path)
-    done = _review(shop, "--format", "json", code=2)
-    data = json.loads(done.stdout)
-    assert (data["verdict"], data["issues"]) == ("incomplete", []) and "gave no answer on the code around this change" in done.stderr, (
-        done.output
-    )
+    assert sorted(i["path"] for i in data["issues"]) == places and told in done.stdout, done.output
+    assert data["verdict"] == "incomplete" and ("Error: incomplete review: not read to the end" in done.stderr) == handed_in, done.output
+    assert "NoRun" not in done.output, done.output  # a name of the program says nothing to a user
+    if answer:
+        assert "did not say what" not in done.output and data["stats"]["api_price"]["silent"] == 0, done.output
 
 
 def test_the_whole_way_when_codex_fails(shop, monkeypatch, tmp_path):  # noqa: F811

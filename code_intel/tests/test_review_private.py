@@ -518,7 +518,7 @@ def test_a_review_with_the_graph_is_asked_at_the_speed_of_its_flag_and_says_so_f
         catcher.replies = [_stream(NOTHING_FOUND) for _ in range(6)]
         said = CliRunner().invoke(cli, ["review", "HEAD~1...HEAD", "--repo", str(repo.path), "--backend", "codex", "--model", model, *more])
         assert said.exit_code == 0, said.output
-        assert len(catcher.bodies) > 1, said.output  # of the pull request alone, and with the graph
+        assert catcher.bodies and all("You are an agent" in body for body in catcher.bodies), said.output
         return {json.loads(body).get("service_tier") for body in catcher.bodies}, said
 
     sent, said = review(quick, "--speed", "ultrafast")

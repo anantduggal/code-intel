@@ -20,7 +20,7 @@ from code_intel.review.linemap import parse_unified
 from code_intel.review.llm import diff_text, issues_pass
 from code_intel.review.price import load_prices
 from code_intel.review.render import render_answer
-from code_intel.review.whole import about, patches, split
+from code_intel.review.whole import about, cut_file, patches, side_by_side, split
 
 SIZE = 1_000  # a small model, so that a small change is a long one
 
@@ -74,6 +74,25 @@ def test_a_longer_one_is_read_in_parts_and_every_changed_line_is_in_one_of_them(
     assert len(got.parts) == 5 and all(len(p) <= SIZE for p in got.parts)
     assert _changed(got.parts) == _changed([diff])
     assert got.paths == [[f"pkg/{name}.py"] for name in "abcde"]
+
+
+@pytest.mark.parametrize("count", [2, 3, 5, 7])
+def test_parts_for_readers_side_by_side_are_of_one_length_and_a_test_goes_with_its_code(long_change, count):
+    for name in ("tests/test_b.py", "tests/test_e.py", "uv.lock"):
+        long_change.write(name, _module(name.partition(".")[0].rpartition("/")[2], 15))
+    long_change.commit("tests, too")
+    diff = diff_text(long_change.path, "HEAD~2", "HEAD")
+    aside = {"tests/test_b.py": {"pkg/b.py": 3}, "tests/test_e.py": {"pkg/a.py": 1, "pkg/e.py": 2}}
+    got = side_by_side(long_change.path, "HEAD", diff, count, aside, len(diff))
+    code = [sum(len(one.text) for one in patches(part) if one.path.startswith("pkg/")) for part in got.parts]
+    assert 2 <= len(got.parts) <= count and _changed(got.parts) == _changed([diff]) and max(code) <= 2 * min(code) + SIZE
+    for test, its in (("tests/test_b.py", "pkg/b.py"), ("tests/test_e.py", "pkg/e.py")):
+        assert [its in paths for paths in got.paths if test in paths] == [True]
+    assert sum("uv.lock" in paths for paths in got.paths) == 1 and not got.unread
+    assert side_by_side(long_change.path, "HEAD", diff, count, aside, 10).unread == {"uv.lock": "a lock file"}
+    all_one = side_by_side(long_change.path, "HEAD", diff, count, {f"pkg/{name}.py": {"pkg/a.py": 9} for name in "bcde"}, len(diff))
+    assert max(map(len, all_one.parts)) < len(diff) * 3 // 4  # not all of them go where they belong when that is one part
+    assert all(f"This is part {n} of {len(got.parts)}" in other and "you can open them" in other for n, other in enumerate(got.others, 1))
 
 
 @pytest.mark.parametrize("size", [400, 900, 2_000])
@@ -251,6 +270,20 @@ def test_only_a_line_end_of_git_ends_a_line(git_repo, odd):
     assert rows == diff.split("@@\n", 1)[1].split("\n")[:-1]
     heads = [re.search(r"@@ -\S+ \+(\d+),(\d+) @@", part).groups() for part in got.parts]  # type: ignore[union-attr]
     assert [int(a) for a, _ in heads] == [1 + sum(int(n) for _, n in heads[:k]) for k in range(len(heads))]
+
+
+def test_a_file_that_comes_in_pieces_is_named_once_with_all_that_changes_in_it(long_change):
+    diff = _diff(long_change)
+    pieces = "".join(
+        piece for file in patches(diff) for piece in cut_file(file.text, 400)
+    )  # as a change that is too large for one review comes
+    assert pieces.count("diff --git a/pkg/a.py") > 1
+    got = side_by_side(long_change.path, "HEAD", pieces, 2, {}, len(diff))
+    for other in got.others:
+        rows = [row for row in other.split("\n") if row.startswith("- ")]
+        assert (
+            rows and len({row.split()[1] for row in rows}) == len(rows) and all("(+8 -8)" in row or " goes on in " in row for row in rows)
+        )
 
 
 def test_only_a_model_that_can_open_files_is_told_to(long_change, monkeypatch):

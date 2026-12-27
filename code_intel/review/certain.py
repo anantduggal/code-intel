@@ -6,7 +6,14 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from code_intel.review.checks import ALL_CHECKS, run_checks
+from code_intel.review.checks import (
+    ALL_CHECKS,
+    check_hub_changes,
+    check_new_dead_code,
+    check_override_drift,
+    check_public_api,
+    run_checks,
+)
 from code_intel.review.engine import _merge
 from code_intel.review.fields import check_field_contracts
 from code_intel.review.issues import Issue, from_graph
@@ -16,8 +23,10 @@ from code_intel.review.required_fields import check_required_fields
 if TYPE_CHECKING:
     from code_intel.review.checks import Context
 
-#: The checks that can find an error. The others only find what somebody has to look at.
-_CHECKS = (*ALL_CHECKS, check_field_contracts, check_required_fields)
+#: These find no error, whatever they find, only what somebody has to look at. So nobody reads it here, and the search for the tests that reach
+#: each changed function would be most of the work.
+_NO_ERROR = (check_public_api, check_override_drift, check_hub_changes, check_new_dead_code)
+_CHECKS = (*(check for check in ALL_CHECKS if check not in _NO_ERROR), check_field_contracts, check_required_fields)
 
 
 def certain(ctx: Context) -> list[Issue]:

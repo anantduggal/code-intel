@@ -7,12 +7,13 @@ from __future__ import annotations
 
 import traceback
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypeVar
 
 from code_intel.advanced.budget import Budget, estimate_tokens
 from code_intel.constants import RUNS, NodeKind
+from code_intel.models import Node
 from code_intel.review import unread
 from code_intel.review.blast import _entry
 from code_intel.review.checks import is_test_path, own_span, qual_of, span
@@ -59,6 +60,8 @@ class Lead:
     of: str = ""  # the id of what is altered; "" where only a name or a text leads there
     asks: str = ""  # the question under which the places stand in the code
     last: int = 0  # of a stretch of lines that the reader opened itself, the last one; its place is the first
+    each: bool = False  # the answer says of each place by itself whether it breaks (:mod:`code_intel.review.altered`)
+    more: int = 0  # places of its kind that had no room, so nobody answers for them
 
 
 @dataclass
@@ -81,8 +84,9 @@ class Front:
     failed: list[str]
 
 
-def front(ctx: Context) -> Front:
-    links, failed, places = Around(ctx), list[str](), list[Place]()
+def front(ctx: Context, links: Around | None = None) -> Front:
+    """*links*: those of the change, where somebody has made them already."""
+    links, failed, places = links if links is not None else Around(ctx), list[str](), list[Place]()
     for way in WAYS:
         places += tried(failed, lambda way=way: [place for place in way.places(ctx, links) if place.lines or place.relies], [])
     return Front(links, places, failed)
@@ -99,20 +103,7 @@ def start(
     graph found."""
     of, there = of or front(ctx), there or {}
     links, failed, places = of.links, list(of.failed), of.places
-    relied = defaultdict[str, list[Place]](list)
-    for place in places:
-        if place.relies in (unread.BREAKS, unread.RELIES, unread.OVERRIDES):
-            relied[place.of].append(place)
-    things = sorted(
-        links.things,
-        key=lambda t: (t.node.id in ctx.added_ids, -min(len(relied[t.node.id]), 9), t.node.id),
-    )
-    said = _said(ctx, links, things, relied, min(max(tokens * 2 // 5, 600), _FACTS))
-    in_many = tried(failed, lambda: relying.said_too_often(ctx), {})
-    if in_many:
-        said += "\nGone, and said in too many places to show them; search shows where: " + "; ".join(list(in_many.values())[:20])
-    if (together := cochange(ctx).text) and estimate_tokens(together) < tokens // 20:
-        said = f"{said}\n\n{together}".strip()
+    things, said, in_many = _altered(ctx, of, tokens, failed)
     view = _view(ctx, there, places, {thing.node.id: n for n, thing in enumerate(things)}, sure)
     leads, more, takes = _numbered(sure, view, places, tokens // 2)  # first the list, then the code beside it
     view.fill(tokens - estimate_tokens(said) - min(_HEADINGS, tokens // 8) - takes)
@@ -136,6 +127,92 @@ def start(
         without = f"{more} more thing{'s' if more > 1 else ''} that code-intel noticed had no room in the list that has to be answered"
         unknown[""] = "; ".join(filter(None, (unknown.get("", ""), without)))
     return Start(said.strip(), places, unknown, list(dict.fromkeys(failed)), leads)
+
+
+def _altered(
+    ctx: Context,
+    of: Front,
+    tokens: int,
+    failed: list[str],
+    more: Mapping[str, list[Place]] | None = None,
+    without: Collection[str] = (),
+) -> tuple[list[Thing], str, dict[str, str]]:
+    """The things that the change alters, those first that others rely on; what the graph says of each; and the names that are gone and stand in too many places.
+    *more*: for each thing the places that it touches in another way. *without*: not what stands in these files."""
+    relied = defaultdict[str, list[Place]](list)
+    for place in of.places:
+        if place.relies in (unread.BREAKS, unread.RELIES, unread.OVERRIDES):
+            relied[place.of].append(place)
+
+    def is_broken(sid: str) -> bool:
+        """Whether a place is certain not to fit any more: it comes first, for both the room and the numbers can run out."""
+        at = () if more is None else (*relied[sid], *more.get(sid, ()))
+        return any(place.claims and place.relies in (unread.BREAKS, unread.SAYS) for place in at)
+
+    things = sorted(
+        [thing for thing in of.links.things if thing.node.file_path not in without],
+        key=lambda t: (not is_broken(t.node.id), t.node.id in ctx.added_ids, -min(len(relied[t.node.id]), 9), t.node.id),
+    )
+    said = _said(ctx, of.links, things, relied, min(max(tokens * 2 // 5, 600), _FACTS), more or {})
+    in_many = tried(failed, lambda: relying.said_too_often(ctx), {})
+    if in_many:
+        said += "\nGone, and said in too many places to show them; search shows where: " + "; ".join(list(in_many.values())[:20])
+    if (together := cochange(ctx).text) and estimate_tokens(together) < tokens // 20:
+        said = f"{said}\n\n{together}".strip()
+    return things, said, in_many
+
+
+def altered(ctx: Context, of: Front, *, numbers: bool = True, without: Collection[str] = ()) -> str:
+    """What the change alters in the graph, for a reader who asks for it: who uses each thing, now and before, in whatever way, and what it uses besides. *numbers*: each
+    thing that somebody relies on has one, for a reader who owes it a word. *without*: files of the change that others read, so what is altered there is left out."""
+    failed, more = list(of.failed), defaultdict[str, list[Place]](list)
+    named = {thing.node.id for thing in of.links.things}
+    for place in of.places:
+        if place.relies not in (unread.BREAKS, unread.RELIES, unread.OVERRIDES):  # those stand there as "relied on"
+            more[place.of if place.of in named else ""].append(place)
+    for thing in of.links.things:
+        if called := list(_through(ctx, of.links, thing.node)):
+            more[thing.node.id] += called
+    _, said, _ = _altered(ctx, of, TOKENS, failed, more, without)
+    if rest := _ways(more[""], 40):
+        said += "\n- Places that it touches without a link to one of these\n" + "\n".join(rest)
+    said = _with_numbers(said.lstrip("\n"), more) if numbers else said.lstrip("\n")
+    return (
+        said + "".join(f"\nNot looked up: {one}" for one in dict.fromkeys(failed))
+        or "The graph sees nothing altered: no function, type or field."
+    )
+
+
+def _through(ctx: Context, links: Around, node: Node) -> Iterator[Place]:
+    """Who calls the method of an interface, a trait or a base that this one stands in for: such a call has a link to that one alone."""
+    known = links.users(node.id)
+    for target in sorted({target for target, _, how in links.made.get(node.id, ()) if how == EdgeType.IMPLEMENTS}):
+        for who, at in links.users(target).items():
+            if who not in known and (lines := tuple(sorted(n for n, does in at.items() if n and does == DOES[EdgeType.CALLS]))):
+                yield Place(ctx.hix.file_of(who), lines, f"called as {qual_of(target)}", 1, node.id)
+
+
+def _with_numbers(said: str, more: Mapping[str, list[Place]], most: int = 25) -> str:
+    """O1, O2, .. before each thing that somebody relies on, starts from or hangs on (*more*): the reader has a word for each. Those that others rely on stand first in the text."""
+    hangs = {row.partition(":")[0] for places in more.values() for row in _ways(places)}
+    out, n, wanted = list[str](), 0, False
+    for row in said.split("\n"):
+        if row.startswith("- "):
+            at, wanted = len(out), n < most
+        elif wanted and (row.startswith(("  relied on at ", "  reached from")) or row.partition(":")[0] in hangs):
+            n, wanted = n + 1, False
+            out[at] = f"O{n}. {out[at].removeprefix('- ')}"
+        out.append(row)
+    return "\n".join(out)
+
+
+def _ways(places: Sequence[Place], most: int = _NAMED) -> list[str]:
+    """A row for each way in which these places hang on a thing, with their lines."""
+    ways = defaultdict[str, list[str]](list)
+    for place in sorted(places, key=lambda place: place.rank):
+        ways[place.relies or " ".join(place.question.split())].append(f"{place.path}:{min(place.lines, default=1)}")
+    rows = [(way, list(dict.fromkeys(at))) for way, at in ways.items()]
+    return [f"  {way}: {', '.join(at[:most])}{f' and {len(at) - most} more' if at[most:] else ''}" for way, at in rows]
 
 
 def _numbered(sure: Sequence[Lead], view: View, places: Sequence[Place], tokens: int) -> tuple[list[Lead], int, int]:
@@ -171,14 +248,15 @@ def _numbered(sure: Sequence[Lead], view: View, places: Sequence[Place], tokens:
 
 
 def once_more(ctx: Context, leads: Sequence[Lead], tokens: int) -> Start:
-    """The code for *leads* that got no answer: each place with the whole function that it stands in."""
+    """The code for *leads* that got no answer: each place with the whole function that it stands in. Those that can have hundreds of places, each with an answer of its
+    own, come behind the others: what the reader opened itself keeps its code."""
     view = View(ctx.hix, {})
     for n, lead in enumerate(leads):
         for path, line in lead.places:
             first, last = _block(ctx.hix, Place(path, (line,), lead.what, 1))
             view.note(path, line, lead.what)
-            view.want((1, n), path, _near((line,), 5, (first, last)))
-            view.want((2, n), path, range(first, last + 1))
+            view.want((lead.each, 1, n), path, _near((line,), 5, (first, last)))
+            view.want((lead.each, 2, n), path, range(first, last + 1))
     view.fill(tokens)
     view.numbers = {lead.what: n for n, lead in enumerate(leads, 1)}
     return Start(view.text(), [], {}, [], list(leads))
@@ -223,22 +301,31 @@ def _unknown(links: Around) -> dict[str, str]:
     return {name: f"who uses `{name}` is not in the graph" for name in sorted(found)}
 
 
-def _said(ctx: Context, links: Around, things: list[Thing], relied: Mapping[str, list[Place]], tokens: int) -> str:
-    facts, left, fresh = Budget(tokens), [], []
+def _said(
+    ctx: Context, links: Around, things: list[Thing], relied: Mapping[str, list[Place]], tokens: int, more: Mapping[str, list[Place]]
+) -> str:
+    facts, left, fresh, inside, alone = Budget(tokens), [], [], [], []
     for thing in things:
         node = thing.node
-        rows, new = _facts(ctx, links, thing, relied[node.id]), _one_end(ctx, links, thing)
+        rows, new = _facts(ctx, links, thing, relied[node.id]) + _ways(more.get(node.id, ())), _one_end(ctx, links, thing)
         if not rows and not new.startswith("NEW, "):
-            fresh += [f"{qual_of(node.id)} ({node.file_path}:{node.start_line or 1})"] if new else []
+            if new or node.kind != NodeKind.FILE:
+                where = fresh if new else inside if links.users(node.id) else alone
+                where.append(f"{qual_of(node.id)} ({node.file_path}:{node.start_line or 1})")
             continue
         lines = f", lines {ranges(thing.lines)}" if thing.lines else ""
         lines = f", {links.used[node.id].change if node.id in links.used else 'removed'}" if thing.side == "base" else lines
         name = qual_of(node.id) if node.kind != NodeKind.FILE else "the top of the file"
         if not facts.add("\n".join([f"- {name} ({node.file_path}:{node.start_line or 1}){lines}{f': {new}' if new else ''}", *rows])):
             left.append(name)
-    rest = [("Also new, and used inside of the change", fresh), ("Also altered, no room to say more", left)]
-    more = [f"{what}: {', '.join(names[:40])}{f' and {len(names) - 40} more' if names[40:] else ''}" for what, names in rest if names]
-    return "\n".join(filter(None, (facts.text(), *more)))
+    rest = [
+        ("Also new, and used inside of the change", fresh),
+        ("Also altered, and used inside of the change", inside),
+        ("Also altered, and the graph knows nobody who uses it, tests apart: search for its name", alone),
+        ("Also altered, no room to say more", left),
+    ]
+    others = [f"{what}: {', '.join(names[:40])}{f' and {len(names) - 40} more' if names[40:] else ''}" for what, names in rest if names]
+    return "\n".join(filter(None, (facts.text(), *others)))
 
 
 def _facts(ctx: Context, links: Around, thing: Thing, relied: list[Place]) -> list[str]:

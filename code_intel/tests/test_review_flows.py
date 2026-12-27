@@ -15,6 +15,7 @@ import pytest
 
 from code_intel.review import alone, flows, on_purpose
 from code_intel.review import graph_tools as gt
+from code_intel.review.backend import WasEnded
 from code_intel.review.engine import review
 from code_intel.review.issues import OLDER, Issue
 from code_intel.review.llm import issues_prompt
@@ -162,7 +163,7 @@ def test_what_breaks_comes_back_as_an_issue_with_its_chain_and_its_proof(change,
     assert "=== pay\nshop/pay.py:pay:Function" in seen["replies"][0] and "Cart.paid:Field" in seen["replies"][0]
     found = "1 lines match, in 1 files: shop/mail.py (1)\n  (shop/mail.py:5)  return '' if cart.paid else 'please pay'   [in remind]"
     assert seen["replies"][1].startswith(f"{found}\n\n[Rounds of questions left: 7. Tokens of answers left: ")
-    assert 'mcp_servers.code_intel.enabled_tools=["context", "callers", "search", "impact", "found"]' in seen["mcp"]
+    assert 'mcp_servers.code_intel.enabled_tools=["context", "callers", "search", "impact", "changed", "found"]' in seen["mcp"]
     assert sorted(p.name for p in (tmp_path / "kept").iterdir()) == ["alone", "answer.txt", "calls.json", "codex.json", "question.txt"]
     assert sorted(p.name for p in (tmp_path / "kept" / "alone").iterdir()) == ["answer1.txt", "question1.txt"]
     calls = json.loads((tmp_path / "kept" / "calls.json").read_text())
@@ -267,7 +268,10 @@ def test_where_the_reader_with_the_graph_fails_the_first_one_stands_and_that_is_
     alone = json.dumps({"issues": [ALONE]})
     said = _run(repo, monkeypatch, capsys, _model("I could not decide.", alone=alone)[0], "--out", str(tmp_path / "kept"))
     assert [issue["what"] for issue in said["issues"]] == [ALONE["what"]] and said["looked"] == 0
-    assert "the answer has no list of issues" in said["open"][0] and "no list of issues" in (tmp_path / "kept" / "ended.txt").read_text()
+    assert (
+        "its answer could not be read: the answer has no list of issues" in said["open"][0]
+        and "no list of issues" in (tmp_path / "kept" / "ended.txt").read_text()
+    )
 
     def no_graph(*_a, **_k):
         raise OSError("no room on the disk")
@@ -928,6 +932,30 @@ def test_who_reads_a_part_of_a_change_is_told_what_nobody_read(git_repo, monkeyp
     ]
 
 
+def test_a_part_that_was_ended_takes_the_look_around_the_change_from_nobody(git_repo, monkeypatch, capsys):
+    """One of two parts lost its connection: the code around the change was not looked at any more, and what breaks there stood nowhere."""
+    monkeypatch.setattr(alone, "room", lambda _model: 7_000)
+    repo = git_repo("shop")
+    repo.write("till.py", "import a\n\n\ndef pay():\n    return a.a1\n")
+    repo.commit("a shop")
+    for name in ("a", "b"):
+        repo.write(f"{name}.py", "".join(f"{name}{n} = {n}\n" for n in range(400)))
+    repo.commit("two parts")
+    around = ISSUE | {"path": "till.py", "line": 5, "comes_from": "a.py:2", "evidence": ["changed a.py:2"]}
+    ask, seen = _model(json.dumps({"issues": [around]}), alone=EMPTY)
+
+    def one_part(prompt, model, **how):
+        if "+b1 = 1" in prompt and not any(".args=" in value for value in how["mcp"]):
+            raise WasEnded("codex", "stream disconnected before completion")
+        return ask(prompt, model, **how)
+
+    said = _run(repo, monkeypatch, capsys, one_part)
+    assert "prompt" in seen and [issue["path"] for issue in said["issues"]] == ["till.py"], said
+    assert any(one.startswith("not read: b.py") and "stream disconnected before completion" in one for one in said["problems"]), said[
+        "problems"
+    ]
+
+
 def test_no_point_is_lost_for_the_form_that_it_is_written_in(change, monkeypatch, capsys):
     """One with a list for its sentence was in no list and in no note, and `--fail-on` ended with 0. Whatever stands there is shown as text."""
     repo, _report = change
@@ -1281,7 +1309,9 @@ def test_what_the_graph_noticed_is_told_the_model_and_is_no_issue_without_an_ans
     [sure], [note] = said["leads"], said["notes"]
     assert end.value.code == 2 and (sure["path"], sure["line"], sure["symbol"], sure["holds"]) == ("till.py", 1, "close", None)
     assert said["issues"] == said["certain"] == [] and note.startswith("noticed by the graph, not checked: till.py:1")
-    assert said["left"] == said["open"][0] == err.strip().rpartition("\n")[2] and said["left"].startswith("UnreadAnswer: ")
+    assert said["left"] == said["open"][0] == err.strip().rpartition("\n")[2] and said["left"].startswith(
+        "the model's answer cannot be read: "
+    )
     ask, seen = _model(EMPTY)
     monkeypatch.setattr(flows, "_without_a_shell", ask)
     flows.main(["--repo", str(repo.path), "--base", "HEAD~1", "--head", "HEAD", "--model", "m", "--stays"])
@@ -1402,6 +1432,42 @@ def test_as_many_go_as_are_taken_back(change, handed, back, stay):
     answer = {"withdrawn": ["shop/pay.py:9"] * back, "issues": []}
     issues = flows.read_answer(json.dumps(answer), report, repo.path, "m", [ISSUE | {"line": 9, "what": what} for what in handed])
     assert [issue.what for issue in issues] == stay
+
+
+#: Three issues at one line, what is taken back, and which of them stand then.
+AT_ONE_LINE = ("The cart is empty.", "The cart is sold twice.", "Paying fails, too.")
+BACK = {
+    "by its first words": (["shop/pay.py:9 Paying fails"], [0, 1]),
+    "by all of them, and more": (["shop/pay.py:9: `Paying fails, too.` It is tested."], [0, 1]),
+    "in other letters": (["./shop/pay.py:9 - paying FAILS"], [0, 1]),
+    "the same twice": (["shop/pay.py:9 Paying fails", "shop/pay.py:9 Paying fails, too."], [0, 1]),
+    "two of three": (["shop/pay.py:9 Paying fails", "shop/pay.py:9 The cart is sold"], [0]),
+    "words with which two begin": (["shop/pay.py:9 The cart is"], [0, 1, 2]),
+    "words that none has": (["shop/pay.py:9 The till is closed"], [0, 1, 2]),
+    "one by its words, two by the place": (["shop/pay.py:9 Paying fails", "shop/pay.py:9", "shop/pay.py:9"], []),
+    "the words at another line": (["shop/pay.py:8 Paying fails"], [0, 1, 2]),
+}
+
+
+@pytest.mark.parametrize("path", ["shop/pay.py", "v9/pay.py"])
+@pytest.mark.parametrize(("back", "stand"), BACK.values(), ids=BACK)
+def test_of_several_at_one_line_that_one_goes_whose_words_are_said(change, back, stand, path):
+    """An issue that its own finder had given up stood in the review, for another one was at its line and a place alone does not say which."""
+    repo, report = change
+    handed = [ISSUE | {"path": path, "line": 9, "what": what} for what in AT_ONE_LINE]
+    back = [one.replace("shop/pay.py", path) for one in back]
+    issues = flows.read_answer(json.dumps({"withdrawn": back, "issues": []}), report, repo.path, "m", handed)
+    assert [issue.what for issue in issues] == [AT_ONE_LINE[n] for n in stand]
+
+
+@pytest.mark.parametrize("back", ["shop/pay.py:9", "./shop/pay.py:9", "`shop/pay.py:9`", "shop/pay.py:9 in pay", "shop/pay.py:9-11"])
+@pytest.mark.parametrize("path", ["shop/pay.py", "./shop/pay.py"])
+def test_an_issue_is_taken_back_however_its_place_is_written(change, path, back):
+    """It stayed in the review without a word where the two were not letter for letter the same."""
+    repo, report = change
+    handed = [ISSUE | {"path": path, "line": line, "what": f"line {line}"} for line in (9, "b9", 91)]
+    issues = flows.read_answer(json.dumps({"withdrawn": [back], "issues": []}), report, repo.path, "m", handed)
+    assert [issue.what for issue in issues] == ["line b9", "line 91"]
 
 
 def test_a_large_change_leaves_room_to_ask(git_repo):

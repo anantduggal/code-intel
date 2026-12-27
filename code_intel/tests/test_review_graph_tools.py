@@ -200,7 +200,7 @@ def test_a_question_that_ends_with_an_error_of_ours_does_not_say_that_there_is_n
 
 
 def test_every_allowed_tool_says_when_to_call_it_and_the_note_says_review_context_is_above():
-    assert set(gt.DESCRIPTIONS) == {*gt.TOOLS, gt.FOUND}
+    assert set(gt.DESCRIPTIONS) == {*gt.TOOLS, gt.CHANGED, gt.CHANGES, gt.CHECKED, gt.FOUND, gt.FILES}
     assert all("call it" in gt.DESCRIPTIONS[t].lower() for t in gt.TOOLS)
     assert "Worked example" in gt.INSTRUCTIONS and 'callers("total")' in gt.INSTRUCTIONS
     # its answer is in the prompt: no text still tells the model to fetch it first
@@ -229,7 +229,9 @@ def test_every_relay_tool_is_marked_read_only(tmp_path):
 
     server = gt.relay(str(tmp_path / "s"), str(tmp_path / "calls.log"), 1)
     listed = asyncio.run(server.list_tools())
-    assert sorted(t.name for t in listed) == sorted([*gt.TOOLS, gt.FOUND])  # which of them codex offers, its settings say
+    assert sorted(t.name for t in listed) == sorted(
+        [*gt.TOOLS, gt.CHANGES, gt.CHECKED, gt.FILES, gt.CHANGED, gt.FOUND]
+    )  # which of them codex offers, its settings say
     for tool in listed:
         hints = tool.annotations
         assert hints is not None and hints.readOnlyHint and not hints.destructiveHint and not hints.openWorldHint, tool.name
@@ -325,7 +327,9 @@ def test_the_relay_offers_only_the_allowed_tools_and_logs_its_start_and_each_tim
     tools.folder = tmp_path  # no socket behind it: the relay itself, end to end
     calls = [("callers", {"symbol": "total"}), ("impact", {"symbol": "x", "direction": "callees"})]
     instructions, listed, replies = asyncio.run(_relay_session(str(tools.socket), str(tools.log), 4, calls))
-    assert listed == sorted([*gt.TOOLS, gt.FOUND]) and "Worked example" in (instructions or "")
+    assert listed == sorted([*gt.TOOLS, gt.CHANGES, gt.CHECKED, gt.FILES, gt.CHANGED, gt.FOUND]) and "Worked example" in (
+        instructions or ""
+    )
     assert all(r.startswith("The graph is not reachable") for r in replies)
     asyncio.run(_relay_session(str(tools.socket), str(tools.log), 5, [("context", {"symbol": "helper"})]))
     four, five = tools.draw(4), tools.draw(5)
@@ -814,6 +818,62 @@ def test_lines_asked_for_by_their_numbers_count_and_none_is_refused_before_the_l
     assert _forwarded(tools, draw, "context", "range.py:1-2") == gt.NO_MORE
     questions = [call for call in tools.asked[draw] if call["tool"] != gt.FOUND]
     assert _late_questions(questions) == "its 4 rounds of questions were used up, with 1 question still open"
+
+
+def test_without_a_number_of_rounds_what_may_be_read_is_the_end(git_repo, monkeypatch):
+    """Lines asked for by number are never refused for want of room, so only a last round ends a review that has no number of rounds."""
+    repo = git_repo("no-rounds")
+    repo.write("range.py", "".join(f"line_{n} = '{'x' * 45}'\n" for n in range(1, 201)))  # 3,200 tokens
+    repo.commit("one long file")
+    repo.write("changed.py", "changed = 1\n")
+    repo.commit("add one file")
+    now = [100.0]
+    monkeypatch.setattr(gt.time, "monotonic", lambda: now[0])
+    tools = gt.GraphTools(review(repo.path, "HEAD~1..HEAD"), repo.path, clock=gt.Clock(500, tokens=14_000, question=2_000, again=0.04))
+    draw, said = tools.next_draw(), []
+    for _ in range(9):
+        reply = _forwarded(tools, draw, "context", "range.py:1-200")
+        said.append(
+            "no more"
+            if reply == gt.NO_MORE
+            else "last"
+            if "This was the last round" in reply
+            else "next is last"
+            if "is the last one" in reply
+            else "left"
+        )
+        now[0] += gt.A_TURN
+    assert said == ["left", "left", "next is last", "last", *["no more"] * 5]
+
+
+def test_a_round_is_what_one_script_of_the_model_asks_however_soon_the_next_one_comes(git_repo, monkeypatch, tmp_path):
+    """A quick model asked again within a second: its rounds counted as one, so the last one never came."""
+    repo = git_repo("quick-rounds")
+    repo.write("range.py", "".join(f"line_{n} = '{'x' * 45}'\n" for n in range(1, 201)))
+    repo.commit("one long file")
+    repo.write("changed.py", "changed = 1\n")
+    repo.commit("add one file")
+    now, events = [100.0], tmp_path / "events.jsonl"
+    monkeypatch.setattr(gt.time, "monotonic", lambda: now[0])
+    tools = gt.GraphTools(review(repo.path, "HEAD~1..HEAD"), repo.path, clock=gt.Clock(500, tokens=14_000, question=2_000, again=0.04))
+    draw, said = tools.next_draw(), []
+    tools.listen(draw, events)
+
+    def writes(how: str, kind: str = "tool_call", end: str = "\n") -> None:
+        with events.open("a") as out:
+            out.write(json.dumps({"type": f"item.{how}", "item": {"id": "item_1", "type": kind, "tool": "exec"}}) + end)
+
+    writes("completed", "agent_message")
+    for _ in range(6):
+        writes("started")
+        _forwarded(tools, draw, "callers", "line_1")
+        now[0] += 5 * gt.A_TURN  # a script that takes its time asks in the same round
+        reply = _forwarded(tools, draw, "context", "range.py:1-200")
+        said.append(next((words for words in ("This was the last round", "is the last one", "No more calls") if words in reply), "left"))
+        writes("completed", end="")  # half written: it is read when it is whole
+        with events.open("a") as out:
+            out.write("\n")
+    assert said == ["left", "left", "is the last one", "This was the last round", "No more calls", "No more calls"]
 
 
 def test_an_answer_that_has_no_room_says_so_and_is_never_empty(git_repo, monkeypatch):

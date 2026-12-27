@@ -22,7 +22,7 @@ SHAPE = "of the same shape as a class that got something new"
 FOUND = "found by a search of the model"
 
 #: A line of code with its number, but none that is cut (code_of._numbered): what decides can stand in what is left out.
-_ROW = re.compile(r"\s*(\d+) \| (?!.* … \d+ more characters of this line$)")
+_ROW = re.compile(r"\s*(\d+) \| (?!.* … \d+ more characters of this line\b)")
 _CUT = re.compile(r"\s*\d+ \| ")
 #: ``(path:line)``, ``(path:first-last)`` or ``at path:first-last``, from each bracket on: a path can have brackets, too.
 _AT = re.compile(r"(?=(?:\(|\bat )(?P<path>.+?):\d+(?:-\d+)?(?P<end>\)|$))")

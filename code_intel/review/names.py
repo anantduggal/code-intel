@@ -120,6 +120,11 @@ class Names:
         """The one file of the project that *path* names, whole or by its end."""
         return there[0] if len(there := self.files(path)) == 1 else None
 
+    @cached_property
+    def with_colon(self) -> list[str]:
+        """The files that have a colon in their own names, the longest first."""
+        return sorted((file for file in self._files if ":" in file), key=len, reverse=True)
+
     def files(self, path: str) -> list[str]:
         """The files that *path* names, however it is written (``./shop/cart.py``): the one that is called just so, or each that ends so. A bare word that something
         is defined by is none."""

@@ -63,8 +63,25 @@ MORE_TURNS_ENV = {"FORCE_PROMPT_CACHING_5M": "1"}
 CLI_TIMEOUT = 900  # seconds for one answer
 
 
+class WasEnded(RuntimeError):
+    """The program that asks the model, *by*, has no answer and passes on why: a check of the service, a limit that is used up, a connection that was lost. Which of them it is, only
+    the words say. What can be tried anew it has tried anew by then, so nobody asks again."""
+
+    def __init__(self, by: str, said: object) -> None:
+        self.by, self.words = by, in_its_words(said)
+        super().__init__(f"{by} has no answer and says why: {self.words}")
+
+
 class UnreadAnswer(RuntimeError):
     """The model answered, and nobody knows what it found: the answer was cut off, or holds no list. Never a clean review."""
+
+
+class NoRun(RuntimeError):
+    """A run that gave nothing: how it ended, and what it took, as far as the service said that."""
+
+    def __init__(self, why: str, use: Use) -> None:
+        super().__init__(why)
+        self.use = use
 
 
 class NoBackend(RuntimeError):
@@ -342,9 +359,9 @@ def _claude(prompt: str, model: str, cwd: str, *, turns: int, tools: str, timeou
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
-        raise RuntimeError(f"claude CLI rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[-300:]}") from None
+        raise RuntimeError(f"claude ended by itself, with exit {proc.returncode}: {_both_ends(proc.stderr or proc.stdout)}") from None
     if data.get("is_error"):
-        raise RuntimeError(f"claude CLI: {str(data.get('result'))[:300]}")
+        raise WasEnded("claude", data.get("result"))
     if (why := CUT_OFF.get(str(data.get("stop_reason")))) is not None:
         raise UnreadAnswer(why)
     return Reply(str(data.get("result", "")), _claude_use(_table(data.get("usage")), model, data.get("total_cost_usd")))
@@ -518,9 +535,11 @@ def _without_a_shell(
     head: folder_tools.Head | None = None,
     mcp: list[str] | None = None,
     events: Path | None = None,
+    record: Path | None = None,
 ) -> str:
     """One answer from ``codex exec`` in an empty folder, by a model that runs no command and opens no file. *head*: what it
-    reads through :mod:`code_intel.review.folder_tools`."""
+    reads through :mod:`code_intel.review.folder_tools`. *record*: a folder that gets codex's own record of the run, also of one that was ended; without it
+    codex keeps none."""
     speed = _speed()
     with tempfile.TemporaryDirectory(prefix="code-intel-review-check-") as work, codex_env(shell=False, head=head, speed=speed) as env:
         if left := _hands_left(env, work, timeout) if callable(timeout) else _hands_left(env, work):
@@ -528,7 +547,22 @@ def _without_a_shell(
                 f"this codex cannot switch off its {' and '.join(left)}, so it could read your files and was not asked: "
                 "update codex to 0.147 or newer"
             )
-        return _codex_exec(model, prompt, cwd=work, out=work, env=env, timeout=timeout, mcp=mcp, events=events, speed=speed)
+        try:
+            return _codex_exec(
+                model,
+                prompt,
+                cwd=work,
+                out=work,
+                env=env,
+                timeout=timeout,
+                mcp=mcp,
+                events=events,
+                recorded=record is not None,
+                speed=speed,
+            )
+        finally:
+            if record is not None and (kept := Path(env["CODEX_HOME"], "sessions")).is_dir():  # its home folder goes with this block
+                shutil.copytree(kept, record, dirs_exist_ok=True)
 
 
 ENDS_WITHIN = 2  # seconds that codex gets to end by itself
@@ -570,13 +604,13 @@ def _codex_exec(
     mcp: list[str] | None = None,
     events: Path | None = None,
     execute: bool = False,
+    recorded: bool = False,
     speed: str = "",
 ) -> str:
-    """Run :func:`codex_review_argv` and return the answer, which codex writes under *out*. *events*: the file that keeps
-    its event stream, also of a run that was ended. *timeout*: seconds, or what says how many are left while it runs. *speed*: the one
-    that *env* asks for."""
+    """Run :func:`codex_review_argv` and return the answer, which codex writes under *out*. *recorded*: codex writes its own record in its home folder. *events*: the file that keeps
+    its event stream, also of a run that was ended. *timeout*: seconds, or what says how many are left while it runs. *speed*: the one that *env* asks for."""
     answer = os.path.join(out, "answer.txt")
-    argv = codex_review_argv(model, answer, mcp, execute=execute)
+    argv = [arg for arg in codex_review_argv(model, answer, mcp, execute=execute) if arg != "--ephemeral" or not recorded]
 
     if events is not None:
         events.parent.mkdir(parents=True, exist_ok=True)
@@ -1001,15 +1035,40 @@ def _holds_something(file: Path) -> bool:
     return any(kept.values()) if isinstance(kept, dict) else bool(kept)
 
 
+#: The events of ``codex exec --json`` that say that the turn is over without an answer. A warning is an ``item.completed`` with an item of the type "error".
+_ENDS = ("error", "turn.failed")
+_MOST_WORDS = 600  # characters of what is said of an end
+
+
+def in_its_words(said: object) -> str:
+    """What was *said* of an end, on one line and from its beginning, where the reason stands; of a message in JSON its field ``message``."""
+    text = str(said or "")
+    with suppress(ValueError):
+        whole = _table(json.loads(text))
+        text = str(_table(whole.get("error")).get("message") or whole.get("message") or text)
+    text = " ".join(text.split())
+    return text if len(text) <= _MOST_WORDS else f"{text[:_MOST_WORDS]} …"
+
+
+def why_it_ended(exc: Exception) -> str:
+    """The reason on one line; its kind stands before it where that is no sentence of this module."""
+    text = " ".join(str(exc).split())
+    return text if type(exc) in (WasEnded, UnreadAnswer, NoRun, NoBackend, RuntimeError) else f"{type(exc).__name__}: {text}"
+
+
+def _both_ends(text: str) -> str:
+    """Of what a program wrote before it ended by itself: nobody knows where in it the reason stands."""
+    text = " ".join(text.split())
+    return text if len(text) <= _MOST_WORDS else f"{text[: _MOST_WORDS // 2]} … {text[-_MOST_WORDS // 2 :]}"
+
+
 def _no_answer(proc: subprocess.CompletedProcess[str]) -> RuntimeError:
     """Why ``codex exec`` gave no answer: its own error, or, where a review finds no login, what the user can do."""
     if _codex_login():
-        said = [
-            str(e.get("message") or _table(e.get("error")).get("message") or "")
-            for e in _events(proc.stdout)
-            if e.get("type") in ("error", "turn.failed")
-        ]
-        return RuntimeError(f"codex exec rc={proc.returncode}: {(said[-1] if said else proc.stderr or proc.stdout).strip()[-300:]}")
+        ends = [e.get("message") or _table(e.get("error")).get("message") for e in _events(proc.stdout) if e.get("type") in _ENDS]
+        if said := [one for one in ends if in_its_words(one)]:
+            return WasEnded("codex", said[-1])
+        return RuntimeError(f"codex ended by itself, with exit {proc.returncode}: {_both_ends(proc.stderr or proc.stdout)}")
     return NoBackend(f"codex gave no answer, and there is no login in its auth.json: {LOG_IN}")
 
 

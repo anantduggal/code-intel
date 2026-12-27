@@ -68,6 +68,8 @@ def shop(git_repo, monkeypatch, tmp_path):
         if argv[0] == "codex":
             Path(argv[argv.index("-o") + 1]).write_text("" if failed else reply)
         out = json.dumps({"result": reply}) if argv[0] == "claude" and not failed else ""
+        if repo.stopped:  # as the claude program says it
+            return type("Proc", (), {"stdout": json.dumps({"is_error": True, "result": repo.stopped}), "stderr": "", "returncode": 1})()
         return type("Proc", (), {"stdout": out, "stderr": "no network" if failed else "", "returncode": int(failed)})()
 
     monkeypatch.setattr(backend.subprocess, "run", fake)
@@ -91,7 +93,7 @@ def shop(git_repo, monkeypatch, tmp_path):
     monkeypatch.setattr(pull_requests, "_ask_gh", ask_gh)
     repo.gh_asked, repo.problems = [], said["issues"]
     repo.gh = lambda *_argv, **_kw: pytest.fail("gh is asked for a repository without a remote")
-    repo.asked, repo.says, repo.fails, repo.named = asked, str(tmp_path / "says.md"), False, "yes"
+    repo.asked, repo.says, repo.fails, repo.named, repo.stopped = asked, str(tmp_path / "says.md"), False, "yes", ""
     return repo
 
 
@@ -140,6 +142,16 @@ def test_what_is_left_out_is_told_with_its_place_and_the_author_s_words(shop):
     assert f"  - HIGH shop/cart.py:2  None | for an empty cart  The author: “{ACCEPTS}”" in text
     markdown = _review(shop, "--description", shop.says, "--format", "markdown")
     assert f"- HIGH `shop/cart.py:2` None | for an empty cart The author: “{ACCEPTS}”" in markdown
+
+
+def test_an_end_by_claude_is_told_from_its_first_words_and_nobody_asks_again(shop):
+    shop.stopped = "This request was stopped by a check of the service. " + "What it says of that is long. " * 30
+    done = CliRunner().invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", *WAYS["claude"]])
+    assert (
+        done.exit_code == 2
+        and "(claude has no answer and says why: This request was stopped by a check of the service. What" in done.output
+    ), done.output
+    assert len(shop.asked) == 1
 
 
 @pytest.mark.parametrize("way", ["codex with the graph", "claude"])

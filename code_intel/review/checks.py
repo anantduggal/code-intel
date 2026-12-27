@@ -15,7 +15,7 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from functools import cached_property, partial
+from functools import cached_property, lru_cache, partial
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     from code_intel.review.names import Names
     from code_intel.review.removed_uses import Use, Verdict, _Head
     from code_intel.review.ways.meant import Meant
+    from code_intel.review.ways.relying import Words
     from pipeline.languages.go_surface import Surface
 
 SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK,
@@ -89,6 +90,7 @@ _COMMON_NAMES = frozenset({"get", "set", "run", "main", "call", "init", "load", 
 _RECEIVER_TIERS = {"receiver_method"}
 
 
+@lru_cache(maxsize=1 << 16)  # asked of each line that a search finds, and thousands of them stand in one file
 def is_test_path(path: str) -> bool:
     p = PurePosixPath(path)
     return (any(part in ("tests", "test", "testing") for part in p.parts[:-1]) or p.name.startswith("test_")
@@ -518,6 +520,13 @@ class Context:
         from code_intel.review.removed_uses import head_of  # here: that module reads this one
 
         return head_of(self.hix, self.bix, self.diff, self.removed_ids, partial(sides, self))
+
+    @cached_property
+    def said_elsewhere(self) -> Words:
+        """What the change takes away or renames and somebody else still says. Three ways ask for it, and the whole project is searched for it."""
+        from code_intel.review.ways.relying import said_elsewhere  # here: that module reads this one
+
+        return said_elsewhere(self)
 
     @cached_property
     def names_before(self) -> _Head:

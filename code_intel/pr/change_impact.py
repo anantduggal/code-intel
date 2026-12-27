@@ -84,8 +84,9 @@ def read_change(adapter: Any, repo: str, spec: str | None) -> Change:
     return change_of(adapter, root, diff)
 
 
-def change_of(adapter: Any, root: Path, diff: Diff) -> Change:
-    """The same of a diff that is read already."""
+def change_of(adapter: Any, root: Path, diff: Diff, *, with_fields_named: bool = True) -> Change:
+    """The same of a diff that is read already. *with_fields_named*: what ``fields`` says, for which the whole project is searched for the name
+    of each changed field. Who judges the dependents alone does without: nothing of it leads to one."""
     touched = touched_symbols(root, diff)
     symbols = members_apart(adapter, touched.symbols)
     changed = touched_in_graph(adapter, symbols)
@@ -94,7 +95,8 @@ def change_of(adapter: Any, root: Path, diff: Diff) -> Change:
         c["callers"] = callers.get(c["id"], 0)
     unseen = unnoticed(adapter, root, diff, {t.node.id: t.dropped for t in symbols})
     code = [c for c in changed if c["change"] != "text" and c["id"] not in unseen]
-    fields = changed_fields(adapter, root, diff, symbols, {c["id"] for c in changed}, touched.values, touched.new_values)
+    in_graph = {c["id"] for c in changed}
+    fields = changed_fields(adapter, root, diff, symbols, in_graph, touched.values, touched.new_values) if with_fields_named else []
     alone = {t.node.id for t in symbols if t.only_fields}
     with_fields = [t.node.id for t in symbols if t.fields and is_python(t.node)]
     made = changed_constructors(adapter, root, diff, with_fields) if with_fields else None

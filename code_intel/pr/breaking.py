@@ -22,12 +22,13 @@ class Broken:
     is_sure: bool = True
 
 
-def broken_lines(graph: KnowledgeGraph, repo: Path, diff: Diff) -> list[Broken]:
-    """Of what stands and is another thing now. What is gone is asked by its name (:mod:`code_intel.review.ways.relying`)."""
-    with TemporaryDirectory(prefix="code-intel-judge-") as folder, GraphStore(Path(folder) / "graph.db") as store:
+def broken_lines(graph: KnowledgeGraph, repo: Path, diff: Diff, own: Path | None = None) -> list[Broken]:
+    """Of what stands and is another thing now. What is gone is asked by its name (:mod:`code_intel.review.ways.relying`). *own*: a folder of the caller's that goes when
+    the caller is through, for the database that is made here; who is ended in the middle leaves nothing behind then."""
+    with TemporaryDirectory(prefix="code-intel-judge-", dir=own) as folder, GraphStore(Path(folder) / "graph.db") as store:
         store.init_db()
         store.bulk_load(graph)
-        change = change_of(store, repo, diff)
+        change = change_of(store, repo, diff, with_fields_named=False)
         found = []
         for entry in dependents(store, change, 1).merged.values():
             row = entry["sym"]

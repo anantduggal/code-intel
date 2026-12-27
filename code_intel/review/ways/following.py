@@ -14,7 +14,6 @@ from code_intel.review.checks import class_bases, is_test_path, qual_of
 from code_intel.review.graph_tools import where
 from code_intel.review.ways import Place
 from code_intel.review.ways.links import DOES, VALUES, Around, Thing, on_changed_lines, owner_of
-from code_intel.review.ways.relying import said_elsewhere
 from code_intel.review.word_search import lines_with
 from pipeline.frameworks.context import language_for_path
 
@@ -39,7 +38,7 @@ def places(ctx: Context, links: Around) -> Iterator[Place]:
                     told.add(who)
                     question = f"a sister of {qual_of(thing.node.id)}, not changed ({why}): does it have to follow?"
                     yield Place(ix.file_of(who), tuple(lines), question, rank, thing.node.id)
-    words = said_elsewhere(ctx)
+    words = ctx.said_elsewhere
     for word, at in sorted(words.found.items()):
         for path, line, _ in at if word in words.new and len(at) <= _FEW else ():
             yield Place(path, (line,), f"says `{word}`, which {words.new[word]} says now, too: do both mean the same by it?", 3)

@@ -340,7 +340,7 @@ def said_elsewhere(ctx: Context) -> Words:
 
 def said_too_often(ctx: Context) -> dict[str, str]:
     """Of what is gone, the texts that stand in too many places to show them: the text -> half a sentence that says so. Nobody has looked there."""
-    words = said_elsewhere(ctx)
+    words = ctx.said_elsewhere
     most = {word: COMMON if word in words.names else _SAME_WORD for word in words.gone}
     often = {word: at for word, at in words.found.items() if word in words.gone and len(at) > most[word]}
     said = {word: f"`{word}`, {words.gone[word]}, still stands in {len(at)} lines" for word, at in sorted(often.items())}
@@ -384,7 +384,7 @@ def _gone(ctx: Context, links: Around) -> Iterator[Place]:
     for place in _users_of_what_went(ctx, links):
         told |= {(qual_of(place.of).rpartition(".")[2], place.path, n) for n in place.lines}
         yield place
-    words = said_elsewhere(ctx)
+    words = ctx.said_elsewhere
     for word, at in words.found.items():
         named = word in words.names
         if word in words.gone and len(at) <= (

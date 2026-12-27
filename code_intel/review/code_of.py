@@ -8,6 +8,7 @@ call or another. A name that is no symbol (a field, a key, a column) gets the li
 from __future__ import annotations
 
 import math
+import posixpath
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -102,15 +103,22 @@ def _statement(ix: Index, path: str, line: int) -> str:
 
 
 _LONGEST_LINE = 1_000  # characters
+_OF_ONE_LINE = 20_000  # of one that is asked for from a character on
 
 
-def _numbered(ix: Index, path: str, first: int, last: int) -> list[str]:
-    """These lines of a file, each with its number. What is left out of a long one, minified code or data, is said."""
+def _numbered(ix: Index, path: str, first: int, last: int, b: str = "", *, exact: bool = False) -> list[str]:
+    """These lines of a file, each with its number. What is left out of a long one, minified code or data, is said, and how to get it. *b*: "b" for the file as it was. *exact*: with
+    the spaces at their ends."""
+    return [
+        f"{n:>5} | {_from(line if exact else line.rstrip(), 1, _LONGEST_LINE, f'{path}:{b}{n}')}"
+        for n, line in enumerate(ix.snap.lines(path)[first - 1 : last], first)
+    ]
 
-    def shown(line: str) -> str:
-        return line if len(line) <= _LONGEST_LINE else f"{line[:_LONGEST_LINE]} … {len(line) - _LONGEST_LINE} more characters of this line"
 
-    return [f"{n:>5} | {shown(line.rstrip())}" for n, line in enumerate(ix.snap.lines(path)[first - 1 : last], first)]
+def _from(line: str, begin: int, most: int, at: str) -> str:
+    """At *most* so many characters of a *line* from its character *begin* on, and what gives the next ones."""
+    rest = len(line) - (after := begin - 1 + most)
+    return line[begin - 1 : after] + (f' … {rest} more characters of this line: context("{at}:{after + 1}")' if rest > 0 else "")
 
 
 def _inside(ix: Index, path: str, line: int) -> str:
@@ -119,11 +127,20 @@ def _inside(ix: Index, path: str, line: int) -> str:
 
 
 #: ``shop/cart.py``, ``shop/cart.py:12``, ``shop/cart.py:12-40``, ``shop/cart.py:12:5`` with a column
-_PLACE = re.compile(r"([^:]+?)(?::(\d+)(?:-(\d+)|:\d+)?)?")
+_PLACE = re.compile(r"([^:]+?)(?::(\d+)(?:-(\d+)|:(\d+))?)?")
 
 
 #: ``shop/cart.py:b12-40``: the same lines before the change, in the form in which an issue names them
-_OLD_PLACE = re.compile(r"([^:]+):b(\d+)(?:-b?(\d+))?")
+_OLD_PLACE = re.compile(r"([^:]+):b(\d+)(?:-b?(\d+)|:(\d+))?")
+
+
+def _read_place(ix: Index, name: str, form: re.Pattern[str] = _PLACE) -> tuple[str, re.Match[str]] | None:
+    """The path that a *name* gives, in this *form*, and what stands behind it. A file of the project can have a colon in its own name."""
+    name = name.strip()
+    for file in ix.names.with_colon:
+        if (plain := posixpath.normpath(name)).startswith(file) and (place := form.fullmatch(f"-{plain.removeprefix(file)}")):
+            return file, place
+    return (place[1], place) if (place := form.fullmatch(name)) else None
 
 
 def file_request(name: str) -> tuple[str, bool] | None:
@@ -146,7 +163,7 @@ def _is_path(ix: Index, said: str) -> bool:
 
 def named_place(ix: Index, name: str, *, is_old: bool = False) -> tuple[str, int, int] | None:
     """An exact file and line request, with an unambiguous path and a forward range. *is_old*: one for lines as they were before the change, whose index *ix* is."""
-    if (place := (_OLD_PLACE if is_old else _PLACE).fullmatch(name.strip())) and place[2] and (path := ix.names.file(place[1])):
+    if (said := _read_place(ix, name, _OLD_PLACE if is_old else _PLACE)) and (place := said[1])[2] and (path := ix.names.file(said[0])):
         try:
             first, last = int(place[2]), int(place[3] or place[2])
         except ValueError:  # Python limits integer conversion of unusually long strings of digits
@@ -156,20 +173,28 @@ def named_place(ix: Index, name: str, *, is_old: bool = False) -> tuple[str, int
     return None
 
 
+def column(ix: Index, name: str, *, is_old: bool = False) -> int:
+    """From which character on a place asks for its line."""
+    said = _read_place(ix, name, _OLD_PLACE if is_old else _PLACE)
+    return int(said[1][4]) if said and said[1][4] and len(said[1][4]) < 10 else 1
+
+
 def lines_given(ix: Index, path: str, first: int, last: int) -> tuple[int, int] | None:
     """Of the lines *first* to *last* of a file those that one answer gives: it ends after so many, and so does the file. None where it has none of them."""
     end = min(last, len(ix.snap.lines(path)), first + MAX_PLACE_LINES - 1)
     return (first, end) if first <= end else None
 
 
-def place_lines(ix: Index, path: str, first: int, last: int, *, is_old: bool = False) -> str:
-    """The requested lines themselves. Long lines use the same clipping as any other code excerpt."""
+def place_lines(ix: Index, path: str, first: int, last: int, *, is_old: bool = False, begin: int = 1) -> str:
+    """The requested lines themselves. Long lines use the same clipping as any other code excerpt; one that is asked for from its character *begin* on comes from there."""
     b, before = ("b", ", as they were before the change") if is_old else ("", "")
     length = len(ix.snap.lines(path))
     if (given := lines_given(ix, path, first, last)) is None:
         return f"{path} has {length} lines{before}."
     end, last = given[1], min(last, length)
-    rows = _numbered(ix, path, first, end)
+    rows = _numbered(ix, path, first, end, b, exact=True)
+    if begin > 1 and first == last and len(line := ix.snap.lines(path)[first - 1]) > _LONGEST_LINE:
+        rows = [f"{first:>5} | {_from(line, begin, _OF_ONE_LINE, f'{path}:{b}{first}')}"]
     if end < last:
         rows.append(f'      … ask context("{path}:{b}{end + 1}-{last}")')
     return "\n".join([f"The lines at {path}:{b}{first}-{end}{before}", *rows])
@@ -188,7 +213,7 @@ def place_context(ix: Index, path: str, first: int, last: int, of: int, *, is_ol
     if node is not None and end < through:
         b, before = ("b", ", as they were before the change") if is_old else ("", "")
         start = end + 1
-        rows = _as_far(_numbered(ix, path, first, through), _room(of))[start - first :]
+        rows = _as_far(_numbered(ix, path, first, through, b), _room(of))[start - first :]
         end += len(rows)
         more = [f'      … ask context("{path}:{b}{end + 1}-{through}")'] if end < through else []
         shown = f"The lines at {path}:{b}{start}-{end}{before}, the rest of {qual_of(node.id)}" if rows else f"More of {qual_of(node.id)}:"
@@ -369,17 +394,53 @@ def search(ix: Index, pattern: str, path: str = "", left: list[tuple[str, int]] 
         counts, found = places_matching(*ix.snap.where_git_looks, pattern, named, most=_MOST_MATCHES)
     except (RuntimeError, ValueError) as exc:
         return f"git cannot look for that: {exc}"
+    besides = f"\n{_elsewhere(ix, pattern, named)}" if named else ""
     if not counts:
-        return f"Nothing matches in {path}." if path else "Nothing matches."
+        return f"Nothing matches in {path}.{besides}" if path else "Nothing matches."
     if not found:
         if left is not None:
             left += [(name, 0) for name in counts]
         files = [f"{name} ({many})" for name, many in sorted(counts.items(), key=lambda row: (is_test_path(row[0]), -row[1], row[0]))]
-        return f"{sum(counts.values())} lines match, in {len(files)} files: too many to show, narrow the pattern: {', '.join(files[:40])}{' ...' if files[40:] else ''}"
+        return f"{sum(counts.values())} lines match, in {len(files)} files: too many to show, narrow the pattern: {', '.join(files[:40])}{' ...' if files[40:] else ''}{besides}"
     begins = {(name, line): first for name, line, first, _ in found}
     rows = [(name, line, text) for name, line, _, text in found]
     head = f"{len(rows)} lines match"
-    return "\n".join(_spread(ix, rows, head, begins.get, most=60, chars=8_000, narrow="name a folder, or narrow the pattern", left=left))
+    said = _spread(ix, rows, head, begins.get, most=60, chars=8_000, narrow="name a folder, or narrow the pattern", left=left)
+    return "\n".join(said) + besides
+
+
+_FEW_FILES = 25  # each is named with its lines; of more the full folders are only counted
+_LONELY = 15  # and so many names stand there
+
+
+def _elsewhere(ix: Index, pattern: str, meant: Collection[str]) -> str:
+    """Where in the project a pattern stands besides the files that were *meant*. Whoever looks for a name guesses the folder, and the one place that nobody thinks of
+    is in another one."""
+    where, known = ix.snap.where_git_looks, set(meant)
+    try:
+        counts = {name: many for name, many in places_matching(*where, pattern, (), most=0)[0].items() if name not in known}
+        found = places_matching(*where, pattern, counts, most=_MOST_MATCHES)[1] if 0 < len(counts) <= _FEW_FILES else []
+    except (RuntimeError, ValueError):
+        return "In the rest of the project a file has a line that is too much for git: nobody has looked there."
+    if not counts:
+        return "Nowhere else in the project."
+    if not found:
+        folders = defaultdict[str, list[str]](list)
+        for name in sorted(counts):
+            folders[posixpath.dirname(name)].append(name)
+        named = [
+            one
+            for folder, names in sorted(folders.items(), key=lambda row: len(row[1]))
+            for one in (names if len(names) < 4 else [f"{folder}/ ({len(names)})"])
+        ]
+        return f"Also in {len(counts)} files outside of it, the loneliest first: {', '.join(named[:_LONELY])}{' ...' if named[_LONELY:] else ''}"
+    lines = defaultdict[str, list[int]](list)
+    for name, line, _, _ in found:
+        lines[name].append(line)
+    rows = sorted(lines.items(), key=lambda row: (is_test_path(row[0]), len(row[1]), row[0]))
+    return "Also outside of it: " + ", ".join(
+        f"{name}:{','.join(map(str, at[:4]))}{f' and {len(at) - 4} more' if at[4:] else ''}" for name, at in rows
+    )
 
 
 def _spread(
@@ -469,9 +530,10 @@ def context(ix: Index, symbol: str, include: list[str] | None = None, *, of: int
     the room of one answer."""
     del include
     asked = symbol.strip()
-    if (place := _PLACE.fullmatch(asked)) and len(paths := ix.names.files(place[1])) > 1:
-        return capped(paths, f"{len(paths)} files are called {place[1]}; ask again with one of them:", most=40)
-    if place and (path := ix.names.file(place[1])):
+    called, place = _read_place(ix, asked) or ("", None)
+    if place and len(paths := ix.names.files(called)) > 1:
+        return capped(paths, f"{len(paths)} files are called {called}; ask again with one of them:", most=40)
+    if place and (path := ix.names.file(called)):
         return _place(ix, path, int(place[2] or 0), int(place[3] or place[2] or 0), of)
     if len(asked.split()) > 1 and ix.names.find(asked) == ([], ""):
         return _by_words(ix, asked, of)
