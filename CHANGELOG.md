@@ -512,6 +512,9 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **In a very large project a review by Codex gets to hear in time what the change alters.** `changes()`, which tells the agents who uses each thing
+  that is altered or gone, went through the whole code graph, however small the change, and in some very large projects the answer came after the 50
+  seconds that Codex waits for it. It looks at what the change touches now.
 - Python reviews no longer claim that an exception has stopped reaching callers when its raise disappears from a function body. Moving a raise into a helper no longer produces a false warning about the caller's exception handler.
 - **Review reports a use of a removed TypeScript field, not only of a method.** When a class, interface or type loses or renames a member and a line still uses it, that line gets an error, also in a file that the change does not touch. Where the type of the object cannot be followed, it stays a warning.
 - **`code-intel review --units-only` no longer passes a change in another language than Python, a configuration, or what is past the 40th changed function, without a model having
