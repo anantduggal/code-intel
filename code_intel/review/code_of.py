@@ -15,6 +15,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from functools import cache
 from pathlib import PurePosixPath
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.constants import DEFINITION_KINDS, RUNS, EdgeType, NodeKind
@@ -26,6 +27,9 @@ from code_intel.review.drift import words
 from code_intel.review.graph_tools import MAX_PLACE_LINES, ROOM_TOKENS, beside, capped, linked, resolve, where
 from code_intel.review.reach import Reached, walk
 from code_intel.review.word_search import files_meant, lines_with, places_matching
+
+if TYPE_CHECKING:
+    from code_intel.review.checks import Context
 
 OWN_TOKENS = 4_000  # of the code of the symbol itself, which is shown whole where it is no longer than that
 MOST_AROUND = 30  # lines
@@ -47,10 +51,11 @@ _AROUND = tuple(map(EdgeType, USES))
 _RUNS = {USES[str(kind)] for kind in RUNS}  # who does one of these is a caller, as for the rest of the review
 
 
-def no_symbol(ix: Index, symbol: str, side: str, apart: Collection[tuple[str, int]] = ()) -> str:
+def no_symbol(ix: Index, symbol: str, side: str, apart: Collection[tuple[str, int]] = (), room: int = 0) -> str:
     """What *symbol* is, if no function, class or constant of the graph: a model also asks for fields, columns and keys. The lines where the
     name stands, each with the function around it, but for those *apart*, which are told already; and for ``Owner.member`` with a known owner, where
-    the owner is. A path that names no file is none of these: the lines that have its ending say nothing of it."""
+    the owner is. A path that names no file is none of these: the lines that have its ending say nothing of it. *room*: so many characters for these lines, in place
+    of sixty of them, for who asks who uses it."""
     if (place := _PLACE.fullmatch(symbol.strip())) and _is_path(ix, place[1]):
         called = [path for path in ix.snap.files if PurePosixPath(path).name == PurePosixPath(place[1]).name]
         others = f" Files called so: {', '.join(called[:8])}{f' and {len(called) - 8} more' if called[8:] else ''}." if called else ""
@@ -72,13 +77,23 @@ def no_symbol(ix: Index, symbol: str, side: str, apart: Collection[tuple[str, in
     defined = [(path, line) for path, line in given if line <= len(ix.snap.lines(path))][:3]  # none of a file that this side does not hold
     head += "".join(f"\n{_statement(ix, path, line)}" for path, line in defined) + ("\n" if defined else " ")
     said = f"`{name}` stands in {len(found)} {'more ' if apart else ''}lines (a field, key, column, setting or text)"
+    narrow = "search(the name, a file) shows them"
+    if room:
+        return head + "\n".join(_as_far_as(ix, found, said, name, room, narrow))
     begins = {(path, line): _word_at(text, name) for path, line, text in found}
-    return head + "\n".join(_spread(ix, found, said, begins.get, most=60, chars=8_000, narrow="search(the name, a file) shows them"))
+    return head + "\n".join(_spread(ix, found, said, begins.get, most=60, chars=8_000, narrow=narrow))
 
 
 #: A line that gives a name its value: ``export const X = z.object({``, ``LIMIT: int = 5``, ``static X: &str = ..``.
 _DEFINES = r"^\s*(?:(?:export|default|pub|public|private|const|let|var|static|final|type|val)\s+)*{name}\s*(?::[^=]*)?=(?!=)"
 _MOST_OF_A_VALUE = 80  # lines
+
+
+def is_taken_away(ctx: Context, symbol: str) -> bool:
+    """Whether a function, class or constant of this name was in the graph of before and is not in the one of now, also when it moved to another file: another thing that
+    has the name is found in its place. No link leads to those who use a constant in TypeScript and Rust."""
+    name = _last_of(symbol)
+    return not set(ctx.bix.names.defined(name)) <= set(ctx.hix.names.defined(name))
 
 
 def _statement(ix: Index, path: str, line: int) -> str:
@@ -236,15 +251,26 @@ def _of_what_went(
     """The places found by the review that use what the change took away, or may, but for those that are *shown*. *gone*: its id -> its places."""
     parts = []
     for sid, places in gone.items():
-        name, room = qual_of(sid), max(8_000, _WENT // of) // len(gone)
+        name, room = qual_of(sid), _room_of_what_went(of) // len(gone)
         rows = [(path, line, ix.snap.lines(path)[line - 1]) for path, line in dict.fromkeys(places) if (path, line) not in shown]
-        size = sum(len(path) + min(len(text.strip()), _PIECE) + 40 for path, _, text in rows)
-        begins = {(path, line): _word_at(text, name.rpartition(".")[2]) for path, line, text in rows}
         head = f"The review found {len(rows)} places that still use `{name}`, gone from {sid.rsplit(':', 2)[0]}, or may"
-        most = len(rows) if size <= room else max(1, len(rows) * room // size)  # then as many of each file
         narrow = "search(the name, a file or a folder) shows them"
-        parts += _spread(ix, rows, head, begins.get, most=most, chars=room, narrow=narrow, left=left, name_all=True) if rows else []
+        parts += _as_far_as(ix, rows, head, name.rpartition(".")[2], room, narrow, left) if rows else []
     return "\n".join(parts)
+
+
+def _room_of_what_went(of: int) -> int:
+    return max(8_000, _WENT // of)
+
+
+def _as_far_as(
+    ix: Index, rows: list[tuple[str, int, str]], head: str, name: str, room: int, narrow: str, left: list[tuple[str, int]] | None = None
+) -> list[str]:
+    """The *rows* as far as the *room* goes: as many of each file while there is some left, and the names of the files, as :func:`_spread` has them."""
+    size = sum(len(path) + min(len(text.strip()), _PIECE) + 40 for path, _, text in rows)
+    begins = {(path, line): _word_at(text, name) for path, line, text in rows}
+    most = len(rows) if size <= room else max(1, len(rows) * room // size)  # then as many of each file
+    return _spread(ix, rows, head, begins.get, most=most, chars=room, narrow=narrow, left=left, name_all=True)
 
 
 def callers(
@@ -254,14 +280,18 @@ def callers(
     of: int = 1,
     left: list[tuple[str, int]] | None = None,
     told: Mapping[str, Mapping[str, Sequence[tuple[str, int]]]] = MappingProxyType({}),
+    is_gone: bool = False,
 ) -> str:
     """Who uses *symbol*, each with its file and the text of each place: who calls it, then every other kind of use, and says which; those that
     only may call it; and the lines that have its name and no link in the graph. *of*: so many names share the room of one answer. *left* gets the
-    places (path, line) that had no room. *told*: by the name of what the change took away, the places that the review has: no graph has a link to it."""
+    places (path, line) that had no room. *told*: by the name of what the change took away, the places that the review has: no graph has a link to it.
+    Where it has none, the lines that have a name which is no symbol get as much room, for they are all there is; and those beside a symbol of that name
+    if a thing that has it *is_gone* (:func:`is_taken_away`). Where it has some, the other lines get the small room."""
     asked = symbol.strip().rstrip("()")
     gone = told.get(_last_of(symbol), {}) if not ix.names.files(asked) else {}
     gone = {sid: at for sid, at in gone.items() if sid == asked or sid.startswith(f"{asked}:") or is_named(sid, asked)} or gone
-    sid, why = resolve(ix, symbol, apart={at for places in gone.values() for at in places})
+    room = 0 if gone else _room_of_what_went(of)
+    sid, why = resolve(ix, symbol, apart={at for places in gone.values() for at in places}, room=room)
     if sid is None:
         return "\n\n".join(filter(None, [_of_what_went(ix, gone, (), of, left), why]))
     node = ix.nodes[sid]
@@ -292,7 +322,9 @@ def callers(
     shown_rows, fitted = _as_many(ix, rows, of)
     if left is not None:
         left += [(ix.file_of(who), line) for who, _ in rows[fitted:] for line in {*uses.get(who, ()), *may.get(who, ())} if line]
-    return "\n".join([head, *shown_rows, *filter(None, [more]), *_without_a_link(ix, unlinked, node.name)]) + beside(why)
+    return "\n".join(
+        [head, *shown_rows, *filter(None, [more]), *_without_a_link(ix, unlinked, node.name, room if is_gone else 0)]
+    ) + beside(why)
 
 
 _KIND = re.compile(rf"(?<=:)([^:]+):(?:{'|'.join(NodeKind)})$")  # at the end of an id
@@ -353,13 +385,14 @@ def _as_many(ix: Index, rows: list[tuple[str, list[str]]], of: int) -> tuple[lis
     return out, len(rows)
 
 
-def _without_a_link(ix: Index, found: list[tuple[str, int, str]], name: str) -> list[str]:
-    """The lines that have the name and are of no edge."""
+def _without_a_link(ix: Index, found: list[tuple[str, int, str]], name: str, room: int = 0) -> list[str]:
+    """The lines that have the name and are of no edge. *room*: as for :func:`no_symbol`, where another thing of that name is gone."""
     head = f"Its name stands in {len(found)} more lines that the graph has no link for (another thing of that name, or a text)"
+    narrow = "search(the name, a file) shows them"
+    if room and found:
+        return _as_far_as(ix, found, head, name, room, narrow)
     begins = {(path, line): _word_at(text, name) for path, line, text in found}
-    return (
-        _spread(ix, found, head, begins.get, most=_MOST_NAMED, chars=4_000, narrow="search(the name, a file) shows them") if found else []
-    )
+    return _spread(ix, found, head, begins.get, most=_MOST_NAMED, chars=4_000, narrow=narrow) if found else []
 
 
 #: A line that brings a name in, or passes it on, and does nothing else with it.
