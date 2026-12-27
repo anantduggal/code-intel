@@ -511,6 +511,10 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A review that OpenAI's safety check ends says that the change has no review, and what to do.** It said "No issues found in what was read; the review is incomplete" and "code-intel checks only (no model)", and passed on "try rephrasing
+  your request" for a question that was not the user's; `--quick` and `--plain` printed nothing at all, not even with `--format json`. Now the headline is "This change has no review", and below it stand that OpenAI's safety check, or that of the service
+  in your Codex config, ended the run, that a second run can go through, or Claude can read the change where it is installed or has a key, and the words that Codex passes on. Text, Markdown and JSON say the same. The headline is the same where the model gave no answer for
+  another reason; with `--quick`, `--plain` and Claude what the service said of it stays on stderr, for it can hold a piece of a key. A file of `--out` is written then, too, in place of an older one. Still `incomplete`, still exit 2, and what was handed in before the end is still shown. Where a review goes on without the stopped call, such as one of the two answers of `--quick`, its note gives the whole reason. In the JSON, `problems` says "the model gave no answer: ..." and no longer "so nobody has read this change".
 - **A review by Codex with the code graph gets the places that used a constant which the change takes away, also in TypeScript, JavaScript and Rust and beside others of its name.** The graph of before the change has a link from nearly each of them, and the review looked for such uses in Python and Go alone.
   The agent got the lines that have the name in their place, and where two or more other things have it only where those are. The answer says "still use" only where the names in the code show it: elsewhere
   an object, a declaration file, a crate or a macro can give the name now.
