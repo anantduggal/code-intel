@@ -240,7 +240,7 @@ issues only. A review by Codex has no list of its own for bugs already there: th
   saved session and analytics are all off. Like the check, it needs codex 0.147 or newer. It is one model.
 
   With the code graph the review is one agent that searches your project. It gets what you write about the change, the diff, and the code around each place that you
-  changed. The graph has your change built in already. The agent asks it for whatever it needs, as often as it wants, up to what a review may cost:
+  changed. The graph has your change built in already. Of each issue it says the place, one sentence, how severe it is and the lines that show it; it names no fix. The agent asks the graph for whatever it needs, as often as it wants, up to what a review may cost:
 
   - what the change alters in the graph (`changes`): each function, type and field that it adds, alters or takes away, who uses it now and before, who calls it by an
     interface or still says its old name, and what does not fit any more;
@@ -298,7 +298,7 @@ issues only. A review by Codex has no list of its own for bugs already there: th
   problems that are the same failure at two places. When that question fails, the problems stand and a line says so; what a gate counts
   does not change. `--format json|markdown` wait for it; the file of `--out` holds the problems before it, and all of it at the end.
   `--max-issues` counts for each of the two answers. What you edit while it runs is not part of it: all of it is about the files as they
-  were when it began. On 36 changes, 30 of them known from other tests, it found about as many serious problems as the longer form,
+  were when it began. On 36 changes, 30 of them known from other tests, it found about as many serious problems as the longer review without the graph,
   usually in about 60 % of the time and for about one and a half times the price: a tie, no proof that it is as good.
 
   An option that needs the graph gives codex the facts and says how well its issues are proven, as for Claude: `--reach`,
