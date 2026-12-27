@@ -66,20 +66,20 @@ def render_answer(report: Report, answer: Answer) -> str:
         out += [line for i in answer.graph_flags for line in (f"  - {_loc(i.path, i.line)}  {_flat(i.what)}", *_also(i, "    also  "))]
     if untrue := _not_as_described(report):
         out += ["", "THE DESCRIPTION AND THE CHANGE DO NOT AGREE", *(f"  - {_loc(f.path, f.line)}  {_with_the_quote(f)}" for f in untrue)]
-    if answer.accepted:
+    if answer.left_out:
         out += ["", "LEFT OUT (the author names and accepts it)"]
-        out += [line for a in answer.accepted for line in _left_out(a)]
+        out += [line for a in answer.left_out for line in _left_out(a)]
     out += ["", "NOTES", *(f"  - {n}" for n in answer.notes)] if answer.notes else []
     return "\n".join([*out, "", "SUMMARY", f"  {_summary(report, answer)}", *_prefixed("  ", _price(report))]) + "\n"
 
 
 def _left_out(a: Accepted, md: bool = False) -> list[str]:
-    """Its grade, its place, the remark and the author's words; and what it rests on, where our own checks found it, too."""
-    i = a.issue
-    place, gap = (f"`{_loc(i.path, i.line)}`", " ") if md else (_loc(i.path, i.line), "  ")
+    """Its grade, its place, the remark and the author's words, with their place in the change; and what it rests on, where our own checks found it, too."""
+    i, where = a.issue, "" if a.at in ("", "description") else f" ({f'`{a.at}`' if md else a.at})"
+    place, gap = (f"`{_at(i)}`", " ") if md else (_at(i), "  ")
     said, words = (_shown(_first_line(i.what)), _shown(_flat(a.words))) if md else (_first_line(i.what), _flat(a.words))
     proof = [] if i.source == "model" else [_cite(c, md=md) for c in i.evidence[:4]]
-    line = f"{'- ' if md else '  - '}{i.severity.upper()} {place}{gap}{said}{gap}The author: \u201c{words}\u201d"
+    line = f"{'- ' if md else '  - '}{i.severity.upper()} {place}{gap}{said}{gap}The author{where}: \u201c{words}\u201d"
     return [line, *_also(i, "    - also: ", md), *(f"    - {cite}" for cite in proof)]
 
 
@@ -153,9 +153,9 @@ def render_answer_markdown(report: Report, answer: Answer) -> str:
     if untrue := _not_as_described(report):
         lines += ["", "**The description and the change do not agree**", ""]
         lines += [f"- `{_loc(f.path, f.line)}` {_shown(_with_the_quote(f))}" for f in untrue]
-    if answer.accepted:
+    if answer.left_out:
         lines += ["", "**Left out** (the author names and accepts it)", ""]
-        lines += [line for a in answer.accepted for line in _left_out(a, md=True)]
+        lines += [line for a in answer.left_out for line in _left_out(a, md=True)]
     lines += ["", "**Notes**", "", *(f"- {_shown(_flat(n))}" for n in answer.notes)] if answer.notes else []
     counts = replace(answer, issues=[issue for issue in answer.issues if not issue.older]).counts()  # a gate counts what is new, as --fail-on does
     lines += ["", f"_{_summary(report, answer)}_", "", *_prefixed("", _price(report), end="\n"),

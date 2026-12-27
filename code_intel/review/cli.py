@@ -431,14 +431,15 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
         asked = found_already
         if words is not None:
             says = words.text
-            note(f"{by_graph} reads the text of #{words.number}, too, and what it says is meant is not told; --no-description leaves the text alone")
+            note(f"{by_graph} reads the text of #{words.number}, too, and lists apart what it says is meant; --no-description leaves the text alone")
     answer, without = _with_the_graph(repo_path, report, by_graph, says, max_issues, cache, fmt, out_path, started, note) if with_graph else (None, "")
     if answer is not None:
         review_model = by_graph
         whose = words if words is not None or theirs is None else _of_whom(repo_path, report, lambda: theirs)
         answer.pull_request = whose.number if whose is not None and (answer.issues or answer.meant) else 0
-        if description:  # who sets the gate gave this text; what the change says itself comes from whoever stands before it
-            answer.meant = [(issue, at) for issue, at in answer.meant if at != "description"]
+        if description:  # who sets the gate gave this text, so no gate counts what it accepts; what the change says itself comes from whoever stands before it
+            answer.accepted = [a for a in answer.meant if a.at == "description"]
+            answer.meant = [a for a in answer.meant if a.at != "description"]
     else:
         if with_graph:  # nobody could be asked with it: from here on this is the review without a graph
             with_graph = False
@@ -524,7 +525,8 @@ def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issue
     answer.repeated_code, answer.meant = list(found.repeated_code), list(found.meant)
     answer.claims, answer.notes = len(found.issues), answer.notes + found.notes + found.short
     inside = {"", *(path for f in report.files for path in (f["path"], f["old_path"]))}  # "": the model named no file
-    if all(issue.path in inside and not issue.also for issue in (*found.certain, *found.issues)):  # "also" has the places around the change
+    listed = (*found.certain, *found.issues, *(a.issue for a in found.meant))
+    if all(issue.path in inside and not issue.also for issue in listed):  # "also" has the places around the change
         answer.notes.append(found.around)
     if more := len(found.issues) - len(shown):
         answer.notes.append(f"--max-issues {max_issues}: {more} more of the model's {'is' if more == 1 else 'are'} not shown")
@@ -987,7 +989,7 @@ def _exit_on(fail_on: str, report: Report, answer: Answer) -> None:
             places = ", ".join(f"{i.path}:{i.line}" for i in shut)
             click.echo(f"--fail-on {fail_on}: {places} is left out, since #{answer.pull_request} accepts it, and still counts here. Give the "
                        "text with --description FILE, and it does not", err=True)
-        meant = [(i, at) for i, at in answer.meant if counts(i)]
+        meant = [(a.issue, a.at) for a in answer.meant if counts(a.issue)]
         if meant and not hit:
             places = ", ".join(f"{i.path}:{i.line} (by {at if at != 'description' else 'its description'})" for i, at in meant)
             click.echo(f"--fail-on {fail_on}: {places} is left out, since the change itself says that it is meant, and still counts here", err=True)

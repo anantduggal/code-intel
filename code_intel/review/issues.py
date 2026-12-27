@@ -151,9 +151,14 @@ class Answer:
     repeated_code: list[Candidate] = field(default_factory=list)
     graph_flags: list[Issue] = field(default_factory=list)  # with flags_last: code-intel's findings past the first, unranked
     accepted: list[Accepted] = field(default_factory=list)  # left out: the author names and accepts it (code_intel.review.accepted)
-    meant: list[tuple[Issue, str]] = field(default_factory=list)  # told to nobody, and where the change says so: --fail-on counts it
+    meant: list[Accepted] = field(default_factory=list)  # left out as well, by the change itself or its pull request: --fail-on counts it
     pull_request: int = 0  # whose text said so, when it was read by itself: then what is left out still counts for --fail-on
     read: str = "whole"  # how much of the change was read: "part" when the report has a problem, "none" when no model was asked
+
+    @property
+    def left_out(self) -> list[Accepted]:
+        """What is no issue here because the author wants it: listed with their words, whether a gate counts it or not."""
+        return [*self.accepted, *self.meant]
 
     def counts(self) -> dict[str, int]:
         c = Counter(i.severity for i in self.issues)
@@ -167,12 +172,12 @@ class Answer:
         """The line a reader sees first: how many issues of each severity, or plainly that there are none. What nobody read is
         never called free of issues."""
         found = len(self.issues)
-        short = f"; {len(self.accepted)} left out, which the author names and accepts" if self.accepted else ""
+        short = f"; {len(self.left_out)} left out, which the author names and accepts" if self.left_out else ""
         short += "; the review is incomplete" if self.read == "part" else ""
         if not found and self.read == "none":
             return "Nothing was reviewed"
         if not found:
-            return f"No issues {'left' if self.accepted else 'found'}{' in what was read' if self.read == 'part' else ''}{short}"
+            return f"No issues {'left' if self.left_out else 'found'}{' in what was read' if self.read == 'part' else ''}{short}"
         return f"{found} issue{'s' * (found != 1)}: " + ", ".join(f"{n} {severity}" for severity, n in self.counts().items()) + short
 
     def verdict(self) -> str:
@@ -228,7 +233,7 @@ class Answer:
             "unreachable": self.unreachable,
             "design": [d.to_dict() for d in self.design],
             "graph_flags": [i.to_dict() for i in self.graph_flags],
-            "accepted": [a.to_dict() for a in self.accepted],
+            "accepted": [a.to_dict() for a in self.left_out],
             "pull_request": self.pull_request or None,
             **({"repeated_code": [pair.to_dict() for pair in self.repeated_code]} if self.repeated_code else {}),
         }

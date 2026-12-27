@@ -118,7 +118,7 @@ def test_an_older_issue_stands_where_its_severity_puts_it_says_so_and_closes_no_
 
 
 @pytest.mark.parametrize("way", ["a comment", "the text of the pull request", "a text that is given"])
-def test_what_the_change_says_itself_opens_no_gate_and_nobody_is_told_where_there_is_none(shop, codex, graph, monkeypatch, tmp_path, way):  # noqa: F811
+def test_what_the_change_says_itself_opens_no_gate_and_is_listed_with_and_without_one(shop, codex, graph, monkeypatch, tmp_path, way):  # noqa: F811
     """Else whoever opens a pull request could also open the gate that it has to pass. The text that `--description` names comes from who sets the gate."""
     pushed = PushedChange(
         shop.git("rev-parse", "HEAD~1"), shop.head(), "pull request #7", PullRequest(7, "Totals", "It is meant.", shop.head())
@@ -133,7 +133,8 @@ def test_what_the_change_says_itself_opens_no_gate_and_nobody_is_told_where_ther
 
     def ends(*gate: str) -> tuple[int, str]:
         done = CliRunner().invoke(cli, ["review", *change, "--repo", str(shop.path), *CODEX, *gate])
-        assert "No issues found" in done.stdout and INSIDE["what"] not in done.output, done.output
+        assert "No issues left; 1 left out, which the author names and accepts" in done.stdout, done.output
+        assert done.stdout.count(INSIDE["what"]) == 1 and "\u201cIt is meant.\u201d" in done.stdout, done.output
         return done.exit_code, done.stderr
 
     shut = way != "a text that is given"
@@ -423,6 +424,63 @@ def test_the_review_with_the_graph_gets_the_text_of_the_pull_request_that_it_is_
     assert done.exit_code == 1 and "is left out, since the change itself says that it is meant, and still counts here" in done.stderr
 
 
+WANTED = OUTSIDE | {"severity": "medium", "by": "the author", "at": "shop/cart.py:1", "why": "An empty cart has no total from now on."}
+
+
+@pytest.mark.parametrize("fmt", ["text", "markdown", "json"])
+def test_what_the_change_itself_calls_meant_is_listed_with_the_words_of_the_author(shop, codex, graph, fmt):  # noqa: F811
+    """Whoever ran the review without --fail-on heard nothing of it, not even that something was left out: an author who called a fault wanted took it from the list."""
+    taken_back = OUTSIDE | {"what": "The agent took this back.", "by": "the model", "at": "shop/cart.py:4", "why": "It is rounded there."}
+    old_line = WANTED | {
+        "path": "shop/cart.py",
+        "line": 2,
+        "side": "LEFT",
+        "what": "The old total is gone.",
+        "severity": "low",
+        "at": "description",
+    }
+    graph([], dropped=[WANTED, taken_back, old_line])
+    done = _review(shop, "--format", fmt)
+    said, words = done.stdout, WANTED["why"]
+    assert "No issues left; 2 left out, which the author names and accepts" in said and "took this back" not in said, said
+    assert NOTHING not in said, said  # one of them stands in the code around the change
+    if fmt == "json":
+        rows = [(a["path"], a["line"], a["severity"], a["what"], a["words"], a["at"], a["why"]) for a in json.loads(said)["accepted"]]
+        assert rows == [
+            ("shop/report.py", 9, "medium", WANTED["what"], words, "shop/cart.py:1", ""),
+            ("shop/cart.py", 2, "low", "The old total is gone.", words, "description", ""),
+        ]
+        return
+    left_out = said[said.index("LEFT OUT" if fmt == "text" else "**Left out**") :]
+    tick = "" if fmt == "text" else "`"
+    for grade, place, author in (("MEDIUM", "shop/report.py:9", f" ({tick}shop/cart.py:1{tick})"), ("LOW", "shop/cart.py:2 (before)", "")):
+        [row] = [line for line in left_out.splitlines() if f"{grade} {tick}{place}{tick}" in line]
+        assert f"The author{author}: \u201c{words}\u201d" in row, left_out
+
+
+@pytest.mark.parametrize(
+    ("rows", "code"), [([WANTED | {"at": "description"}], 0), ([WANTED | {"at": "description"}, WANTED | {"line": 12}], 1)]
+)
+def test_what_a_text_that_you_give_accepts_is_listed_and_counts_at_no_gate(shop, codex, graph, tmp_path, rows, code):  # noqa: F811
+    """It was thrown away unseen. What the change says itself still counts, whatever text is given."""
+    given = tmp_path / "said.md"
+    given.write_text(WANTED["why"])
+    graph([], dropped=rows)
+    done = _review(shop, "--format", "json", "--description", str(given), "--fail-on", "medium", code=code)
+    assert [(a["line"], a["at"]) for a in json.loads(done.stdout)["accepted"]] == [(row["line"], row["at"]) for row in rows], done.output
+    assert "shop/report.py:9 " not in done.stderr and ("shop/report.py:12 (by shop/cart.py:1) is left out" in done.stderr) == bool(code), (
+        done.stderr
+    )
+
+
+def test_what_is_left_out_is_listed_where_another_issue_shuts_the_gate(shop, codex, graph):  # noqa: F811
+    """The line on stderr names it only where nothing else ends the gate, so it stood nowhere."""
+    graph([INSIDE], dropped=[WANTED])
+    done = _review(shop, "--fail-on", "medium", code=1)
+    assert "is left out" not in done.stderr and "1 issue: 0 high, 1 medium, 0 low; 1 left out" in done.stdout, done.output
+    assert WANTED["what"] in done.stdout[done.stdout.index("LEFT OUT") :], done.output
+
+
 def test_an_issue_that_cannot_be_read_takes_no_other_with_it(shop, codex, graph):  # noqa: F811
     odd = [OUTSIDE | {"severity": "critical", "line": 30}, None, {"path": "shop/x.py"}, OUTSIDE | {"what": 5}, OUTSIDE | {"how": ["a"]}]
     near = OUTSIDE | {
@@ -552,19 +610,24 @@ def test_the_whole_way_with_the_real_program_and_its_tools(shop, monkeypatch, tm
     ("words", "stands"),
     [
         ("# The cart is free when it is empty.", True),
+        ("+1 | # The cart is free\n#   when it is empty", True),
         ("Nobody wrote this sentence.", False),
         (None, False),
         (["The cart is free", "when it is empty."], True),
     ],
 )
 def test_a_gate_counts_what_the_change_itself_calls_meant(shop, monkeypatch, tmp_path, words, stands):  # noqa: F811
-    """The agent hands it in with those words, the review does not show it, and --fail-on ends with 1. With words that stand nowhere it is an issue as any other."""
+    """The agent hands it in with those words, the review lists it as left out, and --fail-on ends with 1. With words that stand nowhere it is an issue as any other."""
     shop.write("shop/cart.py", f"# The cart is free when it is empty.\n{(shop.path / 'shop/cart.py').read_text()}")
     shop.commit("said so")
     _plays_codex(PLAYED.replace('"severity": "high"', f'"meant": {words!r}, "severity": "medium"'), monkeypatch, tmp_path)
     done = _review(shop, "--format", "json", "--fail-on", "medium", code=1)
     data = json.loads(done.stdout)
     assert [i["path"] for i in data["issues"]] == ([] if stands else ["shop/api.py"]), done.output
+    wanted = (
+        [("shop/api.py", 5, "medium", "The cart is free when it is empty.", "shop/cart.py:1")] if stands else []
+    )  # not as the agent copied it
+    assert [(a["path"], a["line"], a["severity"], a["words"], a["at"]) for a in data["accepted"]] == wanted, done.output
     assert (
         "shop/api.py:5 (by shop/cart.py:1) is left out, since the change itself says that it is meant, and still counts here" in done.stderr
     ) == stands, done.stderr

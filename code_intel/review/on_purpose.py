@@ -72,6 +72,7 @@ class Words(NamedTuple):
     text: str
     lines: tuple[str, ...] = ()  # one below the other, from *at* on
     whole: str = ""  # of a quote: the sentences that it is from
+    written: str = ""  # of a quote: the author's own text for it. *text* is the reader's copy, with the marks and the breaks of a comment
 
 
 def collected(ctx: Context, description: str, near: Collection[str] = (), *, is_asked: bool = True) -> list[Words]:
@@ -135,15 +136,22 @@ def _there(ctx: Context, quote: str, words: Sequence[Words]) -> Words | None:
         said = _plain(text).strip()
         if len(said) < QUOTE_MIN or (there := next((one for one in words if said in _plain(one.text)), None)) is None:
             continue
+        written = _as_written(said, there.text)
         if not there.lines:
-            return Words(there.at, _flat(text))
+            return Words(there.at, _flat(text), written=written)
         first, last = _span(said, there.lines)
         near = there.lines[max(first - _BESIDE, 0) : last + 1 + _BESIDE]
         old = _old(ctx, near)
         left = " ".join(line for line in near if line not in old)
         path, _, line = there.at.rpartition(":")
-        return Words(f"{path}:{int(line) + first}", _flat(text), whole=_whole(said, left) if said in _plain(left) else "")
+        return Words(f"{path}:{int(line) + first}", _flat(text), whole=_whole(said, left) if said in _plain(left) else "", written=written)
     return None
+
+
+def _as_written(said: str, text: str) -> str:
+    """The words *said* as they stand in the *text*, with the signs between and around them."""
+    found = re.search(r"[^\w\s]*\b" + r"\W+".join(said.split()) + r"\b[^\w\s]*", text)
+    return _flat(found[0]) if found else ""
 
 
 def _span(said: str, parts: Sequence[str]) -> tuple[int, int]:

@@ -20,6 +20,7 @@ from dataclasses import fields
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, NamedTuple
 
+from code_intel.review.accepted import Accepted
 from code_intel.review.after import one_row
 from code_intel.review.issues import SAME_PLACE, SEVERITIES, UNGRADED, UNRANKED, Cite, Issue, as_one
 from code_intel.review.price import Use
@@ -70,7 +71,7 @@ class Found(NamedTuple):
     problems: list[str]  # a part of the change that nobody answered for
     notes: list[str]  # which files no question held
     repeated_code: tuple[Candidate, ...] = ()
-    meant: tuple[tuple[Issue, str], ...] = ()  # what the author did on purpose, and where they say so: told to nobody, but a gate counts it
+    meant: tuple[Accepted, ...] = ()  # what the author did on purpose, with their words: listed apart, and a gate counts it
 
 
 class Around:
@@ -147,7 +148,7 @@ class Around:
 
             repeated = tuple(Candidate.from_dict(row) for row in rows)
         by_the_author = [row for row in said.get("dropped") or [] if row.get("by") == BY_THE_AUTHOR]
-        meant = tuple((issue, row["at"]) for row in by_the_author for issue in _issues([row])[0])
+        meant = tuple(Accepted(issue, row["why"], row["at"]) for row in by_the_author for issue in _issues([row | {"why": ""}])[0])
         return Found(
             issues, sure, short, around, said.get("first") or [], said.get("problems") or [], said.get("notes") or [], repeated, meant
         )
