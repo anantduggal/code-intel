@@ -41,7 +41,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -101,6 +101,10 @@ APPROVAL = "approve"
 #: Python takes to import the MCP library.
 STARTUP_TIMEOUT_S = 30
 TOOL_TIMEOUT_S = 60
+#: So long the relay waits for an answer: it says that there is none yet before codex gives the call up. The answer that came just when codex did so ended the
+#: server, and with it every tool of the run.
+ANSWER_WITHIN = TOOL_TIMEOUT_S - 10
+LATE = f"No answer within {ANSWER_WITHIN} seconds. Ask again, or for less at once; the other tools answer meanwhile."
 #: Each tool says WHEN to call it, not only what it returns: how a tool is described decides whether a model uses it.
 DESCRIPTIONS = {
     "review_context": "Every flag code-intel raises on this change (graph checks, contract and field changes, design "
@@ -543,6 +547,10 @@ class Clock:
     again: float = 0.0  # what a token costs that is sent once more, where a new one costs 1: each turn takes so much of all before it
 
 
+class _Server(socketserver.ThreadingUnixStreamServer):
+    request_queue_size = 128  # calls that come at one moment: a relay makes up to 40, and beyond 5 the system refused them
+
+
 class GraphTools:
     """The answering half: a unix-socket server on a thread of the review process, for the relays codex starts.
 
@@ -610,7 +618,7 @@ class GraphTools:
                 serve_one(tools, self.rfile, self.wfile)
 
         try:
-            self._server = socketserver.ThreadingUnixStreamServer(str(self.socket), Handler)
+            self._server = _Server(str(self.socket), Handler)
         except OSError:
             self.__exit__()  # nobody else does it for what did not begin
             raise
@@ -797,16 +805,19 @@ class GraphTools:
 def _ask(sock: str, draw: int, tool: str, args: dict[str, Any]) -> str:
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(TOOL_TIMEOUT_S)
+            s.settimeout(ANSWER_WITHIN)
             s.connect(sock)
             s.sendall((json.dumps({"tool": tool, "args": args, "draw": draw}) + "\n").encode())
             return json.loads(s.makefile().readline())["text"]
+    except TimeoutError:
+        return LATE
     except (OSError, ValueError, KeyError) as exc:
         return f"The graph is not reachable ({type(exc).__name__}: {exc}); read the files instead."
 
 
 def relay(sock: str, log: str, draw: int) -> Any:
     """The stdio MCP server codex starts: the allowed tools, each forwarded to the review's socket and logged."""
+    from anyio import to_thread
     from mcp.server.fastmcp import FastMCP
     from mcp.types import ToolAnnotations
 
@@ -826,35 +837,49 @@ def relay(sock: str, log: str, draw: int) -> Any:
 
     mcp = FastMCP("code-intel review graph", instructions=INSTRUCTIONS)
 
-    @mcp.tool(description=DESCRIPTIONS["review_context"], annotations=read_only)
+    def offered(**how: Any) -> Callable[[Callable[..., str]], Callable[..., str]]:
+        """A tool whose calls wait on threads of their own. On the server's own thread one held up all that were asked beside it, also past the time that codex gives a
+        call; and one that it had given up ended the server: every later call of the run heard "Transport closed"."""
+
+        def add(answers: Callable[..., str]) -> Callable[..., str]:
+            @wraps(answers)
+            async def waits(*args: Any, **more: Any) -> str:
+                return await to_thread.run_sync(partial(answers, *args, **more), abandon_on_cancel=True)
+
+            mcp.tool(annotations=read_only, **how)(waits)
+            return answers
+
+        return add
+
+    @offered(description=DESCRIPTIONS["review_context"])
     def review_context(tokens: int = 12000, flag: str | None = None, page: int = 1) -> str:
         return forward("review_context", tokens=tokens, flag=flag, page=page)
 
-    @mcp.tool(description=DESCRIPTIONS["context"], annotations=read_only)
+    @offered(description=DESCRIPTIONS["context"])
     def context(symbol: str | list[str], include: list[str] | None = None) -> str:
         return forward("context", symbol=symbol, include=include)
 
-    @mcp.tool(description=DESCRIPTIONS["callers"], annotations=read_only)
+    @offered(description=DESCRIPTIONS["callers"])
     def callers(symbol: str | list[str]) -> str:
         return forward("callers", symbol=symbol)
 
-    @mcp.tool(description=DESCRIPTIONS["search"], annotations=read_only)
+    @offered(description=DESCRIPTIONS["search"])
     def search(pattern: str, path: str = "") -> str:
         return forward("search", pattern=pattern, path=path)
 
-    @mcp.tool(description=DESCRIPTIONS["impact"], annotations=read_only)
+    @offered(description=DESCRIPTIONS["impact"])
     def impact(symbol: str, max_depth: int = 3, direction: str = "callers") -> str:
         return forward("impact", symbol=symbol, max_depth=max_depth, direction=direction)
 
-    @mcp.tool(description=DESCRIPTIONS["coupling"], annotations=read_only)
+    @offered(description=DESCRIPTIONS["coupling"])
     def coupling(file_path: str) -> str:
         return forward("coupling", file_path=file_path)
 
-    @mcp.tool(description=DESCRIPTIONS["why"], annotations=read_only)
+    @offered(description=DESCRIPTIONS["why"])
     def why(symbol: str, max_commits: int = 8) -> str:
         return forward("why", symbol=symbol, max_commits=max_commits)
 
-    @mcp.tool(name=FOUND, description=DESCRIPTIONS[FOUND], annotations=read_only)
+    @offered(name=FOUND, description=DESCRIPTIONS[FOUND])
     def hand_in(
         path: str,
         line: int,
