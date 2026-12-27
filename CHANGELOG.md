@@ -512,6 +512,9 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A review no longer writes a service's own error message into the report.** Where one of several questions to a model failed and the review went on, its text, markdown and JSON had the
+  message as it came: it can hold a piece of a key, the name of your organization or an inner address, and a report is posted. So it was with `--draws 2`, `--units`, the fixes of `--quick`,
+  the checks, and the default review where Codex ended early. Now the report says that an answer is missing, and the error output has the reason. What a safety check says still stands in the report.
 - **A review can end while a graph lookup is still computing.** It keeps the model's
   findings and says which lookups were unfinished. Git processes and scratch folders
   from the lookup are cleaned up before exit.
