@@ -201,7 +201,8 @@ issues only. A review by Codex has no list of its own for bugs already there: th
 - the notes; what a check says alike of more than five names is one note, which names the options that show each;
 - a last line for CI, which counts what is not older than the change: `<!-- code-intel-review: {"high":1,"medium":0,"low":0} -->`.
 
-`--fail-on high|medium|low` exits 1 when an issue of that severity or worse remains, or one that is not graded; an issue that is older than the change does not count;
+`--fail-on high|medium|low` exits 1 when an issue of that severity or worse remains, or one that is not graded; an issue that is older than the change does not count.
+An error that code-intel's own checks prove and that the review by Codex gave no answer to counts, too: it stands in a note, and stderr names it. One that the review took back with a line of the project does not;
 `--fail-on blocker|major|minor` when one is proven that well or better. In the JSON, `counts` has the severities and
 `proof_counts` the other three.
 

@@ -152,6 +152,7 @@ class Answer:
     graph_flags: list[Issue] = field(default_factory=list)  # with flags_last: code-intel's findings past the first, unranked
     accepted: list[Accepted] = field(default_factory=list)  # left out: the author names and accepts it (code_intel.review.accepted)
     meant: list[Accepted] = field(default_factory=list)  # left out as well, by the change itself or its pull request: --fail-on counts it
+    unanswered: list[Issue] = field(default_factory=list)  # code-intel is certain of it, the agent said nothing of it: --fail-on counts it
     pull_request: int = 0  # whose text said so, when it was read by itself: then what is left out still counts for --fail-on
     read: str = "whole"  # how much of the change was read: "part" when the report has a problem, "none" when no model was asked
 

@@ -571,7 +571,7 @@ def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issue
     shown = sorted(worst_first(found.issues), key=lambda issue: issue.older)[:max_issues]  # an older one takes no place from a new one
     answer.issues = one_list(found.certain, worst_first(shown))
     answer.too_large = found.first
-    answer.repeated_code, answer.meant = list(found.repeated_code), list(found.meant)
+    answer.repeated_code, answer.meant, answer.unanswered = list(found.repeated_code), list(found.meant), list(found.unanswered)
     answer.claims, answer.notes = len(found.issues), answer.notes + found.notes + found.short
     inside = {"", *(path for f in report.files for path in (f["path"], f["old_path"]))}  # "": the model named no file
     listed = (*found.certain, *found.issues, *(a.issue for a in found.meant))
@@ -1016,7 +1016,8 @@ def _checkers(name: str, model: str, backend: str) -> Any:
 
 def _exit_on(fail_on: str, report: Report, answer: Answer) -> None:
     """Exit 1 when an issue as severe (high / medium / low) or as well proven (blocker / major / minor) as *fail_on*, or a graph
-    finding (error / warning), remains; 2 when a part of the change was not read, whatever was found in the others. One that nobody
+    finding (error / warning), remains, or an error that the checks prove and the agent said nothing of; 2 when a part of the change was not
+    read, whatever was found in the others. One that nobody
     graded can be as severe as any, so it counts; one that is older than the change does not. A change that is too large for one review
     was reviewed, and says so: that alone is 2 only for who asks with *fail_on*, for a gate does not open for what nobody read."""
     from code_intel.review.issues import PROOFS
@@ -1043,7 +1044,12 @@ def _exit_on(fail_on: str, report: Report, answer: Answer) -> None:
         if meant and not hit:
             places = ", ".join(f"{i.path}:{i.line} (by {at if at != 'description' else 'its description'})" for i, at in meant)
             click.echo(f"--fail-on {fail_on}: {places} is left out, since the change itself says that it is meant, and still counts here", err=True)
-        hit = hit or bool(shut) or bool(meant)
+        # what code-intel's own check proves is no issue before the agent has looked at it, but a gate does not open for what it did not look at
+        silent = [i for i in answer.unanswered if counts(i)]
+        if silent and not hit:
+            named = "; ".join(f"{i.path}:{'b' if i.side else ''}{i.line} {i.what}" for i in silent)
+            click.echo(f"--fail-on {fail_on}: code-intel's own checks find an error that the agent did not answer, and it counts here: {named}", err=True)
+        hit = hit or bool(shut) or bool(meant) or bool(silent)
     else:
         hit = fail_on != "never" and any(SEVERITIES.index(f.severity) <= SEVERITIES.index(fail_on) for f in report.findings)
     if hit:
