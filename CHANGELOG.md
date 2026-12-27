@@ -509,6 +509,9 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Who builds a dataclass or a named tuple is no longer said to break when the same change corrects the call.** A field goes, or stands in another order, and `Clock(5, None, 7)` becomes `Clock(5, 7)`: `pr` and `diff-impact` counted that
+  caller under "will break" all the same. That a value goes to another field is now said only of a call that the change did not write, and the reason says so ("what it gives for `b` goes to `c` now") in place of "refused". A call that Python
+  took before and refuses now is told as before, whoever wrote it.
 - **`code-intel review --help` says what a review does today.** It said that Codex reads the files itself and is asked once, and that every review checks each issue against the graph and names a fix. A review by Codex with the code graph is an agent that
   searches it; its issues are shown as it says them, and it is asked for no fix. The help names the options that keep the agent; any other one takes it away, also a harmless one such as `--min-severity`. What `--checker`, `--min-severity`, `--max-findings`, `--max-issues`, `--draws`, `--fail-on`, `--units` and others do is said as it is, too.
 - **A review by Codex ends at once again where no file of the change can be read**, such as one long generated file: it had built both code graphs before it said so. It says again before the answer in how many parts a long change is read, and below
