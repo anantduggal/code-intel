@@ -1,4 +1,4 @@
-"""The first step of a review: a model has the pull request, and nothing of the project beside it and nothing of ours."""
+"""The pull request as the model gets it: without a graph with its changed files whole, and nothing of ours."""
 
 from __future__ import annotations
 
@@ -6,9 +6,9 @@ import json
 
 import pytest
 
-from code_intel.review import alone
+from code_intel.review import alone, flows
 from code_intel.review.engine import review
-from code_intel.review.llm import cut_in, diff_text, parse_issues, unread_in
+from code_intel.review.llm import _answer_object, cut_in, diff_text, parse_issues
 from code_intel.review.replies import object_of, repaired
 from code_intel.review.whole import Whole
 
@@ -32,11 +32,11 @@ def test_the_changed_files_stand_below_the_diff_whole_the_shortest_first_and_no_
     [text] = asked.texts
     assert text.partition("## What the author says\n")[2].startswith("(nothing)\n\n## The diff\ndiff --git ")
     assert "\n## short.py, whole, after the change\n1 | a = 2\n2 | d = 4\n\n## long.py, whole, after the change\n1 | x0 = 0\n" in text, text
-    assert text.count(", whole, after the change\n") == 2 and asked.shown == {"short.py", "long.py"} and "c = 3" not in text
-    assert "+two" in text and asked.whole.unread == {}
+    assert text.count(", whole, after the change\n") == 2 and "c = 3" not in text
+    assert "+1 | two" in text and asked.whole.unread == {}
 
 
-def test_a_change_that_no_question_holds_is_asked_about_in_parts_and_every_answer_counts(git_repo, monkeypatch):
+def test_a_change_that_no_question_holds_is_asked_about_in_parts(git_repo, monkeypatch):
     repo = git_repo("shop")
     repo.write("a.py", "x = 1\n")
     repo.commit("before")
@@ -46,29 +46,10 @@ def test_a_change_that_no_question_holds_is_asked_about_in_parts_and_every_answe
     monkeypatch.setattr(alone, "room", lambda _model: 7_000)
     report = review(repo.path, "HEAD~1..HEAD", graphs=False)
     asked = alone.questions(repo.path, report, diff_text(repo.path, "HEAD~1", "HEAD"), "", "m")
-    assert len(asked.texts) == 2 and all("The diff is too long for one review" in text or "other" in text for text in asked.texts)
-    answers = [json.dumps({"issues": [{"path": f"{name}.py", "line": 1, "what": name}]}) for name in ("b", "c")]
-    said = alone.answers(asked, "m", lambda prompt, _model: answers["+c1 = 1" in prompt])
-    assert [issue.what for issue in alone.issues(said, report, repo.path, "m")] == ["b", "c"]
-
-    both = [
-        json.dumps({"issues": [{"path": "b.py", "line": n, "what": what}]}) for n, what in ((3, "It is None."), (4, "It has no value."))
+    assert len(asked.texts) == 2 and [("+2 | b1 = 1" in text, "+2 | c1 = 1" in text) for text in asked.texts] == [
+        (True, False),
+        (False, True),
     ]
-    [one] = alone.issues(both, report, repo.path, "m")  # what two parts say of one place is one, with the words of both
-    assert "It is None." in one.what + str(one.to_dict()) and "It has no value." in str(one.to_dict())
-
-    def one_fails(prompt: str, _model: str) -> str:
-        return answers[0] if "+b1 = 1" in prompt else "no answer"
-
-    problems, notes = unread_in(asked.whole, [half := alone.answers(asked, "m", one_fails)])
-    assert (
-        half[0] == answers[0]
-        and notes == []
-        and len(problems) == 1
-        and problems[0].startswith("not read: c.py (the model could not answer")
-    )
-    with pytest.raises(Exception, match="cannot be read"):
-        alone.answers(asked, "m", lambda _prompt, _model: "no answer")
 
 
 ROW = '{"issues":[{"path":"a.py","line":3,"what":"a \\"b\\" ]","evidence":["x"]}'
@@ -129,10 +110,6 @@ ENDS = {
 @pytest.mark.parametrize(("answer", "many", "is_all"), ENDS.values(), ids=ENDS)
 def test_the_finished_points_of_an_answer_are_read_whatever_its_end_looks_like(answer, many, is_all):
     """Only brackets are put in, and never a word: what the answer breaks off in is left out, and that is told."""
-    rows = alone._rows(answer)
-    assert [(row["what"], row["line"]) for row in rows or ()] == [('one ] } " {', 3), ("two", "b4")][:many] and (rows is None) == (
-        many == 0
-    )
     told = "the model's answer is cut off or broken: 2 points are finished and stand here, there can be more"
     assert cut_in(Whole(["the diff"], [["a.py"]]), [[answer]]) == ([told] if many and is_all is False else [])
 
@@ -146,7 +123,7 @@ def test_the_words_around_a_whole_answer_break_nothing(words, behind):
     answer = (
         words + json.dumps({"issues": [{"path": "a.py", "line": 3, "what": "one"}, {"path": "b.py", "line": 4, "what": "two"}]}) + behind
     )
-    assert [row["what"] for row in alone._rows(answer) or ()] == ["one", "two"] and cut_in(
+    assert [row["what"] for row in _answer_object(flows._finished(answer)[0])["issues"]] == ["one", "two"] and cut_in(
         Whole(["the diff"], [["a.py"]]), [[answer]]
     ) == []
 

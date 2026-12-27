@@ -174,6 +174,18 @@ def test_history_is_read_up_to_the_base_only_never_the_change_or_later(change):
     assert "No commit touched `shop/sibling.py`" in gt.coupling(repo.path, base, "shop/sibling.py")
 
 
+def test_a_commit_that_touches_half_the_project_says_nothing_of_two_files_in_it(git_repo):
+    repo = git_repo("moved")
+    for n in range(gt.COUPLING_MAX_FILES + 1):
+        repo.write(f"shop/part_{n}.py", "x = 1\n")
+    repo.commit("a new form for all files")
+    repo.write("shop/part_1.py", "x = 2\n")
+    repo.write("shop/desk.py", "y = 2\n")
+    repo.commit("a desk")
+    together = gt.coupling(repo.path, "HEAD", "shop/part_1.py")
+    assert "shop/desk.py" in together and "part_2.py" not in together, together
+
+
 def test_a_reply_is_capped_and_says_how_much_it_left_out():
     text = gt.capped([f"line {n}" for n in range(100)], "head")
     assert text.splitlines()[0] == "head" and text.splitlines()[-1] == f"... {100 - gt.MAX_LINES} more"
@@ -200,7 +212,7 @@ def test_a_question_that_ends_with_an_error_of_ours_does_not_say_that_there_is_n
 
 
 def test_every_allowed_tool_says_when_to_call_it_and_the_note_says_review_context_is_above():
-    assert set(gt.DESCRIPTIONS) == {*gt.TOOLS, gt.CHANGED, gt.CHANGES, gt.CHECKED, gt.FOUND, gt.FILES}
+    assert set(gt.DESCRIPTIONS) == {*gt.TOOLS, gt.CHANGES, gt.FOUND, gt.FILES}
     assert all("call it" in gt.DESCRIPTIONS[t].lower() for t in gt.TOOLS)
     assert "Worked example" in gt.INSTRUCTIONS and 'callers("total")' in gt.INSTRUCTIONS
     # its answer is in the prompt: no text still tells the model to fetch it first
@@ -230,7 +242,7 @@ def test_every_relay_tool_is_marked_read_only(tmp_path):
     server = gt.relay(str(tmp_path / "s"), str(tmp_path / "calls.log"), 1)
     listed = asyncio.run(server.list_tools())
     assert sorted(t.name for t in listed) == sorted(
-        [*gt.TOOLS, gt.CHANGES, gt.CHECKED, gt.FILES, gt.CHANGED, gt.FOUND]
+        [*gt.TOOLS, gt.CHANGES, gt.FILES, gt.FOUND]
     )  # which of them codex offers, its settings say
     for tool in listed:
         hints = tool.annotations
@@ -327,9 +339,7 @@ def test_the_relay_offers_only_the_allowed_tools_and_logs_its_start_and_each_tim
     tools.folder = tmp_path  # no socket behind it: the relay itself, end to end
     calls = [("callers", {"symbol": "total"}), ("impact", {"symbol": "x", "direction": "callees"})]
     instructions, listed, replies = asyncio.run(_relay_session(str(tools.socket), str(tools.log), 4, calls))
-    assert listed == sorted([*gt.TOOLS, gt.CHANGES, gt.CHECKED, gt.FILES, gt.CHANGED, gt.FOUND]) and "Worked example" in (
-        instructions or ""
-    )
+    assert listed == sorted([*gt.TOOLS, gt.CHANGES, gt.FILES, gt.FOUND]) and "Worked example" in (instructions or "")
     assert all(r.startswith("The graph is not reachable") for r in replies)
     asyncio.run(_relay_session(str(tools.socket), str(tools.log), 5, [("context", {"symbol": "helper"})]))
     four, five = tools.draw(4), tools.draw(5)
@@ -579,33 +589,31 @@ def test_when_the_time_for_calls_is_over_the_model_is_told_to_decide(change, mon
         assert ask(first) == gt.NO_MORE and ": 3 callers" in ask(other)  # the time of another draw begins with its own first call
 
 
-def test_a_budget_of_turns_and_text_is_told_with_each_answer_and_kept(change, monkeypatch):
-    """What a review costs is what it reads, and how often all of that is sent again."""
+def test_a_budget_of_text_is_told_with_each_answer_and_kept(change, monkeypatch):
+    """What a review costs is what it reads."""
     repo, report = change
     now = [100.0]
     monkeypatch.setattr(gt.time, "monotonic", lambda: now[0])
-    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=2, tokens=9_000))
+    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, tokens=9_000))
     draw = tools.next_draw()
 
     def ask() -> str:
         return _forwarded(tools, draw, "callers", "total")
 
     first, beside = ask(), ask()  # one turn: nothing lies between them
-    said = "[Rounds of questions left: 1. Tokens of answers left: 8,"
-    left = [int(more) for more in re.findall(r"left: 8,(\d+)\.", first + beside)]
-    assert said in first and said in beside and left[1] < left[0]
-    assert beside.endswith(" The next round of questions is the last one: ask all that is still open, and then write your answer.]")
-    now[0] += gt.A_TURN
-    assert ": 3 callers" in (last := ask()) and last.endswith("[This was the last round: write your answer now.]")
-    now[0] += gt.A_TURN
-    assert ask() == gt.NO_MORE
+    left = [int(more) for more in re.findall(r"\n\n\[Tokens of answers left: 8,(\d+)\.\]$", first + "\n\n" + beside, re.M)]
+    assert len(left) == 2 and left[1] < left[0], (first, beside)
 
-    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=9, tokens=20))
+    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, tokens=20))
     draw = tools.next_draw()
     short = ask()
     assert "[cut here: there is no room for more]" in short and gt.estimate_tokens(tools.answers[draw][0]) <= 20 + 12
-    assert "Rounds of questions left: 1. " in short and "The next round of questions is the last one" in short
+    assert short.endswith(" The next round of questions is the last one: ask all that is still open, and then write your answer.]")
     assert "The lines at shop/cart.py:1-2" in _forwarded(tools, draw, "context", "shop/cart.py:1-2")
+    now[0] += gt.A_TURN
+    assert _forwarded(tools, draw, "context", "shop/cart.py:1-2").endswith("[This was the last round: write your answer now.]")
+    now[0] += gt.A_TURN
+    assert ask() == gt.NO_MORE
 
 
 def test_one_call_answers_several_names(change):
@@ -627,8 +635,8 @@ def test_a_long_answer_is_whole_and_the_lines_that_are_asked_for_after_it_come(c
     monkeypatch.setattr(gt.time, "monotonic", lambda: now[0])
     broad = "one more caller and its source line\n" * 1_100  # 9,900 tokens of the 11,000 that are left
     exact = "The lines at shop/web.py:2-4\n    2 | \n    3 | \n    4 | def handle(request):"
-    monkeypatch.setattr(gt, "answer", lambda _report, _repo, _tool, _args, _left, **_options: broad)
-    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=4, tokens=16_000, question=5_000, again=0.04))
+    monkeypatch.setattr(gt, "answer", lambda _report, _repo, _tool, _args, **_options: broad)
+    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, tokens=16_000, question=5_000, again=0.04))
     draw = tools.next_draw()
 
     def ask(tool, symbol="shop/web.py:2-4"):
@@ -750,7 +758,7 @@ def test_exact_places_are_whole_until_the_last_round_even_with_no_wide_room(git_
     report = review(repo.path, "HEAD~1..HEAD")
     now = [100.0]
     monkeypatch.setattr(gt.time, "monotonic", lambda: now[0])
-    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=3, tokens=100, question=100, again=0.04))
+    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, tokens=100, question=100, again=0.04))
     draw = tools.next_draw()
 
     reply = _forwarded(tools, draw, "context", "range.py:6-205")
@@ -796,7 +804,7 @@ def test_lines_asked_for_by_their_numbers_count_and_none_is_refused_before_the_l
     repo.commit("add one file")
     now = [100.0]
     monkeypatch.setattr(gt.time, "monotonic", lambda: now[0])
-    clock = gt.Clock(500, turns=8, tokens=14_000, question=2_000, again=0.04)
+    clock = gt.Clock(500, tokens=14_000, question=2_000, again=0.04)
     tools = gt.GraphTools(review(repo.path, "HEAD~1..HEAD"), repo.path, clock=clock)
     draw, left = tools.next_draw(), []
     for _ in range(3):
@@ -804,7 +812,7 @@ def test_lines_asked_for_by_their_numbers_count_and_none_is_refused_before_the_l
         left.append(int(re.findall(r"Tokens of answers left: ([\d,]+)", reply)[0].replace(",", "")))
         now[0] += gt.A_TURN
     assert 14_000 - 2_000 > left[0] > left[1] > gt._TOO_LITTLE > left[2]  # what the model hears is what is left
-    assert "[Rounds of questions left: 1. " in reply and "The next round of questions is the last one" in reply
+    assert "The next round of questions is the last one" in reply
 
     assert _forwarded(tools, draw, gt.FOUND, "total") == "Noted, 1 in all."  # it asks nothing: the round is still there
     now[0] += gt.A_TURN
@@ -817,7 +825,7 @@ def test_lines_asked_for_by_their_numbers_count_and_none_is_refused_before_the_l
     now[0] += gt.A_TURN
     assert _forwarded(tools, draw, "context", "range.py:1-2") == gt.NO_MORE
     questions = [call for call in tools.asked[draw] if call["tool"] != gt.FOUND]
-    assert _late_questions(questions) == "its 4 rounds of questions were used up, with 1 question still open"
+    assert _late_questions(questions) == "what a review may cost was used up, with 1 question still open"
 
 
 def test_without_a_number_of_rounds_what_may_be_read_is_the_end(git_repo, monkeypatch):
@@ -887,7 +895,7 @@ def test_an_answer_that_has_no_room_says_so_and_is_never_empty(git_repo, monkeyp
     for width in range(20, 100, 4):
         long = ("x" * (width - 1) + "\n") * 4_000
         monkeypatch.setattr(gt, "answer", lambda *_args, long=long, **_options: long)
-        tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=8, tokens=3_000, question=1_000))
+        tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, tokens=3_000, question=1_000))
         draw = tools.next_draw()
         assert gt._CUT in _forwarded(tools, draw, "callers", "total")
         replies[width] = _forwarded(tools, draw, "callers", "pay")

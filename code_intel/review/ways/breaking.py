@@ -10,13 +10,12 @@ from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 from code_intel.pr.breaking import Broken, broken_lines
-from code_intel.review import unread
 from code_intel.review.checks import is_test_path, qual_of
 from code_intel.review.contract_changes import changed_contracts
 from code_intel.review.other_types import of_another_type
 from code_intel.review.snapshot import working_files
 from code_intel.review.sources import WORKTREE, as_lines, read_listed
-from code_intel.review.ways import Place
+from code_intel.review.ways import BREAKS, RELIES, Place
 
 if TYPE_CHECKING:
     from code_intel.review.checks import Context
@@ -63,5 +62,5 @@ def places(ctx: Context, links: Around) -> Iterator[Place]:
             f"{'does' if is_sure else 'may'} not fit {' and '.join(dict.fromkeys(names))} any more: {why}"
             for (is_sure, why), names in by_why.items()
         )
-        kind = unread.BREAKS if (path, line) in called else unread.RELIES
+        kind = BREAKS if (path, line) in called else RELIES
         yield Place(path, (line,), f"{claim}. Does it break here?", 1, min(whys), kind, claims=claim)

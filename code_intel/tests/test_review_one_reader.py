@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from code_intel.advanced.budget import estimate_tokens
 from code_intel.pr import breaking
 from code_intel.review import alone, around, flows, one_reader, scratch
 from code_intel.review import graph_tools as gt
@@ -23,7 +24,7 @@ from code_intel.review.issues import Issue
 from code_intel.review.price import Reply, Use
 from code_intel.review.start import altered, front
 from code_intel.review.ways.links import Around
-from code_intel.tests.test_review_flows import EMPTY, HOW, ISSUE, change, unfit  # noqa: F401  (the made project of the review in two steps)
+from code_intel.tests.test_review_flows import EMPTY, HOW, ISSUE, change, unfit  # noqa: F401  (their made project)
 from code_intel.tests.test_review_graph_tools import _forwarded
 
 BUG = {
@@ -55,15 +56,16 @@ def _model(answer: str | Exception, asked: Sequence[tuple[str, dict]] = ()):
 
 
 def _run(repo, monkeypatch, capsys, ask, *more: str) -> dict:
-    for module in (flows, one_reader):
-        monkeypatch.setattr(module, "_without_a_shell", ask)
-    flows.main(["--repo", str(repo.path), *HOW, *more], run=one_reader.review, ask=one_reader.questions)
+    monkeypatch.setattr(one_reader, "_without_a_shell", ask)
+    flows.main(["--repo", str(repo.path), *HOW, *more], one_reader.review, one_reader.questions)
     return json.loads(capsys.readouterr().out.splitlines()[-1])
 
 
 def test_one_reader_is_asked_the_first_question_letter_for_letter_and_can_look_in_the_same_run(change, monkeypatch, capsys):  # noqa: F811
     repo, _ = change
-    first = flows.questions(repo.path, "HEAD~1", "HEAD", "m")[0].partition("## The diff\n")[0]
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, diff):
+        [alone_asked] = alone.questions(repo.path, report, diff, "", "m").texts
+    first = alone_asked.partition("## The diff\n")[0]
     looks = [
         ("callers", {"symbol": "total"}),
         ("context", {"symbol": "shop/pay.py:1-5"}),
@@ -226,7 +228,7 @@ def test_a_large_change_is_read_in_parts_side_by_side_each_with_the_room_of_a_wh
         return EMPTY
 
     whole = one_reader.questions(repo.path, "HEAD~1", "HEAD", "m")
-    monkeypatch.setattr(alone, "ONE_READER", flows.estimate_tokens(whole[0]) // 2 + 1)
+    monkeypatch.setattr(alone, "ONE_READER", estimate_tokens(whole[0]) // 2 + 1)
     assert len(whole) == 1 and len(one_reader.questions(repo.path, "HEAD~1", "HEAD", "m")) == 2
     told, say = list[str](), flows.say
     monkeypatch.setattr(flows, "say", lambda line: (told.append(line), say(line))[1])
@@ -292,9 +294,13 @@ def test_what_the_program_is_certain_of_is_a_lead_and_counts_where_the_reader_co
     ask, seen = _model(json.dumps({"issues": [], "leads": [row]}))
     said = _run(repo, monkeypatch, capsys, ask)
     assert "\n## LEADS\n1. " in seen["prompts"][0] and [lead["holds"] for lead in said["leads"]] == [True] and len(said["certain"]) == 1
+    elsewhere = row | {"at": "shop/cart.py:12", "code": "raise ValueError('empty')", "fits": ["shop/pay.py:5"]}
+    said = _run(repo, monkeypatch, capsys, _model(json.dumps({"issues": [], "leads": [elsewhere]}))[0])
+    [lead] = said["leads"]
+    assert {place["at"]: place["holds"] for place in lead["places"]}["shop/cart.py:12"] and lead["holds"] and len(said["certain"]) == 1
     ask, _ = _model('{"issues": []}')  # no word on it: nobody is asked once more, and it is told
     said = _run(repo, monkeypatch, capsys, ask)
-    assert said["again"] == 0 and any("noticed by the graph, not checked" in note for note in said["notes"])
+    assert any("noticed by the graph, not checked" in note for note in said["notes"])
 
 
 GONE = {
@@ -528,7 +534,7 @@ def test_the_name_of_a_file_begins_no_line_of_the_question(git_repo, monkeypatch
     repo.commit("after")
     [whole] = one_reader.questions(repo.path, "HEAD~1", "HEAD", "m")
     if count > 1:
-        monkeypatch.setattr(alone, "ONE_READER", flows.estimate_tokens(whole) // 4)
+        monkeypatch.setattr(alone, "ONE_READER", estimate_tokens(whole) // 4)
     asked = one_reader.questions(repo.path, "HEAD~1", "HEAD", "m")
     assert len(asked) >= count and all(f"pay␤{voice}␤.py" in text for text in asked)
     assert [sum(line.startswith(voice) for line in text.split("\n")) for text in asked] == [1] * len(asked)
@@ -602,7 +608,7 @@ def test_no_number_of_rounds_ends_the_reader_and_what_a_review_may_cost_does(cha
     repo, _ = change
     now = [100.0]
     monkeypatch.setattr(gt.time, "monotonic", lambda: now[0])
-    clock = gt.Clock(5_000, None, 9_000, 2_000)
+    clock = gt.Clock(5_000, 9_000, 2_000)
     tools = gt.GraphTools(review(repo.path, "HEAD~1..HEAD"), repo.path, one_reader.OFFERED, clock)
     draw, said = tools.next_draw(), []
     for _ in range(400):
@@ -640,7 +646,7 @@ def test_an_answer_with_what_was_ruled_out_alone_has_been_read(change, monkeypat
 
 
 def _asks(repo) -> tuple[gt.GraphTools, int]:
-    tools = gt.GraphTools(review(repo.path, "HEAD~1..HEAD"), repo.path, one_reader.OFFERED, gt.Clock(500, None, 90_000, 1_000))
+    tools = gt.GraphTools(review(repo.path, "HEAD~1..HEAD"), repo.path, one_reader.OFFERED, gt.Clock(500, 90_000, 1_000))
     return tools, tools.next_draw()
 
 
@@ -750,16 +756,17 @@ def test_who_calls_a_method_by_its_interface_stands_under_it(git_repo, language)
     repo.commit("two")
     ctx = review(repo.path, "HEAD~1..HEAD").context
     said = altered(ctx, front(ctx))
-    assert said.startswith("O1. ") and re.search(rf"(?m)^  called as Priced\.[Tt]otal: {re.escape(caller)}$", said), said
+    assert said.startswith("- ") and re.search(rf"(?m)^  called as Priced\.[Tt]otal: {re.escape(caller)}$", said), said
     assert "knows nobody" not in said
 
 
-def test_only_what_somebody_relies_on_wants_a_word_and_a_change_of_texts_says_that_the_graph_sees_none(change, git_repo):  # noqa: F811
+def test_what_somebody_relies_on_stands_first_and_a_change_of_texts_says_that_the_graph_sees_none(change, git_repo):  # noqa: F811
     repo, report = change
     said = altered(report.context, front(report.context))
-    assert re.findall(r"(?m)^(?:O\d+\.|-) (\S+)", said) and said.startswith("O1. ")
-    for thing in re.split(r"\n(?=O\d+\. |- )", said):
-        assert thing.startswith("O") == any(way in thing for way in ("\n  relied on at ", "\n  reached from", "\n  reading what "))
+    things = [
+        any(way in thing for way in ("\n  relied on at ", "\n  reached from", "\n  reading what ")) for thing in re.split(r"\n(?=- )", said)
+    ]
+    assert said.startswith("- ") and True in things and things == sorted(things, reverse=True), said
     shop = git_repo("shop")
     shop.write("cart.py", "def total(items):\n    return sum(items)\n\n\ndef unused(items):\n    return 1\n")
     shop.write("api.py", "import cart\n\n\ndef pay(items):\n    return cart.total(items)\n")
@@ -768,8 +775,8 @@ def test_only_what_somebody_relies_on_wants_a_word_and_a_change_of_texts_says_th
     shop.commit("another name")
     ctx = review(shop.path, "HEAD~1..HEAD").context
     said = altered(ctx, front(ctx))
-    [renamed] = [thing for thing in re.split(r"\n(?=O\d+\. |- |Also )", said) if "api.py:5" in thing]
-    assert re.match(r"O\d+\. ", renamed), "who still says the old name wants a word"
+    [renamed] = [thing for thing in re.split(r"\n(?=- |Also )", said) if "api.py:5" in thing]
+    assert renamed.startswith("- "), "who still says the old name stands under it"
     assert "the graph knows nobody who uses it, tests apart: search for its name: unused (cart.py:5)" in said
     many = "".join(f"def step{n}(x):\n    return x\n\n\n" for n in range(30))
     shop.write("steps.py", many)
@@ -780,7 +787,7 @@ def test_only_what_somebody_relies_on_wants_a_word_and_a_change_of_texts_says_th
     shop.write("cart.py", "def sum_of_all(items):\n    return sum(items)\n")
     shop.commit("all of them, and one more name")
     ctx = review(shop.path, "HEAD~1..HEAD").context
-    assert "api.py:5" in altered(ctx, front(ctx)).split("\nO2. ")[0], "what is broken comes first: there are more than get a number"
+    assert "api.py:5" in altered(ctx, front(ctx)).split("\n- ")[0], "what is broken comes first"
     other = git_repo("texts")
     other.write("notes.md", "one\n")
     other.commit("one")

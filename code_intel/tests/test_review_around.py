@@ -1,7 +1,7 @@
-"""A review by Codex reads the pull request alone and then, with the code graph, what lies around it.
+"""A review by Codex reads the pull request and searches the code graph for what lies around it.
 
-The command is the real one. Stand-ins answer for codex (where the pull request alone is asked) and for the program that builds the graph and
-asks (code_intel/review/flows.py), a process as the real one."""
+The command is the real one. Stand-ins answer for codex (where the graph is not there, and the pull request alone is asked about) and for the program that builds
+the graph and asks (code_intel/review/one_reader.py), a process as the real one."""
 
 from __future__ import annotations
 
@@ -148,7 +148,7 @@ def test_what_the_change_says_itself_opens_no_gate_and_is_listed_with_and_withou
     (tmp_path / "pr.md").write_text("It is meant.\n")
     at = "shop/cart.py:2" if way == "a comment" else "description"
     graph(
-        [], dropped=[INSIDE | {"by": "the author", "at": at, "why": "It is meant."}, INSIDE | {"by": "first reader", "at": "shop/api.py:1"}]
+        [], dropped=[INSIDE | {"by": "the author", "at": at, "why": "It is meant."}, INSIDE | {"by": "code-intel", "at": "shop/api.py:1"}]
     )
     change = ["HEAD~1..HEAD", "--description", str(tmp_path / "pr.md")] if way == "a text that is given" else ["--pr", "7"]
 
@@ -244,6 +244,13 @@ def test_a_limit_leaves_out_the_least_of_the_model_s_and_says_so(shop, codex, gr
     assert "gpt-mine reads this change with the code graph, at OpenAI, through your codex." in done.stderr, done.stderr
 
 
+def test_what_the_graph_is_certain_of_and_an_older_issue_at_its_place_are_two(shop, codex, graph):  # noqa: F811
+    """A gate counts what is new: as one they would count as neither."""
+    for older, many in (({}, 1), ({"why": OLDER}, 2)):
+        graph([SURE | {"what": "It fails here.", "severity": "medium"} | older], certain=[SURE])
+        assert len(json.loads(_review(shop, "--format", "json").stdout)["issues"]) == many
+
+
 def test_an_older_issue_takes_no_place_from_a_new_one(shop, codex, graph):  # noqa: F811
     """A severe one would push the new one out of a list that is cut, and with it open the gate."""
     graph([OUTSIDE | {"why": OLDER}, INSIDE | {"severity": "low"}])
@@ -251,43 +258,30 @@ def test_an_older_issue_takes_no_place_from_a_new_one(shop, codex, graph):  # no
     assert [i["what"] for i in data["issues"]] == [INSIDE["what"]] and data["pre_existing"] == []
 
 
-EARLY = """import json, sys, time
-print('asks the model', file=sys.stderr, flush=True)
-print(json.dumps({early}), flush=True)
-"""
-
-
-def _first(issue: dict[str, Any]) -> str:
-    return EARLY.format(early={"issues": [issue], "certain": [], "uses": USES, "looked": 0, "open": ["not looked at yet"]})
-
-
-def test_what_the_first_step_found_stands_when_the_graph_takes_too_long_or_breaks_off(shop, codex, graph, monkeypatch):  # noqa: F811
-    """The pull request was read by then: nobody asks again, and the graph costs what it would have added and nothing else."""
-    monkeypatch.setattr(around, "GRAPH_SECONDS", 1)
-    monkeypatch.setattr(around, "GRACE", 0.1)
-    for then, why in (
-        (f"time.sleep({LONG})", "the code graph was not ready after 1 seconds"),
-        ("sys.exit('no memory is left')", "no memory is left"),
-    ):
-        graph(instead=[sys.executable, "-c", _first(INSIDE) + then])
-        data = json.loads(_review(shop, "--format", "json").stdout)
-        assert [i["what"] for i in data["issues"]] == [INSIDE["what"]] and codex.asked == [] and data["verdict"] != "incomplete", data
-        assert data["notes"] == [UNCHECKED + why] and [c["input"] for c in data["stats"]["model_calls"]] == [1000], data["notes"]
-
-
-def test_a_graph_that_is_there_in_time_is_waited_for_and_the_last_line_counts(shop, codex, graph, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(around, "GRAPH_SECONDS", 1)
-    last = json.dumps({"issues": [OUTSIDE], "certain": [], "uses": USES * 2, "looked": 3})
-    then = f"print('{around.THERE}', file=sys.stderr, flush=True); time.sleep(1.5); print({last!r})"
-    graph(instead=[sys.executable, "-c", _first(INSIDE) + then])
+def test_an_answer_that_is_there_stands_when_the_program_breaks_off_while_it_ends(shop, codex, graph):  # noqa: F811
+    """It was read and paid for: nobody asks again, and the review does not say that there was no answer."""
+    said = json.dumps({"issues": [INSIDE], "certain": [], "uses": USES, "calls": 2, "looked": 1})
+    asks = f"import sys; print({around.ASKS!r}, file=sys.stderr, flush=True)"
+    graph(instead=[sys.executable, "-c", f"{asks}; print({said!r}, flush=True); sys.exit('no memory is left')"])
     data = json.loads(_review(shop, "--format", "json").stdout)
-    assert [i["what"] for i in data["issues"]] == [OUTSIDE["what"]] and data["notes"] == [], data
+    assert [i["what"] for i in data["issues"]] == [INSIDE["what"]] and codex.asked == [] and data["verdict"] != "incomplete", data
+
+
+def test_a_graph_that_is_there_in_time_is_waited_for(shop, codex, graph, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(around, "GRAPH_SECONDS", 1)
+    said = json.dumps({"issues": [OUTSIDE], "certain": [], "uses": USES, "looked": 3})
+    asks = f"import sys, time; print('{around.THERE}\\n{around.ASKS}', file=sys.stderr, flush=True)"
+    graph(instead=[sys.executable, "-c", f"{asks}; time.sleep(1.5); print({said!r})"])
+    data = json.loads(_review(shop, "--format", "json").stdout)
+    assert [i["what"] for i in data["issues"]] == [OUTSIDE["what"]] and data["notes"] == [] and codex.asked == [], data
 
 
 def test_who_waits_for_the_graph_is_told_once(shop, codex, graph, monkeypatch):  # noqa: F811
     graph()
     assert "building the code graph" not in _review(shop).output
-    graph(instead=[sys.executable, "-c", _first(INSIDE) + "time.sleep(1)"])
+    said = json.dumps({"issues": [INSIDE], "certain": [], "uses": USES, "looked": 0})
+    asks = f"import sys, time; print('{around.ASKS}', file=sys.stderr, flush=True)"
+    graph(instead=[sys.executable, "-c", f"{asks}; time.sleep(1); print({said!r})"])
     monkeypatch.setattr(around, "_QUIET", 0)
     done = _review(shop)
     assert done.stderr.count("building the code graph of both sides, kept for the next time") == 1, done.output

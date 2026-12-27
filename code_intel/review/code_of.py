@@ -246,7 +246,6 @@ def _of_what_went(
     gone: Mapping[str, Sequence[tuple[str, int]]],
     shown: Collection[tuple[str, int]],
     of: int,
-    left: list[tuple[str, int]] | None,
 ) -> str:
     """The places found by the review that use what the change took away, or may, but for those that are *shown*. *gone*: its id -> its places."""
     parts = []
@@ -255,7 +254,7 @@ def _of_what_went(
         rows = [(path, line, ix.snap.lines(path)[line - 1]) for path, line in dict.fromkeys(places) if (path, line) not in shown]
         head = f"The review found {len(rows)} places that still use `{name}`, gone from {sid.rsplit(':', 2)[0]}, or may"
         narrow = "search(the name, a file or a folder) shows them"
-        parts += _as_far_as(ix, rows, head, name.rpartition(".")[2], room, narrow, left) if rows else []
+        parts += _as_far_as(ix, rows, head, name.rpartition(".")[2], room, narrow) if rows else []
     return "\n".join(parts)
 
 
@@ -263,14 +262,12 @@ def _room_of_what_went(of: int) -> int:
     return max(8_000, _WENT // of)
 
 
-def _as_far_as(
-    ix: Index, rows: list[tuple[str, int, str]], head: str, name: str, room: int, narrow: str, left: list[tuple[str, int]] | None = None
-) -> list[str]:
+def _as_far_as(ix: Index, rows: list[tuple[str, int, str]], head: str, name: str, room: int, narrow: str) -> list[str]:
     """The *rows* as far as the *room* goes: as many of each file while there is some left, and the names of the files, as :func:`_spread` has them."""
     size = sum(len(path) + min(len(text.strip()), _PIECE) + 40 for path, _, text in rows)
     begins = {(path, line): _word_at(text, name) for path, line, text in rows}
     most = len(rows) if size <= room else max(1, len(rows) * room // size)  # then as many of each file
-    return _spread(ix, rows, head, begins.get, most=most, chars=room, narrow=narrow, left=left, name_all=True)
+    return _spread(ix, rows, head, begins.get, most=most, chars=room, narrow=narrow, name_all=True)
 
 
 def callers(
@@ -278,13 +275,12 @@ def callers(
     symbol: str,
     *,
     of: int = 1,
-    left: list[tuple[str, int]] | None = None,
     told: Mapping[str, Mapping[str, Sequence[tuple[str, int]]]] = MappingProxyType({}),
     is_gone: bool = False,
 ) -> str:
     """Who uses *symbol*, each with its file and the text of each place: who calls it, then every other kind of use, and says which; those that
-    only may call it; and the lines that have its name and no link in the graph. *of*: so many names share the room of one answer. *left* gets the
-    places (path, line) that had no room. *told*: by the name of what the change took away, the places that the review has: no graph has a link to it.
+    only may call it; and the lines that have its name and no link in the graph. *of*: so many names share the room of one answer.
+    *told*: by the name of what the change took away, the places that the review has: no graph has a link to it.
     Where it has none, the lines that have a name which is no symbol get as much room, for they are all there is; and those beside a symbol of that name
     if a thing that has it *is_gone* (:func:`is_taken_away`). Where it has some, the other lines get the small room."""
     asked = symbol.strip().rstrip("()")
@@ -293,7 +289,7 @@ def callers(
     room = 0 if gone else _room_of_what_went(of)
     sid, why = resolve(ix, symbol, apart={at for places in gone.values() for at in places}, room=room)
     if sid is None:
-        return "\n\n".join(filter(None, [_of_what_went(ix, gone, (), of, left), why]))
+        return "\n\n".join(filter(None, [_of_what_went(ix, gone, (), of), why]))
     node = ix.nodes[sid]
     named = _lines_with(ix, node.name)
     uses, may, imports = _uses(ix, sid, named)
@@ -314,16 +310,13 @@ def callers(
     )
     first, last = span(node)
     shown = {(ix.file_of(who), line) for found in (uses, may) for who, at in found.items() for line in at} | imports
-    more = _of_what_went(ix, gone, shown, of, left)
+    more = _of_what_went(ix, gone, shown, of)
     shown |= {at for places in gone.values() for at in places}
     unlinked = [
         (p, n, s) for p, n, s in named if (p, n) not in shown and not (p == node.file_path and first <= n <= last) and not _IMPORT.match(s)
     ]
-    shown_rows, fitted = _as_many(ix, rows, of)
-    if left is not None:
-        left += [(ix.file_of(who), line) for who, _ in rows[fitted:] for line in {*uses.get(who, ()), *may.get(who, ())} if line]
     return "\n".join(
-        [head, *shown_rows, *filter(None, [more]), *_without_a_link(ix, unlinked, node.name, room if is_gone else 0)]
+        [head, *_as_many(ix, rows, of), *filter(None, [more]), *_without_a_link(ix, unlinked, node.name, room if is_gone else 0)]
     ) + beside(why)
 
 
@@ -373,16 +366,16 @@ _MOST_USERS, _MOST_CHARS = 80, 12_000
 _MOST_NAMED = 20  # lines that have a name and no link
 
 
-def _as_many(ix: Index, rows: list[tuple[str, list[str]]], of: int) -> tuple[list[str], int]:
-    """The *rows* that fit, and how many these are; of the rest, how many there are in which file."""
+def _as_many(ix: Index, rows: list[tuple[str, list[str]]], of: int) -> list[str]:
+    """The *rows* that fit; of the rest, how many there are in which file."""
     out: list[str] = []
     for n, (_, lines) in enumerate(rows):
         if n >= _MOST_USERS // of or sum(map(len, out)) + sum(map(len, lines)) > _MOST_CHARS // of:
             left = Counter(ix.file_of(who) for who, _ in rows[n:]).most_common()
             files = ", ".join(f"{path} ({k})" for path, k in left[:20]) + (f" and {len(left) - 20} more files" if left[20:] else "")
-            return [*out, f"... {len(rows) - n} more, by file: {files}. search(the name, that file) gives their lines"], n
+            return [*out, f"... {len(rows) - n} more, by file: {files}. search(the name, that file) gives their lines"]
         out += lines
-    return out, len(rows)
+    return out
 
 
 def _without_a_link(ix: Index, found: list[tuple[str, int, str]], name: str, room: int = 0) -> list[str]:
@@ -409,9 +402,8 @@ def _lines_with(ix: Index, name: str) -> list[tuple[str, int, str]]:
 _MOST_MATCHES = 20_000  # lines: of more only the files are told
 
 
-def search(ix: Index, pattern: str, path: str = "", left: list[tuple[str, int]] | None = None) -> str:
-    """Each line of the project that matches a regular expression, with the function around it; code before tests. *left* gets the places
-    (path, line) that had no room."""
+def search(ix: Index, pattern: str, path: str = "") -> str:
+    """Each line of the project that matches a regular expression, with the function around it; code before tests."""
     if not pattern:
         return "Give a pattern: something that stands in the line."
     if path.startswith((":", "/")) or ".." in path.split("/"):
@@ -431,14 +423,12 @@ def search(ix: Index, pattern: str, path: str = "", left: list[tuple[str, int]] 
     if not counts:
         return f"Nothing matches in {path}.{besides}" if path else "Nothing matches."
     if not found:
-        if left is not None:
-            left += [(name, 0) for name in counts]
         files = [f"{name} ({many})" for name, many in sorted(counts.items(), key=lambda row: (is_test_path(row[0]), -row[1], row[0]))]
         return f"{sum(counts.values())} lines match, in {len(files)} files: too many to show, narrow the pattern: {', '.join(files[:40])}{' ...' if files[40:] else ''}{besides}"
     begins = {(name, line): first for name, line, first, _ in found}
     rows = [(name, line, text) for name, line, _, text in found]
     head = f"{len(rows)} lines match"
-    said = _spread(ix, rows, head, begins.get, most=60, chars=8_000, narrow="name a folder, or narrow the pattern", left=left)
+    said = _spread(ix, rows, head, begins.get, most=60, chars=8_000, narrow="name a folder, or narrow the pattern")
     return "\n".join(said) + besides
 
 
@@ -485,14 +475,12 @@ def _spread(
     most: int,
     chars: int,
     narrow: str,
-    left: list[tuple[str, int]] | None = None,
     name_all: bool = False,
 ) -> list[str]:
     """Which files the lines stand in and how many in each (the first 40; or, with *name_all*, each by its folder: nobody can ask for a file that
     is not named), then lines of as many files as there is room for, as many of each: of a
     pattern that one file has eighty times a reader needs the other files. Code before tests. *head*: what the lines have in common. *begins*: at
-    which character of a line that is, to show it where the line is cut. *left* gets the places (path, line)
-    that had no room."""
+    which character of a line that is, to show it where the line is cut."""
     is_test = {path: is_test_path(path) for path in {row[0] for row in found}}
     by_file: defaultdict[str, list[tuple[int, str]]] = defaultdict(list)
     for path, line, text in sorted(found, key=lambda row: (is_test[row[0]], row[0], row[1])):
@@ -505,8 +493,6 @@ def _spread(
     for path, rows in by_file.items():
         for n, (line, text) in enumerate(rows):
             if n >= each or count >= most or size > chars:
-                if left is not None:
-                    left += [(path, line) for line, _ in rows[n:]]
                 break
             piece = _piece(text, begins((path, line)) or 0)
             out.append(f"  ({path}:{line})  {piece}{_inside(ix, path, line)}")  # looked up for a line that is shown alone

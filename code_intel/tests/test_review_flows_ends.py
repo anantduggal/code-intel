@@ -1,4 +1,4 @@
-"""How the second half of a review ends: by itself, by its clock, or with the review; and what it had found by then is not lost. It is started as a
+"""How a review by Codex ends: by itself, by its clock, or with the review; and what it had found by then is not lost. It is started as a
 program of its own; codex alone is played, and it calls the tools over MCP as codex does."""
 
 from __future__ import annotations
@@ -9,7 +9,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from textwrap import indent
 
 import pytest
 
@@ -28,7 +27,7 @@ if sys.argv[1:3] == ["features", "list"]:
 question, out = sys.stdin.read(), sys.argv[sys.argv.index("-o") + 1]
 given = [value for flag, value in zip(sys.argv, sys.argv[1:]) if flag == "-c" and value.startswith("mcp_servers.")]
 with open(sys.argv[0] + ".starts", "a") as starts:
-    starts.write("graph " if given else "alone ")
+    starts.write("graph " if given else "no tools ")
 
 def stop():  # the turn is ended, as codex passes it on
     words = os.environ["CODE_INTEL_TEST_WORDS"]
@@ -36,11 +35,6 @@ def stop():  # the turn is ended, as codex passes it on
     print(json.dumps({"type": "turn.failed", "error": {"message": words}}), flush=True)
     sys.exit(1)
 
-if not given:  # the first step, which has no tools
-    exec(os.environ.get("CODE_INTEL_TEST_DOES", ""))
-    time.sleep(float(os.environ.get("CODE_INTEL_TEST_ALONE", "0")))
-    open(out, "w").write(os.environ.get("CODE_INTEL_TEST_FIRST", '{"issues": []}'))
-    sys.exit()
 [server] = tomllib.loads("\n".join(given))["mcp_servers"].values()
 tools = subprocess.Popen([server["command"], *server["args"]], env=os.environ | server["env"], stdin=-1, stdout=-1, text=True)
 number = 0
@@ -81,14 +75,14 @@ def program(git_repo, tmp_path, monkeypatch):
     monkeypatch.setenv("CODE_INTEL_TEST_ISSUE", json.dumps(ISSUE))
     monkeypatch.setenv("PYTHONPATH", str(HERE))
 
-    def start(played: str, *more: str, writing: float | None = None, first: str = "", way: str = "") -> subprocess.Popen[str]:
-        monkeypatch.setenv("CODE_INTEL_TEST_DOES", first)
+    def start(played: str, *more: str, writing: float | None = None) -> subprocess.Popen[str]:
         codex = tmp_path / "bin" / "codex"
         codex.parent.mkdir(exist_ok=True)
         codex.write_text(f"#!{sys.executable}\n{PLAYED}{played}")
         codex.chmod(0o755)
         asked = ["--repo", str(repo.path), "--base", "HEAD~1", "--head", "HEAD", "--model", "m", "--out", str(tmp_path / "kept"), *more]
-        how = f"import code_intel.review.flows as f; f.WRITING = {writing if writing is not None else 'f.WRITING'}; f.main({asked!r}{way})"
+        how = "import code_intel.review.flows as f, code_intel.review.one_reader as one"
+        how += f"; one.WRITING = {writing if writing is not None else 'one.WRITING'}; f.main({asked!r}, one.review, one.questions)"
         return subprocess.Popen(
             [sys.executable, "-P", "-c", how], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
@@ -126,14 +120,13 @@ def test_who_asks_for_ever_is_told_the_time_and_what_it_handed_in_comes_back(pro
         3,
     )
     assert issue["fix"] == "Test for None in pay."
-    assert said["left"] == "its time was over before it had written its answer, and these it had by then"
+    assert said["problems"] == ["not read to the end: its time was over before it had written its answer, and these it had by then"]
     assert (
         "TimeoutExpired" in (tmp_path / "kept" / "ended.txt").read_text()
         and "thread.started" in (tmp_path / "kept" / "events.jsonl").read_text()
     )
     calls = json.loads((tmp_path / "kept" / "calls.json").read_text())
-    more = json.loads((tmp_path / "kept" / "again1" / "calls.json").read_text())  # its lead got no word, and was asked once more
-    asked = [call for call in (*calls, *more) if call["tool"] != "found"]
+    asked = [call for call in calls if call["tool"] != "found"]
     assert calls[0]["tool"] == "found" and calls[0]["args"]["path"] == "pay.py" and said["calls"] == len(asked)
     assert calls[2]["in_time"] and not calls[-1]["in_time"]
 
@@ -150,8 +143,9 @@ def test_a_slow_model_hears_that_its_time_is_over_and_its_whole_answer_comes(pro
 def test_that_it_was_ended_is_said_also_when_no_question_came_too_late(program):
     status, out, err = _end(program(HAND_IN + "call('callers', symbol='total')\ntime.sleep(60)\n", "--seconds", "4", writing=1))
     said = json.loads(out)
-    assert status == 0 and said["left"] == "its time was over before it had written its answer, and these it had by then", err
-    assert said["open"][0] == said["left"] and len(said["issues"]) == 1
+    [why] = said["problems"]
+    assert status == 0 and why == "not read to the end: its time was over before it had written its answer, and these it had by then", err
+    assert why in said["open"] and len(said["issues"]) == 1
 
 
 def test_an_answer_that_takes_longer_than_the_questions_is_waited_for(program):
@@ -161,57 +155,28 @@ def test_an_answer_that_takes_longer_than_the_questions_is_waited_for(program):
     assert len(json.loads(out)["issues"]) == 1
 
 
-def test_who_never_answers_and_handed_nothing_in_takes_nothing_from_the_first_step(program, monkeypatch):
-    monkeypatch.setenv("CODE_INTEL_TEST_FIRST", json.dumps({"issues": [ISSUE]}))
+def test_who_never_answers_and_handed_nothing_in_has_read_nothing(program):
     status, out, err = _end(program("call('callers', symbol='total')\ntime.sleep(60)\n", "--seconds", "1", writing=1))
     said = json.loads(out)
-    assert status == 0 and [issue["what"] for issue in said["issues"]] == [ISSUE["what"]], err
-    assert said["open"][0] == "its time was over before it had written its answer" and said["looked"] == 0
-    steps = [
-        line
-        for line in err.splitlines()
-        if line in ("the graph of the base is there", "the graph of the head is there", "a question answered")
-    ]
-    assert steps == ["the graph of the base is there", "the graph of the head is there", "a question answered"], err
+    assert status == 2 and said["issues"] == [] and said["left"] == "its time was over before it had written its answer", err
 
 
 WORDS = f"This request was stopped by a check of the service.\n{'What it says of that is long, and names no line. ' * 14}The end of it."
 STOP = "tools.stdin.close(); tools.wait()\nstop()\n"
-#: What codex does with the tools, what the first step does, and where the review says how it ended.
-ENDS = {
-    "with something handed in": (HAND_IN + STOP, "", "left", "alone graph "),
-    "with nothing handed in": ("call('callers', symbol='total')\n" + STOP, "", "problems", "alone graph "),
-    "in the first step": (STOP, "stop()", "left", "alone "),
-    "when it was asked once more": (
-        "if open(sys.argv[0] + '.starts').read().count('graph') > 1:\n" + indent(STOP, "    ") + ANSWER,
-        "",
-        "open",
-        "alone graph graph ",
-    ),
-}
 
 
 @pytest.mark.parametrize("as_json", [False, True], ids=["words", "words in JSON"])
-@pytest.mark.parametrize(("played", "first", "where", "starts"), ENDS.values(), ids=ENDS)
-def test_an_end_is_told_in_the_words_that_codex_has_for_it_and_nobody_is_asked_after_it(
-    program, tmp_path, monkeypatch, played, first, where, starts, as_json
-):
+@pytest.mark.parametrize("handed_in", [HAND_IN, ""], ids=["with something handed in", "with nothing handed in"])
+def test_an_end_is_told_in_the_words_that_codex_has_for_it_and_nobody_is_asked_after_it(program, tmp_path, monkeypatch, handed_in, as_json):
     """A review said only that it "was ended", or had the last of the words and not the first, which say why."""
     monkeypatch.setenv("CODE_INTEL_TEST_WORDS", json.dumps({"error": {"message": WORDS, "code": "stopped"}}) if as_json else WORDS)
-    monkeypatch.setenv("CODE_INTEL_TEST_FIRST", json.dumps({"issues": [ISSUE | {"path": "cart.py", "line": 3}]}))
-    (tmp_path / "says.md").write_text(
-        "Nothing in the cart has no total now, and that is meant.\n"
-    )  # else nobody asks whether a point is meant
-    status, out, err = _end(program(played, "--says", str(tmp_path / "says.md"), first=first))
-    said = json.loads(out.splitlines()[-1])
-    told = said[where] if isinstance(said[where], str) else " | ".join(said[where])
-    assert status == (2 if first else 0), err
-    assert "says why: This request was stopped by a check of the service. What it says" in told and "The end of it." not in told
-    assert (tmp_path / "bin" / "codex.starts").read_text() == starts
-    if not first:
-        assert any(note.startswith("noticed by the graph, not checked: pay.py:5") for note in said["notes"]), said["notes"]
-        assert any("whether the author means" in note and "was ended" in note for note in said["notes"])
-        assert {"cart.py"} <= {issue["path"] for issue in said["issues"]}  # what the first step found stands
+    status, out, err = _end(program(handed_in + STOP))
+    said = json.loads(out)
+    [told] = said["problems"] if handed_in else [said["left"]]
+    assert (status, len(said["issues"])) == ((0, 1) if handed_in else (2, 0)), err
+    by_then = ", and these it had by then" if handed_in else ""
+    why = f"it was ended before it had written its answer{by_then}. codex says why: This request was stopped by a check of the service. What it says"
+    assert why in told and "The end of it." not in told and (tmp_path / "bin" / "codex.starts").read_text() == "graph "
 
 
 def test_codex_that_ends_by_itself_says_so(program):
@@ -219,7 +184,8 @@ def test_codex_that_ends_by_itself_says_so(program):
     warns = 'print(json.dumps({"type": "item.completed", "item": {"type": "error", "message": "no code mode"}}), flush=True)\n'
     status, out, err = _end(program(HAND_IN + warns + "tools.stdin.close(); tools.wait()\nsys.exit('it broke')\n"))
     said = json.loads(out)
-    assert status == 0 and "by then: codex ended by itself, with exit 1: " in said["left"] and said["left"].endswith("it broke"), err
+    [why] = said["problems"]
+    assert status == 0 and "by then: codex ended by itself, with exit 1: " in why and why.endswith("it broke"), err
     assert "says why" not in out and len(said["issues"]) == 1
 
 
@@ -227,29 +193,15 @@ def test_a_connection_that_was_lost_is_not_put_on_anybody(program, monkeypatch):
     """codex passes that on in the same way as a check of the service, and only the words tell them apart."""
     monkeypatch.setenv("CODE_INTEL_TEST_WORDS", "stream disconnected before completion: error sending request")
     status, out, err = _end(program(HAND_IN + STOP))
-    assert status == 0 and json.loads(out)["left"] == (
-        "it was ended before it had written its answer, and these it had by then. codex says why: stream disconnected before completion: error sending request"
-    ), err
+    assert status == 0 and json.loads(out)["problems"] == [
+        "not read to the end: it was ended before it had written its answer, and these it had by then. "
+        "codex says why: stream disconnected before completion: error sending request"
+    ], err
 
 
-ONE_READER = ", run=__import__('code_intel.review.one_reader', fromlist=['review']).review"
-
-
-@pytest.mark.parametrize("handed_in", [HAND_IN, ""], ids=["with something handed in", "with nothing handed in"])
-def test_that_the_one_reader_was_ended_is_told_with_the_words_for_it(program, monkeypatch, handed_in):
-    """A check of the service, a limit that is used up, a connection that was lost: the review said only that it was ended."""
-    monkeypatch.setenv("CODE_INTEL_TEST_WORDS", WORDS)
-    status, out, err = _end(program(handed_in + STOP, way=ONE_READER))
-    ended = "it was ended before it had written its answer"
-    why = " codex says why: This request was stopped by a check of the service. What it says"
-    assert (status, len(json.loads(out)["issues"])) == ((0, 1) if handed_in else (2, 0)), err
-    assert (f"{ended}, and these it had by then.{why}" in json.loads(out)["problems"][0]) if handed_in else (f"{ended}.{why}" in err), err
-
-
-@pytest.mark.parametrize("way", ["", ONE_READER], ids=["two steps", "one reader"])
-def test_closing_the_input_ends_it_and_the_model_with_it(program, tmp_path, way):
-    """The one reader waited for the model to end by itself, up to a quarter of an hour, and that was paid for."""
-    process = program(f"open({str(tmp_path / 'pid')!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n", way=way)
+def test_closing_the_input_ends_it_and_the_model_with_it(program, tmp_path):
+    """The review waited for the model to end by itself, up to a quarter of an hour, and that was paid for."""
+    process = program(f"open({str(tmp_path / 'pid')!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n")
     for _ in range(300):
         if (tmp_path / "pid").exists() and (tmp_path / "pid").read_text():
             break
@@ -293,22 +245,9 @@ def test_the_last_seconds_are_said(program, tmp_path):
     status, _out, err = _end(program(note + ANSWER, "--seconds", "30"))
     assert status == 0, err
     assert (
-        "seconds are left for questions. Ask for the last that you need in one call, then write your answer.]"
+        "seconds are left for questions. Ask for the last that you need in one call, then hand in with found(..) what you have found and not handed in yet, and write your answer.]"
         in (tmp_path / "said").read_text()
     )
-
-
-def test_closing_the_input_ends_it_while_the_first_step_reads(program, tmp_path, monkeypatch):
-    """That one runs beside the building of the graph, and nobody waits for its answer any more."""
-    monkeypatch.setenv("CODE_INTEL_TEST_ALONE", "60")
-    process = program(ANSWER)
-    assert process.stdin is not None and process.stderr is not None
-    for line in process.stderr:
-        if "the graph of the head is there" in line:
-            break
-    began = time.monotonic()
-    process.stdin.close()
-    assert process.wait(20) == 143 and time.monotonic() - began < 15
 
 
 def test_a_codex_that_runs_another_program_ends_with_it(program, tmp_path, monkeypatch):
@@ -347,12 +286,11 @@ def test_a_stop_while_codex_is_asked_for_its_tools_leaves_nothing_behind(program
     assert sorted(path.name for path in temp.iterdir()) == []
 
 
-@pytest.mark.parametrize("step", ["the first", "with the graph"])
-def test_a_second_stop_leaves_no_program_behind(program, tmp_path, step):
+def test_a_second_stop_leaves_no_program_behind(program, tmp_path):
     """A job runner sends one when it closes the input, too. This codex takes no notice of the first that it gets."""
     pid = tmp_path / "pid"
     waits = f"signal.signal(signal.SIGTERM, signal.SIG_IGN); open({str(pid)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
-    process = program(f"import signal\n{waits}\n", first=f"import signal; {waits}" if step == "the first" else "")
+    process = program(f"import signal\n{waits}\n")
     while not (pid.exists() and pid.read_text()):
         time.sleep(0.1)
     process.terminate()

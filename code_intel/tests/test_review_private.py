@@ -26,7 +26,7 @@ import pytest
 from click.testing import CliRunner, Result
 
 from code_intel.cli import cli
-from code_intel.review import backend, flows, folder_tools, graph_tools
+from code_intel.review import backend, folder_tools, graph_tools, one_reader
 from code_intel.review.around import Around
 from code_intel.review.engine import review
 from code_intel.review.price import Use
@@ -308,10 +308,11 @@ def test_all_lines_that_the_graph_gives_reach_the_model(catcher, git_repo, by):
     if by == "function_call":  # as a codex without scripts asks
         ask = {"type": by, "id": "c", "call_id": "c", "name": "context", "namespace": tool, "arguments": asked}
     else:
-        [first] = [line for line in flows.question(report, "").text.splitlines() if line.startswith("// @exec")]  # as the model is told
+        [question] = one_reader.questions(repo.path, "HEAD~1", "HEAD", "m")
+        [first] = [line for line in question.splitlines() if line.startswith("// @exec")]  # as the model is told
         script = f"{first}\nconst said = await tools.{tool}__context({asked}); text(said.content[0].text);"
         ask = {"type": by, "id": "c", "call_id": "c", "name": "exec", "input": script}
-    with graph_tools.GraphTools(report, repo.path, flows.OFFERED) as tools:
+    with graph_tools.GraphTools(report, repo.path, one_reader.OFFERED) as tools:
         mcp = tools.overrides(tools.next_draw())
         [said] = catcher.outputs(lambda prompt, model: backend._without_a_shell(prompt, model, timeout=lambda: 60, mcp=mcp), [ask])
     assert len(set(re.findall(r"line_(\d+) =", said))) == 1600
