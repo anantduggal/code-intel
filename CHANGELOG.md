@@ -163,7 +163,7 @@ list is under [Unreleased](#unreleased).
 
 ### Added
 - **A constant that a change takes away while a file still imports it is a finding in TypeScript and JavaScript, too** (`removed-still-referenced`), as in Python and Go: in `code-intel review`, `pr` and `prepush`, with the places. They said nothing.
-  It is raised where the names in the code show that nothing gives the constant any more. Where something else can give the name now, such as a package or an object, nothing is raised, and neither where the whole file is gone from git: an install step can make it.
+  It is raised where the names in the code show that nothing gives the constant any more. Where something else can give the name now, such as a package or an object, nothing is raised, and neither where the project's `.gitignore` leaves the file out: an install step can make it.
 - **A review by Codex answers at the speed that you chose in Codex.** With `/fast` or `/ultrafast` all else in Codex was quick, and `code-intel review` waited at the standard speed. It costs what that speed
   costs: with `gpt-6.2-sol` 2 times the standard price for fast and 3 times for ultrafast (6 times from 1 March 2027). The first line of the review says the speed and its price, and the last line has the dollars.
   `code-intel review --speed standard` is the way back to the standard price, and `--speed fast` or `--speed ultrafast` asks for one quick review. If you chose no speed, nothing changes.
@@ -511,6 +511,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Review, PR reports and diff impact treat remaining uses of a deleted file that the reviewed head ignores as unclear. They still report the use so reviewers can check whether the source is generated.
+  Review reports a broken use of a TypeScript or JavaScript constant when it can trace it to the deleted source. A matching declaration makes the use unclear.
 - **Stopping a review by Codex ends it within a few seconds and leaves nothing behind.**
   A search in git's history that had begun kept it alive until it was killed after five seconds,
   and its temporary folders stayed.
