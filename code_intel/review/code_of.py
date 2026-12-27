@@ -91,7 +91,7 @@ _MOST_OF_A_VALUE = 80  # lines
 
 def is_taken_away(ctx: Context, symbol: str) -> bool:
     """Whether a function, class or constant of this name was in the graph of before and is not in the one of now, also when it moved to another file: another thing that
-    has the name is found in its place. No link leads to those who use a constant in TypeScript and Rust."""
+    has the name is found in its place, and no link of the graph of now leads to who used it."""
     name = _last_of(symbol)
     return not set(ctx.bix.names.defined(name)) <= set(ctx.hix.names.defined(name))
 
@@ -246,25 +246,59 @@ def _of_what_went(
     gone: Mapping[str, Sequence[tuple[str, int]]],
     shown: Collection[tuple[str, int]],
     of: int,
+    had: Collection[tuple[str, str, int]],
+    constants: Collection[str],
 ) -> str:
-    """The places found by the review that use what the change took away, or may, but for those that are *shown*. *gone*: its id -> its places."""
-    parts = []
+    """The places found by the review that use what the change took away, or may, but for those that are *shown*. *gone*: its id -> its places.
+    *had*: those of which it is only known that they used it, by id; they are told apart. Of *constants* the imports come last, where their file has a use:
+    among the lines without a link they are left out, and a list that shows one line of each file would have nothing else."""
+    parts: list[tuple[str, str, list[tuple[str, int, str]]]] = []  # name, what its lines are, these
+    imports: list[tuple[str, str, list[tuple[str, int, str]]]] = []
     for sid, places in gone.items():
-        name, room = qual_of(sid), _room_of_what_went(of) // len(gone)
+        name, file = qual_of(sid), sid.rsplit(":", 2)[0]
+        last = name.rpartition(".")[2]
         rows = [(path, line, ix.snap.lines(path)[line - 1]) for path, line in dict.fromkeys(places) if (path, line) not in shown]
-        head = f"The review found {len(rows)} places that still use `{name}`, gone from {sid.rsplit(':', 2)[0]}, or may"
-        narrow = "search(the name, a file or a folder) shows them"
-        parts += _as_far_as(ix, rows, head, name.rpartition(".")[2], room, narrow) if rows else []
-    return "\n".join(parts)
+        if sid in constants:
+            in_use = {path for path, _, text in rows if not _IMPORT.match(text) and _word(last).search(text)}
+            brings = [row for row in rows if row[0] in in_use and _IMPORT.match(row[2])]
+            rows = [row for row in rows if not (row[0] in in_use and _IMPORT.match(row[2]))]
+            imports += [(last, f"{len(brings)} lines import `{name}` from {file}, in files that are named above", brings)] if brings else []
+        used = [row for row in rows if (sid, *row[:2]) in had]
+        use = [row for row in rows if (sid, *row[:2]) not in had]
+        heads = (
+            (use, f"The review found {len(use)} places that still use `{name}`, gone from {file}, or may"),
+            (
+                used,
+                f"{len(used)} places that used `{name}` before the change, or may have. It is gone from {file}: see what the name means now",
+            ),
+        )
+        parts += [(last, head, which) for which, head in heads if which]
+    narrow, left = "search(the name, a file or a folder) shows them", _room_of_what_went(of)
+    rooms: dict[int, int] = {}
+    sizes = [_size_of(rows) for _, _, rows in parts]
+    for n, i in enumerate(sorted(range(len(parts)), key=sizes.__getitem__)):  # what one does not need goes to those that need more
+        rooms[i] = left // (len(parts) - n)
+        left -= min(rooms[i], sizes[i])
+    out = [line for i, (last, head, rows) in enumerate(parts) for line in _as_far_as(ix, rows, head, last, rooms[i], narrow)]
+    for last, head, rows in imports:
+        fits = _size_of(rows) <= left
+        out += _as_far_as(ix, rows, head, last, left, narrow) if fits else [head]
+        left -= _size_of(rows) if fits else 0
+    return "\n".join(out)
 
 
 def _room_of_what_went(of: int) -> int:
     return max(8_000, _WENT // of)
 
 
+def _size_of(rows: list[tuple[str, int, str]]) -> int:
+    """About how many characters these lines take, each with its place and the function around it."""
+    return sum(len(path) + min(len(text.strip()), _PIECE) + 40 for path, _, text in rows)
+
+
 def _as_far_as(ix: Index, rows: list[tuple[str, int, str]], head: str, name: str, room: int, narrow: str) -> list[str]:
     """The *rows* as far as the *room* goes: as many of each file while there is some left, and the names of the files, as :func:`_spread` has them."""
-    size = sum(len(path) + min(len(text.strip()), _PIECE) + 40 for path, _, text in rows)
+    size = _size_of(rows)
     begins = {(path, line): _word_at(text, name) for path, line, text in rows}
     most = len(rows) if size <= room else max(1, len(rows) * room // size)  # then as many of each file
     return _spread(ix, rows, head, begins.get, most=most, chars=room, narrow=narrow, name_all=True)
@@ -276,20 +310,24 @@ def callers(
     *,
     of: int = 1,
     told: Mapping[str, Mapping[str, Sequence[tuple[str, int]]]] = MappingProxyType({}),
+    had: Collection[tuple[str, str, int]] = frozenset(),
+    constants: Collection[str] = frozenset(),
     is_gone: bool = False,
 ) -> str:
     """Who uses *symbol*, each with its file and the text of each place: who calls it, then every other kind of use, and says which; those that
     only may call it; and the lines that have its name and no link in the graph. *of*: so many names share the room of one answer.
     *told*: by the name of what the change took away, the places that the review has: no graph has a link to it.
+    *had*: those of them that used it, and nobody knows whether they still do.
     Where it has none, the lines that have a name which is no symbol get as much room, for they are all there is; and those beside a symbol of that name
-    if a thing that has it *is_gone* (:func:`is_taken_away`). Where it has some, the other lines get the small room."""
+    if a thing that has it *is_gone* (:func:`is_taken_away`). Where it has some, the other lines get the small room, but not beside *constants* alone:
+    no link leads from some of the uses of one, as from those of what an awaited import gives, and these lines are where they are found."""
     asked = symbol.strip().rstrip("()")
     gone = told.get(_last_of(symbol), {}) if not ix.names.files(asked) else {}
     gone = {sid: at for sid, at in gone.items() if sid == asked or sid.startswith(f"{asked}:") or is_named(sid, asked)} or gone
-    room = 0 if gone else _room_of_what_went(of)
+    room = 0 if gone.keys() - constants else _room_of_what_went(of)
     sid, why = resolve(ix, symbol, apart={at for places in gone.values() for at in places}, room=room)
     if sid is None:
-        return "\n\n".join(filter(None, [_of_what_went(ix, gone, (), of), why]))
+        return "\n\n".join(filter(None, [_of_what_went(ix, gone, (), of, had, constants), why]))
     node = ix.nodes[sid]
     named = _lines_with(ix, node.name)
     uses, may, imports = _uses(ix, sid, named)
@@ -310,7 +348,7 @@ def callers(
     )
     first, last = span(node)
     shown = {(ix.file_of(who), line) for found in (uses, may) for who, at in found.items() for line in at} | imports
-    more = _of_what_went(ix, gone, shown, of)
+    more = _of_what_went(ix, gone, shown, of, had, constants)
     shown |= {at for places in gone.values() for at in places}
     unlinked = [
         (p, n, s) for p, n, s in named if (p, n) not in shown and not (p == node.file_path and first <= n <= last) and not _IMPORT.match(s)
@@ -526,8 +564,12 @@ _PIECE = 240  # characters of a line
 
 def _word_at(line: str, name: str) -> int:
     """Where a name begins in a line, and not where a longer one has it inside."""
-    found = re.search(rf"(?<![\w$]){re.escape(name)}(?![\w$])", line)
+    found = _word(name).search(line)
     return found.start() if found else 0
+
+
+def _word(name: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])")
 
 
 def _piece(line: str, at: int) -> str:

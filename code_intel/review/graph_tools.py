@@ -365,7 +365,9 @@ def answer(
         "context": lambda symbol, include=None: _each(symbol, lambda one, of: there(one, lambda: context(ix, one, include, of=of)), of),
         "callers": lambda symbol: _each(
             symbol,
-            lambda one, of: there(one, lambda: callers(ix, one, of=of, told=ctx.told, is_gone=is_taken_away(ctx, one))),
+            lambda one, of: there(
+                one, lambda: callers(ix, one, of=of, told=ctx.told, had=ctx.had, constants=ctx.constants, is_gone=is_taken_away(ctx, one))
+            ),
             of,
         ),
         "search": lambda pattern, path="": search(ix, pattern, path),
