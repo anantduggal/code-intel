@@ -511,6 +511,9 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Stopping a review by Codex ends it within a few seconds and leaves nothing behind.**
+  A search in git's history that had begun kept it alive until it was killed after five seconds,
+  and its temporary folders stayed.
 - **A review that OpenAI's safety check ends says that the change has no review, and what to do.** It said "No issues found in what was read; the review is incomplete" and "code-intel checks only (no model)", and passed on "try rephrasing
   your request" for a question that was not the user's; `--quick` and `--plain` printed nothing at all, not even with `--format json`. Now the headline is "This change has no review", and below it stand that OpenAI's safety check, or that of the service
   in your Codex config, ended the run, that a second run can go through, or Claude can read the change where it is installed or has a key, and the words that Codex passes on. Text, Markdown and JSON say the same. The headline is the same where the model gave no answer for
