@@ -112,7 +112,8 @@ def test_an_older_issue_stands_where_its_severity_puts_it_says_so_and_closes_no_
         said
     )
     assert body.index(OUTSIDE["what"]) < body.index(OLDER) and '<!-- code-intel-review: {"high":0,"medium":1,"low":0} -->' in body, body
-    assert "| 1 | high, there before | `" in body and "| 2 | medium | `" in body, body  # the table stands on top, far from the words that say so
+    # the table stands on top, far from the words that say so
+    assert "| 1 | high, there before | `" in body and "| 2 | medium | `" in body, body
 
 
 @pytest.mark.parametrize("way", ["a comment", "the text of the pull request", "a text that is given"])
