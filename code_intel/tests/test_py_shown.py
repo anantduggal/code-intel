@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 import textwrap
-from collections import Counter
+from collections import Counter, UserDict
+from collections.abc import Callable, Set
 from pathlib import Path
 
 import pytest
@@ -294,3 +295,65 @@ def test_who_is_not_led_to_a_statement_by_a_name_has_the_same_links_without_it(t
 )
 def test_the_names_that_an_edit_changes(before: str, after: str, names: set[str]) -> None:
     assert py_shown.changed(py_shown.digest(parse_tree(before.encode())), parse_tree(after.encode())) == names
+
+
+#: Projects of so many files, each with its text and the names that it imports, in which each hands on what it takes.
+HANDED_ON: dict[str, Callable[[int], dict[str, tuple[str, set[str]]]]] = {
+    "a row of imports": lambda n: {f"m{i}.py": (f"from m{i + 1} import go\n", {"go"}) for i in range(n)},
+    "packages with a star import": lambda n: {
+        path: said
+        for i in range(n // 2)
+        for path, said in ((f"p{i}/__init__.py", (f"from p{i}.x import *\n", {"*"})), (f"p{i}/x.py", ("from hub import go\n", {"go"})))
+    },
+    "packages with a star import and a name of their own": lambda n: {
+        path: said
+        for i in range(n // 2)
+        for path, said in (
+            (f"p{i}/__init__.py", (f"from p{i}.x import *\n", {"*"})),
+            (f"p{i}/x.py", (f"from hub import go\ndef own{i}(): return go()\n", {"go"})),
+        )
+    },
+    "tests that patch by the path": lambda n: {f"m{i}.py": (f"from m{i + 1} import go\n", {"go"}) for i in range(n // 2)}
+    | {f"tests/test_{i}.py": (f"from m{i} import go\n@patch('m{i}.go')\ndef test_{i}(): go()\n", {"go"}) for i in range(n // 2)},
+}
+
+
+def _gone_through(text: dict[str, tuple[str, set[str]]]) -> int:
+    """How often the readers of a file are looked up or gone through until all who see an edit of ``go`` in the hub are found. Who read whom is noted
+    over all the files between them, so every file is a reader of all others here."""
+    count = [0]
+
+    class Reading(UserDict[str, set[str]]):
+        def __getitem__(self, path: str) -> set[str]:
+            count[0] += 1
+            return super().__getitem__(path)
+
+    class GoneThrough(set[str]):
+        def __and__(self, some: Set[object]) -> set[str]:
+            count[0] += 1
+            return super().__and__(some)
+
+    text = text | {"hub.py": ("def go(): return 1\n", set())}
+    readers = py_shown.Readers(
+        Reading({path: GoneThrough(text) for path in text}),
+        {},
+        lambda path: frozenset(text[path][1]),
+        lambda path: text[path][0].encode(),
+        lambda path: py_shown.statements(parse_tree(text[path][0].encode())),
+    )
+    assert readers.of("hub.py", {"go"}) == text.keys() - {"hub.py", "quiet.py"}
+    return count[0]
+
+
+@pytest.mark.parametrize("project", HANDED_ON.values(), ids=HANDED_ON)
+def test_each_reader_is_asked_about_a_name_once_however_many_files_hand_it_on(
+    project: Callable[[int], dict[str, tuple[str, set[str]]]],
+) -> None:
+    quiet = {"quiet.py": ("import hub\n", set[str]())}  # it never says the name, and so keeps the way open to its end
+    assert _gone_through(project(80) | quiet) < 3 * _gone_through(project(40) | quiet)
+
+
+def test_who_is_found_by_the_edited_file_is_not_looked_for_behind_the_star_imports() -> None:
+    says = {f"m{i}.py": ("from hub import go\ngo()\n", {"go"}) for i in range(20)}
+    stars = {f"p{i}/__init__.py": (f"from m{i} import *\n__all__ = ['go']\n", {"*"}) for i in range(20)}
+    assert _gone_through(says | stars) < 50  # each of the 40 once, and the edited file

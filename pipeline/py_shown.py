@@ -21,8 +21,10 @@ from __future__ import annotations
 import functools
 import hashlib
 import re
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Set
 from dataclasses import dataclass, field, replace
+from typing import NamedTuple
 
 import tree_sitter_python
 from tree_sitter import Language, Node, Query, QueryCursor, Tree
@@ -134,7 +136,7 @@ class Readers:
 
     def __init__(
         self,
-        reading: Mapping[str, Set[str]],
+        reading: Mapping[str, set[str]],
         by_name_alone: Mapping[str, Mapping[str, Set[str]]],
         imported: Callable[[str], frozenset[str]],
         text: Callable[[str], bytes],
@@ -144,53 +146,191 @@ class Readers:
         self._said = functools.cache(lambda path: _apart(text(path)))
         self._quoted = functools.cache(lambda path: _quoted(text(path)))
         self._shown = functools.cache(shown)
+        self._behind = functools.cache(self._who_reads)
+        self._stars_behind = functools.cache(self._stars_that_read)
+        self._behind_stars = functools.cache(self._who_reads_stars)
+        self._who_say, self._who_quote = defaultdict[str, list[str]](list), defaultdict[str, set[str]](set)
+        self._with_a_star, self._looked_into = set[str](), set[str]()
+        self._from_star, self._same = dict[str, frozenset[str]](), dict[frozenset[str], frozenset[str]]()
 
     def of(self, edited: str, names: Set[str]) -> set[str]:
         """The readers of the *edited* file to whom one of the *names* leads (what :func:`changed` said). What stands between the two they
-        have read as well, so the way goes only through files that one of them reads."""
+        have read as well, so the way goes only through files that one of them reads.
+
+        In a large project a file has thousands of readers, and thousands of names come to nearly every file. So a reader is asked about a name once,
+        whichever file hands it on, and a file with a star import, which hands on all that comes to it, carries none: whoever reads it stands behind
+        each file that it reads (:meth:`_stars_that_read`). Where the graph does not know all who read a file over another one, these rules can find a file
+        too many, which is read again for nothing, and none too few."""
         wanted = self._reading.get(edited, set()) - {edited}
-        offers, told = {edited: set(names)}, dict[str, set[str]]()  # ``told``: of these, what the readers of a file have been asked about
-        todo, found, stars = [edited], set[str](), set[str]()
+        offers = {edited: set(names)}
+        todo = {edited: set(names)} if names else {}  # of these, what the readers of a file have not been asked about
+        led = defaultdict[str, tuple[set[str], set[str]]](lambda: (set(), set()))  # file -> the names and members that it was led on from
+        by_stars, left = defaultdict[frozenset[str], set[str]](set), defaultdict[tuple[str, str], _Left](_Left)
+        found, stars = set[str](), set[str]()
+        nowhere = set[str]()  # readers who are not wanted, and no way goes on from them to one who is
+        leads = functools.cache(lambda other: not wanted.isdisjoint(self._reading.get(other, set())))
         while todo and not wanted <= found:
-            path = todo.pop()
-            new = frozenset(offers[path] - told.setdefault(path, set()))
-            told[path] |= new
-            for other in sorted(self._reading.get(path, set()) | self._alone.get(path, {}).keys()) if new else ():
-                on_the_way = not wanted.isdisjoint(self._reading.get(other, set()))
-                if not on_the_way and (other in found or not (other in wanted or path in stars)):
-                    continue
-                sees, passes_on = self._takes(other, path, new, on_the_way)
-                if sees:
-                    found.add(other)
-                elif EVERYBODY in self._imported(other):
-                    stars.add(other)
-                if more := passes_on - {EVERYBODY} - offers.get(other, set()):
-                    offers.setdefault(other, set()).update(more)
-                    todo.append(other)
+            path, new = todo.popitem()
+            readers = self._behind(path).readers
+            stars |= readers & self._with_a_star
+            nowhere.update(other for other in readers - self._looked_into - nowhere if other not in wanted and not leads(other))
+            self._look_into(readers - nowhere)
+            for whose, each, by_a_star in self._to_ask(path, new, path in stars, by_stars):
+                able, by_mark, asked = self._who_can_take(whose, each, left), _apart_by_mark(each), set[str]()
+                for other in sorted(set().union(*able.values())):
+                    on_the_way = leads(other)
+                    if not on_the_way and other not in wanted and not by_a_star:
+                        continue
+                    asked.add(other)
+                    sees, took, members = self._takes(other, whose, by_mark)
+                    if sees:
+                        found.add(other)
+                    names_, members_ = led[other]
+                    if on_the_way and not (took <= names_ and members <= members_):  # else it is known where that leads
+                        more = along(took - names_, self._shown(other), members - members_) - {EVERYBODY} - offers.setdefault(other, set())
+                        names_ |= took
+                        members_ |= members
+                        if more:
+                            offers[other] |= more
+                            todo.setdefault(other, set()).update(more)
+                for way, files in able.items():
+                    left[way].files -= files & asked
+                if wanted <= found:  # nobody is left to look for, so who stands behind the star imports is not worked out
+                    break
         # a file with a star import never says the names that it hands on: they count for it only if somebody takes one from there, also
         # one who found nothing by it until now and is no reader of the edited file yet
         return (found | stars if found else found) & wanted
 
-    def _takes(self, other: str, path: str, new: frozenset[str], on_the_way: bool) -> tuple[bool, set[str]]:
-        """Whether a file comes to one of the *new* names of the file *path*, and the names by which it hands on what it takes."""
+    def _to_ask(
+        self, path: str, new: Set[str], by_a_star: bool, by_stars: defaultdict[frozenset[str], set[str]]
+    ) -> Iterator[tuple[_Behind, Set[str], bool]]:
+        """Who is asked about the *new* names of a file, and whether they come by a star import: first who reads it, then who reads the files with a star
+        import behind it, about what these have not been given yet (*by_stars*)."""
+        whose = self._behind(path)
+        yield whose._replace(quoting=self._who_quotes(path, whose.readers)), new, by_a_star
+        if behind := self._stars_behind(path):
+            further = _apart_by_mark(new).plain - by_stars[behind]
+            by_stars[behind] |= further
+            yield self._behind_stars(behind), further, True
+
+    def _who_can_take(self, whose: _Behind, new: Set[str], left: Mapping[tuple[str, str], _Left]) -> dict[tuple[str, str], set[str]]:
+        """The readers for whom one of the *new* names can be anything, by the name and the way it comes to them. Whether one says the name is the same
+        whichever file hands it on, so each is asked once (*left*: who has not been). With the path of the file in quotes it takes more, and is asked
+        once more. Only a call without an import hangs on the file."""
+        able = dict[tuple[str, str], set[str]]()
+        for name in new:
+            says = self._who_say.get(name[1:] if name[0] in (_BESIDE, _FIXTURE) else name, [])
+            able["says", name] = whose.readers & left["says", name].with_those_of(says)
+            able["quotes", name] = left["quotes", name].with_those_of(says) & whose.quoting
+            able["calls", name] = {*whose.calling.get(name, ())}
+        return able
+
+    def _who_reads(self, path: str) -> _Behind:
+        """Who stands behind a file. What they say, and who has its path in quotes, is known for those only that were looked into (:meth:`_look_into`)."""
+        readers, calling = self._reading.get(path, set()), defaultdict[str, set[str]](set)
+        for user, names in self._alone.get(path, {}).items():
+            for name in names:
+                calling[name].add(user)
+        readers = readers.union(*calling.values()) if calling else readers
+        self._with_a_star.update(other for other in readers if EVERYBODY in self._imported(other))
+        return _Behind(readers, calling)
+
+    def _look_into(self, files: Set[str]) -> None:
+        """Reads what files say, and which paths they have in quotes, each once."""
+        for path in files - self._looked_into:
+            self._looked_into.add(path)
+            for word in self._imported(path).union(*self._said(path)):
+                self._who_say[word].append(path)
+            for quoted in self._quoted(path):
+                self._who_quote[quoted].add(path)
+
+    def _who_quotes(self, path: str, readers: Set[str]) -> set[str]:
+        return set().union(*(self._who_quote.get(name, set()) & readers for name in _names_of_module(path)))
+
+    def _stars_that_read(self, path: str) -> frozenset[str]:
+        """The files with a star import to which all names of a file come: they read it, or one that does."""
+        found = set[str]()
+        for star in self._behind(path).readers & self._with_a_star:
+            if star not in found:  # else all to which it leads are found as well
+                found |= self._from_a_star(star)
+        return self._one_of(found)
+
+    def _from_a_star(self, first: str) -> frozenset[str]:
+        """A file with a star import and all those to which its names come, worked out once: hundreds of packages that read each other stand behind nearly
+        every file. A way that comes to one that is worked out ends there."""
+        found, todo = set[str](), [first]
+        while todo:
+            star = todo.pop()
+            if star in found:
+                continue
+            if known := self._from_star.get(star):
+                found |= known
+            else:
+                found.add(star)
+                todo += (self._behind(star).readers & self._with_a_star) - found
+        self._from_star[first] = self._one_of(found)
+        return self._from_star[first]
+
+    def _one_of(self, stars: set[str]) -> frozenset[str]:
+        """The same set for the same files, so that it is held once."""
+        return self._same.setdefault(kept := frozenset(stars), kept)
+
+    def _who_reads_stars(self, stars: frozenset[str]) -> _Behind:
+        """Who stands behind some files with a star import. All of them are looked into: each can take a name that comes to such a file."""
+        each, calling = {star: self._behind(star) for star in stars}, defaultdict[str, set[str]](set)
+        for behind in each.values():
+            for name, users in behind.calling.items():
+                calling[name] |= users
+        readers = set[str]().union(*(behind.readers for behind in each.values()))
+        self._look_into(readers)
+        return _Behind(readers, calling, set().union(*(self._who_quotes(star, behind.readers) for star, behind in each.items())))
+
+    def _takes(self, other: str, whose: _Behind, new: _ByMark) -> tuple[bool, set[str], Set[str]]:
+        """Whether a file comes to one of the *new* names, those that it takes, and what it says of them behind a dot."""
         imported, (words_, behind_a_dot) = self._imported(other), self._said(other)
-        plain = frozenset(name for name in new if name[0] not in (_BESIDE, _FIXTURE))
-        taken = set(plain & imported) | (plain & self._alone.get(path, {}).get(other, set()))
-        members = plain & behind_a_dot  # whatever the file calls the module: ``from hub import u``, where hub has ``u = shop``
-        if not (paths := self._quoted(other)).isdisjoint(_names_of_module(path)):  # its words stand there with a dot or with none
-            taken |= plain & {part for each in paths for part in each.split(".")}
+        taken = set(new.plain & imported) | {name for name in whose.calling.keys() & new.plain if other in whose.calling[name]}
+        members = new.plain & behind_a_dot  # whatever the file calls the module: ``from hub import u``, where hub has ``u = shop``
+        if other in whose.quoting:  # its words stand there with a dot or with none
+            taken |= new.plain & {part for each in self._quoted(other) for part in each.split(".")}
             members |= taken
-        if not _LOADERS.isdisjoint(words_ | behind_a_dot):  # ``run_path("bin/ship")["ship"]``
-            taken |= plain & (words_ | behind_a_dot)
-        star = EVERYBODY in imported
-        if star:
-            taken |= plain & words_
-        taken |= {name for name in new if name[0] == _FIXTURE and name[1:] in words_}
-        beside = any(name[0] == _BESIDE and name[1:] in behind_a_dot for name in new)
-        passes_on = set(plain) if star else set[str]()
-        if on_the_way and (taken or members):
-            passes_on |= along(taken, self._shown(other), members)
-        return bool(taken or members or beside), passes_on
+        if not _LOADERS.isdisjoint(words_) or not _LOADERS.isdisjoint(behind_a_dot):  # ``run_path("bin/ship")["ship"]``
+            taken |= new.plain & (words_ | behind_a_dot)
+        if EVERYBODY in imported:
+            taken |= new.plain & words_
+        taken |= {f"{_FIXTURE}{word}" for word in new.fixtures & words_}
+        return bool(taken or members or not new.beside.isdisjoint(behind_a_dot)), taken, members
+
+
+class _Behind(NamedTuple):
+    """Who stands behind a file, or behind some files with a star import."""
+
+    readers: set[str]
+    calling: Mapping[str, Set[str]]  # name -> those that call it without an import
+    quoting: Set[str] = frozenset()  # of those that were looked into, the ones that have its path in quotes
+
+
+@dataclass
+class _Left:
+    """Who has not been asked about a name yet, out of a list that grows while files are looked into."""
+
+    files: set[str] = field(default_factory=set)
+    known: int = 0  # how many of the list have come in here
+
+    def with_those_of(self, files: list[str]) -> set[str]:
+        self.files.update(files[self.known :])
+        self.known = len(files)
+        return self.files
+
+
+class _ByMark(NamedTuple):
+    plain: frozenset[str]
+    fixtures: frozenset[str]  # these without their mark
+    beside: frozenset[str]
+
+
+def _apart_by_mark(names: Set[str]) -> _ByMark:
+    marked = {mark: frozenset(name[1:] for name in names if name[0] == mark) for mark in (_FIXTURE, _BESIDE)}
+    return _ByMark(frozenset(name for name in names if name[0] not in marked), marked[_FIXTURE], marked[_BESIDE])
 
 
 @functools.lru_cache(maxsize=4096)
@@ -212,7 +352,7 @@ def words(text: bytes) -> frozenset[str]:
 
 def _apart(text: bytes) -> tuple[frozenset[str], frozenset[str]]:
     """The words of a text, and of these the ones behind a dot."""
-    found = _WORD.findall(text)
+    found = set(_WORD.findall(text))  # most of them stand there many times
     return tuple(frozenset(word.decode(errors="replace") for dot, word in found if bool(dot) == behind) for behind in (False, True))  # type: ignore[return-value]
 
 
