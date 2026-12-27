@@ -481,17 +481,12 @@ def read_answer(text: str, report: Report, repo: Path, model: str, handed_in: Se
     issues = as_said(report, claims, model).issues
     for issue, claim in zip(issues, claims, strict=True):
         issue.how, issue.source = str(claim.get("chain") or ""), "model+graph"
-    return in_order(issues)
+    return severity.worst_first(issues)
 
 
 def _same(row: dict[str, Any]) -> tuple[str, str]:
     """The place of an issue, as it is taken back by, and its words."""
     return f"{row.get('path')}:{row.get('line')}", str(row.get("what"))
-
-
-def in_order(issues: list[Issue]) -> list[Issue]:
-    """What the change brings before what was there, the worst first."""
-    return sorted(severity.worst_first(issues), key=lambda issue: issue.older)
 
 
 def _rows_of(said: object, most: int, ctx: Context) -> Iterator[tuple[int, dict[str, Any], str, tuple[str, int, str]]]:
@@ -1331,7 +1326,7 @@ def _joined(
     # what was wrong before the change stays as the first step said it: one of the second is a row of its own, also at the same place
     # and what the second one names beside a point, which it had before it, is another defect
     more_new = one_list(points, [issue for issue in more if not issue.older], beside=0)
-    out.issues = in_order([*more_new, *(issue for issue in more if issue.older)])
+    out.issues = severity.worst_first([*more_new, *(issue for issue in more if issue.older)])
     out.unread, out.problems = one.read.unread | one.asked.whole.unread, one.problems
     ctx = report.context if report is not None else None
     change = report.change if report is not None else ""

@@ -135,7 +135,7 @@ SUMMARY
    remarks without a failing input are not issues. It reports every problem that passes, one defect each, then the
    next most likely up to 5, each with a 0-10 confidence (9-10 traced with a trigger, below 5 a suspicion). The
    confidence only orders issues that are as well proven as each other. It also says how severe each is (step 7). A problem the touched code already had is reported too, marked,
-   and listed under BUGS ALREADY THERE.
+   and listed under BUGS ALREADY THERE. A review by Codex lists it among the issues, where its severity puts it, with "It was so before this change."
 3. **Two draws.** The model is asked twice (`--draws`), and all that either answer reports is kept. Which of them report one
    failure the checker says (step 5).
 4. **Grounding.** Each claim is checked against the graph. A claim whose file, line, symbol or caller the graph
@@ -194,12 +194,12 @@ can be wrong, and nothing is left out.
 The answer has three sections: the ISSUES (bugs in this change), BUGS ALREADY THERE (real defects the change did not
 introduce, from grounding or the checker: worth fixing, never dropped), and, with `--docs-context`, DESIGN NOTES. The
 count line comes first, whatever the review found ("No issues found" when there is nothing); it counts the change's
-issues only.
+issues only. A review by Codex has no list of its own for bugs already there: they are issues, say so, and are counted in that line.
 
 `--format markdown`, the pull-request body, has:
 - a table of the issues, then each issue with its evidence;
 - the notes; what a check says alike of more than five names is one note, which names the options that show each;
-- a last line for CI: `<!-- code-intel-review: {"high":1,"medium":0,"low":0} -->`.
+- a last line for CI, which counts what is not older than the change: `<!-- code-intel-review: {"high":1,"medium":0,"low":0} -->`.
 
 `--fail-on high|medium|low` exits 1 when an issue of that severity or worse remains, or one that is not graded; an issue that is older than the change does not count;
 `--fail-on blocker|major|minor` when one is proven that well or better. In the JSON, `counts` has the severities and
@@ -247,7 +247,7 @@ issues only.
      first step. The model decides itself what it needs to know: it asks the graph for the code of a name, for who uses it and for a text in any file, in at
      most eight rounds. It looks above all for what cannot be seen from the pull request: code elsewhere that your change breaks, leaves undone or makes
      worse. Such an issue names the line that goes wrong and the way that leads there. An old problem that your change makes worse is one of this review;
-     any other that it comes across is listed apart.
+     any other that it comes across stands among the issues, too, and says that it was so before. What is wrong on a line that your change writes is new, also where the code had that fault before.
 
   The second step also names, for a point of the first one, the lines outside of your change that bring its harm about or show it. And it can drop a point
   that does not hold, by a line of code that shows it. code-intel checks that such a line is there, and that it is no test's; without one the point stays.

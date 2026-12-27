@@ -25,6 +25,7 @@ from code_intel.tests.test_review_issues import API, CART, CART_HEAD, _no_shell
 EMPTY = {"path": "shop/cart.py", "line": 3, "what": "An empty cart gives None.", "severity": "high", "confidence": 9, "new": True}
 EMPTY["evidence"] = ["caller shop/api.py:5 checkout"]
 OTHER = EMPTY | {"line": 4, "what": "The sum is not rounded.", "severity": "low", "evidence": []}
+UNTOUCHED = EMPTY | {"line": 1}  # the change does not write it, so it can be older than the change
 SAME = EMPTY | {
     "path": "shop/api.py",
     "line": 5,
@@ -320,7 +321,7 @@ def test_a_number_that_cannot_be_right_joins_nothing(shop, codex, same_as):
     assert len(json.loads(_run(shop, *QUICK, "--format", "json"))["issues"]) == 2
 
 
-@pytest.mark.parametrize("at", [EMPTY, SAME], ids=["one place", "two places"])
+@pytest.mark.parametrize("at", [UNTOUCHED, SAME], ids=["one place", "two places"])
 @pytest.mark.parametrize(
     ("first", "second", "code"),
     [
@@ -337,7 +338,10 @@ def test_a_gate_counts_what_the_answers_say_and_not_how_it_is_shown(shop, codex,
     """An old high and a new low were one row, a new high, and only because the question about the fixes said that they are the same."""
     codex.fixes = {"problems": [{"id": 1, "how": "x", "fix": "y"}, {"id": 2, "how": "", "fix": "", "same_as": 1}]}
     for fmt in ("text", "json"):
-        codex.finds = [[EMPTY | {"severity": first[0], "new": first[1]}], [at | {"severity": second[0], "new": second[1], "what": "None."}]]
+        codex.finds = [
+            [UNTOUCHED | {"severity": first[0], "new": first[1]}],
+            [at | {"severity": second[0], "new": second[1], "what": "None."}],
+        ]
         out = _run(shop, *QUICK, "--fail-on", "high", "--format", fmt, code=code)
     rows = json.loads(out)["issues"]
     apart = first[1] != second[1] or (first[0] == "") != (second[0] == "")

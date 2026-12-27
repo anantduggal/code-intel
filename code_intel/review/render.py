@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from code_intel.review.issues import UNRANKED
@@ -138,7 +139,7 @@ def render_answer_markdown(report: Report, answer: Answer) -> str:
              *_prefixed("> **Not in the graph:** ", report.not_in_graph, end="\n")]
     if answer.issues:
         lines += ["| # | severity | where | what |", "|---|---|---|---|"]
-        lines += [f"| {n} | {i.severity} | `{_at(i)}`{_in(i)} | {_cell(i.what)} |" for n, i in enumerate(answer.issues, 1)]
+        lines += [f"| {n} | {i.severity}{', there before' if i.older else ''} | `{_at(i)}`{_in(i)} | {_cell(i.what)} |" for n, i in enumerate(answer.issues, 1)]
     for n, issue in enumerate(answer.issues, 1):
         lines += ["", f"#### {n}. {issue.severity.upper()} · `{_at(issue)}`", "", issue_comment(issue)]
     if answer.pre_existing:
@@ -156,7 +157,7 @@ def render_answer_markdown(report: Report, answer: Answer) -> str:
         lines += ["", "**Left out** (the author names and accepts it)", ""]
         lines += [line for a in answer.accepted for line in _left_out(a, md=True)]
     lines += ["", "**Notes**", "", *(f"- {_shown(_flat(n))}" for n in answer.notes)] if answer.notes else []
-    counts = answer.counts()
+    counts = replace(answer, issues=[issue for issue in answer.issues if not issue.older]).counts()  # a gate counts what is new, as --fail-on does
     lines += ["", f"_{_summary(report, answer)}_", "", *_prefixed("", _price(report), end="\n"),
               f"<!-- code-intel-review: {json.dumps(counts, separators=(',', ':'))} -->"]
     if answer.repeated_code:

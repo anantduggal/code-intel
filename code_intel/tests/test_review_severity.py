@@ -143,7 +143,7 @@ def test_the_report_says_that_its_severity_means_something_else_now(shop):
 
 @pytest.mark.parametrize("turn", [1, -1])
 def test_one_that_was_so_before_the_change_does_not_take_the_place_of_a_new_one(shop, monkeypatch, turn):
-    before = LOSS | {"new": False}
+    before = LOSS | {"line": 1, "new": False}  # the change writes line 2
     first, second = ([SLIP], [before])[::turn]
     data = _two_answers(shop, monkeypatch, first, second, "--fail-on", "high")
     assert [i["what"] for i in data["issues"]] == [SLIP["what"]] and [i["what"] for i in data["pre_existing"]] == [LOSS["what"]]
@@ -166,7 +166,7 @@ def test_a_fact_that_only_one_of_two_remarks_cites_proves_only_that_one(shop, mo
 
 @pytest.mark.parametrize("turn", [1, -1])
 def test_the_plain_control_sets_apart_what_was_so_before_the_change(shop, monkeypatch, turn):
-    before = LOSS | {"new": False}
+    before = LOSS | {"line": 1, "new": False}  # the change writes line 2
     alone = _two_answers(shop, monkeypatch, [before], [], "--plain", "--fail-on", "high")
     assert not alone["issues"] and [i["what"] for i in alone["pre_existing"]] == [LOSS["what"]]
     first, second = ([SLIP], [before])[::turn]
@@ -174,8 +174,9 @@ def test_the_plain_control_sets_apart_what_was_so_before_the_change(shop, monkey
     assert [i["what"] for i in data["issues"]] == [SLIP["what"]] and [i["what"] for i in data["pre_existing"]] == [LOSS["what"]]
 
 
-@pytest.mark.parametrize(("older", "code"), [({}, 1), ({"new": True}, 1), ({"new": False}, 0)])
+@pytest.mark.parametrize(("older", "code"), [({}, 1), ({"new": True}, 1), ({"new": False, "line": 1}, 0), ({"new": False}, 1)])
 def test_the_gate_of_the_plain_review_leaves_out_what_is_older_than_the_change(shop, monkeypatch, older, code):
+    """Line 2 is written by the change, so what is wrong there is not older, whatever the reader says."""
     issue = {"path": "shop/cart.py", "line": 2, "symbol": "total", "what": "x", "confidence": 9, "severity": "high"} | older
     shop.said[:] = [issue]
     result = _run(shop, "--fail-on", "high")
