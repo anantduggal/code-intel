@@ -509,6 +509,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel review --fail-on high` with Codex ends with 1 where code-intel's own checks prove an error and the agent gave no answer to it.** The error stood in a note, "noticed by the graph, not checked", and the command ended with 0. A line on stderr names it. An error that the agent took back with a line of the project does not count, as before.
 - **The JSON of a review by Codex with the code graph has what code-intel's own checks found.** `findings`, `changed_symbols`, `tests_to_run`, `units` and `facts` were empty and `summary.verdict` said `no-blocking-findings`, also where the graph was certain of an error.
   Where there is no graph, as with `--quick`, they are absent now, and a note says so, for it is not known what the checks would find.
 - **Who builds a dataclass or a named tuple is no longer said to break when the same change corrects the call.** A field goes, or stands in another order, and `Clock(5, None, 7)` becomes `Clock(5, 7)`: `pr` and `diff-impact` counted that
