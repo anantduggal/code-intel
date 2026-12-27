@@ -33,7 +33,7 @@ from code_intel.mcp.code import _tree
 from code_intel.skills.grammar import Home, Stands, home_of, names_a_module, node_at, only_looks_at_it, stands_at, takes_the_member
 from pipeline.languages.of_file import as_file_says, as_text_says, is_python_text, suffix
 from pipeline.scan import leads_out
-from pipeline.source import parse_python, python_literal, read_source_text, source_utf8
+from pipeline.source import parse_python, python_literal, read_source, source_utf8
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 
 if TYPE_CHECKING:
@@ -567,7 +567,7 @@ def view_of(root: Path, path: str, def_starts: Mapping[int, Collection[str]]) ->
     names of the graph's defs by first line, which tell a definition the line patterns cannot (a Java or JS method)."""
     if suffix(path) in ("", *PYTHON_EXTENSIONS):
         try:
-            text = read_source_text(root / path)
+            text = read_source(root / path, fresh=True).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
             view = PythonView.parse(text) if path.endswith(".pyi") or is_python_text(path, text) else None
         except OSError:
             view = None

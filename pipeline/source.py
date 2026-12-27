@@ -10,7 +10,6 @@ from __future__ import annotations
 import ast
 import codecs
 import contextlib
-import encodings
 import errno
 import io
 import re
@@ -124,16 +123,18 @@ def source_utf8(path: str, source: bytes) -> bytes:
         return source
     if _utf8_texts is not None and (known := _utf8_texts.get(source)) is not None:
         return known
-    # Use the same UTF-8 and Latin-1 spellings as the interpreter, and leave invalid cookies for CPython to diagnose.
-    name = tokenize._get_normal_name(cookie[1].decode("ascii")).lower()
-    codec = encodings.search_function(name)
-    if codec is None or not codec._is_text_encoding or codec.name.startswith(("utf-8", "utf-16")):
+    # Ask Python about the cookie alone so the rest of the source does not affect the encoding lookup.
+    try:
+        name, _ = tokenize.detect_encoding(io.BytesIO(b"# coding: " + cookie[1] + b"\n").readline)
+    except SyntaxError:  # Python does not recognize the declared encoding
+        return source
+    if codecs.lookup(name).name.startswith(("utf-8", "utf-16")):
         return source
     # Strict decoding also works for text codecs without replacement handling (e.g. IDNA).
     # If a declaration cannot decode its bytes, give the parser the original file for its usual decision.
     result = source
-    with contextlib.suppress(UnicodeError):
-        text = codec.decode(source)[0].encode("utf-8")
+    with contextlib.suppress(UnicodeError, LookupError):
+        text = source.decode(name).encode("utf-8")
         decoded_lines = _PHYSICAL_LINE.finditer(text)
         decoded = next(decoded_lines)
         if declared.start():
@@ -153,9 +154,9 @@ def source_utf8(path: str, source: bytes) -> bytes:
     return result
 
 
-def read_source(path: Path, *, raw: bool = False) -> bytes:
-    """Return the parser's input or, for fingerprints, the file's stored bytes. Both views keep line endings."""
-    data = _read_bytes(path)
+def read_source(path: Path, *, raw: bool = False, fresh: bool = False) -> bytes:
+    """Return parser input or the stored bytes. Read directly from disk when the caller is checking the live file."""
+    data = path.read_bytes() if fresh else _read_bytes(path)
     return data if raw else source_utf8(str(path), data)
 
 

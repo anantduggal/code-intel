@@ -217,7 +217,7 @@ def _that_can_ask(root: Path, path: str, matches: Collection[Match], *, by_membe
         yield from (m for m in matches if not is_a_comment_line(m.text) or "-->" in m.text[: m.col])
         return
     try:
-        source = read_source(root / path) if (root / path).stat().st_size <= MAX_FILE_BYTES else b""
+        source = read_source(root / path, fresh=True) if (root / path).stat().st_size <= MAX_FILE_BYTES else b""
     except OSError:
         return
     begins = [0, *(at.end() for at in re.finditer(b"\n", source))]

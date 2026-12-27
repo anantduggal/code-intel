@@ -828,14 +828,14 @@ class NamedFiles:
         path = path.resolve()
         top = next((at for at in path.parents if (at / ".git").exists()), None)
         if top is None:
-            return read_source(path)
+            return read_source(path, fresh=True)
         if top not in self._listed:
             self._listed[top] = working_files(top)
         files, name = self._listed[top], path.relative_to(top).as_posix()
         if (hidden := files.is_hidden(top, name)) is not None:
             data = stored(top, hidden)
             return source_utf8(hidden, data) if data is not None else None
-        return read_source(path) if self._ignored else read_listed(top, name, files)
+        return read_source(path, fresh=True) if self._ignored else read_listed(top, name, files)
 
 
 def lay_out(repo: Path, into: Path, *, as_links: bool = False) -> Path:

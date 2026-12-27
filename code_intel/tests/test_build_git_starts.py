@@ -146,8 +146,9 @@ def test_a_new_head_with_the_same_files_can_change_coupling(tmp_path: Path, monk
 
 
 @pytest.mark.parametrize("mode", ["local", "enrich", "cloud", "no-status"])
+@pytest.mark.parametrize(("encoding", "name"), [("utf-8", "total"), ("latin-1", "totäl")])
 def test_each_build_publishes_the_history_it_read_when_head_keeps_moving(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, encoding: str, name: str
 ) -> None:
     repo = _project(tmp_path)
     db = tmp_path / "state" / "graph.db"
@@ -155,10 +156,19 @@ def test_each_build_publishes_the_history_it_read_when_head_keeps_moving(
     seen: list[str] = []
     writes: list[Path] = []
 
+    def write_price(version: int) -> None:
+        cookie = "# coding: latin-1\n" if encoding == "latin-1" else ""
+        (repo.path / "prices.py").write_bytes(f"{cookie}def {name}(x):\n    return x + {version}\n".encode(encoding))
+
+    if encoding == "latin-1":
+        write_price(1)
+        repo.write("basket.py", f"from prices import {name}\n\ndef due(x):\n    return {name}(x)\n")
+        repo.commit("prices in Latin-1")
+
     def change(*args, **kwargs):
         result = read(*args, **kwargs)
         seen.append(result[0].sha)
-        repo.write("prices.py", f"def total(x):\n    return x + {len(seen) + 1}\n")
+        write_price(len(seen) + 1)
         repo.commit("a concurrent edit")
         return result
 

@@ -353,7 +353,7 @@ class _File:
         text = self.source() if variables is not None else None  # none for a submodule: that is a folder
         self.values = file_values(self.path, text, own, apart) if text is not None else {}
         if path and self.symbols:
-            source = read_source(self.snap.root / path)
+            source = read_source(self.snap.root / path, fresh=True)
             if self.snap.is_python(path):
                 self.definitions = python_code(source, {qual_of(n.id) for n in self.symbols}) or {}
             else:
@@ -390,14 +390,14 @@ class _File:
     def root(self) -> Any | None:
         """The file as the grammar of its language reads it, once for all its symbols; None where there is no grammar. What cannot be read is an
         error in it: a macro in C is one, and no matter of the other functions."""
-        source = read_source(self.snap.root / self.path) if self.path else b""
+        source = read_source(self.snap.root / self.path, fresh=True) if self.path else b""
         tree = syntax_tree(self.written, source, in_part=True) if source else None
         return tree.root_node if tree is not None else None
 
     @cached_property
     def written(self) -> str:
         """The path with the ending of its language: a program has none of its own (``bin/ship``)."""
-        return self.path if suffix(self.path) else as_text_says(self.path, read_source(self.snap.root / self.path))
+        return self.path if suffix(self.path) else as_text_says(self.path, read_source(self.snap.root / self.path, fresh=True))
 
     def head(self, n: Node, field_name: str | None = None) -> Head | None:
         """What the declaration of the symbol, or of this field in it, says beside its body."""
@@ -417,7 +417,7 @@ class _File:
     def source(self) -> bytes | None:
         """None for no file, or one in no language that a plug-in reads."""
         return (
-            read_file(self.snap.root, self.path, source=True)
+            read_file(self.snap.root, self.path, source=True, fresh=True)
             if suffix(self.path) in all_extensions() or self.snap.language(self.path)
             else None
         )
@@ -435,7 +435,7 @@ class _File:
     @cached_property
     def _python(self) -> ast.Module | None:
         try:
-            return parse_python(read_source(self.snap.root / self.path))
+            return parse_python(read_source(self.snap.root / self.path, fresh=True))
         except (SyntaxError, ValueError, RecursionError, MemoryError):
             return None
 

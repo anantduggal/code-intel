@@ -125,7 +125,7 @@ def _read(root: Path, path: str) -> tuple[Node, ModuleInfo] | None:
     """The tree of a file, and what it imports and exports. None where the grammar does not read all of it: a name can be made in that part."""
     ending = suffix(as_file_says(root, path))
     try:
-        tree = _tree(read_source(root / path), ending)
+        tree = _tree(read_source(root / path, fresh=True), ending)
     except OSError:
         return None
     return (tree, module_info(tree, language_of(ending))) if tree is not None and not tree.has_error else None

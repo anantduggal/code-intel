@@ -44,7 +44,8 @@ def syntax_error(path: Path) -> int | None:
     from pipeline.parser import UNPARSABLE, parse_tree, skip_reason  # the parser: only an edited Python file needs it before an answer
 
     try:
-        source = read_source(path)
+        # This probe must leave the build's first read of the file to the parser.
+        source = read_source(path, fresh=True)
         if skip_reason(path.name, parse_tree(source)) != UNPARSABLE:
             return None
         parse_python(source)
