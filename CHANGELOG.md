@@ -511,6 +511,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Stopping a review wakes it while it waits for Codex or the final checks.**
+  A stop delivered to another thread could leave the review waiting for that work to finish.
 - Review, PR reports and diff impact treat remaining uses of a deleted file that the reviewed head ignores as unclear. They still report the use so reviewers can check whether the source is generated.
   Review reports a broken use of a TypeScript or JavaScript constant when it can trace it to the deleted source. A matching declaration makes the use unclear.
 - **Stopping a review by Codex ends it within a few seconds and leaves nothing behind.**
