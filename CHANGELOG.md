@@ -162,6 +162,8 @@ list is under [Unreleased](#unreleased).
   build again.
 
 ### Added
+- **A constant that a change takes away while a file still imports it is a finding in TypeScript and JavaScript, too** (`removed-still-referenced`), as in Python and Go: in `code-intel review`, `pr` and `prepush`, with the places. They said nothing.
+  It is raised where the names in the code show that nothing gives the constant any more. Where something else can give the name now, such as a package or an object, nothing is raised, and neither where the whole file is gone from git: an install step can make it.
 - **A review by Codex answers at the speed that you chose in Codex.** With `/fast` or `/ultrafast` all else in Codex was quick, and `code-intel review` waited at the standard speed. It costs what that speed
   costs: with `gpt-6.2-sol` 2 times the standard price for fast and 3 times for ultrafast (6 times from 1 March 2027). The first line of the review says the speed and its price, and the last line has the dollars.
   `code-intel review --speed standard` is the way back to the standard price, and `--speed fast` or `--speed ultrafast` asks for one quick review. If you chose no speed, nothing changes.
