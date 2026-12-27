@@ -509,6 +509,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A bug that `code-intel review` with Codex finds in code that only moved is an issue again.** Where its line had the number of a line that your change deletes, it was taken for a question about the deleted line and stood in a note. Now a number is of
+  the new file wherever that file has such a line; a line of the old file is told by its mark, `b12`, or by the function that the model names.
 - **A question to the code graph that takes long no longer ends all tools of a `code-intel review` with Codex.** Codex gives a call 60 seconds. One that took longer held up those beside it, and could leave the rest of the review without
   the graph. Now each waits for itself, and after 50 seconds the model hears that there is no answer yet and goes on.
 - **A review with the graph gets the lines that it asks for by number.** One long answer could take all the room, and the next question, for the very lines that decide, was refused. Now they come whole, up to
