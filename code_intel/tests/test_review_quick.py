@@ -20,7 +20,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.review import accepted, after, backend, llm
 from code_intel.review import cli as command
-from code_intel.tests.test_review_issues import API, CART, CART_HEAD, FLAGGED, _no_shell
+from code_intel.tests.test_review_issues import API, CART, CART_HEAD, FLAGGED, _no_shell, plays
 
 EMPTY = {"path": "shop/cart.py", "line": 3, "what": "An empty cart gives None.", "severity": "high", "confidence": 9, "new": True}
 EMPTY["evidence"] = ["caller shop/api.py:5 checkout"]
@@ -88,7 +88,7 @@ def codex(monkeypatch) -> Codex:
             argv, bool(ended), json.dumps({"type": "turn.failed", "error": {"message": ended}}) if ended else "", ""
         )
 
-    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    plays(monkeypatch, fake_run)
     monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}" if name == "codex" else None)
     monkeypatch.setenv("CODEX_API_KEY", "made-up")
     return it

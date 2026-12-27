@@ -20,7 +20,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from code_intel.review.cited import sides
-from code_intel.review.latency import in_order
+from code_intel.review.latency import heard, in_order
 from code_intel.review.sources import as_lines
 
 if TYPE_CHECKING:
@@ -263,7 +263,7 @@ UNIT_RETRY_WAIT = 10.0
 
 def _wait(seconds: float) -> None:
     """The pause before a unit call is made once more (its own name, so a spec can stand in for it alone)."""
-    time.sleep(seconds)
+    heard(lambda stopped: stopped.pause(seconds))
 
 
 def _ask_unit(prompt: str, unit_id: str, complete: Callable[[str, str], str], model: str, draws: int) -> _Asked:

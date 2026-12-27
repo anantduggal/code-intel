@@ -22,14 +22,14 @@ import posixpath
 import re
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
 from code_intel.review import cited, severity
 from code_intel.review.backend import UnreadAnswer, in_short, why_there_is_none
-from code_intel.review.latency import together
+from code_intel.review.latency import all_at_once, together
 from code_intel.review.linemap import new_file_text, new_files, parse_unified
 from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
 from code_intel.review.outside import lines_in_programs, lines_that_name
@@ -272,9 +272,9 @@ def _ask(
     to; if every call fails, the first error is raised."""
     if draws <= 1 and len(prompts) == 1:
         return [[complete(prompts[0], model)]], []
-    with ThreadPoolExecutor(max_workers=max(draws, min(AT_ONCE, draws * len(prompts)))) as pool:
-        rounds = [[pool.submit(complete, prompt, model) for prompt in prompts] for _ in range(max(draws, 1))]
-    said: list[list[str | Exception]] = [[f.exception() or f.result() for f in futures] for futures in rounds]  # type: ignore[misc]
+    calls = [partial(complete, prompt, model) for _ in range(max(draws, 1)) for prompt in prompts]
+    asked = [f.exception() or f.result() for f in all_at_once(calls, max(draws, min(AT_ONCE, len(calls))))]
+    said: list[list[str | Exception]] = [asked[n : n + len(prompts)] for n in range(0, len(calls), len(prompts))]  # type: ignore[misc]
     answered = [answers for answers in said if any(isinstance(a, str) for a in answers)]
     failed = [(n, a) for answers in said for n, a in enumerate(answers) if isinstance(a, Exception)]
     if not answered:

@@ -48,6 +48,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.constants import RUNS
 from code_intel.review.children import current, run_git
+from code_intel.review.scratch import stop_waits
 
 if TYPE_CHECKING:
     from code_intel.review.checks import Context, Index
@@ -732,11 +733,12 @@ class GraphTools:
         return self
 
     def __exit__(self, *_exc: object) -> None:
-        if self._server is not None:
-            self._server.shutdown()
-            self._server.server_close()
-        if self.folder is not None:
-            shutil.rmtree(self.folder, ignore_errors=True)
+        with stop_waits():  # a second Ctrl-C, too: nobody else removes the folder
+            if self._server is not None:
+                self._server.shutdown()
+                self._server.server_close()
+            if self.folder is not None:
+                shutil.rmtree(self.folder, ignore_errors=True)
 
     def next_draw(self) -> int:
         """A new draw number: each codex run gets its own, so draws that run at once count apart."""

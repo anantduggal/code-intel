@@ -53,6 +53,7 @@ from code_intel.advanced.budget import estimate_tokens
 from code_intel.constants import RUNS, EdgeType, NodeKind
 from code_intel.models import Node
 from code_intel.review.checks import Context, Index, entry_point, is_test_path, qual_of, span
+from code_intel.review.children import end_if_stopped
 from code_intel.review.cited import sides
 from code_intel.review.linemap import Diff, FileDiff, git_diff
 from code_intel.review.model import Report
@@ -192,6 +193,7 @@ def review_units(
     ids = {u.id for u in units}
     found = _peers(ctx, graph and peers)
     for unit in units:
+        end_if_stopped()
         if graph and ctx is not None and unit.kind != "module":
             _attach(ctx, unit, ids, max_tokens, found)
         if packages is not None:
@@ -259,6 +261,7 @@ def cut_units(diff: Diff, old: Reader, new: Reader) -> Units:
         shares += [(fd.new_path or fd.old_path or "", s) for s in _shares(fd, *sides_of)]
     sides = (_Side(old), _Side(new))  # each file tokenized and parsed once, however many shares it holds
     for path, share in _join_renames(list(_join_moves(shares)), old, new):
+        end_if_stopped()
         why = _skip_reason(share, path, sides[0], sides[1])
         if why:
             lines = sorted(share.added) or sorted(share.removed)

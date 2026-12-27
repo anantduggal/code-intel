@@ -31,6 +31,7 @@ from code_intel.review.around import Around
 from code_intel.review.engine import review
 from code_intel.review.price import Use
 from code_intel.review.scratch import LOCK
+from code_intel.tests.test_review_issues import plays
 
 needs_codex = pytest.mark.program("codex")
 #: Codex puts a skill into the prompt whose name stands behind a dollar sign, also in a changed line: here one of the
@@ -550,7 +551,7 @@ def test_the_model_is_chosen_by_its_name_in_whatever_form_codex_lists_the_speeds
     rows = [{"slug": "another", "service_tiers": tiers}, {"slug": backend.GRAPH_MODEL}, {}]
     said = subprocess.CompletedProcess([], 0, json.dumps({"models": rows}), "")
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-    monkeypatch.setattr(backend.subprocess, "run", lambda *_a, **_k: said)
+    plays(monkeypatch, lambda *_a, **_k: said)
     assert backend.graph_model() == backend.GRAPH_MODEL
     assert backend._listed()["another"] == speeds and backend._listed()[backend.GRAPH_MODEL] == set()
 
@@ -622,7 +623,7 @@ supports_websockets = false
     with pytest.raises(backend.NoBackend, match="for a company's gateway"), backend.codex_env():
         pass
     _put(tmp_path / "config.toml", "model_provider = ")
-    monkeypatch.setattr(backend.subprocess, "run", lambda *_a, **_k: pytest.fail("a call went out"))
+    plays(monkeypatch, lambda *_a, **_k: pytest.fail("a call went out"))
     with pytest.raises(backend.NoBackend, match="your Codex config cannot be read"):
         backend.codex_complete("prompt", "m")
     (tmp_path / "config.toml").unlink()
@@ -680,7 +681,7 @@ def test_without_a_login_the_review_says_what_to_do_and_never_repeats_a_services
         assert "inner.example" not in check.model  # the report's line on who checked can go into a public comment
         return check.model
 
-    monkeypatch.setattr(backend.subprocess, "run", no_answer)
+    plays(monkeypatch, no_answer)
     monkeypatch.setenv("HOME", str(tmp_path / "none"))
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     for name in ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN"):

@@ -26,6 +26,7 @@ from code_intel.review.accepted import Accepted
 from code_intel.review.after import one_row
 from code_intel.review.issues import SAME_PLACE, SEVERITIES, UNGRADED, UNRANKED, Cite, Issue, as_one
 from code_intel.review.price import Use
+from code_intel.review.scratch import stop_waits
 from pipeline.frameworks.context import language_for_path
 
 if TYPE_CHECKING:
@@ -247,13 +248,14 @@ class Around:
         return [line.removeprefix(TELLS) for line in lines if line.startswith(TELLS)]
 
     def end(self) -> None:
-        """Nobody waits for it any more."""
+        """Nobody waits for it any more. A stop, such as a second Ctrl-C, waits until it is gone, with the file that has the author's words."""
         if self._kept is not None:
             return
-        self._stop()
-        self._errors.close()
-        if self._words is not None:
-            self._words.close()
+        with stop_waits():
+            self._stop()
+            self._errors.close()
+            if self._words is not None:
+                self._words.close()
 
     def _stop(self) -> None:
         assert self._process.stdin is not None

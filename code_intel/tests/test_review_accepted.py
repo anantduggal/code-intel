@@ -24,6 +24,7 @@ from code_intel.review.issues import Answer, Issue
 from code_intel.review.model import Report
 from code_intel.review.pull_request import PushedChange
 from code_intel.review.render import issue_comment, render_answer, render_answer_markdown
+from code_intel.tests.test_review_issues import plays
 
 CART = "def total(items):\n    return sum(items)\n\n\ndef page(items):\n    return total(items) + 1\n"
 #: ``Rename ...`` is a claim that code-intel checks against the change, and its finding quotes the sentence.
@@ -72,7 +73,7 @@ def shop(git_repo, monkeypatch, tmp_path):
             return type("Proc", (), {"stdout": json.dumps({"is_error": True, "result": repo.stopped}), "stderr": "", "returncode": 1})()
         return type("Proc", (), {"stdout": out, "stderr": "no network" if failed else "", "returncode": int(failed)})()
 
-    monkeypatch.setattr(backend.subprocess, "run", fake)
+    plays(monkeypatch, fake)
     monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}" if name in ("codex", "claude", "gh") else None)
     monkeypatch.setattr(backend, "_hands_left", lambda _env, _cwd: [])
     monkeypatch.setenv("CODEX_API_KEY", "made-up")

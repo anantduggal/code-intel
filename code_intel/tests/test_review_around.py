@@ -1205,7 +1205,8 @@ def test_the_service_s_words_stand_whole_in_every_note(shop, monkeypatch):  # no
     _none, unchecked = verdicts_for(shop.path, report, answer.issues, stops, "m", "", [None])
     check = backend.Checking(("codex", stops, "m"), ("claude", lambda _prompt, _model: "{}", "m"))
     check.complete("is it so?", "m")
-    told = [answer.notes[0], unchecked, explain(answer.issues, shop.path, report, stops, "m")().missing, check.errors[0]]
+    with explain(answer.issues, shop.path, report, stops, "m") as fixes:
+        told = [answer.notes[0], unchecked, fixes().missing, check.errors[0]]
     assert not [one for one in told if FLAGGED not in one]
     longest = FLAGGED.ljust(600, ".")
     ended = backend.NoRun(flows._how_it_ended(backend.WasEnded("codex", longest), False), backend.Use("m"))

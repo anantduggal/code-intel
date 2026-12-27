@@ -39,8 +39,9 @@ from urllib.parse import quote, urlsplit
 from code_intel.extras import EXTRA_PACKAGES, how_to_add
 from code_intel.review import folder_tools
 from code_intel.review.children import Children, current
+from code_intel.review.latency import heard
 from code_intel.review.price import Reply, Use, counted, today, what_a_speed_costs
-from code_intel.review.scratch import ScratchDir, stop_waits
+from code_intel.review.scratch import ScratchDir, scratch_folder, stop_waits
 
 if TYPE_CHECKING:
     from code_intel.review.graph_tools import GraphTools
@@ -286,6 +287,10 @@ def _writes(said: object) -> int:
 
 
 def api_complete(prompt: str, model: str) -> str:
+    return heard(lambda stopped: stopped.wait_for(lambda: _over_the_net(prompt, model)))
+
+
+def _over_the_net(prompt: str, model: str) -> str:
     from code_intel.extras import require
 
     sdk = require("synthesis", "anthropic")
@@ -379,7 +384,7 @@ def _claude(prompt: str, model: str, cwd: str, *, turns: int, tools: str, timeou
         "dontAsk",
     ]
     env = os.environ | ISOLATION_ENV | (ONE_TURN_ENV if turns == 1 else MORE_TURNS_ENV)
-    proc = subprocess.run(argv, input=prompt, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env, check=False)
+    proc = _run(argv, prompt, cwd, env, timeout)
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
@@ -605,6 +610,7 @@ def _run_while(
         with children.model(lambda: subprocess.Popen(argv, stdin=given, stdout=said, stderr=errors, cwd=cwd, env=env)) as proc:
             try:
                 if not children.wait_for_model(proc, left):
+                    children.check()  # a call that was stopped is none that failed: nobody asks it again, or somebody else
                     raise subprocess.TimeoutExpired(argv[:2], 0)
             except BaseException:
                 with stop_waits():
@@ -616,6 +622,16 @@ def _run_while(
                 raise
             errors.seek(0)
             return subprocess.CompletedProcess(argv, proc.returncode, events.read_text(errors="replace"), errors.read())
+
+
+def _run(argv: list[str], prompt: str, cwd: str | Path, env: dict[str, str], seconds: int) -> subprocess.CompletedProcess[str]:
+    """``subprocess.run`` for a model's program: it ends with the review, whichever thread asks (:func:`code_intel.review.latency.heard`)."""
+    until = time.monotonic() + seconds
+    with scratch_folder() as folder:
+        try:
+            return heard(lambda _stopped: _run_while(argv, prompt, cwd, env, lambda: until - time.monotonic(), folder / "said"))
+        except subprocess.TimeoutExpired as exc:
+            raise subprocess.TimeoutExpired(exc.cmd, seconds) from None
 
 
 def _codex_exec(
@@ -642,7 +658,7 @@ def _codex_exec(
     if callable(timeout):
         proc = _run_while(argv, prompt, cwd, env, timeout, events or Path(out, "events.jsonl"))
     else:
-        proc = subprocess.run(argv, input=prompt, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
+        proc = _run(argv, prompt, cwd, env, timeout)
         if events is not None:
             events.write_text(proc.stdout or "")
     text = open(answer).read() if os.path.exists(answer) else ""
@@ -856,7 +872,7 @@ def _hands_left(env: dict[str, str], cwd: str, left: Callable[[], float] | None 
     still waits; it is asked again and again, so a review that is ended does not wait for this."""
     argv = ["codex", "features", "list"]  # a line each: the name, its stage, whether it is on
     if left is None:
-        said = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False)
+        said = _run(argv, "", cwd, env, 60)
     else:
         until = time.monotonic() + 60
         said = _run_while(argv, "", cwd, env, lambda: min(until - time.monotonic(), left()), Path(cwd, "features.txt"))

@@ -5,9 +5,10 @@ A review extracts both sides of a change into a folder under the temp dir, a few
 ``finally`` blocks and ``atexit`` on SIGTERM, so every review a job runner stopped on a timeout left its folder behind,
 and on a shared machine they filled /tmp. Two guards:
 
-- While a folder exists, SIGTERM raises SystemExit, so the stack unwinds and the folder's owner removes it. This holds
-  only when the process left SIGTERM at its default and from the main thread: a host's own handler is kept. While
-  something is started that the owner must end, the stop waits until it is noted (:func:`stop_waits`).
+- While a folder exists, and while ``code-intel review`` runs (:func:`stop_is_heard`), SIGTERM raises SystemExit, so the stack
+  unwinds and the folder's owner removes it. This holds only when the process left SIGTERM at its default and from the main
+  thread: a host's own handler is kept. While something is started that the owner must end, the stop waits until it is noted
+  (:func:`stop_waits`).
 - Each folder holds an exclusive lock on its ``.lock`` file for its whole life. The kernel drops the lock when the
   process dies, even by SIGKILL or the OOM killer, so the next review can tell a dead folder from a live one: making a
   folder first removes this user's stale ones (:func:`sweep`).
@@ -57,14 +58,15 @@ class ScratchDir:
         return cls(path, _hold(path / LOCK), _TERM.arm())
 
     def remove(self) -> None:
-        """Delete the folder, then let go of its lock and of SIGTERM."""
-        shutil.rmtree(self.path, ignore_errors=True)
-        if self._lock is not None:
-            self._lock.close()
-            self._lock = None
-        if self._armed:
-            _TERM.disarm()
-            self._armed = False
+        """Delete the folder, then let go of its lock and of SIGTERM. A stop, such as a second Ctrl-C, waits until that is done."""
+        with stop_waits():
+            shutil.rmtree(self.path, ignore_errors=True)
+            if self._lock is not None:
+                self._lock.close()
+                self._lock = None
+            if self._armed:
+                _TERM.disarm()
+                self._armed = False
 
 
 @contextmanager
@@ -144,6 +146,10 @@ def _held(lock: Path) -> bool:
     return False
 
 
+def _keep(signum: int, _frame: FrameType | None) -> None:
+    _TERM.came = signum
+
+
 def _exit_on_term(signum: int, _frame: FrameType | None) -> None:
     if _TERM.waits:
         _TERM.came = signum
@@ -153,24 +159,42 @@ def _exit_on_term(signum: int, _frame: FrameType | None) -> None:
 
 @contextmanager
 def stop_waits() -> Iterator[None]:
-    """A stop that comes inside is raised at the end. For starting a process and noting it, since between the two nobody else knows
+    """A stop that comes inside, also Ctrl-C, is raised at the end. For starting a process and noting it, since between the two nobody else knows
     that it runs, and for ending all that were noted. The signal is not blocked, since a new process would inherit that."""
-    if threading.current_thread() is not threading.main_thread():  # a stop is raised in the main thread only
-        yield
+    if threading.current_thread() is not threading.main_thread() or _TERM.waits:
+        yield  # a stop is raised in the main thread only, or it waits already
         return
     _TERM.came = None  # first: a stop from here on is raised at once, or kept
     _TERM.waits = True
+    holds = signal.getsignal(signal.SIGINT) is signal.default_int_handler  # else a host's own is there
+    if holds:
+        signal.signal(signal.SIGINT, _keep)
     try:
         yield
     finally:
+        if holds:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
         _TERM.waits = False
+        if _TERM.came == signal.SIGINT:
+            raise KeyboardInterrupt
         if _TERM.came is not None:
             raise SystemExit(128 + _TERM.came)
 
 
+@contextmanager
+def stop_is_heard() -> Iterator[None]:
+    """SIGTERM raises SystemExit in this block as while a folder exists: whoever has started a program there, such as a model's, ends it."""
+    armed = _TERM.arm()
+    try:
+        yield
+    finally:
+        if armed:
+            _TERM.disarm()
+
+
 @dataclass
 class _TermGuard:
-    """SIGTERM raises SystemExit while at least one armed scratch folder of this process exists."""
+    """SIGTERM raises SystemExit while at least one armed scratch folder of this process exists, or a block of :func:`stop_is_heard`."""
 
     live: int = 0
     waits: bool = False  # inside :func:`stop_waits`
