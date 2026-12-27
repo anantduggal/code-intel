@@ -2098,6 +2098,8 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The code of the review by Codex in two steps is gone.** A review by Codex with the code graph is one agent that searches it, and `code-intel review` did not start the two steps any more. Two sentences read differently: a review that ended because it had
+  used up what it may cost said "were used up", and says "was used up" now; and where the code graph could not be built, the note says why, also in a review of more than two minutes, where it could say that the graph was not ready in time. `python -m code_intel.review.flows`, which made the review in two steps, names the program that makes it now.
 - **`code-intel review` with Codex lists what it left out because the author says that it is wanted.** Where the description, a comment, a docstring or the docs of the change call a fault of medium or low grade wanted, it was no
   issue, and the review did not say which one it had left out. Only `--fail-on` named it, and only where nothing else shut the gate. Now it stands under LEFT OUT, as in the other reviews, with its grade, its place and the words of the
   author, and here also with the place of these words. The first line says how many there are, and the JSON has them in `accepted`. What a gate counts does not change.
