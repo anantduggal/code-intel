@@ -66,6 +66,7 @@ from code_intel.review.flows import (
 )
 from code_intel.review.graph_tools import Clock, GraphTools
 from code_intel.review.issues import Issue, as_one
+from code_intel.review.latency import wait_heard
 from code_intel.review.llm import AT_ONCE, _answer_object, in_parts, unread_in
 from code_intel.review.model import Report
 from code_intel.review.price import Use
@@ -162,8 +163,8 @@ class LookUp:
 
     def end(self, seconds: float = 0, last: Future[Any] | None = None) -> None:
         """*seconds*: how long it may go on. *last*: what was asked for last, which is waited for to its end where all else is through by then."""
-        if not wait([one for one in self._asked if one is not last], seconds).not_done and last is not None:
-            wait([last])
+        if not wait_heard([one for one in self._asked if one is not last], seconds).not_done and last is not None:
+            wait_heard([last])
         self._children.stop()
         self._pool.shutdown(wait=False, cancel_futures=True)
         while running := [one for one in self._asked if one.running()]:
@@ -390,7 +391,9 @@ def review(
             except Exception as exc:  # noqa: BLE001 -- the same
                 return RuntimeError(_how_it_ended(exc, False))
 
-        runs = list(pool.map(run, range(len(asked.texts))))
+        running = [pool.submit(run, n) for n in range(len(asked.texts))]
+        wait_heard(running)
+        runs = [future.result() for future in running]
         done = [one for one in runs if isinstance(one, Run)]
         if runs and not done:
             rows = _checked(None, leads, None, sure)

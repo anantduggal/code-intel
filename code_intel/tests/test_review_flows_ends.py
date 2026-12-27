@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import IO
 
 import pytest
 
@@ -75,22 +77,34 @@ def program(git_repo, tmp_path, monkeypatch):
     monkeypatch.setenv("CODE_INTEL_TEST_ISSUE", json.dumps(ISSUE))
     monkeypatch.setenv("PYTHONPATH", str(HERE))
 
-    def start(played: str, *more: str, writing: float | None = None, own_group: bool = False) -> subprocess.Popen[str]:
+    def start(
+        played: str, *more: str, writing: float | None = None, own_group: bool = False, stop_trace: Path | None = None, setup: str = ""
+    ) -> subprocess.Popen[str]:
         codex = tmp_path / "bin" / "codex"
         codex.parent.mkdir(exist_ok=True)
         codex.write_text(f"#!{sys.executable}\n{PLAYED}{played}")
         codex.chmod(0o755)
         asked = ["--repo", str(repo.path), "--base", "HEAD~1", "--head", "HEAD", "--model", "m", "--out", str(tmp_path / "kept"), *more]
         how = "import code_intel.review.flows as f, code_intel.review.one_reader as one"
+        if setup:
+            how += f"; exec({setup!r})"
         how += f"; one.WRITING = {writing if writing is not None else 'one.WRITING'}; f.main({asked!r}, one.review, one.questions)"
-        return subprocess.Popen(
-            [sys.executable, "-P", "-c", how],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            process_group=0 if own_group else None,
-        )
+
+        def launch(stderr: int | IO[str]) -> subprocess.Popen[str]:
+            return subprocess.Popen(
+                [sys.executable, "-P", "-c", how],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr,
+                text=True,
+                process_group=0 if own_group else None,
+            )
+
+        if stop_trace is None:
+            return launch(subprocess.PIPE)
+        how = "import faulthandler; faulthandler.dump_traceback_later(4, repeat=True); " + how
+        with stop_trace.open("w") as trace:
+            return launch(trace)
 
     return start
 
@@ -274,18 +288,47 @@ def test_a_codex_that_runs_another_program_ends_with_it(program, tmp_path, monke
         os.kill(int(pid.read_text()), 0)
 
 
+def _review_processes(root: int) -> list[tuple[int, str]]:
+    """Snapshot the review and its descendants, including process state, without printing their arguments."""
+    said = subprocess.run(["ps", "-axo", "pid=,ppid=,stat=,comm="], capture_output=True, text=True, timeout=2, check=True)
+    by_parent: dict[int, list[int]] = {}
+    rows = {}
+    for row in said.stdout.splitlines():
+        pid, parent, state, command = row.split(maxsplit=3)
+        rows[int(pid)] = f"{pid} {parent} {state} {command}"
+        by_parent.setdefault(int(parent), []).append(int(pid))
+
+    tree = [root]
+    for pid in tree:
+        tree.extend(by_parent.get(pid, []))
+    return [(pid, rows[pid]) for pid in tree if pid in rows]
+
+
 def test_a_stop_while_codex_is_asked_for_its_tools_leaves_nothing_behind(program, tmp_path, monkeypatch):
     """That question had a minute of its own and heard of no stop. Whoever started the review ends it hard after five seconds, and its folders stayed."""
-    asked, temp = tmp_path / "asked", tmp_path / "temp"
+    asked, temp, trace = (tmp_path / name for name in ("asked", "temp", "stop.stderr"))
     temp.mkdir()
     monkeypatch.setenv("TMPDIR", str(temp))
     monkeypatch.setenv("CODE_INTEL_TEST_ASKED_FOR_ITS_TOOLS", f"open({str(asked)!r}, 'w').write(str(os.getpid())); time.sleep(60)")
-    process = program(ANSWER)
+    process = program(ANSWER, stop_trace=trace)
     while not (asked.exists() and asked.read_text()):
         time.sleep(0.05)
     assert process.stdin is not None
     process.stdin.close()  # as the review does that nobody waits for any more
-    assert process.wait(GRACE) != 0
+    try:
+        status = process.wait(GRACE)
+    except subprocess.TimeoutExpired:
+        processes = _review_processes(process.pid)
+        stack = trace.read_text(errors="replace")
+        for pid, _ in reversed(processes):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        process.wait(timeout=2)
+        tree = "\n".join(row for _, row in processes)
+        pytest.fail(f"review remained alive five seconds after stdin closed\nPID PPID STATE COMMAND\n{tree}\n{stack}", pytrace=False)
+    assert status != 0, trace.read_text(errors="replace")
     with pytest.raises(ProcessLookupError):
         os.kill(int(asked.read_text()), 0)
     assert sorted(path.name for path in temp.iterdir()) == []
