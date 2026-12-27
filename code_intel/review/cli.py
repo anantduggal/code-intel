@@ -46,7 +46,7 @@ _WORKS_ON_THE_GRAPH = {"min_severity", "max_findings", "flags_last", "rules_off"
 #: prints. Any other option asks for what the agent does not do.
 _KEEPS_THE_AGENT = {
     "range_spec", "target", "number", "repo", "fmt", "out_path", "verbose", "cache", "backend", "review_model", "max_issues", "draws", "checker",
-    "description", "no_description", "quick", "speed", *_WORKS_ON_THE_GRAPH,
+    "description", "no_description", "quick", "speed", "refresh_review", *_WORKS_ON_THE_GRAPH,
 }
 
 
@@ -134,7 +134,8 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
                    "--verify, auto checks each finding with the family that did not write it (its family / reviewer / model / arm "
                    "field), and a no ranks it last")
 @click.option("--cache/--no-cache", default=True, show_default=True,
-              help="Reuse graph snapshots of unchanged trees (in <repo>/.code-intel/review-cache)")
+              help="Reuse graph snapshots and finished reviews by the graph agent (in <repo>/.code-intel/review-cache). "
+                   "Quick, plain and other reviewers always ask anew.")
 @click.option("--llm", is_flag=True, default=False,
               help="Also ask a model for what the graph cannot see, given the diff and the graph context (synthesis "
                    "extra, ANTHROPIC_API_KEY); a model finding is kept only when its path:line is in the change or on "
@@ -208,6 +209,7 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
 @click.option("--rules-off", "rules_off", multiple=True, metavar="RULE",
               help="Drop the findings of this graph rule (repeatable). Codex as an agent does not get them to check, and can still find "
                    "the same in the graph; the facts that another review gives the model are made before that")
+@click.option("--refresh-review", is_flag=True, help="Ask the graph review agent anew and replace its saved answer on success.")
 @click.option("--quick", is_flag=True, default=False,
               help="A shorter review by Codex, without the code graph: it writes only the problems, and how each comes about and its fix "
                    "come after them")
@@ -255,7 +257,7 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
                    units: bool = False, no_graph_context: bool = False, dump_units: bool = False,
                    package_contracts: bool = False, site_packages: tuple[Path, ...] = (), peers: bool = False,
                    units_only: bool = False, flags_last: bool = False, number: int | None = None,
-                   quick: bool = False, speed: str | None = None) -> None:
+                   quick: bool = False, speed: str | None = None, refresh_review: bool = False) -> None:
     """Review a change: a model reads it with the code graph. ISSUES come first, the most severe on top, each with its
     severity, its place, one sentence and the evidence.
 
@@ -263,7 +265,7 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     outside of it. Its issues are shown as it says them, and it is asked for no fix. With --quick, and where there is no graph for your
     change, Codex reviews without the graph.
 
-    These options keep the agent: --base, --pr, --repo, --format, --out, --verbose, --cache, --max-issues, --speed, --description,
+    These options keep the agent: --base, --pr, --repo, --format, --out, --verbose, --cache, --refresh-review, --max-issues, --speed, --description,
     --no-description, --context, --min-severity, --max-findings, --flags-last, --rules-off, --draws 1, --checker none, --fail-on high,
     medium, low or never, --backend codex and with it --model; and so does any other option at its default. Any other one gives another
     review. --model alone names a Claude model.
@@ -306,7 +308,8 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
         if checker == "claude" and backend != "codex" and login_out():  # Claude was to check codex; now it reviews, and checks as it can
             checker = None
     named = review_model
-    review_model = review_model or (CODEX_MODEL if backend == "codex" else CLAUDE_MODEL)
+    reader_model = review_model or (CODEX_MODEL if backend == "codex" else CLAUDE_MODEL)
+    review_model = reader_model
     one_call = backend == "codex" and not units and not verify_path  # one model, asked once; both options still add to it
     draws, unnamed = (1 if one_call else 2) if draws is None else draws, checker is None
     checker = checker or ("none" if one_call else "auto")
@@ -389,14 +392,18 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
             names = " and ".join(p.opts[0] for p in ctx.command.params if p.name in more)
             note(f"{names}: this is not the review by Codex as an agent that searches the code graph, which goes without {'it' if len(more) == 1 else 'them'}")
     by_graph = (named or graph_model()) if with_graph else ""
+
+    def announce_reader() -> None:
+        note(who_reads(backend, reader_model, checker, llm_model if llm else "", codex_first=codex_first, with_graph=by_graph))
+
     if not (no_model or dump_units or verify_path):
         if not report.files:  # a clean working tree: no model is asked about nothing
             from code_intel.review.issues import answer
 
             _emit(report, answer(report), fmt, out_path, {})
             return
-        click.echo("Note: " + who_reads(backend, review_model, checker, llm_model if llm else "", codex_first=codex_first,
-                                          with_graph=by_graph), err=True)
+        if not with_graph:
+            announce_reader()
     elif llm and not (dump_units or verify_path):
         click.echo("Note: " + gets_it("api", llm_model), err=True)
     report.findings = [f for f in report.findings if f.rule not in rules_off]
@@ -475,8 +482,19 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
         asked = found_already
         if words is not None:
             says = words.text
+
+    def announce_agent() -> None:
+        announce_reader()
+        if words is not None:
             note(f"{by_graph} reads the text of #{words.number}, too, and lists apart what it says is meant; --no-description leaves the text alone")
-    answer, without = _with_the_graph(repo_path, report, by_graph, says, max_issues, cache, rules_off, fmt, out_path, started, note, source) if with_graph else (None, "")
+
+    answer, without = (
+        _with_the_graph(
+            repo_path, report, by_graph, says, max_issues, cache, rules_off, fmt, out_path, started, note, source,
+            refresh=refresh_review, announce=announce_agent,
+        )
+        if with_graph else (None, "")
+    )
     if answer is not None:
         review_model = by_graph
         whose = words if words is not None or theirs is None else _of_whom(repo_path, report, lambda: theirs)
@@ -598,7 +616,8 @@ def _no_review(report: Report, exc: Unanswered, fmt: str, out_path: Path | None,
 
 
 def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issues: int | None, cache: bool, rules_off: tuple[str, ...], fmt: str,
-                    out_path: Path | None, started: float, note: Callable[[str], None], source: str | None = None) -> tuple[Answer | None, str]:
+                    out_path: Path | None, started: float, note: Callable[[str], None], source: str | None = None, *,
+                    refresh: bool = False, announce: Callable[[], None] = lambda: None) -> tuple[Answer | None, str]:
     """The answer of the agent that searches the code graph; or None and a line that says why nobody was asked. A model that was asked and gives no answer ends
     the review, as without the graph: the change is not sent a second time. What the graph is certain of is shown. *source*: whose words *says* is, where they
     are checked against the change."""
@@ -608,8 +627,10 @@ def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issue
     from code_intel.review.snapshot import review_cache
 
     try:
-        around = Around.of(repo, report, model, review_cache(repo) if cache else None, says, source, rules_off)
+        around = Around.of(repo, report, model, review_cache(repo) if cache else None, says, source, rules_off, refresh=refresh)
         click.get_current_context().call_on_close(around.end)
+        if not around.reused:
+            announce()
         around.until_it_asks()
     except (OSError, Unasked) as exc:
         return None, not_checked(exc)
@@ -622,10 +643,14 @@ def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issue
         report.stats["with_graph"] = around.stats
         _no_review(report, exc, fmt, out_path, started)
     report.stats["with_graph"] = around.stats
-    report.beside = found.examined
+    if around.reused:
+        if fmt == "json" or out_path is not None:
+            _checked_beside(repo, report, says, source, cache, rules_off, note)()
+    else:
+        report.beside = found.examined
     report.problems += found.first + found.problems
     answer = as_said(report, [], f"{model} via codex + code-intel")
-    answer.read = answer.read if _calls(report) else "none"
+    answer.read = answer.read if _calls(report) or "reused_from" in around.stats else "none"
     shown = sorted(worst_first(found.issues), key=lambda issue: issue.older)[:max_issues]  # an older one takes no place from a new one
     answer.issues = one_list(found.certain, worst_first(shown))
     answer.too_large = found.first

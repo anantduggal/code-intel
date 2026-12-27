@@ -144,7 +144,7 @@ def test_no_option_sends_what_the_user_hides(projects, monkeypatch, option):
     reader = (
         []
         if name in ("--backend", "--no-model")
-        else ["--backend", "codex" if name in ("--graph-tools", "--quick", "--speed") else "claude"]
+        else ["--backend", "codex" if name in ("--graph-tools", "--quick", "--speed", "--refresh-review") else "claude"]
     )
     alone = (
         []
@@ -160,6 +160,13 @@ def test_no_option_sends_what_the_user_hides(projects, monkeypatch, option):
         control = _said(projects, "control", monkeypatch, args)[2]
         want = "OUTSIDE" if outside and name in READ else SHOWN.get(name, "MINE-CALL")
         assert want is None or want in control, f"{args} was not tried: the control does not show {want}"
+
+
+@pytest.mark.parametrize("args", [["--backend", "claude"], ["--quick"], ["--plain"], ["--no-model"]], ids=" ".join)
+def test_refresh_review_is_accepted_without_the_graph_agent(projects, monkeypatch, args):
+    normal = _said(projects, "skip", monkeypatch, [*args, "--checker", "none"])
+    refreshed = _said(projects, "skip", monkeypatch, [*args, "--checker", "none", "--refresh-review"])
+    assert refreshed[:2] == normal[:2]
 
 
 @pytest.mark.parametrize(

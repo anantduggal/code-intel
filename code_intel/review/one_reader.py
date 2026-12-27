@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from code_intel.advanced.budget import estimate_tokens
-from code_intel.review import alone, graph_tools
+from code_intel.review import alone, graph_tools, kept_answer
 from code_intel.review.after import one_row
 from code_intel.review.already_there import candidates
 from code_intel.review.around import ASKS, TELLS
@@ -40,6 +40,7 @@ from code_intel.review.flows import (
     AGAIN,
     CUT,
     FOR_WRITING,
+    NOT_MEANT,
     SECONDS,
     WRITING,
     Flows,
@@ -75,7 +76,7 @@ from code_intel.review.snapshot import WORKTREE
 from code_intel.review.start import MOST_LEADS, Lead, altered, front, tried
 from code_intel.review.too_large import Read, is_too_large, most_lines, read_of
 from code_intel.review.ways.links import Around, one_line
-from code_intel.review.whole import room, split
+from code_intel.review.whole import room, split, unread_notices
 from pipeline.doc_paths import is_docs
 
 OFFERED = (graph_tools.CHANGES, "context", "callers", "search", "impact", graph_tools.FILES, graph_tools.FOUND)
@@ -192,6 +193,7 @@ class Run:
     calls: list[dict[str, Any]] = field(default_factory=list)
     left: str = ""  # why it had to end before it was through
     is_ended: bool = False  # it came to no answer, or to one that nobody can read to its end: what else it would have found nobody knows
+    complete: bool = False
 
 
 def _question(ctx: Context | None, text: str, leads: Sequence[Lead], missing: Collection[str]) -> tuple[str, int, int]:
@@ -250,7 +252,7 @@ def _run(
             "codex.json",
             json.dumps({"argv": codex_review_argv(model, "answer.txt", mcp), "off": CODEX_REVIEW_OFF, "shell": False}, indent=1),
         )
-        begun, is_cut = time.monotonic(), False
+        begun, is_cut, whole = time.monotonic(), False, False
         ended: Exception | None = None
         use: Use | None = None
 
@@ -268,8 +270,8 @@ def _run(
             answer = _without_a_shell(asked, model, timeout=time_left, mcp=mcp, events=events, record=record)
             keep("answer.txt", answer)
             use = getattr(answer, "use", None)
-            said, is_cut = _finished(answer)
-            issues = read_answer(said, report, repo, model, tools.issues.get(draw, ()))
+            said, is_cut, parsed, whole = _finished(answer)
+            issues = read_answer(said, report, repo, model, tools.issues.get(draw, ()), parsed=parsed)
         except Exception as exc:
             ended = exc
             keep("ended.txt", f"{type(exc).__name__}: {exc}\n")
@@ -282,7 +284,13 @@ def _run(
             keep("calls.json", json.dumps(calls, indent=1))
     questions = [call for call in calls if call["tool"] != graph_tools.FOUND]
     left = _how_it_ended(ended, True) if ended is not None else CUT if is_cut else ""
-    return Run(said, issues, use or Use(model), questions, left or _late_questions(questions), bool(left))
+    complete = (
+        ended is None
+        and whole
+        and not is_cut
+        and all(call["in_time"] and not call.get("not_shown") and "could not answer:" not in call["first"] for call in questions)
+    )
+    return Run(said, issues, use or Use(model), questions, left or _late_questions(questions), bool(left), complete)
 
 
 def _say(what: str) -> None:
@@ -410,6 +418,25 @@ def review(
         found.repeated_code = tried(found.open, repeated.result, []) if is_there(repeated) else []
         found.notes += [] if is_there(repeated) else [NOT_COMPARED]
         found.examined = said_of_it
+        if (
+            ctx is not None
+            and not report.not_in_graph
+            and not set(found.open).difference(found.first, unread_notices(asked.whole.unread))
+            and all(not snap.refused and not snap.graph.unanswered for snap in (ctx.bix.snap, ctx.hix.snap))
+            and is_there(repeated)
+            and not any(note.startswith(NOT_MEANT) for note in found.notes)
+            and cache is not None
+            and out is None
+            and bool(runs)
+            and all(isinstance(run, Run) and run.complete for run in runs)
+        ):
+            try:
+                files = kept_answer.observed_files(ctx.hix.snap.root, ctx.hix.snap.files) if report.head_sha == WORKTREE else ""
+            except OSError:
+                pass
+            else:
+                found.cacheable = kept_answer.observed(change, files)
+                found.cache_inputs = [snap.asked.to_json() for snap in (ctx.bix.snap, ctx.hix.snap)]
     found.seconds, found.graph_seconds = time.perf_counter() - begun, graph_seconds
     return found
 

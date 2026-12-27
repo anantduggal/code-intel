@@ -195,12 +195,14 @@ class RepoReads:
         kept = RepoReads(self.links, self.whole_graph, self.ts_imports, self.python, self.python_names, self.python_folders, self.languages)
         return replace(kept, folders=self.folders, python_tests=self.python_tests, routes=self.routes)
 
-    def changed_folders(self, root: Path | None) -> list[tuple[str, str]]:
-        """Those of ``folders`` that are not in the state noted. ``root``: where the repository is now."""
+    def changed_folders(self, root: Path | None, *, external_only: bool = False) -> list[tuple[str, str]]:
+        """Those of ``folders`` that are not in the state noted. ``root``: where the repository is now.
+        A reader of a pinned snapshot can check only the external folders, whose paths were recorded as absolute.
+        """
         return [
             (language, folder)
             for (language, folder), state in self.folders.items()
-            if _folder_state(_on_disk(root, folder), fixed=state == _THERE) != state
+            if (not external_only or Path(folder).is_absolute()) and _folder_state(_on_disk(root, folder), fixed=state == _THERE) != state
         ]
 
     def folders_on_disk(self, root: Path | None) -> set[str]:

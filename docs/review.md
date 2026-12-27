@@ -206,6 +206,22 @@ An error that code-intel's own checks prove and that the review by Codex gave no
 `--fail-on blocker|major|minor` when one is proven that well or better. In the JSON, `counts` has the severities and
 `proof_counts` the other three.
 
+### Reusing a completed agent review
+
+The Codex graph agent keeps its six most recently used completed reviews beside
+the graphs in `<repo>/.code-intel/review-cache`. A repeat in the same clone reuses
+the saved answer if the change, files it could read, author text, and review
+settings still match. The command reports when the answer was made and that no
+model call was charged. Output options and exit gates apply anew, and JSON
+recomputes code-intel's own checks.
+
+Use `--refresh-review` to ask the agent again and replace its saved answer on
+success. Use `--no-cache` to skip reading and writing both caches. Stopped,
+refused, cut-off, and otherwise incomplete reviews are never saved.
+`--refresh-review` has no effect with `--quick`, `--plain`, `--no-model`, or a
+backend other than Codex. For a docs-only change, Codex reviews without the
+graph and is asked on every run.
+
 ### Choosing the model
 
 - `--speed standard`, `--speed fast` or `--speed ultrafast` says how quickly Codex answers in this one review, also where it only checks what Claude found. Without it a review answers at the

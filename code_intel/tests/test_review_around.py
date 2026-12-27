@@ -36,6 +36,7 @@ from code_intel.tests.test_review_issues import FLAGGED
 from code_intel.tests.test_review_quick import EMPTY, Codex, codex, shop  # noqa: F401 -- fixtures
 
 LONG = 60  # seconds after which a test gives up; none waits so long when it is green
+_ELAPSED = re.compile(r"(?<= · )\d+(?:\.\d+)? ?s(?=\n|$)")
 CODEX = ("--backend", "codex")
 CHANGED = {"kind": "diff", "text": "return None", "path": "shop/cart.py", "line": 3}
 INSIDE = {"path": "shop/cart.py", "line": 4, "what": "The sum is not rounded.", "severity": "medium", "evidence": []}
@@ -244,7 +245,7 @@ def test_the_json_has_what_the_checks_found_and_where_nobody_looked_it_says_noth
     ]
     assert "one was not looked at" in said["notes"] and NOT_EXAMINED not in said["notes"]
     graph([OUTSIDE])  # its checks were not through
-    assert re.sub(r"\d+\.\d+ ?s", "", _review(shop).stdout) == re.sub(r"\d+\.\d+ ?s", "", text)  # who reads the text sees the issues alone
+    assert _ELAPSED.sub("", _review(shop).stdout) == _ELAPSED.sub("", text)  # who reads the text sees the issues alone
     for options in ((), ("--quick",)):
         said = json.loads(_review(shop, *options, "--format", "json").stdout)
         assert said["summary"] == {"files": 1} and not {*EXAMINED} & said.keys() and NOT_EXAMINED in said["notes"], (options, said["notes"])
@@ -261,7 +262,7 @@ def test_who_reads_the_text_sees_nothing_of_what_the_checks_found_beside_the_age
         graph([OUTSIDE], **more, examined=rows)
         text, said = _review(shop, code=code).stdout, json.loads(_review(shop, "--format", "json", code=code).stdout)
         graph([OUTSIDE], **more)
-        assert re.sub(r"\d+\.\d+ ?s", "", _review(shop, code=code).stdout) == re.sub(r"\d+\.\d+ ?s", "", text)
+        assert _ELAPSED.sub("", _review(shop, code=code).stdout) == _ELAPSED.sub("", text)
         assert len(said["findings"]) == 50 and "2 lower-ranked finding(s) not shown (--max-findings 50)" in said["notes"], said["notes"]
 
 
@@ -913,6 +914,10 @@ def _is_there(file: Path) -> str:
 PLAYED = r"""
 import json, os, subprocess, sys, tomllib
 
+if sys.argv[1:] == ["--version"]:
+    print("codex played")
+    sys.exit()
+
 if sys.argv[1:3] == ["features", "list"]:
     print("shell_tool  stable  false\nview_image  stable  false")
     sys.exit()
@@ -1023,6 +1028,10 @@ def test_a_gate_does_not_open_for_a_proven_break_that_the_agent_gave_no_answer_t
         "notes"
     ]
     ways = (("medium",), ("low",), ("high", "--context"), ("high", "--min-severity", "warning"), ("high", "--max-findings", "5"))
+    if row is None:
+        again = _review(shop, "--format", "json", "--fail-on", "high", code=1)
+        assert "nothing paid" in again.stderr and said in again.stderr
+        assert json.loads(again.stdout)["findings"] == data["findings"]
     for way in ways if row is None else ():
         said_so = said in _review(shop, "--fail-on", *way, code=1).stderr
         assert said_so == (not remarks or way != ("low",)), way  # there the remark itself counts, and no line is needed
@@ -1067,6 +1076,7 @@ def test_what_was_handed_in_stands_whatever_the_answer_looks_like(shop, monkeypa
     assert sorted(i["path"] for i in data["issues"]) == places and told in done.stdout, done.output
     assert data["verdict"] == "incomplete" and ("Error: incomplete review: not read to the end" in done.stderr) == handed_in, done.output
     assert "NoRun" not in done.output, done.output  # a name of the program says nothing to a user
+    assert not list((shop.path / ".code-intel" / "review-cache").glob("answer-*.json"))
     if answer:
         assert "did not say what" not in done.output and data["stats"]["api_price"]["silent"] == 0, done.output
 
@@ -1214,3 +1224,183 @@ def test_the_whole_way_when_codex_fails(shop, monkeypatch, tmp_path):  # noqa: F
     assert (data["verdict"], data["issues"], asked.read_text()) == ("incomplete", [], "x"), done.output
     assert any(note.startswith("noticed by the graph, not checked: shop/cart.py:") for note in data["notes"]), done.output
     assert [row["path"] for row in data["stats"]["with_graph"]["leads"]] == ["shop/cart.py"], data["stats"]["with_graph"]
+
+
+def test_reusing_a_finished_review_asks_the_played_model_once(shop, monkeypatch, tmp_path):  # noqa: F811
+    calls = tmp_path / "model-calls"
+    played = PLAYED.replace(
+        "question, out =",
+        f"if sys.argv[1] == 'exec':\n    with open({str(calls)!r}, 'a') as count: count.write('asked\\n')\nquestion, out =",
+    )
+    _plays_codex(played, monkeypatch, tmp_path)
+    first = _review(shop, "--format", "json", "--fail-on", "high", code=1)
+    second = _review(shop, "--format", "json", "--fail-on", "high", code=1)
+
+    assert calls.read_text() == "asked\n"
+    original, replayed = json.loads(first.stdout), json.loads(second.stdout)
+    original.pop("stats")
+    assert replayed.pop("stats")["model_calls"] == []
+    assert original == replayed
+    assert "nothing paid" in second.stderr and "reads this change" not in second.stderr
+    assert "examined" not in next((shop.path / ".code-intel" / "review-cache").glob("answer-*.json")).read_text()
+
+    text = _review(shop, "--format", "text")
+    assert "checkout() fails for an empty cart" in text.stdout
+    assert calls.read_text() == "asked\n"
+
+    _review(shop, "--refresh-review")
+    kept = list((shop.path / ".code-intel" / "review-cache").glob("answer-*.json"))
+    assert len(kept) == 1
+    contents = kept[0].read_bytes()
+    _review(shop, "--no-cache")
+    assert kept[0].read_bytes() == contents
+    kept[0].write_text("broken")
+    _review(shop)
+    assert calls.read_text().splitlines() == ["asked"] * 4
+
+
+def test_worktree_review_cache_reads_open_edits_and_reasks_after_an_edit(shop, monkeypatch, tmp_path):  # noqa: F811
+    calls = tmp_path / "model-calls"
+    played = PLAYED.replace(
+        "question, out =",
+        f"if sys.argv[1] == 'exec':\n    with open({str(calls)!r}, 'a') as count: count.write('asked\\n')\nquestion, out =",
+    )
+    _plays_codex(played, monkeypatch, tmp_path)
+    cli_args = ["review", "HEAD~1", "--repo", str(shop.path), *CODEX, "--format", "json"]
+    assert CliRunner().invoke(cli, cli_args).exit_code == 0
+    hit = CliRunner().invoke(cli, cli_args)
+    assert hit.exit_code == 0 and "nothing paid" in hit.stderr
+    shop.write("shop/settings.py", "fee = 1\n")
+    changed = CliRunner().invoke(cli, cli_args)
+    assert changed.exit_code == 0 and "nothing paid" not in changed.stderr
+    assert calls.read_text().splitlines() == ["asked"] * 2
+
+
+@pytest.mark.parametrize(
+    ("answer", "reused"),
+    [
+        ('{"issues": []', False),
+        ('{"issues": [], "line": b12}', False),
+        (r'{"issues": [], "description": "\ud83d"}', False),
+        ('I could not review. An example is {"issues": []}.', False),
+        ('```json\n{"issues": []}\n```', True),
+    ],
+    ids=["repaired bracket", "repaired value", "repaired escape", "quoted example", "fenced answer"],
+)
+def test_a_parsed_agent_answer_is_saved_only_when_it_is_whole(shop, monkeypatch, tmp_path, answer, reused):  # noqa: F811
+    played = PLAYED.replace("if place in text:", "if False:").replace(
+        'with open(out, "w") as file:', f'answer = {answer!r}\nwith open(out, "w") as file:'
+    )
+    _plays_codex(played, monkeypatch, tmp_path)
+
+    first = _review(shop, "--format", "json")
+    assert json.loads(first.stdout)["issues"] == []
+    again = _review(shop, "--format", "json")
+    assert ("nothing paid" in again.stderr) is reused
+    entries = (shop.path / ".code-intel" / "review-cache").glob("answer-*.json")
+    assert any(entries) is reused
+
+
+def test_a_review_with_a_size_advisory_reuses_the_answer(shop, monkeypatch, tmp_path):  # noqa: F811
+    shop.write(".code-intel.toml", "[review]\nmost_lines = 12\n")
+    shop.write("shop/new.py", "\n".join(f"value_{n} = {n}" for n in range(35)) + "\n")
+    shop.commit("a change above the repository's review limit")
+    _plays_codex(PLAYED, monkeypatch, tmp_path)
+    first = json.loads(_review(shop, "--format", "json").stdout)
+    again = _review(shop, "--format", "json")
+    second = json.loads(again.stdout)
+    assert first["problems"] == second["problems"]
+    assert any("split it" in line for line in second["problems"])
+    assert "nothing paid" in again.stderr and "reads this change" not in again.stderr
+
+
+@pytest.mark.parametrize("docs_only", [True, False], ids=["docs only", "clean"])
+def test_refresh_review_works_without_changes_for_the_graph_agent(shop, monkeypatch, tmp_path, docs_only):  # noqa: F811
+    calls = tmp_path / "model-calls"
+    played = PLAYED.replace(
+        "question, out =",
+        f"if sys.argv[1] == 'exec':\n    with open({str(calls)!r}, 'a') as count: count.write('asked\\n')\nquestion, out =",
+    )
+    _plays_codex(played, monkeypatch, tmp_path)
+    change = "HEAD"
+    if docs_only:
+        shop.write("README.md", "A documentation change.\n")
+        shop.commit("docs alone")
+        change = "HEAD~1..HEAD"
+    for _ in range(2):
+        done = _review(shop, "--refresh-review", "--format", "json", change=change)
+        assert "nothing paid" not in done.stderr
+    assert (calls.read_text().splitlines() if calls.exists() else []) == ["asked"] * (2 if docs_only else 0)
+
+
+def test_a_review_that_deliberately_sets_aside_a_large_lock_file_is_kept(shop, monkeypatch, tmp_path):  # noqa: F811
+    def locked(version):
+        return json.dumps(
+            {"packages": {f"node_modules/p{n}": {"version": f"{version}.0.{n}", "integrity": f"sha512-{n:064d}"} for n in range(2000)}},
+            indent=1,
+        )
+
+    shop.write("package-lock.json", locked(1))
+    shop.commit("a lock file")
+    shop.write("package-lock.json", locked(2))
+    shop.write("shop/new.py", "value = 1\n")
+    shop.commit("a code change and a large regenerated lock")
+    _plays_codex(PLAYED, monkeypatch, tmp_path)
+    first = _review(shop, "--format", "json")
+    again = _review(shop, "--format", "json")
+    assert "package-lock.json" in first.stdout and "a lock file" in first.stdout
+    assert "nothing paid" in again.stderr
+
+
+def test_rule_selection_changes_the_cached_agent_answer_and_the_fresh_checks(shop, monkeypatch, tmp_path):  # noqa: F811
+    shop.write("shop/cart.py", "def total(items, currency):\n    return 1\n")
+    shop.commit("require a currency")
+    calls = tmp_path / "model-calls"
+    played = PLAYED.replace("if place in text:", "if False:").replace(
+        "question, out =",
+        f"if sys.argv[1] == 'exec':\n    with open({str(calls)!r}, 'a') as count: count.write('asked\\n')\nquestion, out =",
+    )
+    _plays_codex(played, monkeypatch, tmp_path)
+
+    def review_without(rule, exit_code, *, reused):
+        result = _review(shop, "--format", "json", "--fail-on", "high", "--rules-off", rule, code=exit_code)
+        assert ("nothing paid" in result.stderr) is reused
+        report = json.loads(result.stdout)
+        assert "findings" in report
+        return report["findings"]
+
+    without_break = review_without("broken-call", 0, reused=False)
+    without_api = review_without("public-api-break", 1, reused=False)
+    assert not any(row["rule"] == "broken-call" for row in without_break)
+    assert any(row["rule"] == "broken-call" for row in without_api)
+    assert review_without("broken-call", 0, reused=True) == without_break
+    assert review_without("public-api-break", 1, reused=True) == without_api
+    assert calls.read_text().splitlines() == ["asked"] * 2
+
+
+def test_a_stopped_review_with_a_hand_in_is_never_reused(shop, monkeypatch, tmp_path):  # noqa: F811
+    stop = tmp_path / "stop"
+    stop.touch()
+    calls = tmp_path / "model-calls"
+    event = {"type": "turn.failed", "error": {"message": FLAGGED}}
+    played = PLAYED.replace('"severity": "high"', '"severity": "low"').replace(
+        "question, out =",
+        f"if sys.argv[1] == 'exec':\n    with open({str(calls)!r}, 'a') as count: count.write('asked\\n')\nquestion, out =",
+    )
+    played = played.replace(
+        "answer = json.dumps(",
+        f"if os.path.exists({str(stop)!r}):\n    print(json.dumps({event!r}), flush=True)\n    sys.exit(1)\nanswer = json.dumps(",
+    )
+    _plays_codex(played, monkeypatch, tmp_path)
+    stopped = _review(shop, "--format", "json", "--fail-on", "high", code=2)
+    stopped_data = json.loads(stopped.stdout)
+    assert stopped_data["verdict"] == "incomplete" and len(stopped_data["issues"]) == 1
+    assert not list((shop.path / ".code-intel" / "review-cache").glob("answer-*.json"))
+
+    stop.unlink()
+    completed = _review(shop, "--format", "json", "--fail-on", "high")
+    assert "nothing paid" not in completed.stderr
+    assert json.loads(completed.stdout)["verdict"] == "needs-attention"
+    replay = _review(shop, "--format", "json", "--fail-on", "high")
+    assert "nothing paid" in replay.stderr
+    assert calls.read_text().splitlines() == ["asked", "asked"]
