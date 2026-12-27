@@ -74,6 +74,7 @@ MAX_CONTRACTS, MAX_FIELDS, MAX_SIBLINGS = 3, 6, 4
 CALL_AFTER = 3  # lines shown after a caller's call line: how it uses the result
 _CONSTRUCTOR_INIT = "constructor_init"  # the graph's tier for a constructed class's edge to the __init__ it runs
 _LINE_CHARS = 240
+A_TEST = "a test file: its tests are items of the units they reach"  # why it makes no unit
 FIELDS = ("unit", "diff", "body", "callers", "callees", "tests", "linked", "callee_contracts", "fields", "siblings", "contracts")
 GRAPH_FIELDS = ("callers", "callees", "tests", "linked")  # None without a graph
 PEER_FIELDS = ("callee_contracts", "fields", "siblings")  # None without a graph or without peers
@@ -114,6 +115,7 @@ class ReviewUnit:
     more: dict[str, int] = field(default_factory=dict)  # field -> items left out (cap or budget)
     contracts: str | None = None  # the installed package functions its added lines call; None when not asked for
     peers: bool = False  # its peers were looked for (review_units with the graph and peers)
+    cuts_a_line: bool = False  # a changed line is longer than the unit shows of it
 
     @property
     def qual(self) -> str:
@@ -277,7 +279,7 @@ def _not_reviewed(fd: FileDiff, new: Reader) -> str:
     if not is_python_text(path, "\n".join(new(fd.new_path)[:1]) if fd.new_path else ""):
         return "not a Python file"
     if is_test_path(path):
-        return "a test file: its tests are items of the units they reach"
+        return A_TEST
     head = "\n".join(new(fd.new_path)[:5]).lower() if fd.new_path else ""
     return "a generated file" if any(m in head for m in _GENERATED) else ""
 
@@ -702,6 +704,7 @@ def _unit(path: str, share: _Share, old: Reader, new: Reader) -> ReviewUnit:
     unit.diff, diff_spans = _diff(share, path)
     unit.body, body_spans = _body(unit, share, (old if _on_base(unit, share) else new)(unit.path))
     unit.shown = diff_spans + body_spans
+    unit.cuts_a_line = any(len(text) > _LINE_CHARS for text in (*share.added.values(), *share.removed.values()))
     if share.base is not None and not removed:
         base_lines = old(share.old_path or path)
         unit.old_body = _gapped(base_lines, list(range(share.base.start, min(share.base.end, len(base_lines)) + 1)), "b")

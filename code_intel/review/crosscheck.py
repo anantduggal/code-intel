@@ -155,6 +155,26 @@ def _put_together(issues: list[Issue], verdicts: list[Verdict | None], views: li
     return shown
 
 
+def each_once(
+    repo: Path, report: Report, issues: list[Issue], complete: Callable[[str, str], str], model: str, diff: str
+) -> tuple[list[Issue], str]:
+    """*issues*, each checked by itself already, with those as one that the checker, who reads them all, says are one failure. Nothing else that it says counts here.
+    Of one failure there is a row for what is new, for what is older and for what has no grade, since a gate counts these apart
+    (:func:`code_intel.review.after.one_row`). Without an answer each stays, and the second value says why."""
+    from code_intel.review.issues import as_one
+    from code_intel.review.severity import UNGRADED
+
+    verdicts, error = verdicts_for(repo, report, issues, complete, model, diff)
+    failure: list[int] = []  # of each issue the first that reports it
+    rows: dict[tuple[int, bool, bool], Issue] = {}
+    for n, (issue, verdict) in enumerate(zip(issues, verdicts, strict=True)):
+        first = (verdict.same_as or 0) - 1 if verdict else -1
+        failure.append(failure[first] if 0 <= first < n else n)
+        row = failure[n], issue.older, issue.severity == UNGRADED
+        rows[row] = as_one(rows[row], issue) if row in rows else issue
+    return list(rows.values()), error or ("" if any(verdicts) else "its answer cannot be read")
+
+
 def _parts(v: Verdict | None, view: CallerView | None) -> tuple[bool, bool, bool]:
     """Not true, not new, not reachable: what puts two issues into different places of the review (:func:`_sort`)."""
     return (v is not None and v.real == "no", v is not None and v.new == "no", bool(v and _excluded(view, v.reachable, v.proof)))

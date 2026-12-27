@@ -17,12 +17,15 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from code_intel.review.backend import UnreadAnswer, apart, in_a_report
 from code_intel.review.cited import sides
 from code_intel.review.latency import heard, in_order
 from code_intel.review.sources import as_lines
+from code_intel.review.unit_review import A_TEST
+from code_intel.review.whole import LOCK_FILES
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -31,6 +34,7 @@ if TYPE_CHECKING:
     from code_intel.review.model import Report
 
 MAX_UNITS = 40  # units reviewed per change; past this the largest changes go first and the rest are recorded as cut
+PROSE = (".md", ".rst", ".adoc")  # no code; a .txt can be requirements.txt, which says what is installed
 VERIFY_LINES = 12  # lines each side of a finding shown to its verify call
 ANSWER_CHARS = 300  # of a verify answer's proof kept in the report's unit records
 UNIT_ANSWER_CHARS = 200  # of each question's answer kept in a unit's record: one short line, for reading a miss
@@ -137,6 +141,26 @@ def build_units(report: Report, *, graph: bool, repo: Path, packages: Any = None
     made = unit_review.review_units(report, repo=repo, graph=graph, **extra)
     units, skipped = made if isinstance(made, tuple) else (made, getattr(made, "skipped", []))
     return list(units), list(skipped)
+
+
+def _asked_and_cut(units: list[Any], most: int) -> tuple[list[Any], list[Any]]:
+    """The *most* units with the largest changes, and the rest; each in the units' own order."""
+    first = {id(u) for u in sorted(units, key=lambda u: -len(as_lines(str(u.fields().get("diff", "")))))[:most]}
+    return [u for u in units if id(u) in first], [u for u in units if id(u) not in first]
+
+
+def left_out(report: Report, repo: Path) -> list[str]:
+    """The changed files of which the unit review puts something before no model: what is no unit, such as another language or a configuration, what is past
+    :data:`MAX_UNITS`, and a changed line that a unit shows in part. Beside units, tests in Python, prose and lock files are none of it; of a change without any
+    unit it is every file."""
+    units, skipped = build_units(report, graph=False, repo=repo)
+    if not units:
+        return [str(file["path"]) for file in report.files]
+    lines = {str(file["path"]) for file in report.files if file["added"] or file["removed"]}  # a binary file has none to read
+    no_unit = {str(row["path"]) for row in skipped if row.get("span") is None and row.get("reason") != A_TEST} & lines
+    no_unit = {path for path in no_unit if not path.lower().endswith(PROSE) and PurePosixPath(path).name.lower() not in LOCK_FILES}
+    asked, cut = _asked_and_cut(units, MAX_UNITS)
+    return sorted(no_unit | {u.path for u in cut} | {u.path for u in asked if getattr(u, "cuts_a_line", False)})
 
 
 def render_unit(unit: Any, *, graph: bool) -> str:
@@ -329,11 +353,8 @@ def run(
     units, skipped = build_units(report, graph=graph, repo=repo, packages=packages, peers=peers)
     _contracts_not_shown(report, log, packages)
     _parts_not_shown(report, log, graph, peers)
-    if len(units) > max_units:  # the largest changes first; the rest recorded as cut
-        order = sorted(units, key=lambda u: -len(as_lines(str(u.fields().get("diff", "")))))
-        kept = {id(u) for u in order[:max_units]}
-        skipped += [{"unit": u.id, "reason": f"past {max_units} units"} for u in units if id(u) not in kept]
-        units = [u for u in units if id(u) in kept]
+    units, cut = _asked_and_cut(units, max_units)
+    skipped += [{"unit": u.id, "reason": f"past {max_units} units"} for u in cut]
     out = UnitRun(units=units, skipped=skipped, workers=workers)
     log(f"unit review: {len(units)} unit(s), {draws} draw(s) each, {workers} at a time")
     prompts = [render_unit(unit, graph=graph) for unit in units]

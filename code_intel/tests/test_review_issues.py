@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -2030,6 +2031,213 @@ def test_units_only_keeps_the_unit_review_alone(shop, model, monkeypatch):
     code, out, err = run(shop, "--units", "--units-only", "--checker", "none", "--draws", "1", "--format", "json")
     assert code == 0, err
     assert asked["whole"] == 0 and "units_added" not in json.loads(out)["stats"]
+
+
+def _python(many: int, bug: int | None = None) -> str:
+    return "".join(f"def price_{n}(a, b):\n    return a {'-' if n == bug else '*'} b\n\n\n" for n in range(many))
+
+
+def _typescript(many: int, bug: int | None = None) -> str:
+    return "".join(
+        f"export function price{n}(a: number, b: number) {{\n  return a {'-' if n == bug else '*'} b;\n}}\n\n" for n in range(many)
+    )
+
+
+def _change(git_repo, monkeypatch, files: dict[str, str]):
+    """A change of *files*, in which ``a - b`` is the bug. The model names it where its question has that line, and *asked* keeps whether it had."""
+    repo = git_repo("shop")
+    for name, text in files.items():
+        repo.write(name, text.replace("a - b", "a + b").replace("a * b", "a + b").replace("new", "old"))
+    repo.commit("prices")
+    for name, text in files.items():
+        repo.write(name, text)
+    repo.commit("other prices")
+    bugs = [(name, n) for name, text in files.items() for n, line in enumerate(text.split("\n"), 1) if "a - b" in line]
+    asked = {"whole": list[bool](), "unit": list[bool]()}
+
+    def complete(prompt: str, _model: str) -> str:
+        kind = "whole" if "## Diff" in prompt else "unit"
+        what = {"whole": "The price falls.", "unit": "It is taken off."}[kind]
+        found = [{"path": path, "line": n, "what": what, "severity": "high"} for path, n in bugs if "a - b" in prompt and path in prompt]
+        asked[kind].append(bool(found))
+        return json.dumps({"verdict": "bug" if found else "no bug", "issues": found})
+
+    monkeypatch.setattr(backend, "pick", lambda _name: ("fake", complete))
+    return repo, bugs, asked
+
+
+UNITS_ONLY = ["--units", "--units-only", "--checker", "none", "--draws", "1", "--fail-on", "high", "--format", "json"]
+NO_UNIT = {  # what is changed, and how many units it has: none holds the bug
+    "TypeScript": ({"src/pay.ts": _typescript(5, bug=3)}, 0),
+    "45 functions": ({"shop/pay.py": _python(45, bug=43)}, 40),
+    "Python and TypeScript": ({"shop/pay.py": _python(3), "src/pay.ts": _typescript(5, bug=3)}, 3),
+    "what is installed": ({"shop/pay.py": _python(3), "requirements.txt": "pay==1  # a - b\n"}, 3),
+    "a script beside the tests": ({"shop/pay.py": _python(3), "tests/deploy.sh": "echo $((a - b))\n"}, 3),
+    "the end of a long line": ({"shop/pay.py": f"def pay(a, b):\n    return '{'x' * 300}', a - b\n"}, 1),
+}
+
+
+@pytest.mark.parametrize(("files", "units"), NO_UNIT.values(), ids=NO_UNIT)
+def test_what_no_unit_holds_is_read_with_units_only_too(git_repo, monkeypatch, files, units):
+    """Nobody was asked about it, and the review said "No issues found" and let a gate open."""
+    repo, bugs, asked = _change(git_repo, monkeypatch, files)
+    code, out, err = run(repo, *UNITS_ONLY)
+    assert asked == {"whole": [True], "unit": [False] * units}
+    assert code == 1 and [(i["path"], i["line"]) for i in json.loads(out)["issues"]] == bugs, err
+
+
+@pytest.mark.parametrize(("files", "units"), NO_UNIT.values(), ids=NO_UNIT)
+def test_without_the_graph_what_no_unit_holds_makes_the_review_incomplete(git_repo, monkeypatch, files, units):
+    """There no other review runs beside the units."""
+    repo, [(path, _line)], asked = _change(git_repo, monkeypatch, files)
+    code, out, err = run(repo, *UNITS_ONLY, "--no-graph-context")
+    said = json.loads(out)
+    assert (code, said["verdict"], asked) == (2, "incomplete", {"whole": [], "unit": [False] * units}), err
+    assert [path in problem for problem in said["problems"]] == [True]
+    assert (said["headline"] == "This change has no review") == (not units)
+
+
+def _both(git_repo, monkeypatch):
+    """A bug in Python, which a unit has, and one in TypeScript, which only the question about the whole change has."""
+    return _change(git_repo, monkeypatch, {"shop/pay.py": _python(3, bug=1), "src/pay.ts": _typescript(5, bug=3)})
+
+
+@pytest.mark.parametrize("failed", ["whole", "unit"])
+def test_what_one_of_the_two_found_stands_when_the_other_gets_no_answer(git_repo, monkeypatch, failed):
+    """The review ended with an error and printed none of it."""
+    repo, bugs, _asked = _both(git_repo, monkeypatch)
+    _name, answers = backend.pick("")
+
+    def complete(prompt: str, model: str) -> str:
+        if failed == ("whole" if "## Diff" in prompt else "unit"):
+            raise RuntimeError("401 Incorrect API key provided: made-up")
+        return answers(prompt, model)
+
+    monkeypatch.setattr(backend, "pick", lambda _name: ("fake", complete))
+    monkeypatch.setattr("code_intel.review.unit_pass._wait", lambda _s: None)
+    code, out, err = run(repo, *UNITS_ONLY)
+    said = json.loads(out)
+    found = sorted((i["path"], i["line"]) for i in said["issues"])
+    assert (code, said["verdict"], found) == (2, "incomplete", bugs[:1] if failed == "whole" else bugs), err
+    [problem] = said["problems"]
+    assert "gave no answer" in problem or "no unit got an answer" in problem
+    assert "made-up" in err and "made-up" not in out
+
+
+@pytest.mark.parametrize("lost", ["a draw", "a part"])
+def test_what_a_service_says_of_a_lost_answer_is_for_the_error_output_alone(git_repo, monkeypatch, lost):
+    """A report is posted, and the words can hold a piece of a key: they stood in its notes, or its problems, where another answer came."""
+    repo, bugs, _asked = _both(git_repo, monkeypatch)
+    _name, answers = backend.pick("")
+    if lost == "a part":
+        monkeypatch.setattr("code_intel.review.llm.room", lambda _model: 700)
+    come = itertools.count()
+
+    def complete(prompt: str, model: str) -> str:
+        if "## Diff" in prompt and ("+++ b/src/pay.ts" in prompt if lost == "a part" else not next(come)):
+            raise RuntimeError("401 Incorrect API key provided: made-up")
+        return answers(prompt, model)
+
+    monkeypatch.setattr(backend, "pick", lambda _name: ("fake", complete))
+    code, out, err = run(repo, *UNITS_ONLY, "--draws", "2")
+    said = json.loads(out)
+    assert "made-up" in err and "made-up" not in out and bugs[0] in [(i["path"], i["line"]) for i in said["issues"]], (out, err)
+    if lost == "a part":
+        assert code == 2 and all("src/pay.ts" in why and "the error output has the reason" in why for why in said["problems"]), said[
+            "problems"
+        ]
+    else:
+        assert code == 1 and any("1 of 2 answers did not come" in note for note in said["notes"]), said["notes"]
+
+
+def _checker(monkeypatch, refuted: str, code: str, one: bool = False) -> list[str]:
+    """A checker that refutes, by this *code*, each finding whose question has these words, and what it was asked. *one*: asked about all that is left, it says
+    that each is the failure of the first."""
+    checked = []
+
+    def check(prompt: str, _model: str) -> str:
+        if "## The candidates" in prompt:
+            return json.dumps({"verdicts": [{"id": n, "real": "yes", "same_as": 1 if one and n > 1 else None} for n in (1, 2, 3)]})
+        checked.append(prompt)
+        return json.dumps({"wrong_at_this_commit": "yes", "proof": code} if refuted in prompt else {"wrong_at_this_commit": "no"})
+
+    monkeypatch.setattr(backend, "checker", lambda _name: ("fake", check, "checker-x"))
+    return checked
+
+
+CHECKED = [arg if arg != "none" else "auto" for arg in UNITS_ONLY]
+
+
+@pytest.mark.parametrize(("apart", "one"), [(0, False), (1, True)], ids=["two failures on one line", "one failure, named a line apart"])
+def test_each_finding_has_its_own_check_and_the_checker_says_which_are_one(git_repo, monkeypatch, apart, one):
+    """What the checker refutes is dropped, as with units alone. Where two findings stand decides nothing: of two failures on one line one got the fix of the other."""
+    repo, [in_python, in_typescript], _asked = _both(git_repo, monkeypatch)
+    _name, answers = backend.pick("")
+
+    def complete(prompt: str, model: str) -> str:
+        said = json.loads(answers(prompt, model))
+        for issue in said["issues"] if "## Diff" in prompt else ():
+            issue |= {"line": issue["line"] - apart, "severity": "low", "fix": "Multiply."}
+        return json.dumps(said)
+
+    monkeypatch.setattr(backend, "pick", lambda _name: ("fake", complete))
+    checked = _checker(monkeypatch, in_typescript[0], "return a - b;", one)
+    code, out, err = run(repo, *CHECKED)
+    graver, *others = json.loads(out)["issues"]
+    assert len(checked) == 3 and code == 1 and (graver["path"], graver["line"], graver["what"]) == (*in_python, "It is taken off."), err
+    assert ("The price falls." in str(graver), graver["fix"], len(others)) == ((True, "Multiply.", 0) if one else (False, "", 1))
+
+
+def test_one_failure_that_an_answer_calls_older_is_one_new_issue_and_one_old(git_repo, monkeypatch):
+    """The checker named the old one for both of the others, and these two were shown as two."""
+    repo, [(path, line), _in_typescript], _asked = _both(git_repo, monkeypatch)
+
+    def complete(prompt: str, _model: str) -> str:
+        found = (
+            [{"path": path, "line": line, "what": "It is taken off.", "severity": "high"}] if "a - b" in prompt and path in prompt else []
+        )
+        if "## Diff" in prompt:
+            found = [found[0] | {"what": "The price falls."}, found[0] | {"line": line - 1, "what": "It was so.", "new": False}]
+        return json.dumps({"verdict": "bug", "issues": found})
+
+    monkeypatch.setattr(backend, "pick", lambda _name: ("fake", complete))
+    _checker(monkeypatch, "nothing", "", one=True)
+    _code, out, err = run(repo, *CHECKED)
+    said = json.loads(out)
+    assert (len(said["issues"]), [i["what"] for i in said["pre_existing"]]) == (1, ["It was so."]), err
+
+
+def test_who_cannot_read_which_findings_are_one_says_so(git_repo, monkeypatch):
+    repo, _bugs, _asked = _both(git_repo, monkeypatch)
+    monkeypatch.setattr(backend, "checker", lambda _name: ("fake", lambda _prompt, _model: "They look fine.", "checker-x"))
+    _code, out, _err = run(repo, *CHECKED)
+    said = json.loads(out)
+    assert len(said["issues"]) == 3 and any("whether two of the issues are one" in note for note in said["notes"])
+
+
+def test_a_finding_stands_where_the_units_finding_on_its_line_is_refuted(git_repo, monkeypatch):
+    """The end of a long line has the bug; the unit, which shows its beginning, names something else there."""
+    repo, [(path, line)], _asked = _change(git_repo, monkeypatch, NO_UNIT["the end of a long line"][0])
+    _name, answers = backend.pick("")
+
+    def complete(prompt: str, model: str) -> str:
+        if "## Diff" in prompt:
+            return answers(prompt, model)
+        return json.dumps({"verdict": "bug", "issues": [{"path": path, "line": line, "what": "The text is long.", "severity": "low"}]})
+
+    monkeypatch.setattr(backend, "pick", lambda _name: ("fake", complete))
+    checked = _checker(monkeypatch, "The text is long.", "def pay(a, b):")
+    code, out, err = run(repo, *CHECKED)
+    [issue] = json.loads(out)["issues"]
+    assert len(checked) == 2 and (code, issue["what"], issue["severity"]) == (1, "The price falls.", "high"), err
+    assert "The text is long." not in str(issue)
+
+
+def test_docs_tests_and_lock_files_beside_units_ask_nothing_more(git_repo, monkeypatch):
+    beside = {"README.md": "new\n", "tests/test_pay.py": "def test_pay():\n    assert 'new'\n", "poetry.lock": "new\n"}
+    repo, _bugs, asked = _change(git_repo, monkeypatch, {"shop/pay.py": _python(3, bug=1), **beside})
+    code, _out, err = run(repo, *UNITS_ONLY)
+    assert (code, asked["whole"], sorted(asked["unit"])) == (1, [], [False, False, True]), err  # the three are asked side by side
 
 
 def test_the_unit_calls_run_while_the_whole_change_review_does(shop, model, monkeypatch):
