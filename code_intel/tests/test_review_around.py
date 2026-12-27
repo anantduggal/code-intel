@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import sys
 import time
@@ -21,7 +22,8 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.intent.pull_requests import PullRequest
 from code_intel.review import around, flows
-from code_intel.review.backend import EXEC_ENV
+from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL, EXEC_ENV, GRAPH_MODEL
+from code_intel.review.cli import _ASKS_NOTHING_MORE
 from code_intel.review.issues import OLDER
 from code_intel.review.pull_request import PushedChange
 from code_intel.tests.test_review_quick import EMPTY, Codex, codex, shop  # noqa: F401 -- fixtures
@@ -101,6 +103,25 @@ def test_an_account_without_the_cheaper_model_is_reviewed_by_the_one_that_it_has
         done.output
     )
     assert "gpt-6.2-sol" not in done.output and "gpt-6.1-sol via codex" in _review(shop, "--model", "gpt-6.1-sol").stdout
+
+
+def test_the_help_names_each_option_that_keeps_the_agent(shop, codex, graph):  # noqa: F811
+    """Any other one takes it away, and nothing said so."""
+    review = cli.commands["review"]
+    beside = " ".join(str(review.help).split()).partition("These options keep the agent: ")[2].partition(". Any other one")[0]
+    keep = {param.opts[0] for param in review.params if param.name in _ASKS_NOTHING_MORE - {"range_spec", "quick"}}
+    assert {*re.findall(r"--[a-z-]+", beside)} == {*keep, "--fail-on"}, beside
+    graph([OUTSIDE])
+    agent = "gpt-6.2-sol reads this change with the code graph"
+    for option, value in (("--fail-on", "never"), ("--draws", "1"), ("--checker", "none"), ("--min-severity", "info")):
+        assert (agent in _review(shop, option, value).stderr) == (option in beside), option
+
+
+def test_the_help_names_the_models_that_read_a_change_and_the_report_that_comes_out(shop, codex, graph):  # noqa: F811
+    helps = {option.name: getattr(option, "help", "") for option in cli.commands["review"].params}
+    assert all(model in helps["review_model"] for model in (CLAUDE_MODEL, GRAPH_MODEL, CODEX_MODEL)), helps["review_model"]
+    graph([OUTSIDE])
+    assert json.loads(_review(shop, "--format", "json").stdout)["schema"] in helps["fmt"], helps["fmt"]
 
 
 def test_an_older_issue_stands_where_its_severity_puts_it_says_so_and_closes_no_gate(shop, codex, graph):  # noqa: F811

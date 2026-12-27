@@ -73,46 +73,56 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
 @click.option("--repo", default=".", show_default=True, help="The repository, or a folder in it: the whole change is reviewed")
 @click.option("--format", "fmt", type=click.Choice(["text", "json", "markdown"]), default="text", show_default=True,
               help="Output: text for a terminal, markdown for a pull-request body, json for tools (the "
-                   "code-intel.review/1 report)")
+                   "code-intel.review/2 report)")
 @click.option("--min-severity", type=click.Choice(list(SEVERITIES)), default="info", show_default=True,
-              help="Leave out findings below this severity")
-@click.option("--max-findings", type=int, default=50, show_default=True, help="Most findings to report (ranked)")
+              help="Leave code-intel's own findings below this out of the JSON, and out of what --fail-on error or warning counts. "
+                   "The issues are all shown")
+@click.option("--max-findings", type=int, default=50, show_default=True, help="Most of code-intel's own findings in the JSON (ranked). "
+              "The issues are all shown")
 @click.option("--fail-on", type=click.Choice(["high", "medium", "low", "blocker", "major", "minor", "error", "warning", "never"]), default="never",
-              show_default=True, help="Exit 1 when an issue of this severity (or worse) remains; error / warning: when a "
-                                      "graph finding of that severity remains")
+              show_default=True, help="Exit 1 when an issue remains that is so severe or worse (high, medium, low) or so well proven or "
+                                      "better (blocker, major, minor), or a graph finding of that severity (error, warning). An issue "
+                                      "that is older than the change does not count. Exit 2 when a part of the change was not read (where "
+                                      "the change is too large for one review: only with this option, and only where no issue gives 1)")
 @click.option("--no-model", is_flag=True, default=False,
-              help="code-intel's checks alone, with no model (for CI). By default a model reviews the change over "
-                   "code-intel's facts, and every issue it raises is checked against the graph")
+              help="code-intel's checks alone, with no model (for CI). By default a model reviews the change")
 @click.option("--plain", is_flag=True, default=False,
               help="The plain-model control of an evaluation: the same model, prompt and answer, with no code-intel "
-                   "(no graph, no facts, no grounding)")
+                   "(no graph, no facts, no grounding but that an issue is on or near a changed line)")
 @click.option("--backend", type=click.Choice(["auto", "api", "claude", "claude-agent", "codex"]), default="auto", show_default=True,
               help="The model: auto = codex when you are logged in there, else the Anthropic API when ANTHROPIC_API_KEY is set, "
-                   "else the claude CLI; with an option that needs the graph or a second answer, Claude comes "
-                   "first, and with --model Claude reviews it; "
+                   "else the claude CLI; with an option that takes the agent away (see above) Claude "
+                   "comes first, but for --quick and --checker claude, and with --model Claude reviews it; "
                    "claude-agent = the claude CLI that may also read the repository at the change's head (read-only "
                    "tools, many turns): slower and costlier, it follows callers and callees the prompt does not show; "
-                   "codex = the codex CLI, which reads the change's head with code-intel's own read-only tools and runs no "
-                   "command: one model, asked once, unless --draws or --checker say more")
+                   "codex = the codex CLI, which runs no command and reads the change's head with code-intel's own read-only "
+                   "tools: an agent that searches the code graph, for a long change one for each of its parts, or one of the "
+                   "other reviews (see above)")
 @click.option("--model", "review_model", default=None,
-              help="Model for the review [default: claude-opus-5-5, or the codex model with codex]")
-@click.option("--max-issues", type=click.IntRange(min=1), default=None, help="Most issues the model reports [default: every one it finds]")
+              help="Model for the review [default: claude-opus-5-5; with codex gpt-6.2-sol where it searches the code graph and codex lists "
+                   "that model for your account, else gpt-6.3-astra]. One that you name without --backend codex is a Claude model")
+@click.option("--max-issues", type=click.IntRange(min=1), default=None,
+              help="Codex as an agent: show at most so many of its issues; it looks for all, and a note counts the rest. Any other review "
+                   "asks each answer for so many, so it can show more; --prompt-file, --units-only and --no-model do not use it [default: all]")
 @click.option("--graph-tools", "graph_tools", is_flag=True, default=False,
-              help="With --backend codex: give the model code-intel's graph of the change's head as read-only tools it "
-                   "calls while it reviews (review_context first, then context, callers, search, impact, coupling, why), "
-                   "served from the review's own graph. The JSON report's stats record each draw's calls")
+              help="With --backend codex: a review over code-intel's facts in which the model also has the graph of the change's "
+                   "head as read-only tools (review_context first, then context, callers, search, impact, coupling, why). "
+                   "Without this Codex searches the graph as an agent (see above). "
+                   "The JSON report's stats record each draw's calls")
 @click.option("--prompt-file", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None,
               help="Ask the model with this prompt instead of the review's own: its {diff}, {evidence}, {base}, {head} "
                    "and {description} are filled in (code-intel's evidence block follows the text when it has no "
                    "{evidence}); the answer may list issues, or findings with path, line, title and body")
-@click.option("--draws", type=int, default=None, show_default="2; with codex 1",
-              help="Ask the model this many times; every place any answer reports is shown once")
+@click.option("--draws", type=int, default=None, show_default="2; with codex 1, but for --units",
+              help="Ask the model this many times and keep all that any answer reports; where a second model checks, it says which are "
+                   "the same. More than 1 is a review over the facts")
 @click.option("--checker", type=click.Choice(["auto", "codex", "claude", "none"]), default=None,
-              show_default="auto; with codex none",
-              help="The other model family that checks every candidate issue against the code at base and head and "
-                   "the code its cited facts point at; one it rejects moves to NOTES with the reason (auto: codex when "
-                   "on PATH, else the issues say UNVERIFIED). With --verify, auto checks each finding with the family "
-                   "that did not write it (its family / reviewer / model / arm field), and a no drops it")
+              show_default="auto; with codex none, but for --units and --verify",
+              help="Who checks every issue against the code at base and head: one that it rejects stays, marked DISPUTED, behind the "
+                   "others of its severity (with --units-only it is dropped, where the checker quotes the code that shows it). auto: the other model family (Codex for Claude, Claude for Codex), or the same one where that is missing, and "
+                   "the review says so. claude: Codex reviews over the facts, where you are logged in there, and Claude checks. With "
+                   "--verify, auto checks each finding with the family that did not write it (its family / reviewer / model / arm "
+                   "field), and a no ranks it last")
 @click.option("--cache/--no-cache", default=True, show_default=True,
               help="Reuse graph snapshots of unchanged trees (in <repo>/.code-intel/review-cache)")
 @click.option("--llm", is_flag=True, default=False,
@@ -129,7 +139,7 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
                    "lines (marked when outside the diff), tests, the hunk (what a reviewer or a model reads)")
 @click.option("--reach", "with_reach", is_flag=True, default=False,
               help="Also print the code the diff does not show: callers 1 hop up and callees 2 hops down from the "
-                   "changed symbols, nearest first, with line numbers (with --llm, the model gets it too)")
+                   "changed symbols, nearest first, with line numbers. The model of a review over the facts gets it in any case")
 @click.option("--reach-tokens", type=int, default=8_000, show_default=True, help="Token budget for --reach")
 @click.option("--reach-order", type=click.Choice(["nearest", "facts"]), default="nearest", show_default=True,
               help="The order of the code outside the diff (--reach, and the model's prompt): nearest = the hop, callees "
@@ -160,10 +170,11 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
               help="Interpreter for --run-tests-here (default: the one running code-intel)")
 @click.option("--test-env", multiple=True, metavar="NAME", help="Also pass this variable to --run-tests-here. Repeat for more.")
 @click.option("--description", default=None, metavar="FILE", type=click.Path(exists=True, dir_okay=False, allow_dash=True),
-              help="The pull request's title and text ('-' reads stdin): an issue that it names and accepts is left out, and "
-                   "listed as such. A review with the graph also checks the text against the change. Without it a review by a model "
-                   "that takes in the commits of your open pull request reads its text: from the GitHub run, or through gh. The review "
-                   "by codex with the graph reads the text with the change, as a reviewer does, and tells how many it left out")
+              help="The pull request's title and text ('-' reads stdin): what it names and accepts is no issue, and stands below the "
+                   "issues, under LEFT OUT (Codex as an agent keeps one that is graded high or not graded). Without this option a review by "
+                   "a model that takes in the commits of your open pull request reads its text: from the GitHub run, or through gh. Codex as "
+                   "an agent reads the text with the change, as a reviewer does. Over the facts, and with --no-model, a text that you give, "
+                   "or that of --pr, is also checked against the change")
 @click.option("--no-description", is_flag=True, default=False, help="Do not look for a pull request to read its text")
 @click.option("--rules", "with_rules", is_flag=True, default=False,
               help="Also note what the repository's own contributor rules (AGENTS.md, CONTRIBUTING, the PR template...; "
@@ -185,17 +196,16 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
                    "of code it touches (async, data-model fields, config keys, ...), and the per-class checklists no "
                    "skill replaces. What loaded and why is in the JSON report's stats.plan")
 @click.option("--rules-off", "rules_off", multiple=True, metavar="RULE",
-              help="Drop the findings of this graph rule before anything reads them (repeatable): the review, or a "
-                   "comparison, without one rule")
+              help="Drop the findings of this graph rule (repeatable). The facts that the model gets are made before that")
 @click.option("--quick", is_flag=True, default=False,
-              help="A review by Codex in about half the time: it writes only the problems, and how each comes about and its fix come after them")
+              help="A shorter review by Codex, without the code graph: it writes only the problems, and how each comes about and its fix "
+                   "come after them")
 @click.option("--speed", type=click.Choice(["standard", "fast", "ultrafast"]), default=None, show_default="the one in your Codex config",
               help="How quickly Codex answers in this review. The quicker ones cost more: with gpt-6.2-sol 2 times the standard price for fast "
                    "and 3 times for ultrafast (6 from 1 March 2027). The review reads as much at each, and its first line says the speed and the price")
 @click.option("--units", "units", is_flag=True, default=False,
-              help="Unit review: the model reviews each changed function, method, class or module block alone, with "
-                   "one generic question set; one verify call per finding (the other model family) drops what is wrong "
-                   "at this commit")
+              help="Also review each changed function, method, class or module block alone, with one generic question set. What it finds "
+                   "joins the review of the whole change and is checked with it (--units-only: these alone)")
 @click.option("--no-graph-context", "no_graph_context", is_flag=True, default=False,
               help="With --units: each unit is its diff and body alone (no callers, callees, tests or linked units), and "
                    "no graph is built")
@@ -221,7 +231,7 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
 @click.option("--out", "out_path", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Also write the JSON report to this file")
 @click.option("--verbose", is_flag=True, default=False,
-              help="Print progress on stderr: the graph snapshots as they build, and each model call")
+              help="Print progress on stderr: the graph snapshots as they build, and each model call. Codex as an agent prints none of it")
 def review_command(range_spec: str | None, target: str | None, repo: str, fmt: str, min_severity: str, max_findings: int, fail_on: str,
                    no_model: bool, plain: bool, backend: str, review_model: str | None, max_issues: int | None, draws: int | None, checker: str | None,
                    cache: bool, llm: bool, llm_model: str, llm_findings: int | None, llm_draws: int,
@@ -235,10 +245,21 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
                    package_contracts: bool = False, site_packages: tuple[Path, ...] = (), peers: bool = False,
                    units_only: bool = False, flags_last: bool = False, number: int | None = None,
                    quick: bool = False, speed: str | None = None) -> None:
-    """Review a change: a model reads it over code-intel's facts (callers and callees to depth 2, the tests that reach
-    it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, the most
-    severe on top, each with its severity, its place, one sentence, code-intel's evidence, how well it is proven, and a fix.
-    With --backend codex and no option that needs the graph, codex reads the files itself, and all it says is shown."""
+    """Review a change: a model reads it with the code graph. ISSUES come first, the most severe on top, each with its
+    severity, its place, one sentence and the evidence.
+
+    With a codex login Codex reviews it as an agent: it searches the graph, which has your change built in, inside the change and
+    outside of it. Its issues are shown as it says them, and it is asked for no fix. With --quick, and where there is no graph for your
+    change, Codex reviews without the graph.
+
+    These options keep the agent: --base, --pr, --repo, --format, --out, --verbose, --cache, --max-issues, --speed, --description,
+    --no-description, --draws 1, --checker none, --fail-on high, medium, low or never, --backend codex and with it --model. Any other
+    one takes it away, also a harmless one such as --min-severity, and so does --model alone, which names a Claude model.
+
+    Without the agent, and where an option says nothing else, a model reviews the change over code-intel's facts: what the graph says of
+    each changed function (callers up to two calls away, what it calls up to three, the tests that reach it, the graph checks). That is
+    Claude, or Codex with --backend codex, and with a codex login also with --checker claude or where there is no Claude. Every issue is
+    checked against the graph, and says how well it is proven and how to fix it."""
     from code_intel.review.backend import (
         CLAUDE_MODEL,
         CODEX_MODEL,

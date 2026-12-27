@@ -73,8 +73,8 @@ and Cursor: start the agent in the folder `click`, approve the server `codeintel
   It reads local git, with no network and no build step ([Why](docs/why.md)).
 - **Code review:** `code-intel review main...HEAD --no-model` builds the graph of both sides of a diff and reports broken calls,
   removed-but-used symbols, API breaks, override drift, logic flips and new dead code, each with `path:line`
-  evidence. The same findings appear in the pull-request comment. Without `--no-model` a model reviews the diff
-  ([Code review](docs/review.md)).
+  evidence. The same findings appear in the pull-request comment. Without `--no-model` a model reviews the change: Codex, as
+  an agent that searches this graph, or Claude over its facts ([Code review](docs/review.md)).
 - **Companion files:** before you commit, `code-intel companions` lists up to three tracked files that often change
   with your staged paths or have similar filenames, each shared change with the commit to inspect. Pass paths to ask
   before staging. It needs only local git, no graph ([Companion files](docs/companions.md)).

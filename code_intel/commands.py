@@ -112,8 +112,8 @@ _ROWS = (
     _Row(
         "review",
         "code_intel.review.cli:review_command",
-        "Review a change: a model reads it over code-intel's facts (callers and callees to depth 2, the tests that reach it, "
-        "the graph checks), and every issue it raises is checked against the graph.",
+        "Review a change: a model reads it with the code graph. ISSUES come first, the most severe on top, each with its "
+        "severity, its place, one sentence and the evidence.",
     ),
     _Row(
         "review-blast",
