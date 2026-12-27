@@ -14,6 +14,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.review import backend
+from code_intel.tests.test_review_issues import plays
 
 ASK_THE_SERVICE = backend._account_is_gone  # the tests' own guard puts another one in its place
 #: A codex that answers as version 0.179 does: what it says to each question, by its method.
@@ -110,7 +111,7 @@ def shop(git_repo, monkeypatch, tmp_path):
         repo.checks += 1
         return True
 
-    monkeypatch.setattr(backend.subprocess, "run", fake)
+    plays(monkeypatch, fake)
     monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}" if name in repo.there else None)
     monkeypatch.setattr(backend, "_hands_left", lambda _env, _cwd: [])
     monkeypatch.setattr(backend, "_account_is_gone", out)

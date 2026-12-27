@@ -15,6 +15,7 @@ from code_intel.review.crosscheck import _verdicts
 from code_intel.review.design import parse_design
 from code_intel.review.llm import parse_findings, parse_issues, parse_walk
 from code_intel.review.verify import load_findings
+from code_intel.tests.test_review_issues import plays
 
 PARSERS = [
     ("issues", parse_issues),
@@ -89,7 +90,7 @@ def test_an_answer_of_the_claude_program_that_reached_its_limit_is_a_cut_one(mon
     """It can end behind a closed bracket, and then its text alone does not say so."""
     said = {"result": f"{ROW}", "stop_reason": stopped, "usage": {}}
     ran = subprocess.CompletedProcess([], 0, json.dumps(said), "")
-    monkeypatch.setattr(backend.subprocess, "run", lambda *_a, **_k: ran)
+    plays(monkeypatch, lambda *_a, **_k: ran)
     if stopped == "max_tokens":
         with pytest.raises(UnreadAnswer, match="output token limit"):
             backend.claude_complete("a question", "claude-opus-5-6")

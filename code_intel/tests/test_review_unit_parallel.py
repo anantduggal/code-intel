@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import threading
+from concurrent.futures import ALL_COMPLETED, wait
 from typing import Any
 
 import pytest
@@ -106,12 +107,12 @@ def test_after_a_failed_call_no_call_starts(monkeypatch):
     lock = threading.Lock()
     seen = threading.Event()
 
-    class Pool(latency.ThreadPoolExecutor):
-        def shutdown(self, *args, **kwargs):  # the pool closes after the failure was seen: until then the others run
+    def waits(futures, return_when=ALL_COMPLETED):  # for the running ones after the failure was seen: until then they run
+        if return_when == ALL_COMPLETED:
             seen.set()
-            super().shutdown(*args, **kwargs)
+        return wait(futures, return_when=return_when)
 
-    monkeypatch.setattr(latency, "ThreadPoolExecutor", Pool)
+    monkeypatch.setattr(latency, "wait_heard", waits)
 
     def call(n: int):
         def go() -> int:

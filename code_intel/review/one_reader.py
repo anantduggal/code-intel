@@ -46,7 +46,6 @@ from code_intel.review.flows import (
     Flows,
     Unread,
     _apart,
-    _beside,
     _by_tools,
     _checked,
     _effort,
@@ -67,7 +66,7 @@ from code_intel.review.flows import (
 )
 from code_intel.review.graph_tools import Clock, GraphTools
 from code_intel.review.issues import Issue, as_one
-from code_intel.review.latency import wait_heard
+from code_intel.review.latency import beside, wait_heard
 from code_intel.review.llm import AT_ONCE, _answer_object, in_parts, unread_in
 from code_intel.review.model import Report
 from code_intel.review.price import Use
@@ -321,7 +320,7 @@ def review(
         scratch_folder() as scratch,
         ExitStack() as end,
         stopped,
-        _beside(stopped, AT_ONCE) as pool,
+        beside(stopped, AT_ONCE) as pool,
     ):  # who asks the graph ends before it goes
 
         def at_once(report: Report, change: str) -> None:

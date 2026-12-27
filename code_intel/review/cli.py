@@ -22,6 +22,7 @@ from click.utils import PacifyFlushWrapper
 from code_intel.qa.rules import check_rule_requirements
 from code_intel.review.engine import _merge
 from code_intel.review.model import ISSUES_SCHEMA, SEVERITIES, Report
+from code_intel.review.scratch import stop_is_heard
 from code_intel.review.severity import SEVERITIES as HOW_BAD
 from code_intel.review.severity import UNGRADED
 
@@ -334,6 +335,7 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
         raise click.UsageError("--base names the branch for a review without RANGE: give one of the two")
     if number and (range_spec or target):
         raise click.UsageError("--pr names the change and the branch it goes to: give it without RANGE and --base")
+    ctx.with_resource(stop_is_heard())  # SIGTERM too ends what it asked and removes its folders, between two questions as well
     repo_path = _top(repo)
     if not (no_model or dump_units or verify_path):
         if backend == "codex" and os.environ.get(EXEC_ENV):
@@ -469,9 +471,9 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     if units and not no_model:  # the units' calls run while the whole-change draws do; their findings join those drafts
         from code_intel.review.latency import meanwhile
 
-        units_ran = meanwhile(functools.partial(_unit_drafts, repo_path, report, backend, model=review_model, draws=draws, log=log,
-                                                graph=True, packages=packages if package_contracts else None, peers=peers,
-                                                alone=False))
+        units_ran = ctx.with_resource(meanwhile(functools.partial(  # they end with the review, never after it
+            _unit_drafts, repo_path, report, backend, model=review_model, draws=draws, log=log, graph=True,
+            packages=packages if package_contracts else None, peers=peers, alone=False)))
     says, words = said, None
     if with_graph and not said and asked is not None:
         words = _of_whom(repo_path, report, asked)  # this review reads it with the change, so it has to be there when the first question is asked
@@ -515,9 +517,6 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
             except (Exception, SystemExit):
                 if without:  # no answer will say it
                     note(without)
-                if units_ran is not None:  # the unit calls end with the review, never after it
-                    with contextlib.suppress(Exception, SystemExit):
-                        units_ran()
                 raise
         answer.notes += [without] if without else []
     if units_ran is not None:
@@ -674,7 +673,8 @@ def _emit_with_fixes(repo: Path, report: Report, answer: Answer, model: str, fil
     from code_intel.review.price import counted, price_line
     from code_intel.review.render import render_fixes
 
-    fixes, waited = explain(answer.issues, repo, report, counted(codex_complete, _calls(report)), model), time.perf_counter()
+    asked = explain(answer.issues, repo, report, counted(codex_complete, _calls(report)), model)
+    fixes, waited = click.get_current_context().with_resource(asked), time.perf_counter()
     report = filtered(report, answer)
     if fmt == "text":
         report.stats["total_s"] = round(time.perf_counter() - started, 1)  # what the user waited for the problems; the price comes at the end
