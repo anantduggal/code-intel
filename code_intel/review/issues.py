@@ -26,12 +26,13 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from pathlib import PurePosixPath
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from code_intel.review.checks import qual_of
+from code_intel.review.linemap import parse_unified
 from code_intel.review.reach import changed_symbols, walk
 from code_intel.review.severity import SEVERITIES, UNGRADED, of_rule, said, worst_first
 from code_intel.review.verify import Verifier, claim_of
@@ -141,7 +142,6 @@ class Answer:
     unchecked: str = ""  # why stage 4 did not run, when a model review ran without it
     repeats: int = 0  # claims that report the failure of another one, as the checker says: shown as one, with the words of both
     pre_existing: list[Issue] = field(default_factory=list)  # BUGS ALREADY THERE: real, not from this change
-    among_issues: bool = False  # the JSON has these behind the issues, as a review by Codex always gave them, each with ``older``
     too_large: list[str] = field(default_factory=list)  # which of the report's problems are that the change is too large for one review
     unreachable: int = 0  # issues no listed call site can reach (kept, minor, last)
     design: list[DesignNote] = field(default_factory=list)  # with --docs-context: the decisions the change makes
@@ -206,8 +206,6 @@ class Answer:
         self.graph_flags = flags[keep:] + self.graph_flags
 
     def to_dict(self) -> dict[str, Any]:
-        if self.among_issues:
-            return replace(self, issues=[*self.issues, *self.pre_existing], pre_existing=[], among_issues=False).to_dict()
         return {
             "verdict": self.verdict(),
             "headline": self.headline(),
@@ -267,11 +265,37 @@ def answer(
 
 def as_said(report: Report, claims: list[dict[str, object]], model: str) -> Answer:
     """Every claim of a model that read the repository itself: none is proven, moved or left out. One the model calls older than
-    the change says so."""
-    issues = [_plain(raw) for raw in claims]
+    the change says so, but not on a line that the change writes."""
+    issues, wrote = [_plain(raw) for raw in claims], _Wrote(parse_unified(report.change))
     for issue, raw in zip(issues, claims, strict=True):
-        issue.proof, issue.why = UNRANKED, OLDER if raw.get("new") is False else ""
+        issue.proof, issue.why = UNRANKED, OLDER if raw.get("new") is False and not wrote.the_line_of(issue) else ""
     return Answer(issues=issues, notes=list(report.notes), model=model, claims=len(claims), read=_read(report))
+
+
+class _Wrote:
+    """The lines that a *diff* writes itself. One that stood whole in what it takes away is only moved, and an edit that has the same text on other lines is only laid
+    out anew: there the reader's word counts that a fault is older."""
+
+    def __init__(self, diff: Diff | None) -> None:
+        files = diff.files if diff is not None else []
+        gone = {_bare(text) for f in files for hunk in f.hunks for text in hunk.removed.values()}
+        self._lines = {
+            (f.new_path, n)
+            for f in files
+            for hunk in f.hunks
+            for was, now in hunk.edits()
+            if _bare(*was) != _bare(*now.values())
+            for n, text in now.items()
+            if _bare(text) not in gone
+        }
+
+    def the_line_of(self, issue: Issue) -> bool:
+        return not issue.side and (issue.path, issue.line) in self._lines
+
+
+def _bare(*lines: str) -> str:
+    """Without what another layout alters: blanks, and the comma before a bracket that closes or at the end."""
+    return re.sub(r",(?=[)\]}]|$)", "", "".join("".join(lines).split()))
 
 
 def _read(report: Report) -> str:
@@ -281,10 +305,10 @@ def _read(report: Report) -> str:
 def _plain_answer(report: Report, claims: list[dict[str, Any]], model: str, diff: Diff | None) -> Answer:
     """The plain control's answer: the diff-only part of grounding (on a changed line, or near one) and nothing of the
     graph, so the two arms differ by code-intel alone. A claim away from the diff is a note, as in the review."""
-    out = Answer(notes=list(report.notes), model=model, claims=len(claims), read=_read(report))
+    out, wrote = Answer(notes=list(report.notes), model=model, claims=len(claims), read=_read(report)), _Wrote(diff)
     for raw in claims:
         issue = _plain(raw)
-        if raw.get("new") is False:
+        if raw.get("new") is False and not wrote.the_line_of(issue):
             issue.proof, issue.why = "pre-existing", OLDER
         if diff is None or _on_diff(diff, issue.path, issue.line):
             out.issues.append(issue)
@@ -488,7 +512,7 @@ def ground(
     graph's reason (never dropped: a reader can still see them), and counted by reason. *trail*, when given, gets
     each claim's verdict in order."""
     ctx = report.context
-    verifier, facts = Verifier(ctx, report), Facts(ctx, report)
+    verifier, facts, wrote = Verifier(ctx, report), Facts(ctx, report), _Wrote(ctx.diff if ctx is not None else None)
     kept, notes, demoted = [], [], Counter()
     for raw in claims:
         verdict = verifier(
@@ -517,7 +541,8 @@ def ground(
         issue.fix_at = facts.fix_sites(issue)
         if facts.unverified(issue):
             issue.why += "; UNVERIFIED: a claim outside the change that cites no code-intel result"
-        if raw.get("new") is False and issue.proof != "blocker":  # the reviewer says the base already had it
+        # the reviewer says the base already had it
+        if raw.get("new") is False and issue.proof != "blocker" and not wrote.the_line_of(issue):
             issue.proof, issue.why = "pre-existing", issue.why + "; the reviewer: the base already had it"
         kept.append(issue)
     return kept, notes, demoted

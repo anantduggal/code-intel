@@ -102,10 +102,18 @@ def test_an_account_without_the_cheaper_model_is_reviewed_by_the_one_that_it_has
     assert "gpt-6.2-sol" not in done.output and "gpt-6.1-sol via codex" in _review(shop, "--model", "gpt-6.1-sol").stdout
 
 
-def test_an_older_issue_stands_behind_the_new_ones_and_closes_no_gate(shop, codex, graph):  # noqa: F811
-    graph([OUTSIDE | {"why": OLDER}, INSIDE])
+def test_an_older_issue_stands_where_its_severity_puts_it_says_so_and_closes_no_gate(shop, codex, graph):  # noqa: F811
+    """It stood behind all others and in a list of its own, also where it was the worst of the review."""
+    graph([INSIDE, OUTSIDE | {"why": OLDER}])
     data = json.loads(_review(shop, "--format", "json", "--fail-on", "high").stdout)
-    assert [(i["what"], i.get("older", False)) for i in data["issues"]] == [(INSIDE["what"], False), (OUTSIDE["what"], True)]
+    assert [(i["what"], i.get("older", False)) for i in data["issues"]] == [(OUTSIDE["what"], True), (INSIDE["what"], False)]
+    said, body = _review(shop).stdout, _review(shop, "--format", "markdown").stdout
+    assert said.index("2 issues: 1 high, 1 medium, 0 low") < said.index(OUTSIDE["what"]) < said.index(OLDER) < said.index(INSIDE["what"]), (
+        said
+    )
+    assert body.index(OUTSIDE["what"]) < body.index(OLDER) and '<!-- code-intel-review: {"high":0,"medium":1,"low":0} -->' in body, body
+    # the table stands on top, far from the words that say so
+    assert "| 1 | high, there before | `" in body and "| 2 | medium | `" in body, body
 
 
 @pytest.mark.parametrize("way", ["a comment", "the text of the pull request", "a text that is given"])
@@ -213,12 +221,10 @@ def test_a_limit_leaves_out_the_least_of_the_model_s_and_says_so(shop, codex, gr
     assert "gpt-mine reads this change with the code graph, at OpenAI, through your codex." in done.stderr, done.stderr
 
 
-def test_what_was_wrong_before_stands_apart_behind_what_the_change_brings(shop, codex, graph):  # noqa: F811
-    old = OUTSIDE | {"what": "An old one.", "severity": "high", "why": "It was so before this change."}
-    graph([old, INSIDE | {"severity": "low"}])
-    done = _review(shop, "--fail-on", "high")  # an old one is told and stops nobody
-    assert done.stdout.index(INSIDE["what"]) < done.stdout.index("BUGS ALREADY THERE") < done.stdout.index("An old one."), done.stdout
-    data = json.loads(_review(shop, "--max-issues", "1", "--format", "json").stdout)
+def test_an_older_issue_takes_no_place_from_a_new_one(shop, codex, graph):  # noqa: F811
+    """A severe one would push the new one out of a list that is cut, and with it open the gate."""
+    graph([OUTSIDE | {"why": OLDER}, INSIDE | {"severity": "low"}])
+    data = json.loads(_review(shop, "--max-issues", "1", "--fail-on", "low", "--format", "json", code=1).stdout)
     assert [i["what"] for i in data["issues"]] == [INSIDE["what"]] and data["pre_existing"] == []
 
 

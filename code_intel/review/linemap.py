@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_right
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -25,6 +26,22 @@ class Hunk:
     new_len: int
     removed: dict[int, str] = field(default_factory=dict)  # base line -> text
     added: dict[int, str] = field(default_factory=dict)  # head line -> text
+
+    def edits(self) -> Iterator[tuple[list[str], dict[int, str]]]:
+        """Each edit by itself, also where lines that stay stand between two: the lines that go, and those that come in their place."""
+        old, new = self.old_start, self.new_start
+        while old < self.old_start + self.old_len or new < self.new_start + self.new_len:
+            was, now = list[str](), dict[int, str]()
+            while old in self.removed:
+                was.append(self.removed[old])
+                old += 1
+            while new in self.added:
+                now[new] = self.added[new]
+                new += 1
+            if was or now:
+                yield was, now
+            else:
+                old, new = old + 1, new + 1
 
 
 @dataclass

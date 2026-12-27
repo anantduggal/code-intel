@@ -167,7 +167,7 @@ def test_a_point_of_the_worst_grade_or_without_one_stays_whatever_is_said_of_it(
 
 def test_what_the_second_reader_found_can_be_meant_as_well_and_what_was_wrong_before_is_not_asked(carts, monkeypatch, capsys):
     own = ISSUE | {"path": "shop/pay.py", "line": 4, "symbol": "pay", "what": "It ends with an error.", "severity": "medium"}
-    old = _points(["old"])[0] | {"new": False}
+    old = _points(["old"])[0] | {"line": 7, "new": False}  # a line that the change leaves as it was
     meant = _of(["own"], {"own": ("none", "An empty cart is an error from now on.")})
     ask, seen = _model(json.dumps({"issues": [own]}), alone=json.dumps({"issues": [old]}), meant=meant)
     said = _run(carts, monkeypatch, capsys, ask)

@@ -519,9 +519,8 @@ def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issue
     report.problems += found.first + found.problems
     answer = as_said(report, [], f"{model} via codex + code-intel")
     answer.read = answer.read if _calls(report) else "none"
-    shown = sorted(worst_first(found.issues), key=lambda issue: issue.older)[:max_issues]  # what the change brings goes first
-    answer.issues = one_list(found.certain, [issue for issue in shown if not issue.older])
-    answer.pre_existing, answer.among_issues = [issue for issue in shown if issue.older], True
+    shown = sorted(worst_first(found.issues), key=lambda issue: issue.older)[:max_issues]  # an older one takes no place from a new one
+    answer.issues = one_list(found.certain, worst_first(shown))
     answer.too_large = found.first
     answer.repeated_code, answer.meant = list(found.repeated_code), list(found.meant)
     answer.claims, answer.notes = len(found.issues), answer.notes + found.notes + found.short

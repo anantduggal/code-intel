@@ -443,7 +443,7 @@ def test_points_at_one_place_are_one_issue_only_where_the_second_reader_names_th
 
 def test_a_point_that_was_wrong_before_or_was_dropped_is_not_put_together_with_a_new_one(change, monkeypatch, capsys):
     repo, _report = change
-    points = [ALONE | {"what": "New."}, ALONE | {"what": "Old.", "new": False}, ALONE | {"what": "Gone."}]
+    points = [ALONE | {"what": "New."}, ALONE | {"line": 11, "what": "Old.", "new": False}, ALONE | {"what": "Gone."}]
     for n in (2, 3):
         answer = {"same": [{"points": [1, n]} | CURED], "dropped": [{"n": 3} | PAYS], "issues": []}
         said = _run(repo, monkeypatch, capsys, _model(json.dumps(answer), alone=json.dumps({"issues": points}))[0])
@@ -1023,17 +1023,53 @@ def test_the_ordinary_harm_comes_first_and_a_worse_one_behind_it(change, monkeyp
     ]
 
 
-def test_what_was_wrong_before_stands_behind_the_rest_and_adds_no_word_to_the_first_reader(change, monkeypatch, capsys):
+def test_an_issue_on_a_line_that_the_change_writes_is_new_whatever_the_reader_says(git_repo, monkeypatch, capsys):
+    """It called a fault older that a new line takes over from the code before. So the issue stood behind all the others, and no gate counted it."""
+    repo = git_repo("shop")
+    ship = "def ship(cart):\n    return cart.box.weigh() * 2\n"
+    pay = "def pay(cart, card):\n    due = total(cart)\n    return card.take(due, cart.currency)\n"
+    keep = "async def keep(cart):\n    await save(cart)\n    name = cart.user.name or 'guest'\n    return name\n"
+    repo.write("cart.py", f"{ship}\n\ndef total(cart):\n    return sum(cart.items)\n\n\n{pay}\n\n{keep}")
+    repo.commit("before")
+    laid = pay.replace("card.take(due, cart.currency)", "card.take(\n        due,\n        cart.currency,\n    )")
+    less = keep.replace("await save", "save").replace(" or 'guest'", "")
+    repo.write("cart.py", f"def total(cart):\n    return sum(cart.items) / cart.count\n\n\n{laid}\n\n{less}")
+    repo.write("ship.py", ship)
+    repo.commit("after")
+    older = {
+        "It is written now.": ("cart.py", 2, False),
+        "It waited for this before.": ("cart.py", 14, False),
+        "It had another end.": ("cart.py", 15, False),
+        "It stood in the file, on fewer lines.": ("cart.py", 9, True),
+        "It stood in another file.": ("ship.py", 2, True),
+        "Nobody touched it.": ("cart.py", 6, True),
+        "It is gone.": ("cart.py", "b6", True),
+    }
+    rows = [ALONE | {"path": path, "line": line, "what": what, "new": False} for what, (path, line, _) in older.items()]
+    said = _run(repo, monkeypatch, capsys, _model(EMPTY, alone=json.dumps({"issues": rows}))[0])
+    found = [*said["issues"], *said["asked"]]  # one on a line that is gone is a question
+    assert {one["what"]: one.get("older", False) for one in found} == {what: is_older for what, (*_, is_older) in older.items()}
+
+
+def test_what_was_wrong_before_stands_where_its_severity_puts_it_and_adds_no_word_to_the_first_reader(change, monkeypatch, capsys):
     """An older one of the second is a row of its own, also at the same place; and none of the first gets a place from it."""
     repo, _report = change
-    old = [ISSUE | {"what": "Was so before.", "new": False}, ALONE | {"what": "Raised before.", "new": False}]
+    old = [
+        ISSUE | {"what": "Was so before.", "new": False},
+        ALONE | {"line": 11, "what": "Raised before.", "new": False},
+    ]  # the change writes line 12, and not 11
     more = {"n": 1, "at": "shop/pay.py:6", "code": FILES["shop/pay.py"].split("\n")[5], "why": "It shows here."}
     for new, also in ((False, []), (True, ["It shows here. (shop/pay.py:6 in pay)"])):
         said = json.dumps({"points": [more], "issues": [*old, ISSUE | {"line": 7, "what": "Is new."}]})
-        out = _run(repo, monkeypatch, capsys, _model(said, alone=json.dumps({"issues": [ALONE | {"new": new}]}))[0])["issues"]
+        out = _run(repo, monkeypatch, capsys, _model(said, alone=json.dumps({"issues": [ALONE | {"line": 11, "new": new}]}))[0])["issues"]
         assert next(row.get("also", []) for row in out if row["what"] == ALONE["what"]) == also
         assert sorted(row["what"] for row in out) == sorted([ALONE["what"], "Is new.", "Raised before.", "Was so before."])
-        assert [row["why"] == OLDER for row in out] == [False, not new, True, True]
+        assert [(row["severity"], row["why"] == OLDER) for row in out] == [
+            ("high", False),
+            ("high", True),
+            ("medium", not new),
+            ("medium", True),
+        ]
 
 
 @pytest.mark.parametrize("beside", [0, 1, 2])
@@ -1348,7 +1384,7 @@ def test_the_answer_adds_to_what_was_handed_in_and_can_take_it_back(change):
     }
     issues = flows.read_answer(json.dumps(answer), report, repo.path, "m", [*handed, *two])
     names = ["another one", "new", "handed in, line 7", "handed in, line 5", "the one of two at line 9", "the other of two at line 9"]
-    assert [issue.what for issue in issues] == [*names, "was there before"]
+    assert [issue.what for issue in issues] == ["was there before", *names]  # by severity alone
 
 
 @pytest.mark.parametrize(

@@ -602,10 +602,12 @@ def test_the_review_asks_for_every_problem_with_a_calibrated_confidence_and_rank
 
 
 def test_a_problem_the_touched_code_already_had_is_reported_apart_as_a_bug_already_there(shop, model):
-    old = ON_CHANGE | {"what": "Summing does not check that items are numbers.", "new": False}
-    model["issues"] = [ON_CHANGE, old]
+    old = ON_CHANGE | {"line": 4, "what": "Summing does not check that items are numbers.", "new": False}
+    # on a line that the change writes: that is new, whatever the model says
+    written = ON_CHANGE | {"what": "An empty cart is no error.", "new": False}
+    model["issues"] = [ON_CHANGE, old, written]
     data = json.loads(run(shop, "--format", "json")[1])
-    assert [i["what"] for i in data["issues"]] == [ON_CHANGE["what"]]
+    assert sorted(i["what"] for i in data["issues"]) == sorted([ON_CHANGE["what"], written["what"]])
     assert [(i["what"], i["proof"]) for i in data["pre_existing"]] == [(old["what"], "pre-existing")]
     assert '"new": <true, or false when the base already had it>' in model["prompts"][0]
     assert "pre-existing problems are not reported" not in model["prompts"][0]
