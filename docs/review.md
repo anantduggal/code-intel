@@ -406,7 +406,14 @@ the JSON: `stats.api_price`, and call by call `stats.model_calls`.
 dozens of places at once skims them; one unit alone, with one generic question set, gets read. The units' claims join
 the whole-change drafts, each place once (as in step 3), and go through
 the same grounding and cross-check. The unit calls run while the whole-change draws do, so the review waits for the
-longer of the two, not for both one after the other. `--units-only` reviews the units alone. code-intel cuts
+longer of the two, not for both one after the other. `--units-only` reviews the units alone. Where they leave something
+out (a file in another language, a configuration, units past the 40th, the end of a changed line over 240 characters),
+the model is asked about the whole change meanwhile, and a note says so: one more question for each draw, two by
+default, and more for a change that is read in parts. What it finds joins the units' findings, and each is checked by
+itself. Where both found something, the checker is then asked once which of them are the same bug, and those are one
+issue, in the words of both; without a checker each stands. When every unit, or the question about the whole change, gets
+no answer, what the other found stands and the review is `incomplete`. Python tests, prose (`.md`, `.rst`, `.adoc`) and
+lock files beside units ask nothing more. code-intel cuts
 the change into units from the diff and the syntax trees of both sides, never from the graph, so the units are the
 same with or without one:
 
@@ -425,13 +432,14 @@ away, its callers (outside the change first: the call line and the three lines a
 used), its callees, and the tests that reach it, by id. At most 8 callers, 8 callees and 5 tests are shown. A body
 over 3,000 tokens keeps its signature, each changed line with 20 lines around it, and its return and raise lines.
 What the budget or a cap leaves out is named in the unit ("callers: 3 of 9 shown"). A module unit has no graph
-items. A change with more than 40 units has its largest ones reviewed, and the rest are recorded as cut.
+items. A change with more than 40 units has its largest ones reviewed one by one; the rest are recorded as cut, and are
+read with the whole change.
 
 The model answers each unit once per draw, with one question set: does the change break what a caller expects, an
 error path, state or data consistency, or concurrency, or leave something that should have changed with it? It gives
 the lines as evidence. A reply with no answer is asked once more, and a call that fails is made once more after 10
 seconds; a unit still without an answer is left out and listed (`stats.units_failed`), never read as "no issues". When
-every unit fails, `--units-only` stops with exit 2, since nothing was reviewed; with `--units` the whole-change review
+every unit fails and nothing else was asked, `--units-only` stops with exit 2, since nothing was reviewed; with `--units` the whole-change review
 stands alone and a note says so. The claims are grounded and deduplicated like any model review's.
 
 With `--units-only`, each finding then gets one verify call, by the other model family: is it wrong at this commit?
@@ -451,7 +459,8 @@ $ code-intel review main...HEAD --units --no-graph-context
 
 `--dump-units` prints the units as JSON (the spans each shows, its tokens, what its budget cut) and the skipped
 changes, and calls no model. `--no-graph-context` makes each unit its diff and body alone and builds no graph: it is
-the measurement control (does the split help, or the graph?), not a mode to use. `--units` does not combine with
+the measurement control (does the split help, or the graph?), not a mode to use. Nothing else is asked with it, so where
+the units leave something out it says `incomplete` and ends with exit 2. `--units` does not combine with
 `--plain`, `--graph-tools` or `--prompt-file`: unit review has its own prompt, and `--no-graph-context` is its
 no-graph control.
 
