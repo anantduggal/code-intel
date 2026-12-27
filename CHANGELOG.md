@@ -509,6 +509,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`--min-severity`, `--max-findings`, `--flags-last`, `--rules-off` and `--context` no longer take the agent away from a review by Codex**, and neither does any other option but `--model` that is typed at its default (for `--draws` that is 1 here, for `--checker` none). Each of them gave the review without the agent, and nothing said so.
+  An option that asks for another review, such as `--reach`, `--draws 2` or `--fail-on major`, still gives it, and with a codex login a line on stderr names the option. With `--rules-off` the agent does not get that rule's findings to check, and can still find the same in the graph.
 - **`code-intel review --fail-on high` with Codex ends with 1 where code-intel's own checks prove an error and the agent gave no answer to it.** The error stood in a note, "noticed by the graph, not checked", and the command ended with 0. A line on stderr names it. An error that the agent took back with a line of the project does not count, as before.
 - **The JSON of a review by Codex with the code graph has what code-intel's own checks found.** `findings`, `changed_symbols`, `tests_to_run`, `units` and `facts` were empty and `summary.verdict` said `no-blocking-findings`, also where the graph was certain of an error.
   Where there is no graph, as with `--quick`, they are absent now, and a note says so, for it is not known what the checks would find.
