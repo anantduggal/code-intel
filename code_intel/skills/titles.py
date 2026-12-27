@@ -18,6 +18,7 @@ from code_intel.mcp.code import _tree
 from code_intel.skills.source import STANDS_FIRST, Match
 from pipeline.frameworks.tsast import ModuleInfo, as_call, const_values, module_info, txt
 from pipeline.languages.of_file import as_file_says, suffix
+from pipeline.source import read_source
 from pipeline.ts_parser import language_of
 from pipeline.ts_scopes import binder, block_names, var_names
 
@@ -124,7 +125,7 @@ def _read(root: Path, path: str) -> tuple[Node, ModuleInfo] | None:
     """The tree of a file, and what it imports and exports. None where the grammar does not read all of it: a name can be made in that part."""
     ending = suffix(as_file_says(root, path))
     try:
-        tree = _tree((root / path).read_bytes(), ending)
+        tree = _tree(read_source(root / path, fresh=True), ending)
     except OSError:
         return None
     return (tree, module_info(tree, language_of(ending))) if tree is not None and not tree.has_error else None

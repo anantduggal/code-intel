@@ -1,0 +1,1 @@
+Python source with a declared legacy encoding is read as UTF-8 in every build stage.

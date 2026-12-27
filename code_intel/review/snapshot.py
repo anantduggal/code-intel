@@ -48,6 +48,7 @@ from pipeline.build_memory import build_collection_interval
 from pipeline.parse_cache import release_build_trees, with_parse_session
 from pipeline.repo_files import RepoReads, noted, noting_reads
 from pipeline.scan import hidden_among, leads_out
+from pipeline.source import read_source, source_utf8
 
 if TYPE_CHECKING:
     from pipeline.build import RepoPlan
@@ -827,13 +828,14 @@ class NamedFiles:
         path = path.resolve()
         top = next((at for at in path.parents if (at / ".git").exists()), None)
         if top is None:
-            return path.read_bytes()
+            return read_source(path, fresh=True)
         if top not in self._listed:
             self._listed[top] = working_files(top)
         files, name = self._listed[top], path.relative_to(top).as_posix()
         if (hidden := files.is_hidden(top, name)) is not None:
-            return stored(top, hidden)
-        return path.read_bytes() if self._ignored else read_listed(top, name, files)
+            data = stored(top, hidden)
+            return source_utf8(hidden, data) if data is not None else None
+        return read_source(path, fresh=True) if self._ignored else read_listed(top, name, files)
 
 
 def lay_out(repo: Path, into: Path, *, as_links: bool = False) -> Path:
@@ -858,7 +860,7 @@ def lay_out(repo: Path, into: Path, *, as_links: bool = False) -> Path:
 
 
 def _lay_down(repo: Path, name: str, files: WorkingFiles, into: Path) -> None:
-    data = read_listed(repo, name, files)
+    data = read_listed(repo, name, files, raw=True)
     if data is not None:  # it can be gone since, as an editor's own files
         (into / name).parent.mkdir(parents=True, exist_ok=True)
         (into / name).write_bytes(data)

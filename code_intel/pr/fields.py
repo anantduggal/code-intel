@@ -61,7 +61,9 @@ def changed_fields(
     who reads one, and another thing of its name says nothing. One of the *new_values* is there only where a line that the diff did not
     bring reads it: that one had another value before, by an import, or from another file of its package."""
     owners = [t for t in touched if t.fields and t.node.id in in_graph]
-    source_of = cache(lambda path: read_file(repo, path) if diff.head == WORKTREE else read_blob(repo, diff.head, path))
+    source_of = cache(
+        lambda path: read_file(repo, path, source=True, fresh=True) if diff.head == WORKTREE else read_blob(repo, diff.head, path)
+    )
 
     @cache
     def values_in(path: str) -> list[tuple[dict[str, Any], Value]]:

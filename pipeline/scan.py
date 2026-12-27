@@ -278,15 +278,15 @@ def files_named(name: str, root: Path) -> list[Path]:
     return [root / f for f in found if f not in left]
 
 
-def read_file(root: Path, rel_path: str, *, source: bool = False) -> bytes | None:
+def read_file(root: Path, rel_path: str, *, source: bool = False, fresh: bool = False) -> bytes | None:
     """*rel_path*'s bytes on disk; None when it is absent or unreadable, or a link leads where :func:`leads_out` says.
     For a path that does not come from a list that function has been through, such as one a model wrote.
-    Pass source=True for parser input, leaving the default bytes untouched for fingerprints and git."""
+    Pass source=True for parser input, with fresh=True when it must come directly from disk."""
     try:
         if leads_out(root, [rel_path]):
             return None
         path = root / rel_path
-        return read_source(path) if source else path.read_bytes()
+        return read_source(path, fresh=fresh) if source else path.read_bytes()
     except (OSError, ValueError):  # ValueError: a null character
         return None
 

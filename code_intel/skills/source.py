@@ -33,7 +33,7 @@ from code_intel.mcp.code import _tree
 from code_intel.skills.grammar import Home, Stands, home_of, names_a_module, node_at, only_looks_at_it, stands_at, takes_the_member
 from pipeline.languages.of_file import as_file_says, as_text_says, is_python_text, suffix
 from pipeline.scan import leads_out
-from pipeline.source import parse_python, python_literal
+from pipeline.source import parse_python, python_literal, read_source, source_utf8
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 
 if TYPE_CHECKING:
@@ -312,7 +312,9 @@ def _read(path: str) -> bytes | None:
             data = file.read() if os.fstat(file.fileno()).st_size <= MAX_FILE_BYTES else None
     except OSError:
         return None
-    return b"" if data is not None and b"\0" in data[:8192] else data
+    if data is None:
+        return None
+    return b"" if b"\0" in data[:8192] else source_utf8(path, data)
 
 
 # ------------------------------------------------------------------------------------------------ one line
@@ -565,7 +567,7 @@ def view_of(root: Path, path: str, def_starts: Mapping[int, Collection[str]]) ->
     names of the graph's defs by first line, which tell a definition the line patterns cannot (a Java or JS method)."""
     if suffix(path) in ("", *PYTHON_EXTENSIONS):
         try:
-            text = (root / path).read_text(encoding="utf-8", errors="replace")
+            text = read_source(root / path, fresh=True).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
             view = PythonView.parse(text) if path.endswith(".pyi") or is_python_text(path, text) else None
         except OSError:
             view = None

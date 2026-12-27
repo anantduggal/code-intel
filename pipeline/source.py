@@ -8,35 +8,45 @@ disk itself.
 from __future__ import annotations
 
 import ast
+import codecs
 import contextlib
 import errno
 import io
+import re
 import threading
+import tokenize
 import warnings
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, overload
 
+from pipeline.languages.of_file import is_python_text
+
 if TYPE_CHECKING:  # a question that needs no parser loads none
     from tree_sitter import Node
 
 _texts: dict[str, bytes] | None = None  # absolute path -> what the file held
+_utf8_texts: dict[bytes, bytes] | None = None  # raw Python bytes -> the parser's copy
 _left: dict[str, tuple[Callable[[], bytes] | None, bool]] = {}  # see :func:`leave`
+_COOKIE = re.compile(tokenize.cookie_re.pattern.encode(), re.ASCII)
+_PHYSICAL_LINE = re.compile(rb"([^\r\n]*)(?:\r\n?|\n|$)")
 
 
 @contextlib.contextmanager
 def each_file_once() -> Iterator[None]:
     """Keep what is read until the outermost of these ends (re-entrant): one build, update or review of one tree. To the end,
     as dead code and search read the sources last; a text is small beside its syntax tree."""
-    global _texts
+    global _texts, _utf8_texts
     if _texts is not None:
         yield
         return
     _texts = {}
+    _utf8_texts = {}
     try:
         yield
     finally:
         _texts = None
+        _utf8_texts = None
 
 
 def read_instead(path: Path, text: bytes) -> None:
@@ -99,8 +109,58 @@ def written_at(places: list[list[int]]) -> dict[str, Any]:
     return {"call_at": places[0]} | ({"places": places} if places[1:] else {})
 
 
-def read_source(path: Path) -> bytes:
-    """Return the bytes used by the parsers, preserving original line endings."""
+def source_utf8(path: str, source: bytes) -> bytes:
+    """A Python cookie applies to the first or eligible second line. Use UTF-8 for both parsers and their byte offsets."""
+    if not (path.endswith((".py", ".pyi")) or source.startswith(b"#!")) or source.startswith(codecs.BOM_UTF8):
+        return source  # a BOM already requires UTF-8
+    lines = _PHYSICAL_LINE.finditer(source)
+    declared = next(lines)
+    cookie = _COOKIE.match(declared[1])
+    if cookie is None and declared.end() < len(source) and tokenize.blank_re.match(declared[1]):
+        declared = next(lines)
+        cookie = _COOKIE.match(declared[1])
+    if cookie is None or not (path.endswith(".pyi") or is_python_text(path, source)):
+        return source
+    if _utf8_texts is not None and (known := _utf8_texts.get(source)) is not None:
+        return known
+    # Ask Python about the cookie alone so the rest of the source does not affect the encoding lookup.
+    try:
+        name, _ = tokenize.detect_encoding(io.BytesIO(b"# coding: " + cookie[1] + b"\n").readline)
+    except SyntaxError:  # Python does not recognize the declared encoding
+        return source
+    if codecs.lookup(name).name.startswith(("utf-8", "utf-16")):
+        return source
+    # Strict decoding also works for text codecs without replacement handling (e.g. IDNA).
+    # If a declaration cannot decode its bytes, give the parser the original file for its usual decision.
+    result = source
+    with contextlib.suppress(UnicodeError, LookupError):
+        text = source.decode(name).encode("utf-8")
+        decoded_lines = _PHYSICAL_LINE.finditer(text)
+        decoded = next(decoded_lines)
+        if declared.start():
+            decoded = next(decoded_lines, None)
+        # A decoder such as unicode_escape can turn a literal escape into an actual line ending.
+        if (
+            text != source
+            and decoded is not None
+            and decoded[1] == declared[1]
+            and all(text.count(ending) == source.count(ending) for ending in (b"\r", b"\n"))
+        ):
+            start, stop = cookie.span(1)
+            offset = decoded.start()
+            result = text[: offset + start] + b"utf-8" + text[offset + stop :]
+    if _utf8_texts is not None:
+        _utf8_texts[source] = result
+    return result
+
+
+def read_source(path: Path, *, raw: bool = False, fresh: bool = False) -> bytes:
+    """Return parser input or the stored bytes. Read directly from disk when the caller is checking the live file."""
+    data = path.read_bytes() if fresh else _read_bytes(path)
+    return data if raw else source_utf8(str(path), data)
+
+
+def _read_bytes(path: Path) -> bytes:
     if _texts is None:
         return path.read_bytes()
     where = str(path.absolute())
@@ -117,7 +177,7 @@ def read_source(path: Path) -> bytes:
 
 def read_source_text(path: Path, *, encoding: str = "utf-8", errors: str = "replace") -> str:
     """The same source as text, with universal newlines. A file of a project can be in any encoding: what is no UTF-8 is replaced, and ends nothing."""
-    with io.TextIOWrapper(io.BytesIO(read_source(path)), encoding=encoding, errors=errors) as stream:
+    with io.TextIOWrapper(io.BytesIO(read_source(path, raw=encoding != "utf-8")), encoding=encoding, errors=errors) as stream:
         return stream.read()
 
 

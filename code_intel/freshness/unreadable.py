@@ -44,7 +44,8 @@ def syntax_error(path: Path) -> int | None:
     from pipeline.parser import UNPARSABLE, parse_tree, skip_reason  # the parser: only an edited Python file needs it before an answer
 
     try:
-        source = path.read_bytes()
+        # This probe must leave the build's first read of the file to the parser.
+        source = read_source(path, fresh=True)
         if skip_reason(path.name, parse_tree(source)) != UNPARSABLE:
             return None
         parse_python(source)
@@ -278,7 +279,7 @@ def keep_texts(graph: Path, manifest: BuildManifest, folders: Mapping[str, tuple
             continue
         digest = as_read(state).sha256
         with contextlib.suppress(OSError):
-            if hashlib.sha256(text := read_source(file)).hexdigest() == digest:
+            if hashlib.sha256(text := read_source(file, raw=True)).hexdigest() == digest:
                 texts.mkdir(exist_ok=True)
                 with open(texts / digest, "wb", opener=functools.partial(os.open, mode=0o600)) as copy:
                     copy.write(text)

@@ -26,6 +26,7 @@ from code_intel.skills.source import MAX_FILE_BYTES, Match, is_a_comment_line, p
 from pipeline.doc_paths import is_docs
 from pipeline.frameworks.route_match import path_parts
 from pipeline.languages.of_file import as_file_says, suffix
+from pipeline.source import read_source
 
 _NEAR = 300  # characters of a line on both sides of a word: a line can be as long as a file
 _BEGINS = re.compile(
@@ -216,7 +217,7 @@ def _that_can_ask(root: Path, path: str, matches: Collection[Match], *, by_membe
         yield from (m for m in matches if not is_a_comment_line(m.text) or "-->" in m.text[: m.col])
         return
     try:
-        source = (root / path).read_bytes() if (root / path).stat().st_size <= MAX_FILE_BYTES else b""
+        source = read_source(root / path, fresh=True) if (root / path).stat().st_size <= MAX_FILE_BYTES else b""
     except OSError:
         return
     begins = [0, *(at.end() for at in re.finditer(b"\n", source))]

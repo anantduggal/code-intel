@@ -22,6 +22,7 @@ from code_intel.review.children import Children, current, run_git, start_git
 from pipeline.languages.of_file import LANGUAGE
 from pipeline.repo_files import RepoReads
 from pipeline.scan import read_file
+from pipeline.source import source_utf8
 
 WORKTREE = "WORKTREE"
 
@@ -66,17 +67,20 @@ def stored(repo: Path, rel_path: str) -> bytes | None:
     return said.stdout if said.returncode == 0 else None
 
 
-def read_listed(root: Path, rel_path: str, files: Collection[str]) -> bytes | None:
+def read_listed(root: Path, rel_path: str, files: Collection[str], *, raw: bool = False) -> bytes | None:
     """*rel_path*'s bytes in the working tree at *root*; None unless it is one of *files*, what git holds there or would
     take (:func:`code_intel.review.snapshot.tracked_worktree`), however the path is written. A model, a file of findings
     or a line of the change can name any file, and what is read is shown to a model: one that git ignores may hold a
-    password. So may a change that the user hides from git: of such a file it is what git holds."""
+    password. So may a change that the user hides from git: of such a file it is what git holds. Use *raw* for stored
+    bytes instead of the parser's input."""
     name = os.path.relpath(os.path.join(root, rel_path), root)
     if name not in files:
         return None
     if isinstance(files, WorkingFiles) and (hidden := files.is_hidden(root, name)) is not None:
-        return stored(root, hidden)
-    return read_file(root, name)
+        data = stored(root, hidden)
+    else:
+        data = read_file(root, name)
+    return data if raw or data is None else source_utf8(rel_path, data)
 
 
 def one_line_end(text: str) -> str:
@@ -141,9 +145,11 @@ class Snapshot:
         return (self.root, None) if self.kept else (self.home, self.sha if self.sha == WORKTREE else None)
 
     def source(self, rel_path: str) -> bytes:
-        """A file of this side as it is stored (nothing when it is absent or unreadable)."""
-        data = read_listed(self.home, rel_path, self._held()) if self.sha == WORKTREE else read_file(self.root, rel_path)
-        return self._from_git(rel_path) if data is None else data
+        """A file of this side in the same encoding as the parser (empty when it is absent or unreadable)."""
+        if self.sha == WORKTREE:
+            return read_listed(self.home, rel_path, self._held()) or b""
+        data = read_file(self.root, rel_path)
+        return self._from_git(rel_path) if data is None else source_utf8(rel_path, data)
 
     def _held(self) -> frozenset[str]:
         known = getattr(self, "_known", None)  # a snapshot pickled before the field has none
@@ -229,9 +235,15 @@ class _Blobs:
             children.forget(self.proc)
 
 
-def read_blob(repo: Path, sha: str, rel_path: str) -> bytes | None:
+def read_blob(repo: Path, sha: str, rel_path: str, *, raw: bool = False) -> bytes | None:
     """*rel_path*'s bytes at commit *sha*: None only when git says it is absent there or not a file. A reader that
-    fails mid-read is dropped and the read retried once on a fresh one; past that, one ``git cat-file blob`` reads it."""
+    fails mid-read is dropped and the read retried once on a fresh one; past that, one ``git cat-file blob`` reads it.
+    Use *raw* for stored bytes instead of the parser's input."""
+    data = _read_blob(repo, sha, rel_path)
+    return data if raw or data is None else source_utf8(rel_path, data)
+
+
+def _read_blob(repo: Path, sha: str, rel_path: str) -> bytes | None:
     children = current.get()
     for _ in range(2 if "\n" not in rel_path else 0):  # the batch protocol is line-based
         reader = _reader(repo, sha)

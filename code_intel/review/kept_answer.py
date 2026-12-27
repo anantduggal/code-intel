@@ -107,7 +107,7 @@ def key(
         if report.head_sha == WORKTREE:
             files = working_files(repo)
             for name in sorted(files):
-                data = read_listed(repo, name, files)
+                data = read_listed(repo, name, files, raw=True)
                 if data is None:
                     return None
                 file = repo / name
