@@ -53,11 +53,11 @@ class Unasked(Exception):
 
 
 class Unanswered(Exception):
-    """The model was asked and gave no answer: why, and a note for each thing that the program noticed, which nobody checked."""
+    """The model was asked and gave no answer: why, and a note for each thing that the program noticed, which nobody checked. *examined*: as in :class:`Found`."""
 
-    def __init__(self, why: object, noticed: list[str]) -> None:
+    def __init__(self, why: object, noticed: list[str], examined: dict[str, Any] | None = None) -> None:
         super().__init__(str(why))
-        self.noticed = noticed
+        self.noticed, self.examined = noticed, examined
 
 
 class Found(NamedTuple):
@@ -72,6 +72,9 @@ class Found(NamedTuple):
     notes: list[str]  # which files no question held
     repeated_code: tuple[Candidate, ...] = ()
     meant: tuple[Accepted, ...] = ()  # what the author did on purpose, with their words: listed apart, and a gate counts it
+    examined: dict[str, Any] | None = (
+        None  # what the checks and the graph say of the change, for the JSON; None: there was no graph, or a check broke
+    )
 
 
 class Around:
@@ -83,12 +86,16 @@ class Around:
         return any(language_for_path(path) for f in report.files for path in (f["path"], f["old_path"]) if path)
 
     @classmethod
-    def of(cls, repo: Path, report: Report, model: str, cache: Path | None, says: str) -> Around:
-        """*says*: what the author writes about the change."""
+    def of(
+        cls, repo: Path, report: Report, model: str, cache: Path | None, says: str, source: str | None = None, checks_only: bool = False
+    ) -> Around:
+        """*says*: what the author writes about the change. *source*: where that stands, if it is to be checked against the change. *checks_only*: ask nobody,
+        for :meth:`checks`."""
         words = tempfile.NamedTemporaryFile("w", encoding="utf-8", errors="replace", suffix=".md")
         words.write(says)
         words.flush()
-        return cls(_command(repo, report, model, cache, Path(words.name)), model, words)
+        more = [*([f"--source={source}"] if source is not None else []), *(["--checks-only"] if checks_only else [])]
+        return cls([*_command(repo, report, model, cache, Path(words.name)), *more], model, words)
 
     def __init__(self, command: list[str], model: str, words: IO[str] | None = None) -> None:
         self._model, self._words, self._began, self._late = model, words, time.monotonic(), ""
@@ -137,9 +144,12 @@ class Around:
             calls.extend(Use(**use) for use in said["uses"])
         except Exception as exc:
             calls.extend(self._spent() or [Use(self._model)])  # it may have been billed, and nobody knows for how much
+            examined = None
             with contextlib.suppress(Exception):
-                self.stats = {"leads": _leads(json.loads(self._said[-1]))}
-            raise Unanswered(exc, self._noticed()) from exc
+                told = json.loads(self._said[-1])
+                self.stats = {"leads": _leads(told)}
+                examined = told.get("examined")
+            raise Unanswered(exc, self._noticed(), examined) from exc
         left, why = said.get("left"), [*filter(None, [self._late]), *(said.get("open") or [])]
         short = [f"The review was cut short, so there can be more: {left}"] if left else []
         short += [f"{unread} of the issues could not be read, so there are more"] if unread else []
@@ -154,8 +164,25 @@ class Around:
         by_the_author = [row for row in said.get("dropped") or [] if row.get("by") == BY_THE_AUTHOR]
         meant = tuple(Accepted(issue, row["why"], row["at"]) for row in by_the_author for issue in _issues([row | {"why": ""}])[0])
         return Found(
-            issues, sure, short, around, said.get("first") or [], said.get("problems") or [], said.get("notes") or [], repeated, meant
+            issues,
+            sure,
+            short,
+            around,
+            said.get("first") or [],
+            said.get("problems") or [],
+            said.get("notes") or [],
+            repeated,
+            meant,
+            said.get("examined"),
         )
+
+    def checks(self, say: Callable[[], None]) -> dict[str, Any] | None:
+        """What code-intel's own checks say, from a program that asks nobody. *say* that they are waited for."""
+        self._watch.join(_QUIET)
+        if self._watch.is_alive():
+            say()
+        self._wait()
+        return self._answer()["examined"]
 
     def _asks_nobody(self) -> bool:
         """Whether the answer is there and says so itself. One that failed says something as well."""

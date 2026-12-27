@@ -254,7 +254,7 @@ def answer(
     if plain:
         return _plain_answer(report, claims or [], model, diff)
     issues, notes = from_graph(report, with_model=claims is not None)
-    out = Answer(notes=_text_only(report) + notes + list(report.notes), model=model, read=_read(report))
+    out = Answer(notes=text_only(report) + notes + list(report.notes), model=model, read=_read(report))
     if claims is not None and report.context is not None:
         trail: list[dict[str, Any]] = []
         found, unfound, out.dropped = ground(claims, report, trail)
@@ -393,7 +393,7 @@ def _place(i: Issue) -> str:
     return f"{i.path}:{i.line}" if i.line else i.path
 
 
-def _text_only(report: Report) -> list[str]:
+def text_only(report: Report) -> list[str]:
     """The notice for a change with no code symbol in it: the graph checks have nothing to look at. Not when a changed
     file is missing from a graph: its symbols are unknown, not absent (:attr:`Report.not_in_graph` says so)."""
     if report.files and not report.changed and report.context is not None and not report.not_in_graph:

@@ -174,7 +174,7 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
                    "issues, under LEFT OUT (Codex as an agent keeps one that is graded high or not graded). Without this option a review by "
                    "a model that takes in the commits of your open pull request reads its text: from the GitHub run, or through gh. Codex as "
                    "an agent reads the text with the change, as a reviewer does. Over the facts, and with --no-model, a text that you give, "
-                   "or that of --pr, is also checked against the change")
+                   "or that of --pr, is also checked against the change; Codex as an agent has that in its JSON")
 @click.option("--no-description", is_flag=True, default=False, help="Do not look for a pull request to read its text")
 @click.option("--rules", "with_rules", is_flag=True, default=False,
               help="Also note what the repository's own contributor rules (AGENTS.md, CONTRIBUTING, the PR template...; "
@@ -363,6 +363,7 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     pushed = _pull_request(repo_path, number, note) if number else None
     # a changed file the graphs will lack is said before they build (reviewed anyway, from its diff and text)
     report = _review(repo_path, range_spec, target=target, pushed=pushed, cache=cache, graphs=graphs, log=log, note=note)
+    report.limits = min_severity, max_findings
     _exit_if_nothing_to_review(report, fmt, out_path)  # before any model call: never after minutes of drafts
     with_graph = False  # then nobody is asked what the author's text accepts: it takes nothing out of the answer
     if alone and not quick:
@@ -395,6 +396,9 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     given = click.open_file(description).read() if description else ""
     theirs = pushed.pr if pushed and pushed.pr.text and not (description or no_description) else None
     said, source = (theirs.text, f"pull request #{number}") if theirs else (given, description)
+    checked = None  # an agent runs the checks beside its graph
+    if alone and not (quick or with_graph) and (fmt == "json" or out_path is not None):
+        checked = _checked_beside(repo_path, report, said, source, cache, note)
 
     def of_the_branch() -> Callable[[], PullRequest | None] | None:
         """The open pull request of the branch, looked up beside the search, where nobody gave a text."""
@@ -453,7 +457,7 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
         if words is not None:
             says = words.text
             note(f"{by_graph} reads the text of #{words.number}, too, and lists apart what it says is meant; --no-description leaves the text alone")
-    answer, without = _with_the_graph(repo_path, report, by_graph, says, max_issues, cache, fmt, out_path, started, note) if with_graph else (None, "")
+    answer, without = _with_the_graph(repo_path, report, by_graph, says, max_issues, cache, fmt, out_path, started, note, source) if with_graph else (None, "")
     if answer is not None:
         review_model = by_graph
         whose = words if words is not None or theirs is None else _of_whom(repo_path, report, lambda: theirs)
@@ -492,6 +496,8 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
                none="one model reviews with --backend codex; --checker claude has Claude check it" if unnamed else "--checker none")
         if not no_model and answer.checked_by:
             report.stats.setdefault("timings", {})["checker_s"] = time.perf_counter() - checking
+    if checked is not None:
+        checked()
     _describe(repo_path, report, said, source)
     if report.repeated_code:
         answer.repeated_code = report.repeated_code
@@ -509,17 +515,36 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     _exit_on(fail_on, report, answer)
 
 
+def _checked_beside(repo: Path, report: Report, says: str, source: str | None, cache: bool, note: Callable[[str], None]) -> Callable[[], None]:
+    """Begin the checks with the graph now, beside the model, for the JSON of a review that no agent makes, as of a change without code. What is returned waits for
+    them, and the *report* has what they say. *says* and *source*: as for :func:`_with_the_graph`."""
+    from code_intel.review.around import Around
+    from code_intel.review.snapshot import review_cache
+    from code_intel.review.start import tried
+
+    around = tried(report.not_seen, lambda: Around.of(repo, report, "", review_cache(repo) if cache else None, says, source, checks_only=True), None)
+    if around is None:
+        return lambda: None
+    click.get_current_context().call_on_close(around.end)
+
+    def wait() -> None:
+        report.beside = tried(report.not_seen, lambda: around.checks(lambda: note("waiting for code-intel's own checks, which the JSON has")), None)
+
+    return wait
+
+
 def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issues: int | None, cache: bool, fmt: str, out_path: Path | None, started: float,
-                    note: Callable[[str], None]) -> tuple[Answer | None, str]:
+                    note: Callable[[str], None], source: str | None = None) -> tuple[Answer | None, str]:
     """The answer of the agent that searches the code graph; or None and a line that says why nobody was asked. A model that was asked and gives no answer ends
-    the review, as without the graph: the change is not sent a second time. What the graph is certain of is shown."""
+    the review, as without the graph: the change is not sent a second time. What the graph is certain of is shown. *source*: whose words *says* is, where they
+    are checked against the change."""
     from code_intel.review.around import Around, Unanswered, Unasked, not_checked, one_list
     from code_intel.review.issues import as_said
     from code_intel.review.severity import worst_first
     from code_intel.review.snapshot import review_cache
 
     try:
-        around = Around.of(repo, report, model, review_cache(repo) if cache else None, says)
+        around = Around.of(repo, report, model, review_cache(repo) if cache else None, says, source)
         click.get_current_context().call_on_close(around.end)
         around.until_it_asks()
     except (OSError, Unasked) as exc:
@@ -530,6 +555,7 @@ def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issue
         found = around.found(_calls(report), lambda: note(f"building the code graph of both sides{', kept for the next time' if cache else ''}"))
     except Unanswered as exc:
         report.problems.append(f"the model gave no answer ({exc}), so nobody has read this change")
+        report.beside = exc.examined
         answer = as_said(report, [], "")
         answer.notes += exc.noticed
         report.stats["with_graph"] = around.stats
@@ -538,6 +564,7 @@ def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issue
         click.echo(f"Error: the model review failed ({exc}); --no-model runs code-intel's checks alone", err=True)
         sys.exit(2)
     report.stats["with_graph"] = around.stats
+    report.beside = found.examined
     report.problems += found.first + found.problems
     answer = as_said(report, [], f"{model} via codex + code-intel")
     answer.read = answer.read if _calls(report) else "none"
@@ -718,7 +745,8 @@ def _leave_out(repo: Path, report: Report, answer: Answer, said: str, asked: Cal
 
 
 def _describe(repo: Path, report: Report, said: str, source: str | None) -> None:
-    """Check the author's words against the change, where there is a graph: at the end, since these findings quote them."""
+    """Check the author's words against the change, where there is a graph: at the end, since these findings quote them. The agent's program does it
+    beside its graph."""
     if source is None:
         return
     from code_intel.review.describe import check_description, parse
@@ -1192,10 +1220,13 @@ def _filtered(report: Report, answer: Answer, min_severity: str, max_findings: i
 def _json(report: Report, answer: Answer) -> dict[str, Any]:
     """The answer first (verdict, headline, issues, notes), then every key of the report (together ``code-intel.review/2``);
     with ``CODE_INTEL_REVIEW_CHECK_FACTS=1``, ``check_issues``: every check finding on a changed line, as an issue."""
+    from code_intel.review.engine import with_the_checks
     from code_intel.review.facts import check_facts_on
     from code_intel.review.issues import check_issues
 
+    report = with_the_checks(report)
     out = answer.to_dict() | {k: v for k, v in report.to_dict().items() if k != "notes"} | {"schema": ISSUES_SCHEMA}
+    out["notes"] = [*out["notes"], *(note for note in report.not_seen if note not in out["notes"])]
     return out | ({"check_issues": [i.to_dict() for i in check_issues(report)]} if check_facts_on() else {})
 
 

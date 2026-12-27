@@ -1449,7 +1449,7 @@ def test_typed_in_a_folder_of_the_repository_it_reviews_the_whole_change(git_rep
         monkeypatch.chdir(repo.path / folder)
         res = CliRunner().invoke(cli, ["review", *how, "--format", "json"])
         data = json.loads(res.stdout)
-        return res.exit_code, {k: data[k] for k in ("issues", "counts", "findings", "files")}, [str(c["prompt"]) for c in calls]
+        return res.exit_code, {k: data.get(k) for k in ("issues", "counts", "findings", "files")}, [str(c["prompt"]) for c in calls]
 
     at_the_top = typed(".")
     assert typed("shop") == typed("shop/deep") == at_the_top

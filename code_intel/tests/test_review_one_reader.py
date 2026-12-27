@@ -19,8 +19,11 @@ from code_intel.review import alone, around, flows, one_reader, scratch
 from code_intel.review import graph_tools as gt
 from code_intel.review.alone import near_the_change, numbered
 from code_intel.review.code_of import is_taken_away
+from code_intel.review.coverage import READ_BY_A_MODEL, UNREAD
+from code_intel.review.describe import check_description, parse
 from code_intel.review.engine import review
 from code_intel.review.issues import Issue
+from code_intel.review.model import EXAMINED
 from code_intel.review.price import Reply, Use
 from code_intel.review.start import altered, front
 from code_intel.review.ways.links import Around
@@ -303,6 +306,57 @@ def test_what_the_program_is_certain_of_is_a_lead_and_counts_where_the_reader_co
     assert any("noticed by the graph, not checked" in note for note in said["notes"])
 
 
+def test_the_command_gets_what_the_checks_say_of_the_change_as_every_review_with_a_graph_has_it(unfit, monkeypatch, capsys):  # noqa: F811
+    """The command builds no graph beside the agent: its JSON had no finding and said that nothing blocks, where the graph was certain of an error."""
+    repo, whole = unfit
+    said, want = _run(repo, monkeypatch, capsys, _model(EMPTY)[0])["examined"], json.loads(json.dumps(whole.to_dict()))
+    assert [found["rule"] for found in want["findings"]].count("broken-call") == 1 and want["changed_symbols"] and want["facts"]
+    assert said == {"tests_selected": want["stats"]["tests_selected"], "not_seen": [], **{key: want[key] for key in EXAMINED}}
+
+
+def test_what_the_checks_could_not_see_goes_with_what_they_found(git_repo, monkeypatch, capsys):
+    """An empty list of findings said else that nothing breaks."""
+    repo = git_repo("shop")
+    repo.write("go.mod", "module example.com/shop\n\ngo 1.24\n")
+    repo.write("shop.go", "package shop\n\nfunc Total() int { return 1 }\n\nfunc Tax() int { return 1 }\n")
+    repo.write("shop_pb2.py", "RATE = 1\n")
+    repo.write("cart.ts", "export function total(n: number) {\n  return n;\n}\n")
+    repo.commit("a shop, and no tag")
+    repo.write("shop.go", "package shop\n\nfunc Total() int { return 1 }\n")
+    repo.write("shop_pb2.py", "RATE = 2\n")
+    repo.write("cart.ts", "export function total(n: number, day: string) {\n  return n;\n}\n")
+    repo.commit("without the tax")
+    said = _run(repo, monkeypatch, capsys, _model(EMPTY)[0])["examined"]
+    [*generated, tags, signatures] = said["not_seen"]
+    assert (
+        said["findings"] == [] and "not known whether that breaks others" in tags and "signature checks cover Python and Go" in signatures
+    )
+    assert [
+        side for side in ("base", "head") for note in generated if f"not in the {side} graph, so no graph check covers them" in note
+    ] == ["base", "head"]
+    assert said["not_seen"] == [note.replace(UNREAD, READ_BY_A_MODEL) for note in review(repo.path, "HEAD~1..HEAD").notes]
+
+
+def test_the_words_of_the_author_are_checked_where_the_command_says_whose_they_are(unfit, monkeypatch, capsys, tmp_path):  # noqa: F811
+    """The command has no graph beside the agent, so nobody checked them, and the JSON did not say so."""
+    repo, whole = unfit
+    words = tmp_path / "said.md"
+    words.write_text("No breaking changes. Adds tests.\n")
+    want = check_description(whole, parse(words.read_text(), "said.md"), repo=repo.path)
+    assert "description-contradiction" in {found.rule for found in want}
+    for more, rules in (((), set()), (("--source=said.md",), {found.rule for found in want})):
+        rows = _run(repo, monkeypatch, capsys, _model(EMPTY)[0], "--says", str(words), *more)["examined"]["findings"]
+        assert {row["rule"] for row in rows} - {found.rule for found in whole.findings} == rules, rows
+
+
+def test_checks_that_break_are_told_and_nothing_is_said_in_their_place(change, monkeypatch, capsys):  # noqa: F811
+    repo, _ = change
+    monkeypatch.setattr(one_reader, "examined", lambda *_of: 1 // 0)
+    said = _run(repo, monkeypatch, capsys, _model(EMPTY)[0])
+    [why] = said["examined"]["not_seen"]
+    assert said["examined"].keys() == {"not_seen"} and "ZeroDivisionError" in why and said["notes"] == said["open"] == [], said
+
+
 GONE = {
     "typescript": (
         "core.ts",
@@ -468,6 +522,8 @@ def test_nobody_waits_for_what_is_looked_up_when_the_agent_is_through(change, mo
     else:
         with pytest.raises(SystemExit):
             _run(repo, monkeypatch, capsys, ask)
+        said = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert said["examined"]["changed_symbols"], said  # the checks are made all the same, also where the model fails
     assert time.monotonic() - began < 30 and list(own.iterdir()) == []  # it has removed its own folder
 
 

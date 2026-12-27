@@ -33,6 +33,8 @@ from code_intel.review.around import ASKS, TELLS
 from code_intel.review.backend import CODEX_REVIEW_OFF, MOST_OF_AN_ANSWER, NoRun, _without_a_shell, codex_review_argv, head_of
 from code_intel.review.certain import certain
 from code_intel.review.checks import Context, is_test_path
+from code_intel.review.describe import parse
+from code_intel.review.engine import examined
 from code_intel.review.flows import (
     AGAIN,
     CUT,
@@ -148,9 +150,10 @@ class LookUp:
         self._asked.append(future := self._pool.submit(look, *of))
         return future
 
-    def end(self, seconds: float = 0) -> None:
-        """*seconds*: how long it may go on."""
-        wait(self._asked, seconds)
+    def end(self, seconds: float = 0, last: Future[Any] | None = None) -> None:
+        """*seconds*: how long it may go on. *last*: what was asked for last, which is waited for to its end where all else is through by then."""
+        if not wait([one for one in self._asked if one is not last], seconds).not_done and last is not None:
+            wait([last])
         self._pool.shutdown(wait=False, cancel_futures=True)
         while any(one.running() for one in self._asked):
             ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(self._thread[0]), ctypes.py_object(SystemExit))
@@ -287,8 +290,10 @@ def review(
     seconds: float = SECONDS,
     out: Path | None = None,
     strict: bool = False,
+    source: str | None = None,
 ) -> Flows:
-    """The review. Where the graph cannot be built, the model has the pull request alone, and that is told."""
+    """The review. Where the graph cannot be built, the model has the pull request alone, and that is told. *source*: where what the author *says* stands,
+    if it is to be checked against the change."""
     begun, stopped, failed = time.perf_counter(), threading.Event(), list[str]()
     known: dict[str, Any] = {}
     with scratch_folder() as scratch, ExitStack() as end, _beside(stopped, AT_ONCE) as pool:  # who asks the graph ends before it goes
@@ -334,6 +339,19 @@ def review(
         said = [seen.submit(changes, paths) for paths in asked.whole.paths]
         repeated = seen.submit(lambda: candidates(ctx) if ctx is not None else [])
 
+        def checks() -> dict[str, Any]:
+            return examined(report, parse(says, source) if source is not None else None)
+
+        checked = seen.submit(checks) if ctx is not None else None  # the last: no answer to the agent waits for it
+
+        def checks_say(seconds: float) -> dict[str, Any] | None:
+            """The end of what is looked up beside the agents, which has some *seconds* more. The checks are waited for to their end, as in every other review:
+            a list that is there now and then is of no use. Of one that ends with an error there is that alone."""
+            seen.end(seconds, checked)
+            broken = list[str]()
+            say = None if checked is None else tried(broken, checked.result if is_there(checked) else checks, None)
+            return {"not_seen": broken} if broken else say
+
         def run(n: int) -> Run | Exception:
             folder = out if out is None or len(asked.texts) == 1 else out / f"part{n + 1}"
             try:
@@ -358,8 +376,9 @@ def review(
         done = [one for one in runs if isinstance(one, Run)]
         if runs and not done:
             rows = _checked(None, leads, None, sure)
-            raise Unread([one for one in runs if isinstance(one, Exception)], rows, _apart([], rows, ctx, change), _spent(runs))
-        seen.end(LAST_LOOK)
+            notes = _apart([], rows, ctx, change)
+            raise Unread([one for one in runs if isinstance(one, Exception)], rows, notes, _spent(runs), checks_say(0))
+        said_of_it = checks_say(LAST_LOOK)
         there = (
             tried(failed, of.result, None) if is_there(of) else None
         )  # what the agent heard of a search that failed whoever reads the review hears, too
@@ -369,6 +388,7 @@ def review(
         found = _found(report, repo, read, asked, runs, done, sure, leads, [*([why] if why else []), *failed], says)
         found.repeated_code = tried(found.open, repeated.result, []) if is_there(repeated) else []
         found.notes += [] if is_there(repeated) else [NOT_COMPARED]
+        found.examined = said_of_it
     found.seconds, found.graph_seconds = time.perf_counter() - begun, graph_seconds
     return found
 

@@ -292,7 +292,7 @@ def test_without_a_description_the_open_pull_request_says_it(shop, pull_request,
     code, out, said = _ran(shop, *WAYS[way])
     assert (code, out["issues"], [a["words"] for a in out["accepted"]], out["pull_request"]) == (0, [], [ACCEPTS], 42)
     assert "reads the text of #42, too" in said and "--no-description" in said
-    assert "description-claim-unmet" not in {f["rule"] for f in out["findings"]}  # what is checked against the change is what one gives
+    assert "description-claim-unmet" not in {f["rule"] for f in out.get("findings", ())}  # only what one gives is checked
 
 
 def test_open_edits_unpushed_commits_and_github_s_merge_are_of_it(shop, pull_request):
