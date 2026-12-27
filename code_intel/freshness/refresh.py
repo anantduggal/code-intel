@@ -1136,24 +1136,20 @@ def _resolve_python_imports(
     for a module which one of ``files`` loads now. Returns every file resolved. A reader of imports that did not move has nothing new to see: what it read beyond them is a source of
     its own (0018). ``held``: the files git holds. ``said``: files whose imports only move by their own text, so that who can see it is
     known already (:func:`_who_can_see`)."""
-    before: dict[str, str | None] = {}
-    readers = files
-    while True:
-        before.update(work.graph.import_digests(readers))
+    done: set[str] = set()
+    while files:
+        before = work.graph.import_digests(files)
         work.graph = resolve_imports(work.graph, work.symbols, repo_path, changed_files=files, files=held)
         after = work.graph.import_digests(files)
         moved = {f for f in files - said if before[f] is None or before[f] != after[f]}
         loaded = {waits_for(module) for module in loaders(work.graph, files)}  # a file asked for it when nothing loaded it yet
-        readers = (work.graph.files_importing_through(moved) | work.graph.files_typed_by(moved | loaded)) - files
-        if not readers:
-            return files
-        log(f"Cascade: {len(readers)} more files read an import that moved")
-        work.route_files |= _invalidate_routes(work.graph, set(), readers)
-        work.graph.remove_edges_for_sources(set(), recheck_files=readers)
-        # All again, together: one resolved before may take a name with several choices from one that joins.
-        again = {n.id for n in work.graph.iter_nodes() if n.kind == NodeKind.FILE and n.file_path in files}
-        work.graph.remove_edges([e for e in work.graph.get_edges(EdgeType.IMPORTS) if e.source_id in again])
-        files = files | readers
+        done |= files
+        files = (work.graph.files_importing_through(moved) | work.graph.files_typed_by(moved | loaded)) - done
+        if files:
+            log(f"Cascade: {len(files)} more files read an import that moved")
+            work.route_files |= _invalidate_routes(work.graph, set(), files)
+            work.graph.remove_edges_for_sources(set(), recheck_files=files)
+    return done
 
 
 def _reresolve(

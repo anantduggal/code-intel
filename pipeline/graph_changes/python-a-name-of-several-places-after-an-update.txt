@@ -1,0 +1,2 @@
+A Python name that can come from several places keeps all of them (import_choices, own_imports) when an update resolves its file without the
+modules that it comes through. Before, a place could be missing after an update, and the calls through it with it, until the file was read again.

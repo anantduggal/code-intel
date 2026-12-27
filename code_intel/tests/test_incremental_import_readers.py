@@ -18,6 +18,9 @@ from code_intel.constants import EdgeType
 from code_intel.freshness import refresh
 from code_intel.graph import KnowledgeGraph
 from code_intel.tests.differential import Repo, StepResult, run_replay
+from code_intel.tests.graph_fixture import build_python_graph
+from pipeline.import_resolver import _ImportChoices
+from pipeline.py_imports import ImportChoice
 from pipeline.symbol_table import SymbolTable
 
 A = "from stock.b import helper\n\n\nclass Cart:\n    def total(self):\n        return {total}\n"
@@ -161,3 +164,113 @@ def test_what_is_stored_with_a_file_keeps_its_order(tmp_path: Path, errors: str)
         "decoder.py": DECODER,
     }
     _replay(tmp_path, base, {"errors.py": errors}, {"errors.py": base["errors.py"]})
+
+
+#: Modules in which ``a`` may come from several places, over more than one module.
+SEVERAL_CHOICES = {
+    "one of them twice": "from lib import a\ntry:\n    from pkg.shop import a\nexcept ImportError:\n    from lib import a\n",
+    "one that comes back here": "from pkg.user import a\ntry:\n    from lib import a\nexcept ImportError:\n    from pkg.shop import a\n",
+}
+
+
+@pytest.mark.parametrize("compat", SEVERAL_CHOICES.values(), ids=SEVERAL_CHOICES)
+def test_what_is_noted_of_imports_is_the_same_whoever_is_resolved(tmp_path: Path, traced: list[set[str]], compat: str) -> None:
+    """``pkg.api`` hands on a name with several choices and is read again for ``Shop``: what is noted of its imports is as before, so nobody reads
+    it again for that."""
+    shop = "class a:\n    pass\n\n\nclass Shop:\n    def go(self):\n        return 1\n"
+    base = {
+        "pkg/__init__.py": "",
+        "pkg/shop.py": shop,
+        "pkg/compat.py": compat,
+        "pkg/api.py": "from pkg.compat import a\nfrom pkg.shop import Shop\n",
+        "pkg/user.py": "from pkg.api import a\n\n\ndef run():\n    return a()\n",
+        "pkg/other.py": "from pkg.api import a\n\n\ndef go():\n    return a()\n",
+    }
+    _replay(tmp_path, base, {"pkg/shop.py": shop + "\n    def more(self):\n        return 2\n"})
+    assert traced[-1] == {"pkg/shop.py", "pkg/api.py"}
+
+
+ONE_FUNCTION_MORE = "\n\ndef more():\n    return 5\n"
+#: ``pkg.either`` takes ``x`` from ``pkg.a``, where it is a module, or from ``pkg.b``.
+HANDED_ON = {
+    "pkg/__init__.py": "",
+    "pkg/b.py": "class x:\n    def run():\n        return 0\n",
+    "pkg/c.py": "def run():\n    return 1\n",
+    "pkg/d.py": "def run():\n    return 2\n",
+    "pkg/either.py": "try:\n    from pkg.a import x\nexcept ImportError:\n    from pkg.b import x\n\n\ndef use():\n    return x.run()\n",
+    "pkg/reader.py": "from pkg.either import x\n\n\ndef go():\n    return x.run()\n",
+}
+ONE_PARAMETER_MORE = ("run()", "run(deep=None)")
+
+
+@pytest.mark.parametrize(
+    ("edited", "old", "new", "leads_to"),
+    [
+        pytest.param("pkg/either.py", "def use", "def more():\n    return 5\n\n\ndef use", "pkg/c.py", id="the file that has the choice"),
+        pytest.param("pkg/b.py", *ONE_PARAMETER_MORE, "pkg/c.py", id="one of the places"),
+        pytest.param("pkg/c.py", *ONE_PARAMETER_MORE, "pkg/c.py", id="the module that is handed on"),
+        pytest.param("pkg/a.py", "c as x", "d as x", "pkg/d.py", id="who hands it on takes another"),
+    ],
+)
+@pytest.mark.parametrize("module_as", ["import pkg.c as x", "from pkg import c as x"])
+def test_an_update_keeps_the_calls_of_a_module_that_is_handed_on(
+    tmp_path: Path, module_as: str, edited: str, old: str, new: str, leads_to: str
+) -> None:
+    """After an edit of any of the files ``x.run()`` leads to the function of that module, as in a whole build."""
+    base = {**HANDED_ON, "pkg/a.py": module_as + "\n"}
+    *_, last = _replay(tmp_path, base, {edited: base[edited].replace(old, new, 1)})
+    for caller in ("pkg/either.py:use:Function", "pkg/reader.py:go:Function"):
+        assert f"{leads_to}:run:Function" in _calls(last.incremental, caller)
+
+
+def test_an_update_drops_the_calls_of_a_module_that_is_gone(tmp_path: Path) -> None:
+    base = {**HANDED_ON, "pkg/a.py": "import pkg.c as x\n"}
+    _, last = run_replay(tmp_path, [("base", _writer(base)), ("pkg.c goes", lambda repo: (repo.path / "pkg/c.py").unlink())])
+    assert last.incremental_path_taken and last.diff.empty and last.strict == [] and last.db_diff == ""
+    assert _calls(last.incremental, "pkg/reader.py:go:Function") == {"pkg/b.py:x.run:Method"}
+
+
+#: A module that has ``x`` by what a function of it imports, or only looks as if it had.
+IN_A_FUNCTION = {
+    "a plain function": "def init():\n{0}    return x\n",
+    "global": "def init():\n    global x\n{0}",
+    "its own __getattr__": "def __getattr__(name):\n{0}    return x\n",
+    "a value beside it": "x = None\n\n\ndef init():\n{0}    return x\n",
+    "the value that it gives back": "def init():\n{0}    return x\n\n\nx: object = init()\n",
+}
+
+
+@pytest.mark.parametrize("taken_from", ["pkg.either", "pkg.a"], ids=["of two places", "of one place"])
+@pytest.mark.parametrize("lazy", IN_A_FUNCTION.values(), ids=IN_A_FUNCTION)
+def test_an_update_hands_on_what_a_function_imports_as_a_build_does(tmp_path: Path, lazy: str, taken_from: str) -> None:
+    taker = "try:\n    from pkg.lazy import x\nexcept ImportError:\n    from pkg.b import x\n\n\ndef go():\n    return x.run()\n"
+    base = {
+        **HANDED_ON,
+        "pkg/a.py": "import pkg.c as x\n",
+        "pkg/lazy.py": lazy.format(f"    from {taken_from} import x\n"),
+        "pkg/taker.py": taker,
+    }
+    _replay(tmp_path, base, *({path: base[path] + ONE_FUNCTION_MORE} for path in ("pkg/taker.py", "pkg/lazy.py", "pkg/a.py")))
+
+
+def test_what_functions_hand_on_is_gone_through_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each of 60 modules takes ``x`` in a function from the one before it: whether that counts is asked once for each, not once more for all behind it."""
+    asked, real = [0], _ImportChoices._open
+
+    def counted(self: _ImportChoices, choice: ImportChoice, taken: tuple[str, str] | None) -> bool:
+        asked[0] += 1
+        return real(self, choice, taken)
+
+    monkeypatch.setattr(_ImportChoices, "_open", counted)
+    lazy = "def go():\n    from pkg.m{0:02} import x\n    return x.run()\n"
+    build_python_graph(
+        tmp_path,
+        {"pkg/__init__.py": "", "pkg/m00.py": HANDED_ON["pkg/b.py"], **{f"pkg/m{n:02}.py": lazy.format(n - 1) for n in range(1, 61)}},
+    )
+    assert asked[0] == 60
+
+
+def test_a_long_chain_of_modules_that_import_in_functions_is_followed(tmp_path: Path) -> None:
+    lazy = "def go():\n    from pkg.m{0} import x\n    return x.run()\n"
+    base = {"pkg/__init__.py": "", "pkg/m400.py": HANDED_ON["pkg/b.py"], **{f"pkg/m{n}.py": lazy.format(n + 1) for n in range(400)}}
+    _replay(tmp_path, base, {"pkg/m0.py": base["pkg/m0.py"] + "\n\ndef more():\n    return 5\n"})
