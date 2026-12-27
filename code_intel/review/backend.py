@@ -25,6 +25,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -491,6 +492,7 @@ class Checking:
         self.why = why  # why the same family answers ("" while the other one does)
         self.calls = {"other": 0, "same": 0}
         self.errors: list[str] = []
+        self._heard: set[str] = set()  # why, each once: units are checked side by side, and all fail alike
         self._lock = threading.Lock()
 
     @property
@@ -508,9 +510,9 @@ class Checking:
                 out = other[1](prompt, other[2])
             except Exception as exc:  # the same family answers instead, and the run says why
                 with self._lock:
-                    self.errors.append(why_there_is_none(exc) if is_a_stop(exc) else f"{type(exc).__name__}: {str(exc)[:200]}")
-                    # code-intel's own words only: a service's error can hold a piece of a key or an inner address, and this
-                    # line can go into a pull request's comment. The error itself is in ``errors``.
+                    said = in_a_report(exc) if str(exc) in self._heard else apart(exc)
+                    self._heard.add(str(exc))
+                    self.errors.append(said if is_a_stop(exc) else f"{type(exc).__name__}: {said}")
                     reason = exc.ended if is_a_stop(exc) else str(exc) if isinstance(exc, NoBackend) else type(exc).__name__
                     self.why = self.why or f"the {other[0]} check failed: {reason}"
                 if self.same is None:
@@ -1102,10 +1104,33 @@ def why_there_is_none(exc: Exception) -> str:
     return f"{exc.ended}. {exc.why}" if is_a_stop(exc) else why_it_ended(exc)
 
 
-def in_short(exc: Exception, most: int = 300) -> str:
-    """Why a call failed, for a note: its kind and what it says, at *most* characters in all. An end by a safety check is told whole: it is short already, and the
-    service's words stand at its end."""
-    return why_there_is_none(exc) if is_a_stop(exc) else f"{type(exc).__name__}: {exc}"[:most]
+def in_a_report(exc: Exception) -> str:
+    """What a report says of a call without an answer. A service's error can hold a piece of a key or an inner address, and a report is posted: it has our own
+    words alone, and those of an end by a safety check, which can stand in both. What else was said is for the error output (:func:`apart`)."""
+    if is_a_stop(exc) or isinstance(exc, NoBackend):
+        return why_there_is_none(exc)
+    return (
+        "its answer could not be read, and the error output has more"
+        if isinstance(exc, UnreadAnswer)
+        else "the error output has the reason"
+    )
+
+
+#: Before the words of a call without an answer, on the error output; :mod:`code_intel.review.around` hands on such a line of the program that it runs.
+NO_ANSWER = "Note: a model gave no answer: "
+
+
+def on_the_error_output(line: str) -> None:
+    """Without one, Python would print *line* to the standard output, into the report."""
+    if sys.stderr is not None:
+        print(line, file=sys.stderr, flush=True)
+
+
+def apart(*failed: Exception) -> str:
+    """Write why each of these calls *failed* to the error output, and give what a report says in place of it (:func:`in_a_report`)."""
+    for why in dict.fromkeys(why_it_ended(exc) for exc in failed if in_a_report(exc) != why_there_is_none(exc)):
+        on_the_error_output(f"{NO_ANSWER}{why}")
+    return "; ".join(dict.fromkeys(map(in_a_report, failed)))
 
 
 def _both_ends(text: str) -> str:

@@ -110,7 +110,7 @@ def test_unshown_arguments_cannot_support_a_demotion(git_repo):
     assert not view.closed and issue.proof == "major"
 
 
-def test_checker_failure_preserves_the_static_proof_and_marks_the_issue_unverified(git_repo):
+def test_checker_failure_preserves_the_static_proof_and_marks_the_issue_unverified(git_repo, capsys):
     issue, _, report, repo = _input(git_repo, "    return _decode('ok')\n")
     fresh = replace(issue, proof="major", why="", evidence=[])
 
@@ -119,7 +119,8 @@ def test_checker_failure_preserves_the_static_proof_and_marks_the_issue_unverifi
 
     result = crosscheck(repo, report, [fresh], fail, "checker", "")
     assert result.unreachable == result.unverified == 1 and result.kept == [fresh]
-    assert "UNREACHABLE INPUT" in fresh.why and "unavailable" in result.error
+    assert "UNREACHABLE INPUT" in fresh.why and result.error == "the error output has the reason"
+    assert "unavailable" in capsys.readouterr().err
 
 
 def test_verify_routes_through_the_same_static_proof_without_a_checker(git_repo):

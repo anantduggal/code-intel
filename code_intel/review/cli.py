@@ -592,13 +592,10 @@ def _no_answer(exc: Unanswered) -> NoReturn:
 
 
 def _told(exc: Exception) -> str:
-    """What a report says of a call without an answer: a service's error can hold a piece of a key or an inner address, and a report is posted. So only the
-    error output has its words, and the end of an answer that nobody can read. "" where they can stand in both: of an end by a safety check."""
-    from code_intel.review.backend import UnreadAnswer, is_a_stop
+    """:func:`code_intel.review.backend.in_a_report` for :class:`~code_intel.review.around.Unanswered`: "" where the words can stand in both."""
+    from code_intel.review.backend import in_a_report, is_a_stop
 
-    if is_a_stop(exc):
-        return ""
-    return "its answer could not be read, and the error output has more" if isinstance(exc, UnreadAnswer) else "the error output has the reason"
+    return "" if is_a_stop(exc) else in_a_report(exc)
 
 
 def _no_review(report: Report, exc: Unanswered, fmt: str, out_path: Path | None, started: float) -> NoReturn:
@@ -953,7 +950,7 @@ def _unit_drafts(repo: Path, report: Report, backend: str, *, model: str, draws:
     *alone* (``--units-only``): a unit review that cannot answer is an error, as a whole-change review is. Else the
     whole-change review covers the change by itself: the unit review's failure is a note, and it adds no claims."""
     from code_intel.review import unit_pass
-    from code_intel.review.backend import NoBackend, export_tree, pick, pick_agent, pick_codex
+    from code_intel.review.backend import NoBackend, apart, export_tree, pick, pick_agent, pick_codex
     from code_intel.review.price import counted
 
     name = ""
@@ -970,6 +967,7 @@ def _unit_drafts(repo: Path, report: Report, backend: str, *, model: str, draws:
     except Exception as exc:  # noqa: BLE001 -- any model or network failure: loud either way
         why = f"{type(exc).__name__}: {exc}"
         if not alone:
+            why = str(exc) if isinstance(exc, unit_pass.UnitsFailed) else apart(exc)  # the words of its calls are told by now
             report.notes.append(f"UNIT REVIEW FAILED: no unit's claims are added ({why[:300]}); the whole-change review stands alone")
             failed = exc.run if isinstance(exc, unit_pass.UnitsFailed) else unit_pass.UnitRun()  # its calls still count
             failed.error, failed.backend = why[:300], name

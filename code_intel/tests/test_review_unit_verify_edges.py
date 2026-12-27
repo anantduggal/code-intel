@@ -177,15 +177,16 @@ def test_a_finding_outside_every_unit_is_verified_in_none_and_recorded_apart(git
         ("", "unsure", ""),  # an empty answer
         ("the finding looks wrong to me", "unsure", ""),  # no JSON at all
         ('{"wrong_at_this_commit": ', "unsure", ""),  # broken JSON
-        (RuntimeError("rate limited"), "unsure", "verify failed: RuntimeError"),  # the call raised
+        (RuntimeError("rate limited"), "unsure", "verify failed: the error output has the reason"),  # the call raised
     ],
 )
-def test_a_finding_is_dropped_only_by_a_yes_quoting_shown_code(shop, reply, outcome, proof):
+def test_a_finding_is_dropped_only_by_a_yes_quoting_shown_code(shop, capsys, reply, outcome, proof):
     repo, report, units = shop
     complete, asked = _answers(reply)
     kept, records = unit_pass.verify(repo.path, report, [_issue(9)], units, complete, "checker-x")
     assert len(asked) == 1
     assert [(r["outcome"], r["kept"], r["answer"]["proof"]) for r in records] == [(outcome, outcome != "dropped", proof)]
+    assert ("rate limited" in capsys.readouterr().err) == isinstance(reply, RuntimeError)
     assert len(kept) == (0 if outcome == "dropped" else 1)
 
 
@@ -323,7 +324,9 @@ def test_a_unit_with_no_answer_is_left_out_and_the_review_still_prints(git_repo,
     assert res.exit_code == 0, res.stderr
     data = json.loads(res.stdout)
     [failed] = data["stats"]["units_failed"]
-    assert failed["unit"].endswith("Order.double:Method") and ("asked twice" in failed["reason"] or why in failed["reason"])
+    assert failed["unit"].endswith("Order.double:Method") and "the error output has" in failed["reason"]
+    said = "could not finish my answer" if why == "prose" else why
+    assert said in res.stderr and said not in res.stdout  # what a service says can hold a piece of a key, and a report is posted
     assert data["stats"]["unit_review"]["units_failed"] == 1 and data["stats"]["unit_review"]["units"] > 1
     assert ("shop/m.py", 1) in [(i["path"], i["line"]) for i in data["issues"]]  # the rest of the review is there
     assert any(n.startswith("UNIT REVIEW: 1 unit(s) left out") for n in data["notes"])
@@ -334,7 +337,10 @@ def test_when_every_unit_fails_the_unit_review_alone_stops_with_the_reason(git_r
     repo = _shop(git_repo("shop"))
     res = _units_review(repo, _units_answer(lambda _p: "the model went away"), monkeypatch, "--units-only")
     assert res.exit_code == 2 and res.stdout.strip() == ""
-    assert "the unit review failed (UnitsFailed: every unit failed; the first: the call for the unit" in res.stderr
+    assert (
+        "the unit review failed (UnitsFailed: every unit failed; the first: the error output has" in res.stderr
+        and "went away" in res.stderr
+    )
 
 
 def test_when_every_unit_fails_the_whole_change_review_stands_alone(git_repo, monkeypatch):

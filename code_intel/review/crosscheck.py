@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from code_intel.review.backend import in_short
+from code_intel.review.backend import apart
 from code_intel.review.preconditions import CallerView, caller_context
 from code_intel.review.python_sites import Sources
 from code_intel.review.replies import object_of
@@ -198,7 +198,7 @@ def verdicts_for(
     try:
         got = _verdicts(complete(prompt, model))
     except Exception as exc:  # noqa: BLE001 -- any model or network failure: say so, keep the candidates unverified
-        return [None] * len(issues), in_short(exc)
+        return [None] * len(issues), apart(exc)
     out = [got.get(n) for n in range(1, len(issues) + 1)]
     return [
         v._replace(real="unsure") if v and v.real == "no" and not _shown(v.proof, b, diff) else v for v, b in zip(out, blocks, strict=True)
