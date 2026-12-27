@@ -512,6 +512,9 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A large Python project gets its first graph in less time, where one package gives many names or one file has many functions.** The folder of a package
+  was listed again for each name that is imported from it, a file was hashed again for each function in it, and a long table was copied again for each
+  text in it. Each is done once now.
 - **After a small edit in a large Python project the update finds who sees the edit, and comes to an end.** All readers of a file were gone through
   again for each name that it hands on, and in a project of more than 6,000 files the update of three edited files had not ended when it was stopped.
   Each reader is asked about a name once now.
