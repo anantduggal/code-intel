@@ -327,6 +327,14 @@ def callers(
     room = 0 if gone.keys() - constants else _room_of_what_went(of)
     sid, why = resolve(ix, symbol, apart={at for places in gone.values() for at in places}, room=room)
     if sid is None:
+        if "." in asked and (
+            fields := {
+                key: at
+                for key, at in gone.items()
+                if key.endswith(f":{NodeKind.FIELD}") and (key == asked or key.startswith(f"{asked}:") or is_named(key, asked))
+            }
+        ):
+            return _of_what_went(ix, fields, (), of, had, constants)
         return "\n\n".join(filter(None, [_of_what_went(ix, gone, (), of, had, constants), why]))
     node = ix.nodes[sid]
     named = _lines_with(ix, node.name)
