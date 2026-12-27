@@ -512,6 +512,9 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **After a small edit in a large Python project the update finds who sees the edit, and comes to an end.** All readers of a file were gone through
+  again for each name that it hands on, and in a project of more than 6,000 files the update of three edited files had not ended when it was stopped.
+  Each reader is asked about a name once now.
 - **The calls of a long chain are followed in TypeScript and JavaScript, `query.where("a").limit(2)...execute()`.** The calls far
   behind in a chain, from the 14th on and with `x[0]`, `x!` or `await` between them sooner, were not linked, so `callers`, `impact` and a review did not
   name the code that makes them. Now they are, in a chain of up to about 199 calls. And a build no longer ends with a `RecursionError` where some forty
