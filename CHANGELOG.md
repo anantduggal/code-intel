@@ -509,6 +509,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel review --help` says what a review does today.** It said that Codex reads the files itself and is asked once, and that every review checks each issue against the graph and names a fix. A review by Codex with the code graph is an agent that
+  searches it; its issues are shown as it says them, and it is asked for no fix. The help names the options that keep the agent; any other one takes it away, also a harmless one such as `--min-severity`. What `--checker`, `--min-severity`, `--max-findings`, `--max-issues`, `--draws`, `--fail-on`, `--units` and others do is said as it is, too.
 - **A review by Codex ends at once again where no file of the change can be read**, such as one long generated file: it had built both code graphs before it said so. It says again before the answer in how many parts a long change is read, and below
   the issues how often the model was asked. And what the graph noticed is in the JSON where the note about it says (`stats.with_graph.leads`), also where the model gave no answer.
 - **A review by Codex gets far more of the lines that used a constant which the change takes away, in TypeScript and Rust too.** There the graph has no link from such a constant to those who use it. When the agent asked who used it, it
