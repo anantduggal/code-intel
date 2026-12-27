@@ -20,14 +20,15 @@ import re
 import subprocess
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path, PurePosixPath
 
 from code_intel.advanced.why import is_mechanical
 from code_intel.qa.history import is_code_fix
 from code_intel.review.checks import Context, is_test_path
 from code_intel.review.describe import Reason
+from code_intel.review.latency import in_order
 from code_intel.review.model import Evidence, Finding
 from code_intel.review.snapshot import git
 from code_intel.review.whole import LOCK_FILES
@@ -140,10 +141,7 @@ def _search(repo: Path, base: str, candidates: list[tuple[str, str, int, str]], 
         _, path, _, text = candidate
         return _fix_that_removed(repo, base, path, text, deadline)  # each git call gets SEARCH_TIMEOUT of its own
 
-    if len(candidates) < 2:
-        return [lookup(c) for c in candidates]
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        return list(pool.map(lookup, candidates))
+    return in_order([partial(lookup, candidate) for candidate in candidates], MAX_WORKERS)
 
 
 def _fix_that_removed(repo: Path, base: str, path: str, text: str, deadline: float) -> _Fix | None:
