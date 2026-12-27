@@ -1,7 +1,7 @@
 """Contract changes of a changed function, checked where its callers use it: what it returns and what it raises.
 
 A change can keep a function's signature and still break its callers, in files the diff never touches: it now returns
-None on some path, it became a generator, it raises another exception, or it stopped raising one a caller handles.
+None on some path, it became a generator, or its body now raises another exception.
 The graph knows every caller and its call line; this check reads the changed function's body at both sides (Python's
 ``ast``) and, at each call site, how the caller uses the call.
 
@@ -10,27 +10,25 @@ The graph knows every caller and its call line; this check reads the changed fun
   arithmetic, iteration, ``len``) with no None check of it in that function.
 - ``generator``: the head yields where the base did not. At risk: a caller that indexes the result, takes its
   ``len``, compares it, or tests its truth (a generator is always true).
-- ``raises``: the exception names raised directly in the body (not in nested functions), at both sides. At risk: a
-  caller whose ``except`` around the call catches one the function no longer raises and none it now raises.
+- ``raises``: a new exception name in a raise written directly in the body. This is an informational finding.
 - ``keys``: every value it returns is a dict literal at both sides, and a key the base returned is gone. At risk: a
   caller that reads that key of the result (``result["key"]`` or ``result.get("key")``).
 
 Each changed contract is one finding, when the function has callers. ``warning`` when a call site is at risk (the sites are its evidence), so a model
 review checks it and ``--no-model`` reports it; ``info`` otherwise, listing the callers as evidence of who depends on
-the old contract. Exception classes match through the project's class bases and Python's built-in hierarchy.
+the old contract.
 """
 
 from __future__ import annotations
 
 import ast
-import builtins
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import TYPE_CHECKING
 
 from code_intel.constants import PYTHON_EXTENSIONS, NodeKind
-from code_intel.review.checks import by_name_alone, class_bases, qual_of, span
+from code_intel.review.checks import by_name_alone, qual_of, span
 from code_intel.review.contracts import admits_none
 from code_intel.review.model import Evidence, Finding
 from pipeline.languages.of_file import is_written_in
@@ -43,7 +41,6 @@ if TYPE_CHECKING:
 MAX_SITES = 8  # call sites listed as evidence of one contract change
 _EQUALS = "asks whether the result equals something"
 _NOT_OF_A_GENERATOR = ("indexes the result", "takes len() of the result", "compares the result", "tests the truth of the result")
-_BROAD = {"Exception", "BaseException"}
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 
 
@@ -89,7 +86,8 @@ def changed_contracts(ctx: Context) -> Iterator[tuple[Node, Change]]:
         if new is None or old is None:
             continue
         for change in _changes(new, old):
-            change.at_risk = list(_at_risk(ctx, head, change, new, old))
+            if change.kind != "raises":
+                change.at_risk = list(_at_risk(ctx, head, change))
             yield head, change
 
 
@@ -153,11 +151,8 @@ def _changes(new: Contract, old: Contract) -> Iterator[Change]:
     if new.generator and not old.generator and new.yield_line:
         yield Change("generator", "is now a generator (it yields), where it returned a value before", new.yield_line)
     added = sorted(set(new.raises) - set(old.raises))
-    removed = sorted(set(old.raises) - set(new.raises))
-    if added or removed:
-        parts = ([f"now raises {', '.join(added)}"] if added else []) + ([f"no longer raises {', '.join(removed)}"] if removed else [])
-        line = new.raises[added[0]] if added else min(new.raises.values(), default=0)
-        yield Change("raises", " and ".join(parts), line)
+    if added:
+        yield Change("raises", f"now raises {', '.join(added)}", new.raises[added[0]])
     gone = sorted(set(old.keys) - set(new.keys)) if new.keys and old.keys and not (new.opaque or old.opaque) else []
     if gone:
         what = f"no longer returns the key(s) {', '.join(map(repr, gone))} in its result"
@@ -212,14 +207,14 @@ def _exc_name(exc: ast.expr | None) -> str:
 # -- the call sites at risk ------------------------------------------------------------------------------------------
 
 
-def _at_risk(ctx: Context, fn: Node, change: Change, new: Contract, old: Contract) -> Iterator[Evidence]:
+def _at_risk(ctx: Context, fn: Node, change: Change) -> Iterator[Evidence]:
     seen = 0
     for e in ctx.hix.callers(fn.id):
         caller, line = ctx.hix.nodes.get(e.source_id), (e.metadata or {}).get("call_line")
         if caller is None or not line or seen >= MAX_SITES or by_name_alone(e):
             continue
         for call, parents, scope in _calls(ctx, caller, line, fn.name):
-            why = _risk(change, call, parents, scope, new, old, ctx)
+            why = _risk(change, call, parents, scope)
             if why:
                 seen += 1
                 if change.kind == "keys" and all(is_asked for _, is_asked in _gone_keys(call, parents, scope, change.names)):
@@ -248,12 +243,8 @@ def _calls(ctx: Context, caller: Node, line: int, name: str) -> Iterator[tuple[a
             yield node, parents, scope
 
 
-def _risk(
-    change: Change, call: ast.Call, parents: dict[ast.AST, ast.AST], scope: ast.AST, new: Contract, old: Contract, ctx: Context
-) -> str:
+def _risk(change: Change, call: ast.Call, parents: dict[ast.AST, ast.AST], scope: ast.AST) -> str:
     """How the caller's use of *call* depends on the old contract, or "" when it does not."""
-    if change.kind == "raises":
-        return _stale_handler(call, parents, new, old, ctx)
     if change.kind == "keys":
         return _gone_key(call, parents, scope, change.names)
     use, var = _use(call, parents)
@@ -362,56 +353,6 @@ def _names_var(test: ast.expr, var: str) -> bool:
         or (isinstance(test, ast.UnaryOp) and _is(test.operand, var))
         or (isinstance(test, ast.Compare) and _is(test.left, var))
     )
-
-
-def _stale_handler(call: ast.Call, parents: dict[ast.AST, ast.AST], new: Contract, old: Contract, ctx: Context) -> str:
-    """The caller's ``except`` around *call* catches what the function no longer raises, and none of what it raises."""
-    removed = set(old.raises) - set(new.raises)
-    for handler in _handlers(call, parents):
-        names = _handler_names(handler)
-        if not names or names & _BROAD:
-            return ""  # a bare or broad except still catches whatever it raises now
-        stale = sorted(n for n in names if any(_catches(n, r, ctx) for r in removed))
-        if stale and not any(_catches(n, r, ctx) for n in names for r in new.raises):
-            return f"catches {', '.join(stale)} around the call, which it no longer raises"
-    return ""
-
-
-def _handlers(call: ast.Call, parents: dict[ast.AST, ast.AST]) -> Iterator[ast.ExceptHandler]:
-    """The except clauses whose try body holds *call*, innermost first."""
-    child, node = call, parents.get(call)
-    while node is not None:
-        if isinstance(node, ast.Try) and child in node.body:
-            yield from node.handlers
-        child, node = node, parents.get(node)
-
-
-def _handler_names(handler: ast.ExceptHandler) -> set[str]:
-    t = handler.type
-    items = t.elts if isinstance(t, ast.Tuple) else [t] if t is not None else []
-    return {name for item in items if (name := _exc_name(item))}
-
-
-def _catches(handler: str, raised: str, ctx: Context) -> bool:
-    """``except handler`` catches *raised*: the same name, a built-in subclass, or a project class based on it."""
-    if handler == raised:
-        return True
-    h, r = getattr(builtins, handler, None), getattr(builtins, raised, None)
-    if isinstance(h, type) and isinstance(r, type):
-        return issubclass(r, h)
-    return handler in _project_bases(raised, ctx)
-
-
-def _project_bases(name: str, ctx: Context, depth: int = 6) -> set[str]:
-    """The base names of the project's class *name*, through its parents' bases, at the head."""
-    out: set[str] = set()
-    todo = [name]
-    while todo and depth:
-        depth -= 1
-        bases = {b.rsplit(".", 1)[-1] for c in ctx.hix.by_name.get(todo.pop(), []) if c.kind == NodeKind.CLASS for b in class_bases(c)}
-        todo += sorted(bases - out)
-        out |= bases
-    return out
 
 
 def _callee(func: ast.expr) -> str:

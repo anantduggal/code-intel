@@ -49,7 +49,7 @@ def places(ctx: Context, links: Around) -> Iterator[Place]:
         said[one.path, one.line].setdefault(one.of, (one.is_sure, one.why))
     called = set(said)  # of these it is judged how they call it, of the others only what they do with what comes back
     for node, change in changed_contracts(ctx):
-        for at in change.at_risk if change.kind != "raises" else ():  # what is not raised here any more can be raised by what this calls
+        for at in change.at_risk:
             if at.line and not is_test_path(at.path):
                 is_sure = (at.path, at.line) not in change.has_a_default
                 said[at.path, at.line].setdefault(node.id, (is_sure, f"it {change.what} (line {change.line}), and {at.note}"))
