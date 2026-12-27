@@ -53,40 +53,40 @@ def placed(claim: dict[str, object], lines_of: Callable[[str, str], list[str]]) 
 
 def named(repo: Path, report: Report, claims: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """*claims* with the function or class that each stands in, where the answer does not say it, and with the side of the file that its
-    line is of. A line that the change removed is the old file's, and so is each line of a file by its old name. Where the number fits both
-    files, it is the new one's, and it has a name only when both say the same: no name is better than a wrong one. A file that no parser
-    reads has none."""
+    line is of. A line that is marked so is the old file's, and so is each line of a file by its old name. Where the number of a line that the
+    change removed fits both files, it is the new one's, and it has a name only when both say the same: no name is better than a wrong one. A file
+    that no parser reads has none."""
     from code_intel.review.touched import symbols_in
 
-    where = Where(report.change)
-    sides = [where.side(c) for c in claims]
+    where = Where(report.change, functools.partial(sides(report, repo), "head"))
+    of = [where.side(c) for c in claims]
     at = report.tree
     read = functools.partial(symbols_in, repo)
     head = functools.partial(read, at.tree, read=at.read) if at is not None else functools.partial(read, report.head_sha)
-    now = head({str(c["path"]) for c, (side, _) in zip(claims, sides, strict=True) if c.get("path") and side == ""})
+    now = head({str(c["path"]) for c, (side, _) in zip(claims, of, strict=True) if c.get("path") and side == ""})
     before = symbols_in(
         repo,
         report.base_sha,
-        {where.old(p) for c, (side, sure) in zip(claims, sides, strict=True) if (p := str(c.get("path") or "")) and (side or not sure)},
+        {where.old(p) for c, (side, sure) in zip(claims, of, strict=True) if (p := str(c.get("path") or "")) and (side or not sure)},
     )
     out = []
-    for c, (side, _) in zip(claims, sides, strict=True):
+    for c, (side, _) in zip(claims, of, strict=True):
         name = where.name(c, lambda path: before.get(path, []), lambda path: now.get(path, []))
         out.append(c | ({"side": side} if side else {}) | ({"symbol": name} if name and not c.get("symbol") else {}))
     return out
 
 
 class Where:
-    """Which file the places of a *change* are of, the new or the old one, and what stands around them."""
+    """Which file the places of a *change* are of, the new or the old one, and what stands around them. *now*: the lines of a file as the change leaves it."""
 
-    def __init__(self, change: str) -> None:
-        files = parse_unified(change).files
+    def __init__(self, change: str, now: Callable[[str], list[str]]) -> None:
+        files, self._now = parse_unified(change).files, now
         self._of = {str(f.new_path or f.old_path): f for f in files}
         self._gone = {f.old_path for f in files if f.status == "renamed"} - self._of.keys()
 
     def side(self, claim: dict[str, Any]) -> tuple[str, bool]:
         path = str(claim.get("path") or "")
-        return ("LEFT", True) if path in self._gone else _side(self._of.get(path), claim)
+        return ("LEFT", True) if path in self._gone else _side(self._of.get(path), claim, lambda: len(self._now(path)))
 
     def old(self, path: str) -> str:
         return (f.old_path if (f := self._of.get(path)) is not None else None) or path
@@ -104,16 +104,18 @@ class Where:
         return names + ([innermost(now(path), line)] if not side else [])
 
 
-def _side(f: FileDiff | None, claim: dict[str, Any]) -> tuple[str, bool]:
-    """Which file the line of *claim* is of, "LEFT" for the old one, and whether that is sure. *f*: what the change did to it."""
+def _side(f: FileDiff | None, claim: dict[str, Any], long: Callable[[], int]) -> tuple[str, bool]:
+    """Which file the line of *claim* is of, "LEFT" for the old one, and whether that is sure. *f*: what the change did to it. *long*: how many lines it has now. Whoever
+    means a line of the old file marks it, so a number alone is the new one's wherever that one goes so far: code that only moved can stand at the number of a line
+    that is gone."""
     line = claim.get("line")
     if claim.get("side") == "RIGHT":
         return "", True
     if claim.get("side") == "LEFT" or (f is not None and f.new_path is None):
         return "LEFT", True
-    if f is None or line not in f.removed_lines:
+    if f is None or not isinstance(line, int) or line not in f.removed_lines:
         return "", True
-    return ("", False) if any(h.new_start <= line < h.new_start + h.new_len for h in f.hunks) else ("LEFT", True)
+    return ("", False) if line <= long() else ("LEFT", True)
 
 
 def innermost(nodes: Iterable[Node], line: object) -> str:

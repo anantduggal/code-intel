@@ -756,6 +756,25 @@ def test_a_point_on_a_deleted_line_is_a_question(git_repo, monkeypatch, capsys):
     assert issue["also"][0] == "close still calls it. (night.py:5 in close)" and "till.py:b2" in issue["also"][1] and said["asked"] == []
 
 
+def test_a_number_alone_is_of_the_new_file_where_that_one_has_the_line(git_repo, monkeypatch, capsys):
+    """Code that only moved up stood at the number of a deleted line: what was found in it was taken for a question about that line, and was no issue."""
+    repo, body = git_repo("moved-up"), "".join(f"    row_{n} = {n}\n" for n in range(100))
+    between, far = "".join(f"value_{n} = {n}\n" for n in range(40)), "def far(items):\n    return items[0]\n"
+    now = f"def first():\n    return 1\n\n\n{between}\n\n{far}"
+    repo.write("shop/long.py", now.replace("    return 1\n", f"{body}    return 1\n"))
+    repo.commit("a long file")
+    repo.write("shop/long.py", now)
+    repo.commit("the first function is short")
+    here, last = now.split("\n").index("    return items[0]") + 1, len(now.split("\n")) - 1
+    points = [
+        ALONE | {"path": "shop/long.py", "line": n, "what": what}
+        for n, what in ((here, "It moved up."), (f"b{here}", "It went."), (last + 9, "There is no such line any more."))
+    ]
+    said = _run(repo, monkeypatch, capsys, _model(EMPTY, alone=json.dumps({"issues": points}))[0])
+    assert [(one["what"], one["line"]) for one in said["issues"]] == [("It moved up.", here)]
+    assert {row["what"] for row in said["asked"]} == {"It went.", "There is no such line any more."}
+
+
 def test_what_the_program_noticed_is_an_issue_only_when_a_line_confirms_it(unfit, monkeypatch, capsys):
     repo, _report = unfit
     noticed = [Issue("graph", "shop/cart.py", n, f"lead {n}") for n in range(1, 6)]
