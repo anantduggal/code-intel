@@ -2091,6 +2091,12 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`code-intel review` with Codex is one agent that searches your project through the code graph.** The graph has your change built in already. The agent gets what you write about the change and the diff, of a small change with the
+  code around it, and looks up whatever it needs, inside of the pull request and outside of it: what the change alters and who uses that, also by an interface or by an old name, the code of any name, any lines of any file, and a text
+  anywhere in the project. It hands in each issue as soon as it has proven it, so what it found stands also when the review is ended early. Such a review says why, calls itself `incomplete` and ends with exit 2. The agent begins when
+  the graph is ready. A large change is read in parts by two or three agents side by side, so it can cost three times as much as a small one, usually up to about 1.20 dollars with gpt-6.2-sol at the standard speed. What you say is
+  wanted, in the description or in a comment, a docstring or the docs that the change adds, is not among the issues, but for one graded high or not at all, and one that the agent takes for a security hole, a secret that gets out or
+  lost data. `--fail-on` still counts what is left out so, unless the words stand in a text that you give with `--description`. Without a graph the review is as it was.
 - **A bug that was there before your change is now one of the issues of `code-intel review` with Codex.** It stood under the bugs already there, behind all others, also where it was the worst that the review had found. Now it
   stands where its severity puts it and says "It was so before this change." It still shuts no gate: `--fail-on`, and the last line of the markdown for CI, count only what is new. And what is wrong on a line that your change writes is new, whatever the
   model says of it. It called such a bug older where the new line takes over a fault of the code before.
@@ -2109,10 +2115,9 @@ list is under [Unreleased](#unreleased).
   `dead` went from 0.41 to 0.36 seconds of processor time, and what a second review of the same commit does before it asks the model from
   0.91 to 0.69; `impact` stayed as it was.
 - **`code-intel review` with Codex looks for what your change breaks elsewhere.** It read the change and opened files by itself, without the
-  code graph. Now a model gets the pull request alone first: the author's text, the diff and the changed files. Then it gets what the graph knows of the
-  change, with a list of what no longer fits, asks it for whatever else it needs, and names the line that breaks and the way that leads there. A point of
-  the first step goes only by a line of the project that shows it does not hold. The first step does not wait for the graph and stands without it, also
-  where the graph takes longer than 120 seconds. Both sides of the change are built as graphs and kept in `.code-intel`; `--quick` builds none.
+  code graph. Now it looks around by itself, through the graph: the note on the one agent that searches
+  your project says how. It waits up to 120 seconds for the graph. Where that takes longer, the model reviews the change without it, and a line says that
+  the code around the change was not checked. Both sides of the change are built as graphs and kept in `.code-intel`; `--quick` builds none.
   What was wrong before your change stands among the issues and says so. What you did on purpose is left out where the pull request says so itself, in its text, a comment or
   the docs, but no issue of the grade high, no security hole, no secret that gets out and no lost data; with `--fail-on` it still counts. At most 2,000
   changed lines are read (`[review] most_lines` in `.code-intel.toml`), and what was not read is named. `gpt-6.2-sol` is asked, or `gpt-6.3-astra`
@@ -2510,7 +2515,7 @@ list is under [Unreleased](#unreleased).
   date. Callers in its answer came from the last build before. It waits for edits in Python, TypeScript and JavaScript.
 - **`code-intel review --description FILE` leaves out what the author names and accepts.** Once the review has found its issues, the model
   is asked for each whether the pull request's text names this very consequence and accepts it. Such an issue stands under "Left out", with
-  its grade and the author's words, and the first line counts it. The search itself never reads the text, so it finds the same with and
+  its grade and the author's words, and the first line counts it. But for a review by Codex with the code graph, which reads it as a reviewer does, the search itself never reads the text, so it finds the same with and
   without it, unless a prompt of your own has `{description}` in it. A review by Codex alone stays one with `--description`, and so it no
   longer checks the text against the graph; with `--reach` it does. Where the text and the change do not agree, the text and markdown output
   say so now, as the JSON did.
@@ -2557,7 +2562,8 @@ list is under [Unreleased](#unreleased).
   or an error message, a refused valid input or a clear slowdown in an ordinary one. Low: the rest. Each issue is shown whole.
   Where two at one place are shown as one, as with Claude, which is asked twice, the graver one keeps its words and its grade,
   and the other is in the notes with its own; until now it was gone. Of a change that is so long that it is read in parts, what two
-  parts say of one place is told twice, unless it is word for word the same; until now the second one was gone. It is the same in
+  parts say of one place is told twice, unless it is word for word the same, where until now the second one was gone. In a review by Codex with
+  the code graph, what two agents name in one line is one issue. It is the same in
   the terminal, the pull request comment and `--format json`, with each model, and `--fail-on high|medium|low` goes by it, also in
   the plain review by Codex. The old
   words (blocker, major, minor) say how well an issue is proven, and that is now their name: in the JSON `severity` is high,
