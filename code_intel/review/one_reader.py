@@ -275,7 +275,8 @@ def _run(
         ended is None
         and whole
         and not is_cut
-        and all(call["in_time"] and not call.get("not_shown") and "could not answer:" not in call["first"] for call in questions)
+        and not _late_questions(questions)
+        and not any(call.get("not_shown") or "could not answer:" in call["first"] for call in questions)
     )
     return Run(said, issues, use or Use(model), questions, left or _late_questions(questions), bool(left), complete)
 

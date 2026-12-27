@@ -684,7 +684,7 @@ def test_no_number_of_rounds_ends_the_reader_and_what_a_review_may_cost_does(cha
     )
     assert "[This was the last round: " in said[-2] and "The next round of questions is the last one" in said[-3]
     assert not any("the last" in one for one in said[:-3])
-    assert all(gt.HAND_IN_FIRST in one for one in said[-3:]) and gt._served(tools, draw, gt.FOUND, ISSUE) == "Noted, 1 in all."
+    assert all(gt.HAND_IN_FIRST in one for one in said[-3:]) and gt._served(tools, draw, gt.FOUND, ISSUE)[0] == "Noted, 1 in all."
 
 
 def test_the_tool_that_takes_an_issue_says_the_same_as_the_question_of_its_form(tmp_path):
@@ -740,7 +740,7 @@ def test_a_file_with_a_colon_in_its_name_opens(git_repo):
     repo.write("shop.py", "def total():\n    return 2\n")
     repo.commit("another total")
     tools, draw = _asks(repo)
-    assert "rules/pay:old.yaml" in gt._served(tools, draw, gt.FILES, {})
+    assert "rules/pay:old.yaml" in gt._served(tools, draw, gt.FILES, {})[0]
     for ask in ("rules/pay:old.yaml", "rules/pay:old.yaml:2", "rules/pay:old.yaml:1-2", "rules/pay:old.yaml:b2"):
         assert "    2 | two: 2" in _forwarded(tools, draw, "context", ask) or "rules/pay:old.yaml, 2 lines" in _forwarded(
             tools, draw, "context", ask
