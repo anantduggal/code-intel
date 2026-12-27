@@ -9,8 +9,13 @@ import io
 import itertools
 import json
 import re
+import socket
+import socketserver
 import sys
 import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -249,6 +254,71 @@ async def _relay_session(sock: str, log: str, draw: int, calls: list[tuple[str, 
             return init.instructions, listed, replies
 
 
+def test_as_many_calls_as_the_relay_makes_at_once_all_get_their_answer(change):
+    """The socket kept five that wait, and the system refused the others: half of fifty calls that were asked side by side heard that the graph is not there."""
+    repo, report = change
+    with gt.GraphTools(report, repo.path) as tools, ThreadPoolExecutor(40) as pool:
+        draw, begin = tools.next_draw(), threading.Barrier(40)
+
+        def ask(_n: int) -> str:
+            begin.wait(30)
+            return gt._ask(str(tools.socket), draw, "context", {"symbol": "fresh"})
+
+        alone = gt._ask(str(tools.socket), draw, "context", {"symbol": "fresh"})
+        assert "return total([1])" in alone and set(pool.map(ask, range(120))) == {alone}
+
+
+def test_who_waits_too_long_hears_so_before_codex_gives_the_call_up(tmp_path, monkeypatch):
+    """Both waited 60 seconds. The answer and the word that nobody waits for it met, and one time in nine that ended all tools of the run."""
+    assert gt.ANSWER_WITHIN < gt.TOOL_TIMEOUT_S
+    monkeypatch.setattr(gt, "ANSWER_WITHIN", 0.1)
+    with tempfile.TemporaryDirectory(prefix="ci-gt-", dir="/tmp") as folder, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as silent:
+        silent.bind(f"{folder}/s")
+        silent.listen()
+        begun = time.monotonic()
+        assert gt._ask(f"{folder}/s", 1, "callers", {"symbol": "total"}) == gt.LATE and time.monotonic() - begun < 10
+
+
+def test_a_call_that_takes_long_holds_up_no_other_and_one_that_is_given_up_ends_nothing(tmp_path):
+    """codex gives a call 60 seconds. The relay answered one after the other, and ended when it heard that a call was given up: the rest of the review had no tools."""
+    from mcp import ClientSession, StdioServerParameters, types
+    from mcp.client.stdio import stdio_client
+
+    ready, came = threading.Event(), threading.Event()
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self) -> None:
+            tool = json.loads(self.rfile.readline())["tool"]
+            if tool == "impact":
+                came.set()
+                ready.wait(60)
+            self.wfile.write((json.dumps({"text": f"of {tool}"}) + "\n").encode())
+
+    async def asks(sock: str) -> list[str]:
+        args = ["-P", "-m", "code_intel.review.graph_tools", "relay", "--socket", sock, "--log", str(tmp_path / "log"), "--draw", "1"]
+        env = {"PYTHONPATH": str(Path(gt.__file__).resolve().parents[2])}
+        async with stdio_client(StdioServerParameters(command=sys.executable, args=args, env=env)) as (r, w), ClientSession(r, w) as s:
+            await s.initialize()
+            number, long = s._request_id, asyncio.ensure_future(s.call_tool("impact", {"symbol": "x"}))
+            await asyncio.to_thread(came.wait, 30)
+            beside = await asyncio.wait_for(s.call_tool("callers", {"symbol": "a"}), 15)
+            gone = types.CancelledNotification(method="notifications/cancelled", params=types.CancelledNotificationParams(requestId=number))
+            await s.send_notification(types.ClientNotification(gone))
+            after = [await asyncio.wait_for(s.call_tool("callers", {"symbol": name}), 15) for name in "bc"]
+            long.cancel()
+            return [said.text for one in (beside, *after) for said in one.content if isinstance(said, types.TextContent)]
+
+    with tempfile.TemporaryDirectory(prefix="ci-gt-", dir="/tmp") as folder:  # a socket's path is short
+        with socketserver.ThreadingUnixStreamServer(f"{folder}/s", Handler) as server:
+            server.daemon_threads = True
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                assert asyncio.run(asks(f"{folder}/s")) == ["of callers"] * 3
+            finally:
+                ready.set()
+                server.shutdown()
+
+
 def test_the_relay_offers_only_the_allowed_tools_and_logs_its_start_and_each_timed_call_by_draw(change, tmp_path):
     repo, report = change
     tools = gt.GraphTools(report, repo.path)
@@ -397,7 +467,7 @@ def test_where_the_socket_cannot_be_made_no_folder_is_left(change, tmp_path, mon
 
     made = tmp_path / "made"
     monkeypatch.setattr(gt.tempfile, "mkdtemp", lambda **_: made.mkdir() or str(made))
-    monkeypatch.setattr(gt.socketserver, "ThreadingUnixStreamServer", refused)
+    monkeypatch.setattr(gt, "_Server", refused)
     with pytest.raises(OSError, match="no socket here"):
         gt.GraphTools(report, repo.path).__enter__()
     assert not made.exists()
