@@ -22,7 +22,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.intent.pull_requests import PullRequest
-from code_intel.review import around, backend, flows, snapshot
+from code_intel.review import around, backend, flows, snapshot, unit_pass
 from code_intel.review.accepted import leave_out
 from code_intel.review.after import explain
 from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL, EXEC_ENV, GRAPH_MODEL
@@ -1111,6 +1111,48 @@ def test_a_quick_review_that_ended_for_another_reason_has_no_advice_of_ours(shop
     assert "second run" not in done.output and "--backend" not in done.output, done.output
 
 
+@pytest.mark.parametrize("fmt", ["text", "json", "markdown"])
+@pytest.mark.parametrize(
+    "way",
+    [("--quick",), ("--plain", "--backend", "codex"), ("--backend", "claude", "--checker", "none")],
+    ids=["quick", "plain", "Claude"],
+)
+def test_what_a_service_says_of_an_error_stays_out_of_the_report(shop, monkeypatch, tmp_path, fmt, way):  # noqa: F811
+    """It can hold a piece of a key or an inner address, and a report is posted: as before, these reviews say it on stderr alone."""
+    why = "401 Unauthorized: made-up-key at https://inner.example"
+
+    def refused(_prompt: str, _model: str) -> str:
+        raise backend.WasEnded("claude", why)
+
+    _ended(why, False, monkeypatch, tmp_path)
+    monkeypatch.setattr(backend, "pick", lambda _name: ("claude", refused))
+    done = _review(shop, *way, "--format", fmt, "--out", str(tmp_path / "out.json"), code=2)
+    for text in (done.stdout, (tmp_path / "out.json").read_text()):
+        assert "This change has no review" in text and "the model gave no answer: the error output has the reason" in text, text
+        assert "made-up-key" not in text and "inner.example" not in text, text
+    assert why in done.stderr, done.stderr
+
+
+@pytest.mark.parametrize("way", [("--quick",), ("--backend", "claude", "--checker", "none")], ids=["quick", "Claude"])
+def test_an_answer_that_nobody_can_read_is_not_quoted_in_the_report(shop, monkeypatch, tmp_path, way):  # noqa: F811
+    """A service can give its error as an answer: the end of it was in the report."""
+    why = "Request failed: 401 made-up-key at https://inner.example"
+    _plays_codex(PLAYED.replace("answer = json.dumps(", f"answer = {why!r} or json.dumps("), monkeypatch, tmp_path)
+    monkeypatch.setattr(backend, "pick", lambda _name: ("claude", lambda _prompt, _model: why))
+    done = _review(shop, *way, code=2)
+    assert "its answer could not be read, and the error output has more" in done.stdout and "made-up-key" not in done.stdout, done.stdout
+    assert "made-up-key" in done.stderr, done.stderr
+
+
+def test_with_units_a_review_without_an_answer_is_an_error_alone(shop, monkeypatch, tmp_path):  # noqa: F811
+    """As before: the note on the units that failed has the service's words, and there was no report for it to stand in."""
+    monkeypatch.setattr(unit_pass, "_wait", lambda _s: None)
+    _ended("401 Unauthorized: made-up-key at https://inner.example", False, monkeypatch, tmp_path)
+    done = _review(shop, "--units", "--backend", "codex", "--out", str(tmp_path / "out.json"), code=2)
+    assert not done.stdout and not (tmp_path / "out.json").exists(), done.stdout
+    assert "Error: the model review failed (codex has no answer and says why: 401 Unauthorized" in done.stderr
+
+
 @pytest.mark.parametrize(
     ("config", "whose"),
     [("", "OpenAI's safety check"), ('model_provider = "ours"', "the safety check of the service in your Codex config")],
@@ -1119,7 +1161,7 @@ def test_a_safety_check_is_openais_only_where_codex_asks_openai(monkeypatch, tmp
     """codex has a sentence of its own for it, and a service of the user's can answer the same: both were called OpenAI's."""
     (tmp_path / "config.toml").write_text(config)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-    why = str(backend.WasEnded("codex", "This request has been flagged for possible cybersecurity risk."))
+    why = backend.why_there_is_none(backend.WasEnded("codex", "This request has been flagged for possible cybersecurity risk."))
     assert why.startswith(f"{whose} ended the run. ") and why.count("OpenAI") == (not config), why
 
 
@@ -1135,7 +1177,7 @@ def test_claude_is_named_only_where_it_can_be_asked(monkeypatch, tmp_path, claud
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("ANTHROPIC_API_KEY", key)
     monkeypatch.setattr(backend, "find_spec", lambda _name: True)
-    why = str(
+    why = backend.why_there_is_none(
         backend.WasEnded("codex", "This request has been flagged for possible cybersecurity risk.")
     )  # codex's own words, where the service has none
     assert told in why and why.count("--backend") == bool(claude or key), why

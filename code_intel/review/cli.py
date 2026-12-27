@@ -447,9 +447,8 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     if (with_skills or time_budget is not None) and not plain and not no_model:
         routed = _plan(repo_path, report, draws, checker, time_budget, started)
     if units_alone and not no_model:
-        with _or_no_review(report, fmt, out_path, started):
-            answer = _unit_answer(repo_path, report, backend, model=review_model, draws=draws, checker=checker, log=log,
-                                  graph=not no_graph_context, packages=packages if package_contracts else None, peers=peers, said=given, asked=asked)
+        answer = _unit_answer(repo_path, report, backend, model=review_model, draws=draws, checker=checker, log=log,
+                              graph=not no_graph_context, packages=packages if package_contracts else None, peers=peers, said=given, asked=asked)
         _describe(repo_path, report, said, source)
         answer.worst_first()
         if flags_last:
@@ -488,7 +487,7 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     else:
         if with_graph:  # nobody could be asked with it: from here on this is the review without a graph
             with_graph = False
-        with _or_no_review(report, fmt, out_path, started):
+        with _or_no_review(report, fmt, out_path, started, units=units_ran is not None):
             try:
                 answer = _answer(repo_path, report, None if no_model else backend, model=review_model, reach=reach or "",
                                  max_issues=max_issues, draws=routed.draws if routed and time_budget is not None else draws, plain=plain, design=docs_context or bool(docs_roots), log=log,
@@ -557,28 +556,45 @@ def _checked_beside(repo: Path, report: Report, says: str, source: str | None, c
 
 
 @contextlib.contextmanager
-def _or_no_review(report: Report, fmt: str, out_path: Path | None, started: float) -> Iterator[None]:
-    """A model is asked inside: when it gives no answer, the review ends with that (:func:`_no_review`)."""
+def _or_no_review(report: Report, fmt: str, out_path: Path | None, started: float, *, units: bool = False) -> Iterator[None]:
+    """A model is asked inside: when it gives no answer, the review ends with that (:func:`_no_review`). With *units* it is an error alone: the notes
+    on units that failed have a service's words."""
     from code_intel.review.around import Unanswered
 
     try:
         yield
     except Unanswered as exc:
+        if units:
+            _no_answer(exc)
         _no_review(report, exc, fmt, out_path, started)
+
+
+def _no_answer(exc: Unanswered) -> NoReturn:
+    click.echo(f"Error: the model review failed ({exc}); --no-model runs code-intel's checks alone", err=True)
+    sys.exit(2)
+
+
+def _told(exc: Exception) -> str:
+    """What a report says of a call without an answer: a service's error can hold a piece of a key or an inner address, and a report is posted. So only the
+    error output has its words, and the end of an answer that nobody can read. "" where they can stand in both: of an end by a safety check."""
+    from code_intel.review.backend import UnreadAnswer, is_a_stop
+
+    if is_a_stop(exc):
+        return ""
+    return "its answer could not be read, and the error output has more" if isinstance(exc, UnreadAnswer) else "the error output has the reason"
 
 
 def _no_review(report: Report, exc: Unanswered, fmt: str, out_path: Path | None, started: float) -> NoReturn:
     """The model was asked and gave no answer: say so in the form that was asked for, with what was noticed by then, and end with 2."""
     from code_intel.review.issues import as_said
 
-    report.problems.append(f"the model gave no answer: {exc}")
+    report.problems.append(f"the model gave no answer: {exc.told}")
     answer = as_said(report, [], "")
     answer.read = "nobody"
     answer.notes += exc.noticed
     _took(report, started)
     _emit(report, answer, fmt, out_path, {})
-    click.echo(f"Error: the model review failed ({exc}); --no-model runs code-intel's checks alone", err=True)
-    sys.exit(2)
+    _no_answer(exc)
 
 
 def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issues: int | None, cache: bool, rules_off: tuple[str, ...], fmt: str,
@@ -807,7 +823,7 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
     without code-intel's facts, in this form and asked so often at the same time, and every claim as the model made it
     (:func:`code_intel.review.issues.as_said`), with the number of the answer that made it."""
     from code_intel.review.around import Unanswered
-    from code_intel.review.backend import NoBackend, export_tree, head_of, pick, pick_agent, pick_codex, why_it_ended
+    from code_intel.review.backend import NoBackend, export_tree, head_of, pick, pick_agent, pick_codex, why_there_is_none
     from code_intel.review.graph_tools import GraphTools
     from code_intel.review.issues import answer, as_said
     from code_intel.review.linemap import git_diff
@@ -842,7 +858,7 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
         click.echo(f"Error: {exc}", err=True)
         sys.exit(2)
     except Exception as exc:  # any model or network failure stops the review, loudly
-        raise Unanswered(why_it_ended(exc), []) from exc
+        raise Unanswered(why_there_is_none(exc), [], told=_told(exc)) from exc
     if alone:
         said = as_said(report, drafts.issues, f"{model} via {name}")
         said.read = said.read if drafts.asked else "none"
@@ -912,7 +928,6 @@ def _unit_drafts(repo: Path, report: Report, backend: str, *, model: str, draws:
     *alone* (``--units-only``): a unit review that cannot answer is an error, as a whole-change review is. Else the
     whole-change review covers the change by itself: the unit review's failure is a note, and it adds no claims."""
     from code_intel.review import unit_pass
-    from code_intel.review.around import Unanswered
     from code_intel.review.backend import NoBackend, export_tree, pick, pick_agent, pick_codex
     from code_intel.review.price import counted
 
@@ -927,23 +942,19 @@ def _unit_drafts(repo: Path, report: Report, backend: str, *, model: str, draws:
                 name, complete = pick(backend)
             ran = unit_pass.run(report, counted(complete, _calls(report)), model, repo=repo, graph=graph, draws=draws, log=log,
                                 packages=packages, peers=peers)
-    except Exception as exc:  # any model or network failure: loud either way
+    except Exception as exc:  # noqa: BLE001 -- any model or network failure: loud either way
         why = f"{type(exc).__name__}: {exc}"
         if not alone:
+            report.notes.append(f"UNIT REVIEW FAILED: no unit's claims are added ({why[:300]}); the whole-change review stands alone")
             failed = exc.run if isinstance(exc, unit_pass.UnitsFailed) else unit_pass.UnitRun()  # its calls still count
-            failed.error, failed.backend = why if isinstance(exc, unit_pass.UnitsFailed) else why[:300], name  # a unit's reason was cut where it was made
-            report.notes.append(f"UNIT REVIEW FAILED: no unit's claims are added ({failed.error}); the whole-change review stands alone")
+            failed.error, failed.backend = why[:300], name
             return failed
-        if not isinstance(exc, NoBackend):
-            raise Unanswered(f"the unit review failed ({why})", []) from exc
-        click.echo(f"Error: {exc}", err=True)
+        click.echo(f"Error: {exc}" if isinstance(exc, NoBackend) else f"Error: the unit review failed ({why})", err=True)
         sys.exit(2)
     ran.backend = name
-    # never refused for one unit: the review goes on, and says which units it could not read, or not as often as asked
-    for units, what in ((ran.failed, "left out with no answer"), (ran.short, "read fewer times than asked, so some problems may be missing there")):
-        if units:
-            shown = "; ".join(f["reason"] for f in units[:3])  # each names its unit
-            report.notes.append(f"UNIT REVIEW: {len(units)} unit(s) {what} ({shown})")
+    if ran.failed:  # never refused for one unit: the review goes on, and says which units it could not read
+        shown = "; ".join(f"{f['unit']}: {f['reason'][:160]}" for f in ran.failed[:3])
+        report.notes.append(f"UNIT REVIEW: {len(ran.failed)} unit(s) left out, no answer after a retry ({shown})")
     return ran
 
 
@@ -987,8 +998,6 @@ def _unit_answer(repo: Path, report: Report, backend: str, *, model: str, draws:
         result.issues = [i for i in kept if i.proof != "pre-existing"]
         result.pre_existing += [i for i in kept if i.proof == "pre-existing"]  # the bugs already there, apart
         _checked_by(report, result, check)
-        if stopped := [r["stopped"] for r in records if "stopped" in r]:
-            result.notes.insert(0, f"UNVERIFIED: {len(stopped)} finding(s) were not checked: {stopped[0]}")
     unit_pass.record(report, ran, records, graph=graph, verify_calls=sum(r["outcome"] != "graph" for r in records))
     return result
 
@@ -1186,7 +1195,7 @@ def _llm_pass(repo: Path, report: Report, log: Callable[[str], None], *, model: 
     except MissingExtraError as exc:
         click.echo(f"Warning: LLM pass skipped ({exc})", err=True)
     except UnreadAnswer as exc:  # it was asked and it answered: without its answer the review is not what was asked for
-        raise Unanswered(f"the LLM pass failed ({type(exc).__name__}: {exc})", []) from exc
+        raise Unanswered(f"the LLM pass failed ({type(exc).__name__}: {exc})", [], told=_told(exc)) from exc
     except Exception as exc:  # noqa: BLE001 -- any model or network failure: the graph review stands on its own
         click.echo(f"Warning: LLM pass failed ({type(exc).__name__}: {exc})", err=True)
 

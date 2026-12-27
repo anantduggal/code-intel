@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from code_intel.review import cited, severity
-from code_intel.review.backend import UnreadAnswer, in_short, why_it_ended
+from code_intel.review.backend import UnreadAnswer, in_short, why_there_is_none
 from code_intel.review.latency import together
 from code_intel.review.linemap import new_file_text, new_files, parse_unified
 from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
@@ -298,7 +298,7 @@ def unread_in(whole: Whole, answers: Sequence[Sequence[str | Exception]]) -> tup
             why = next(one for draw in answers if isinstance(one := draw[n], Exception))
             cut = {path for k, others in enumerate(whole.paths) if k != n for path in others}  # its other lines are in another part
             names = [f"{path} lines {lines_in(whole.parts[n], path)}" if path in cut else path for path in paths]
-            problems.append(f"not read: {', '.join(names)} (the model could not answer for this part: {why_it_ended(why)})")
+            problems.append(f"not read: {', '.join(names)} (the model could not answer for this part: {why_there_is_none(why)})")
     if whole.unread:
         names = ", ".join(f"{path} ({why})" for path, why in whole.unread.items())
         notes.append(f"Not read, or not to the end: {names}")

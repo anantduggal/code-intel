@@ -74,7 +74,7 @@ class WasEnded(RuntimeError):
     def __init__(self, by: str, said: object) -> None:
         words = in_its_words(said)
         self.ended, self.why = "it was ended", f"{by} says why: {words}"
-        self.by_a_check = by == "codex" and _FLAGGED in words  # nobody sends it again by itself: it counts on the user's account
+        self.by_a_check = by == "codex" and _FLAGGED in words
         if self.by_a_check:
             whose = "the safety check of the service in your Codex config" if _own_service() else "OpenAI's safety check"
             self.ended = f"{whose} ended the run"
@@ -83,9 +83,7 @@ class WasEnded(RuntimeError):
                 f"A second run can go through{claude}. "
                 f'Codex passes on, and the request in it is code-intel\'s question (or your --prompt-file), not your change: "{words}"'
             )
-            super().__init__(f"{self.ended}. {self.why}")
-        else:
-            super().__init__(f"{by} has no answer and says why: {words}")
+        super().__init__(f"{by} has no answer and says why: {words}")
 
 
 def is_a_stop(exc: object) -> TypeGuard[WasEnded]:
@@ -504,7 +502,7 @@ class Checking:
                 out = other[1](prompt, other[2])
             except Exception as exc:  # the same family answers instead, and the run says why
                 with self._lock:
-                    self.errors.append(in_short(exc))
+                    self.errors.append(why_there_is_none(exc) if is_a_stop(exc) else f"{type(exc).__name__}: {str(exc)[:200]}")
                     # code-intel's own words only: a service's error can hold a piece of a key or an inner address, and this
                     # line can go into a pull request's comment. The error itself is in ``errors``.
                     reason = exc.ended if is_a_stop(exc) else str(exc) if isinstance(exc, NoBackend) else type(exc).__name__
@@ -1081,10 +1079,15 @@ def why_it_ended(exc: Exception) -> str:
     return text if type(exc) in (WasEnded, UnreadAnswer, NoRun, NoBackend, RuntimeError) else f"{type(exc).__name__}: {text}"
 
 
+def why_there_is_none(exc: Exception) -> str:
+    """:func:`why_it_ended` for a review: of an end by a safety check who ended the run and what the user can do, too."""
+    return f"{exc.ended}. {exc.why}" if is_a_stop(exc) else why_it_ended(exc)
+
+
 def in_short(exc: Exception, most: int = 300) -> str:
     """Why a call failed, for a note: its kind and what it says, at *most* characters in all. An end by a safety check is told whole: it is short already, and the
     service's words stand at its end."""
-    return why_it_ended(exc) if is_a_stop(exc) else f"{type(exc).__name__}: {exc}"[:most]
+    return why_there_is_none(exc) if is_a_stop(exc) else f"{type(exc).__name__}: {exc}"[:most]
 
 
 def _both_ends(text: str) -> str:
