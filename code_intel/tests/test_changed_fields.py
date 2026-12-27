@@ -359,6 +359,95 @@ def test_who_builds_a_class_breaks_when_python_refuses_the_call(tmp_path: Path, 
     assert {line for r in report["tiers"]["will_break"] for line, *_ in r["called_at"]} == {5}  # the call, not the def around it
 
 
+REFUSED = "`Order`: what it gives to build one is refused now"
+THREE = "    a: int = 0\n    b: int = 0\n    c: int = 0\n"
+LESS = THREE.replace("    b: int = 0\n", "")
+ORDER = "@dataclass\nclass Order:\n"
+#: what stands before the fields, the fields before and after, what the same change makes of a function that builds one, and why it breaks
+WHO_BUILDS = {
+    "corrected, a field less": (ORDER, THREE, LESS, "return Order(1, None, 3)", "return Order(1, 3)", None),
+    "corrected, a named tuple": ("class Order(NamedTuple):\n", THREE, LESS, "return Order(1, 2, 3)", "return Order(1, 3)", None),
+    "corrected, a field of the class above": (
+        "@dataclass\nclass Base:\n    z: int\n\n\n@dataclass\nclass Order(Base):\n",
+        "    a: int\n    b: int\n",
+        "    b: int\n",
+        "return Order(1, 2, 3)",
+        "return Order(1, 3)",
+        None,
+    ),
+    "corrected, over some lines": (
+        ORDER,
+        THREE,
+        LESS,
+        "return Order(\n        1,\n        2,\n        3,\n    )",
+        "return Order(\n        1,\n        3,\n    )",
+        None,
+    ),
+    "corrected, a required field more": (ORDER, TOTAL, TOTAL + "    units: int\n", "return Order(1)", "return Order(1, 2)", None),
+    "corrected wrongly": (ORDER, TOTAL + "    tax: str\n", TOTAL, "return Order(1, 'x')", "return Order(2, 'x')", REFUSED),
+    "corrected, two that mirror each other": (
+        ORDER,
+        "    a: int\n    b: int\n",
+        "    b: int\n    a: int\n",
+        "one = Order(1, 2)\n    two = Order(2, 1)\n    return one, two",
+        "one = Order(2, 1)\n    two = Order(1, 2)\n    return one, two",
+        None,
+    ),
+    "new, and it never fitted": (
+        ORDER,
+        TOTAL,
+        TOTAL + "    units: int = 0\n",
+        "return Order(1)",
+        "try:\n        return Order()\n    except TypeError:\n        return Order(1)",
+        None,
+    ),
+    "one of two corrected": (
+        ORDER,
+        THREE,
+        LESS,
+        "one = Order(1, None, 3)\n    return one, Order(4, 5)",
+        "one = Order(1, 3)\n    return one, Order(4, 5)",
+        "`Order`: what it gives for `b` goes to `c` now",
+    ),
+    "left, the lines around it are written": (
+        ORDER,
+        THREE,
+        LESS,
+        "one = 1\n    made = Order(1, 2)\n    two = 2\n    return one, made, two",
+        "one = 2\n    made = Order(1, 2)\n    two = 3\n    return one, made, two",
+        "`Order`: what it gives for `b` goes to `c` now",
+    ),
+    "left, the lines around it go": (
+        ORDER,
+        THREE,
+        LESS,
+        "one = 1\n    made = Order(1, 2)\n    two = 2\n    return made",
+        "made = Order(1, 2)\n    return made",
+        "`Order`: what it gives for `b` goes to `c` now",
+    ),
+    "left, it goes to another field": (ORDER, THREE, LESS, "return Order(1, 2)", None, "`Order`: what it gives for `b` goes to `c` now"),
+    "left, refused": (ORDER, THREE, LESS, "return Order(b=2)", None, REFUSED),
+    "left, one of each": (ORDER, THREE, LESS, "return Order(1, 2), Order(1, 2, 3)", None, REFUSED),
+    "left, a field renamed in its place": (ORDER, THREE, THREE.replace("b:", "units:"), "return Order(1, 2, 3)", None, None),
+    "left, arguments from a list": (ORDER, THREE, LESS, "return Order(1, *[2, 3])", None, None),
+}
+
+
+def test_a_caller_that_the_same_change_corrects_does_not_break(tmp_path: Path) -> None:
+    """What a corrected call gave by place on the old constructor put it in red. Who was left is told as before, and so is who is refused."""
+    old, new = {}, {}
+    for n, (head, before, after, call, corrected, _) in enumerate(WHO_BUILDS.values()):
+        old[f"order{n}.py"], new[f"order{n}.py"] = HEAD + head + before, HEAD + head + after
+        old[f"use{n}.py"], new[f"use{n}.py"] = (
+            f"from order{n} import Order\n\n\ndef builds{n}():\n    {said}\n" for said in (call, corrected or call)
+        )
+    write_repo(root := tmp_path / "repo", old)
+    git(root, "commit", "-q", "-m", "base")
+    report = build_report(_built(tmp_path, new), str(root), SPEC)
+    said = {r["name"]: r.get("why") for r in report["tiers"]["will_break"]}
+    assert {way: said.get(f"builds{n}") for n, way in enumerate(WHO_BUILDS)} == {way: why for way, (*_, why) in WHO_BUILDS.items()}
+
+
 def test_what_a_library_makes_of_a_field_may_break(tmp_path: Path) -> None:
     """A library's class makes the constructor: what it does with a field is not in this repository."""
     text = "from pydantic import BaseModel, Field\n\n\nclass Base(BaseModel):\n    pass\n\n\nclass Order(Base):\n    total: int\n"
