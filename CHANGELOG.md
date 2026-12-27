@@ -512,6 +512,10 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A `code-intel review` that is stopped no longer leaves a model running.** When a CI job with `--draws 2`, `--units` or `--backend claude` was cancelled, the programs that it had
+  asked went on, on your account, and their temporary folders stayed. After Ctrl-C the review could wait until every answer was there. Now they end with the review, a question to the
+  Anthropic API is given up, and nothing new is asked. The review by Codex as an agent ended its model already; it no longer
+  leaves the file with your description of the change behind.
 - **A large Python project gets its first graph in less time, where one package gives many names or one file has many functions.** The folder of a package
   was listed again for each name that is imported from it, a file was hashed again for each function in it, and a long table was copied again for each
   text in it. Each is done once now.
