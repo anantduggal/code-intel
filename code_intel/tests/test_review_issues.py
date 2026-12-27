@@ -2237,7 +2237,7 @@ def test_docs_tests_and_lock_files_beside_units_ask_nothing_more(git_repo, monke
     beside = {"README.md": "new\n", "tests/test_pay.py": "def test_pay():\n    assert 'new'\n", "poetry.lock": "new\n"}
     repo, _bugs, asked = _change(git_repo, monkeypatch, {"shop/pay.py": _python(3, bug=1), **beside})
     code, _out, err = run(repo, *UNITS_ONLY)
-    assert (code, asked) == (1, {"whole": [], "unit": [False, True, False]}), err
+    assert (code, asked["whole"], sorted(asked["unit"])) == (1, [], [False, False, True]), err  # the three are asked side by side
 
 
 def test_the_unit_calls_run_while_the_whole_change_review_does(shop, model, monkeypatch):
