@@ -3,6 +3,7 @@ A model that has the graph checks each: one is an issue when it is confirmed by 
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -29,9 +30,9 @@ _NO_ERROR = (check_public_api, check_override_drift, check_hub_changes, check_ne
 _CHECKS = (*(check for check in ALL_CHECKS if check not in _NO_ERROR), check_field_contracts, check_required_fields)
 
 
-def certain(ctx: Context) -> list[Issue]:
-    """The errors that the checks find, as the issues of a review with the graph have them, the worst first."""
-    checked = [f for each in run_checks(ctx, _CHECKS) if (f := _without_doubt(each)) is not None]
+def certain(ctx: Context, rules_off: Collection[str] = ()) -> list[Issue]:
+    """The errors that the checks find, but for those of *rules_off*, as the issues of a review with the graph have them, the worst first."""
+    checked = [f for each in run_checks(ctx, _CHECKS) if each.rule not in rules_off and (f := _without_doubt(each)) is not None]
     return from_graph(Report("", "", "", "", findings=_merge(checked)), with_model=True, every_place=True)[0]
 
 

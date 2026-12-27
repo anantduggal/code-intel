@@ -137,6 +137,7 @@ class Answer:
     issues: list[Issue] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     model: str = ""  # "" when no model ran (code-intel's checks alone)
+    by_facts: bool = True  # the question had code-intel's facts, where the report has a graph
     claims: int = 0
     dropped: Counter[str] = field(default_factory=Counter)
     checked_by: str = ""  # the other family's model that confirmed the issues (stage 4), "" when none did
@@ -278,7 +279,7 @@ def as_said(report: Report, claims: list[dict[str, object]], model: str) -> Answ
     issues, wrote = [_plain(raw) for raw in claims], _Wrote(parse_unified(report.change))
     for issue, raw in zip(issues, claims, strict=True):
         issue.proof, issue.why = UNRANKED, OLDER if raw.get("new") is False and not wrote.the_line_of(issue) else ""
-    return Answer(issues=issues, notes=list(report.notes), model=model, claims=len(claims), read=_read(report))
+    return Answer(issues=issues, notes=list(report.notes), model=model, by_facts=False, claims=len(claims), read=_read(report))
 
 
 class _Wrote:

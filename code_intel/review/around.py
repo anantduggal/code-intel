@@ -15,7 +15,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import fields
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, NamedTuple
@@ -88,14 +88,23 @@ class Around:
 
     @classmethod
     def of(
-        cls, repo: Path, report: Report, model: str, cache: Path | None, says: str, source: str | None = None, checks_only: bool = False
+        cls,
+        repo: Path,
+        report: Report,
+        model: str,
+        cache: Path | None,
+        says: str,
+        source: str | None = None,
+        rules_off: Sequence[str] = (),
+        checks_only: bool = False,
     ) -> Around:
-        """*says*: what the author writes about the change. *source*: where that stands, if it is to be checked against the change. *checks_only*: ask nobody,
-        for :meth:`checks`."""
+        """*says*: what the author writes about the change. *source*: where that stands, if it is to be checked against the change. *rules_off*: the rules
+        whose findings the agent does not get to check. *checks_only*: ask nobody, for :meth:`checks`."""
         words = tempfile.NamedTemporaryFile("w", encoding="utf-8", errors="replace", suffix=".md")
         words.write(says)
         words.flush()
-        more = [*([f"--source={source}"] if source is not None else []), *(["--checks-only"] if checks_only else [])]
+        more = [*([f"--source={source}"] if source is not None else []), *(f"--rules-off={rule}" for rule in rules_off)]
+        more += ["--checks-only"] if checks_only else []
         return cls([*_command(repo, report, model, cache, Path(words.name)), *more], model, words)
 
     def __init__(self, command: list[str], model: str, words: IO[str] | None = None) -> None:

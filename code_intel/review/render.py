@@ -239,7 +239,7 @@ def issue_comment(issue: Issue) -> str:
 
 
 def _header(report: Report, answer: Answer) -> str:
-    with_graph = " + code-intel" if report.context is not None else ""  # else the model reviewed without its facts
+    with_graph = " + code-intel" if answer.by_facts and report.context is not None else ""  # the agent that searches the graph has it in its own name
     who = answer.model + with_graph if answer.model else "code-intel checks only (no model)"
     return (f"{_compared(report)}    {len(report.files)} file(s) · " + (f"{len(report.changed)} changed symbol(s) · " if report.context is not None else "") + who)
 

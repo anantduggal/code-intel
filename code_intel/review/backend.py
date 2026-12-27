@@ -125,15 +125,19 @@ def _claude_here() -> str:
         return ""
 
 
-def _codex_can_review() -> bool:
-    """Whether codex is here, finds a login and gives up its shell. With :data:`EXEC_ENV` it is to run commands, which nobody
-    gets who did not name codex."""
+def codex_is_here() -> bool:
+    """Whether codex is here, finds a login and gives up its shell; whether the service still takes that login is not asked. With
+    :data:`EXEC_ENV` it is to run commands, which nobody gets who did not name codex."""
     if shutil.which("codex") is None or os.environ.get(EXEC_ENV):
         return False
     try:
-        return _codex_login() and _keeps_its_shell() is False and not login_out()
+        return _codex_login() and _keeps_its_shell() is False
     except (NoBackend, OSError):
         return False
+
+
+def _codex_can_review() -> bool:
+    return codex_is_here() and not login_out()
 
 
 def _keeps_its_shell() -> bool | None:
