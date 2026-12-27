@@ -6,8 +6,9 @@ import os
 import signal
 import subprocess
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import TypeVar
@@ -24,6 +25,7 @@ class Children:
         self._lock = threading.Lock()
         self._changed = threading.Condition(self._lock)
         self._stopped = False
+        self._scratch_users = 0
         self._git: dict[subprocess.Popen[bytes], bool] = {}
 
     def call(self, work: Callable[..., _T], *args: object) -> _T:
@@ -86,6 +88,24 @@ class Children:
             self._changed.notify_all()
             for proc in self._git:
                 self._kill_git(proc)
+
+    @contextmanager
+    def using_scratch(self) -> Iterator[None]:
+        """Keep shutdown waiting until the owner has removed its scratch directory."""
+        with self._lock:
+            if self._stopped:
+                raise SystemExit
+            self._scratch_users += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._scratch_users -= 1
+                self._changed.notify_all()
+
+    def wait_for_scratch(self) -> None:
+        with self._lock:
+            self._changed.wait_for(lambda: self._scratch_users == 0)
 
     def __enter__(self) -> Children:
         return self

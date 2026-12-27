@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import queue
 import selectors
 import signal
 import threading
@@ -13,7 +14,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from contextvars import copy_context
 from functools import partial
 from types import FrameType
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, ParamSpec, TypeVar
 
 from code_intel.review.children import Children, current, on_its_own
 from code_intel.review.scratch import stop_is_heard, stop_waits
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
 _First = TypeVar("_First")
 _Second = TypeVar("_Second")
 _Result = TypeVar("_Result")
+_P = ParamSpec("_P")
 
 
 def wait_heard(
@@ -60,6 +62,14 @@ def _wait_noting_signals(
         nonlocal over
         over = True
 
+    def snapshot() -> DoneAndNotDoneFutures[_Result]:
+        result = wait(fs, 0, return_when)
+        # cancel() calls the wakeup callback before an executor sees the cancellation.
+        finished = {future for future in result.not_done if future.done()}
+        result.done.update(finished)
+        result.not_done.difference_update(finished)
+        return result
+
     try:
         with ExitStack() as restore:
             for signum, handler in handlers.items():
@@ -94,7 +104,7 @@ def _wait_noting_signals(
                             break
                         future.add_done_callback(finished)
                     while not received:
-                        result = wait(fs, 0, return_when)
+                        result = snapshot()
                         if not result.not_done or (return_when == FIRST_COMPLETED and result.done):
                             return result, False
                         if return_when == FIRST_EXCEPTION and any(
@@ -103,7 +113,7 @@ def _wait_noting_signals(
                             return result, False
                         left = None if deadline is None else max(0, deadline - time.monotonic())
                         if left == 0 or not ready.select(left):
-                            return wait(fs, 0, return_when), False
+                            return snapshot(), False
                         with suppress(BlockingIOError):
                             os.read(read, 4096)
                 return None, False
@@ -132,11 +142,12 @@ def beside(stopped: Children, many: int = 1) -> Iterator[ThreadPoolExecutor]:
 
 
 @contextmanager
-def _threads(many: int) -> Iterator[tuple[ThreadPoolExecutor, Children]]:
+def _threads(many: int) -> Iterator[tuple[ThreadPoolExecutor | DaemonWorkers, Children]]:
     """*many* threads, and what ends the calls on them (:meth:`Children.call`) when the block is left before they are through, also by a stop. On a thread that
     has such a one already, that one ends these, too."""
     if (outer := current.get()) is not None:
-        with ThreadPoolExecutor(many) as pool:
+        worker_group = DaemonWorkers if threading.current_thread().daemon else ThreadPoolExecutor
+        with worker_group(many) as pool:
             yield pool, outer
         return
     stopped = Children()
@@ -153,6 +164,58 @@ def heard(call: Callable[[Children], _Result]) -> _Result:
         future = pool.submit(copy_context().run, stopped.call, call, stopped)
         wait_heard([future])
     return future.result()
+
+
+class DaemonWorkers:
+    """A bounded worker group for lookups owned by the review process."""
+
+    def __init__(self, many: int) -> None:
+        self._queue: queue.SimpleQueue[tuple[Callable[[], None], Callable[[], bool]] | None] = queue.SimpleQueue()
+        self._threads = [threading.Thread(target=self._work, daemon=True) for _ in range(many)]
+        self._closing = False
+        for thread in self._threads:
+            thread.start()
+
+    def submit(self, call: Callable[_P, _Result], /, *args: _P.args, **kwargs: _P.kwargs) -> Future[_Result]:
+        if self._closing:
+            raise RuntimeError("lookup workers have stopped")
+        future: Future[_Result] = Future()
+
+        def run() -> None:
+            if not future.set_running_or_notify_cancel():
+                return
+            try:
+                answer = call(*args, **kwargs)
+            except BaseException as error:  # noqa: BLE001 -- a Future must deliver task exceptions, including a cooperative stop
+                future.set_exception(error)
+            else:
+                future.set_result(answer)
+
+        self._queue.put((run, future.cancel))
+        return future
+
+    def _work(self) -> None:
+        while (item := self._queue.get()) is not None:
+            item[0]()
+
+    def shutdown(self, *, cancel_futures: bool = False, timeout: float | None = None) -> None:
+        if not self._closing:
+            self._closing = True
+            if cancel_futures:
+                with suppress(queue.Empty):
+                    while (item := self._queue.get_nowait()) is not None:
+                        item[1]()
+            for _ in self._threads:
+                self._queue.put(None)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        for thread in self._threads:
+            thread.join(None if deadline is None else max(0, deadline - time.monotonic()))
+
+    def __enter__(self) -> DaemonWorkers:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.shutdown()
 
 
 def together(first: Callable[[], _First], second: Callable[[], _Second]) -> tuple[_First, _Second]:
