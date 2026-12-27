@@ -20,6 +20,7 @@ from dataclasses import fields
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, NamedTuple
 
+from code_intel.review import kept_answer
 from code_intel.review.accepted import Accepted
 from code_intel.review.after import one_row
 from code_intel.review.issues import SAME_PLACE, SEVERITIES, UNGRADED, UNRANKED, Cite, Issue, as_one
@@ -98,22 +99,47 @@ class Around:
         source: str | None = None,
         rules_off: Sequence[str] = (),
         checks_only: bool = False,
+        *,
+        refresh: bool = False,
     ) -> Around:
         """*says*: what the author writes about the change. *source*: where that stands, if it is to be checked against the change. *rules_off*: the rules
         whose findings the agent does not get to check. *checks_only*: ask nobody, for :meth:`checks`."""
+        at = kept_answer.key(repo, report, model, says, rules_off=rules_off) if cache is not None and not checks_only else None
+        if cache is not None and at is not None and not refresh:
+            if (kept := kept_answer.read(repo, cache, at.name)) is not None:
+                return cls([], model, kept=kept)
         words = tempfile.NamedTemporaryFile("w", encoding="utf-8", errors="replace", suffix=".md")
         words.write(says)
         words.flush()
         more = [*([f"--source={source}"] if source is not None else []), *(f"--rules-off={rule}" for rule in rules_off)]
         more += ["--checks-only"] if checks_only else []
-        return cls([*_command(repo, report, model, cache, Path(words.name)), *more], model, words)
+        running = cls([*_command(repo, report, model, cache, Path(words.name)), *more], model, words)
+        if cache is not None and at is not None:
 
-    def __init__(self, command: list[str], model: str, words: IO[str] | None = None) -> None:
+            def save(said: dict[str, Any]) -> None:
+                if said.get("cacheable") == at.observed and kept_answer.key(repo, report, model, says, rules_off=rules_off) == at:
+                    kept_answer.write(repo, cache, at.name, {name: value for name, value in said.items() if name != "examined"})
+
+            running._save = save
+        return running
+
+    def __init__(
+        self,
+        command: list[str],
+        model: str,
+        words: IO[str] | None = None,
+        *,
+        kept: tuple[dict[str, Any], str] | None = None,
+    ) -> None:
         self._model, self._words, self._began, self._late = model, words, time.monotonic(), ""
+        self._kept = kept
+        self._save: Callable[[dict[str, Any]], None] | None = None
+        self.stats: dict[str, object] = {}
+        if kept is not None:
+            return
         here = str(Path(__file__).resolve().parents[2])  # this code-intel, first on its path
         env = os.environ | {"PYTHONPATH": os.pathsep.join(filter(None, [here, os.environ.get("PYTHONPATH", "")]))}
         self._errors, self._said = tempfile.TemporaryFile(), list[bytes]()
-        self.stats: dict[str, object] = {}  # what the JSON says of this review, also of one that failed
         # It ends when its input does: that is so however the review ends, also when it is killed. A group of its own, since a terminal sends
         # Ctrl-C to all of a group, and a second stop would come while it removes its folders.
         self._process = subprocess.Popen(
@@ -122,9 +148,15 @@ class Around:
         self._watch = threading.Thread(target=self._read, daemon=True)
         self._watch.start()
 
+    @property
+    def reused(self) -> bool:
+        return self._kept is not None
+
     def until_it_asks(self) -> None:
         """Wait until the model is asked. :class:`Unasked` when it is not: the program could not begin, or the graph is not there in time. It is ended then,
         so it cannot ask any more. Where an answer is there and nobody was asked, no file of the change can be read."""
+        if self._kept is not None:
+            return
         asks = ASKS.encode()
         while (
             asks not in self._steps()
@@ -147,12 +179,14 @@ class Around:
     def found(self, calls: list[Use], say: Callable[[], None] = lambda: None) -> Found:
         """What was found. What it took goes to *calls*. :class:`Unanswered` where nobody read the pull request. *say* what is waited for, when the graph
         takes long."""
-        self._wait(say)
+        if self._kept is None:
+            self._wait(say)
         try:
-            said = self._answer()
+            said = self._kept[0] if self._kept is not None else self._answer()
             (issues, unread), (sure, more) = _issues(said["issues"]), _issues(said.get("certain") or [])
             unread += more
-            calls.extend(Use(**use) for use in said["uses"])
+            if self._kept is None:
+                calls.extend(Use(**use) for use in said["uses"])
         except Exception as exc:
             calls.extend(self._spent() or [Use(self._model)])  # it may have been billed, and nobody knows for how much
             examined = None
@@ -166,6 +200,8 @@ class Around:
         short += [f"{unread} of the issues could not be read, so there are more"] if unread else []
         self.stats = {key: said.get(key) for key in ("seconds", "graph_seconds", "calls", "looked", "open", "unread", "steps")}
         self.stats["leads"] = _leads(said)
+        if self._kept is not None:
+            self.stats.update(seconds=0.0, graph_seconds=0.0, reused_from=self._kept[1])
         around = NOTHING if said.get("calls") else not_checked(why[0] if why else "the model asked the code graph nothing")
         repeated = ()
         if rows := said.get("repeated_code"):
@@ -174,6 +210,8 @@ class Around:
             repeated = tuple(Candidate.from_dict(row) for row in rows)
         by_the_author = [row for row in said.get("dropped") or [] if row.get("by") == BY_THE_AUTHOR]
         meant = tuple(Accepted(issue, row["why"], row["at"]) for row in by_the_author for issue in _issues([row | {"why": ""}])[0])
+        if self._save is not None and not self._late and not short:
+            self._save(said)
         return Found(
             issues,
             sure,
@@ -202,11 +240,15 @@ class Around:
 
     def told(self) -> list[str]:
         """What the user is to know before the answer is there: in how many parts a long change is read."""
+        if self._kept is not None:
+            return [f"Using the review made at {self._kept[1]} (nothing paid for this review)."]
         lines = self._steps().decode(errors="replace").splitlines()
         return [line.removeprefix(TELLS) for line in lines if line.startswith(TELLS)]
 
     def end(self) -> None:
         """Nobody waits for it any more."""
+        if self._kept is not None:
+            return
         self._stop()
         self._errors.close()
         if self._words is not None:

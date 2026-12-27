@@ -51,7 +51,7 @@ from code_intel.review.snapshot import WORKTREE, SnapshotBuilder, resolve_ref
 from code_intel.review.start import PLACES, Lead
 from code_intel.review.too_large import Read
 from code_intel.review.ways.links import one_line
-from code_intel.review.whole import Whole, written_by_tools
+from code_intel.review.whole import Whole, unread_notices, written_by_tools
 from pipeline.build_memory import build_collection_interval
 
 #: The net under a run that hangs, a quarter of an hour: so long the questions to the graph are answered, and so much more the answer may take. One end for
@@ -165,6 +165,8 @@ class Flows:
     problems: list[str] = field(default_factory=list)  # a part of the change that nobody answered for: the review is incomplete
     notes: list[str] = field(default_factory=list)  # which files no question held
     steps: int = 1  # how often the model was asked; 0 where it was not, for no file of the change can be read
+    cacheable: str = ""  # snapshot identity, only for complete graph reviews
+    cache_inputs: list[dict[str, dict[str, list[str]]]] = field(default_factory=list)
     answer: str = ""  # as it came
     repeated_code: list[Candidate] = field(default_factory=list)
     ruled_out: list[dict[str, str]] = field(default_factory=list)  # what the agent took for a bug and dropped
@@ -185,6 +187,8 @@ class Flows:
         rows |= {"first": self.first, "problems": self.problems, "notes": self.notes, "unread": self.unread}
         rows |= {"leads": self.leads, "dropped": self.dropped}
         rows |= {"uses": [asdict(use) for use in self.uses]}
+        if self.cacheable:
+            rows.update(cacheable=self.cacheable, cache_inputs=self.cache_inputs)
         if self.repeated_code:
             rows["repeated_code"] = [pair.to_dict() for pair in self.repeated_code]
         if self.ruled_out:
@@ -608,7 +612,7 @@ def _joined(
     out.notes = [*notes, *_apart(out.dropped, out.leads, ctx, report.change)]
     if ctx is not None:
         _Around(ctx, report.change).fill_places([*out.issues, *out.certain])
-    not_whole = [f"{path} was not read whole: {why}" for path, why in whole.unread.items()]
+    not_whole = unread_notices(whole.unread)
     out.open = list(dict.fromkeys([*out.first, *open_, *problems, *not_whole]))
     return out
 

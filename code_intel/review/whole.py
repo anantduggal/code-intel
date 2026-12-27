@@ -61,6 +61,11 @@ class Whole:
     unread: dict[str, str] = field(default_factory=dict)  # also those of which only the beginning is in a part
 
 
+def unread_notices(unread: Mapping[str, str]) -> list[str]:
+    """Disclose the files that the question builder deliberately omitted or shortened."""
+    return [f"{path} was not read whole: {why}" for path, why in unread.items()]
+
+
 def room(model: str) -> int:
     """The characters of a change that one question to *model* holds. A model that the list does not have holds as much as the
     smallest one there."""

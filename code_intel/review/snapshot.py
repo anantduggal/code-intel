@@ -637,6 +637,14 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
     notes, refuse = _notes_for(repo, cache_dir), _refusing(log)
     kept, held = _load(path, repo, notes, refuse) if path is not None else None, _held(repo, sha)
     if kept is not None:
+        try:
+            changed = RepoReads.from_json(kept.asked).changed_folders(None, external_only=True)
+        except OSError:
+            kept = None
+        else:
+            if changed:
+                kept = None
+    if kept is not None:
         log(f"Review graph cache hit for {sha[:12]}")
         if kept.files is not None:
             there = set(kept.files)  # the cache lies in the repository, which may bring one of its own: nothing but what git holds

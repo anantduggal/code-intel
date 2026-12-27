@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from code_intel.advanced.budget import estimate_tokens
-from code_intel.review import alone, graph_tools
+from code_intel.review import alone, graph_tools, kept_answer
 from code_intel.review.after import one_row
 from code_intel.review.already_there import candidates
 from code_intel.review.around import ASKS, TELLS
@@ -39,6 +39,7 @@ from code_intel.review.flows import (
     AGAIN,
     CUT,
     FOR_WRITING,
+    NOT_MEANT,
     SECONDS,
     WRITING,
     Flows,
@@ -65,7 +66,7 @@ from code_intel.review.flows import (
 )
 from code_intel.review.graph_tools import Clock, GraphTools
 from code_intel.review.issues import Issue, as_one
-from code_intel.review.llm import AT_ONCE, _answer_object, in_parts, unread_in
+from code_intel.review.llm import AT_ONCE, _answer_object, as_json, in_parts, unread_in
 from code_intel.review.model import Report
 from code_intel.review.price import Use
 from code_intel.review.scratch import scratch_folder
@@ -73,7 +74,7 @@ from code_intel.review.snapshot import WORKTREE
 from code_intel.review.start import MOST_LEADS, Lead, altered, front, tried
 from code_intel.review.too_large import Read, is_too_large, most_lines, read_of
 from code_intel.review.ways.links import Around, one_line
-from code_intel.review.whole import room, split
+from code_intel.review.whole import room, split, unread_notices
 from pipeline.doc_paths import is_docs
 
 OFFERED = (graph_tools.CHANGES, "context", "callers", "search", "impact", graph_tools.FILES, graph_tools.FOUND)
@@ -180,6 +181,7 @@ class Run:
     calls: list[dict[str, Any]] = field(default_factory=list)
     left: str = ""  # why it had to end before it was through
     is_ended: bool = False  # it came to no answer, or to one that nobody can read to its end: what else it would have found nobody knows
+    complete: bool = False
 
 
 def _question(ctx: Context | None, text: str, leads: Sequence[Lead], missing: Collection[str]) -> tuple[str, int, int]:
@@ -241,6 +243,7 @@ def _run(
         begun, is_cut = time.monotonic(), False
         ended: Exception | None = None
         use: Use | None = None
+        answer = ""
 
         def time_left() -> float:
             if stopped.is_set():
@@ -270,7 +273,21 @@ def _run(
             keep("calls.json", json.dumps(calls, indent=1))
     questions = [call for call in calls if call["tool"] != graph_tools.FOUND]
     left = _how_it_ended(ended, True) if ended is not None else CUT if is_cut else ""
-    return Run(said, issues, use or Use(model), questions, left or _late_questions(questions), bool(left))
+    complete = False
+    if ended is None and not is_cut:
+        raw = as_json(answer).strip()
+        if raw.startswith(("```json\n", "```\n")) and raw.endswith("```"):
+            raw = raw.partition("\n")[2][:-3]
+        try:
+            object_ = json.loads(raw)
+        except ValueError:
+            pass
+        else:
+            complete = isinstance(object_, dict) and isinstance(object_.get("issues"), list)
+    complete = complete and all(
+        call["in_time"] and not call.get("not_shown") and "could not answer:" not in call["first"] for call in questions
+    )
+    return Run(said, issues, use or Use(model), questions, left or _late_questions(questions), bool(left), complete)
 
 
 def _say(what: str) -> None:
@@ -390,6 +407,25 @@ def review(
         found.repeated_code = tried(found.open, repeated.result, []) if is_there(repeated) else []
         found.notes += [] if is_there(repeated) else [NOT_COMPARED]
         found.examined = said_of_it
+        if (
+            ctx is not None
+            and not report.not_in_graph
+            and not set(found.open).difference(found.first, unread_notices(asked.whole.unread))
+            and all(not snap.refused and not snap.graph.unanswered for snap in (ctx.bix.snap, ctx.hix.snap))
+            and is_there(repeated)
+            and not any(note.startswith(NOT_MEANT) for note in found.notes)
+            and cache is not None
+            and out is None
+            and bool(runs)
+            and all(isinstance(run, Run) and run.complete for run in runs)
+        ):
+            try:
+                files = kept_answer.observed_files(ctx.hix.snap.root, ctx.hix.snap.files) if report.head_sha == WORKTREE else ""
+            except OSError:
+                pass
+            else:
+                found.cacheable = kept_answer.observed(change, files)
+                found.cache_inputs = [snap.asked.to_json() for snap in (ctx.bix.snap, ctx.hix.snap)]
     found.seconds, found.graph_seconds = time.perf_counter() - begun, graph_seconds
     return found
 
