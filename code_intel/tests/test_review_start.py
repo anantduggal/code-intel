@@ -630,7 +630,7 @@ def test_no_place_of_what_is_gone_lies_where_no_line_is_any_more(git_repo):
 
 
 def test_who_asks_for_the_users_of_a_constant_that_is_gone_gets_each(git_repo):
-    """In TypeScript and Rust a constant is no symbol of the graph, and what uses it is found by the word."""
+    """The graph of before has a link to each place. In an object that is taken apart a constant is no symbol, and is found by the word."""
     repo = git_repo("shop")
     repo.write("core.ts", "export const LIMIT = 5;\nexport const OTHER = 6;\n")
     for n in range(9):

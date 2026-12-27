@@ -75,7 +75,7 @@ def program(git_repo, tmp_path, monkeypatch):
     monkeypatch.setenv("CODE_INTEL_TEST_ISSUE", json.dumps(ISSUE))
     monkeypatch.setenv("PYTHONPATH", str(HERE))
 
-    def start(played: str, *more: str, writing: float | None = None) -> subprocess.Popen[str]:
+    def start(played: str, *more: str, writing: float | None = None, own_group: bool = False) -> subprocess.Popen[str]:
         codex = tmp_path / "bin" / "codex"
         codex.parent.mkdir(exist_ok=True)
         codex.write_text(f"#!{sys.executable}\n{PLAYED}{played}")
@@ -84,7 +84,12 @@ def program(git_repo, tmp_path, monkeypatch):
         how = "import code_intel.review.flows as f, code_intel.review.one_reader as one"
         how += f"; one.WRITING = {writing if writing is not None else 'one.WRITING'}; f.main({asked!r}, one.review, one.questions)"
         return subprocess.Popen(
-            [sys.executable, "-P", "-c", how], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            [sys.executable, "-P", "-c", how],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            process_group=0 if own_group else None,
         )
 
     return start
@@ -158,7 +163,7 @@ def test_an_answer_that_takes_longer_than_the_questions_is_waited_for(program):
 def test_who_never_answers_and_handed_nothing_in_has_read_nothing(program):
     status, out, err = _end(program("call('callers', symbol='total')\ntime.sleep(60)\n", "--seconds", "1", writing=1))
     said = json.loads(out)
-    assert status == 2 and said["issues"] == [] and said["left"] == "its time was over before it had written its answer", err
+    assert status == 2 and said["issues"] == [] and said["left"] == "its time was over before it had handed in anything", err
 
 
 WORDS = f"This request was stopped by a check of the service.\n{'What it says of that is long, and names no line. ' * 14}The end of it."
@@ -174,8 +179,8 @@ def test_an_end_is_told_in_the_words_that_codex_has_for_it_and_nobody_is_asked_a
     said = json.loads(out)
     [told] = said["problems"] if handed_in else [said["left"]]
     assert (status, len(said["issues"])) == ((0, 1) if handed_in else (2, 0)), err
-    by_then = ", and these it had by then" if handed_in else ""
-    why = f"it was ended before it had written its answer{by_then}. codex says why: This request was stopped by a check of the service. What it says"
+    by_then = "written its answer, and these it had by then" if handed_in else "handed in anything"
+    why = f"it was ended before it had {by_then}. codex says why: This request was stopped by a check of the service. What it says"
     assert why in told and "The end of it." not in told and (tmp_path / "bin" / "codex.starts").read_text() == "graph "
 
 

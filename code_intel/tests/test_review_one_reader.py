@@ -398,7 +398,7 @@ GONE = {
     ],
 )
 def test_the_agent_that_asks_who_used_a_constant_that_is_gone_gets_each_line(git_repo, monkeypatch, capsys, language, limit, also):
-    """In these languages no link leads from a constant to its users, nor from a field. The agent got sixty lines at the most: 36 of 180 here, or 9 beside something else of that name. Nobody waits for what is looked up while
+    """No link of the graph of after the change leads to what is gone. The agent got sixty lines at the most: 36 of 180 here, or 9 beside something else of that name. Nobody waits for what is looked up while
     the agent reads, which is not through here before the answer is there. The change may say what is gone, and give the name to a thing of its own."""
     core, head, path, other, late = GONE[language]
     repo = git_repo("shop")

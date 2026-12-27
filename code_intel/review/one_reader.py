@@ -33,6 +33,7 @@ from code_intel.review.around import ASKS, TELLS
 from code_intel.review.backend import CODEX_REVIEW_OFF, MOST_OF_AN_ANSWER, NoRun, _without_a_shell, codex_review_argv, head_of
 from code_intel.review.certain import certain
 from code_intel.review.checks import Context, is_test_path
+from code_intel.review.children import Children, current
 from code_intel.review.describe import parse
 from code_intel.review.engine import examined
 from code_intel.review.flows import (
@@ -139,25 +140,35 @@ NOT_COMPARED = "Nobody has looked whether the project has some of the new code a
 
 class LookUp:
     """A thread for what is looked up while an agent works. When he is through nobody reads it any more: what has not begun is not done, and what is at work is ended at its next
-    step, by an exception, so it removes what it has made. A search of git or of the database that has begun is waited for."""
+    step, by an exception, so it removes what it has made. The stop also ends Git reads that are still in progress."""
 
-    def __init__(self) -> None:
+    def __init__(self, children: Children) -> None:
+        self._children = children
         self._thread: list[int] = []
-        self._pool = ThreadPoolExecutor(1, initializer=lambda: self._thread.append(threading.get_ident()))
         self._asked: list[Future[Any]] = []
+        self._pool = ThreadPoolExecutor(1, initializer=self._start)
+
+    def _start(self) -> None:
+        current.set(self._children)
+        self._thread.append(threading.get_ident())
 
     def submit(self, look: Callable[..., _T], *of: object) -> Future[_T]:
-        self._asked.append(future := self._pool.submit(look, *of))
+        def begin() -> _T:
+            self._children.check()
+            return look(*of)
+
+        self._asked.append(future := self._pool.submit(begin))
         return future
 
     def end(self, seconds: float = 0, last: Future[Any] | None = None) -> None:
         """*seconds*: how long it may go on. *last*: what was asked for last, which is waited for to its end where all else is through by then."""
         if not wait([one for one in self._asked if one is not last], seconds).not_done and last is not None:
             wait([last])
+        self._children.stop()
         self._pool.shutdown(wait=False, cancel_futures=True)
-        while any(one.running() for one in self._asked):
+        while running := [one for one in self._asked if one.running()]:
             ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(self._thread[0]), ctypes.py_object(SystemExit))
-            wait(self._asked, 1)
+            wait(running, 1)
         self._pool.shutdown()
 
 
@@ -224,7 +235,7 @@ def _run(
     out: Path | None,
     changes: Callable[[], str],
     missing: Collection[str],
-    stopped: threading.Event,
+    stopped: Children,
 ) -> Run:
     """Ask once. *changes*: what the change alters in the graph, for when the agent asks for it. *missing*: the files that do not stand in the question whole. *out*: a folder that keeps the question, each call, the events, the answer and codex's own record. *stopped*: nobody waits for the answer any more, so the model's program is ended."""
     asked, size, reads = _question(report.context, text, leads, missing)
@@ -295,9 +306,14 @@ def review(
 ) -> Flows:
     """The review. Where the graph cannot be built, the model has the pull request alone, and that is told. *source*: where what the author *says* stands,
     if it is to be checked against the change. *rules_off*: the rules whose findings the agent does not get to check."""
-    begun, stopped, failed = time.perf_counter(), threading.Event(), list[str]()
+    begun, stopped, failed = time.perf_counter(), Children(), list[str]()
     known: dict[str, Any] = {}
-    with scratch_folder() as scratch, ExitStack() as end, _beside(stopped, AT_ONCE) as pool:  # who asks the graph ends before it goes
+    with (
+        scratch_folder() as scratch,
+        ExitStack() as end,
+        stopped,
+        _beside(stopped, AT_ONCE) as pool,
+    ):  # who asks the graph ends before it goes
 
         def at_once(report: Report, change: str) -> None:
             if report.head_sha == WORKTREE:
@@ -326,7 +342,7 @@ def review(
         read, sure, leads, asked, links = _asked(repo, report, change, says, model, failed, rules_off)
         for line in in_parts(asked.whole, model):
             _say(TELLS + line)
-        seen = LookUp()  # while the agents read the diff: once, and then written down for each of them
+        seen = LookUp(stopped)  # while the agents read the diff: once, and then written down for each of them
         end.callback(seen.end)
         of = seen.submit(lambda: front(ctx, links) if ctx is not None else None)
         renamed = {one.new_path: one.old_path for one in ctx.diff.files} if ctx is not None else {}
@@ -354,6 +370,7 @@ def review(
             return {"not_seen": broken} if broken else say
 
         def run(n: int) -> Run | Exception:
+            stopped.check()
             folder = out if out is None or len(asked.texts) == 1 else out / f"part{n + 1}"
             try:
                 return _run(

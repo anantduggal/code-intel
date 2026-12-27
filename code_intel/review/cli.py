@@ -11,10 +11,10 @@ import shutil
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import click
 from click.utils import PacifyFlushWrapper
@@ -27,6 +27,7 @@ from code_intel.review.severity import UNGRADED
 
 if TYPE_CHECKING:
     from code_intel.intent.pull_requests import PullRequest
+    from code_intel.review.around import Unanswered
     from code_intel.review.context_sections import Section
     from code_intel.review.issues import Answer, Issue
     from code_intel.review.llm import Form, Lines
@@ -439,8 +440,9 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     reach, block = (_reach_peers(report, reach_tokens, reach_sections, reach_order, packages, peers)
                     if with_reach or (not no_model and not units_alone and not alone) else (None, None))
     if llm:
-        _llm_pass(repo_path, report, log, model=llm_model, reach=reach or "", max_findings=llm_findings,
-                  draws=llm_draws)
+        with _or_no_review(report, fmt, out_path, started):
+            _llm_pass(repo_path, report, log, model=llm_model, reach=reach or "", max_findings=llm_findings,
+                      draws=llm_draws)
     routed = None
     if (with_skills or time_budget is not None) and not plain and not no_model:
         routed = _plan(repo_path, report, draws, checker, time_budget, started)
@@ -485,19 +487,20 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     else:
         if with_graph:  # nobody could be asked with it: from here on this is the review without a graph
             with_graph = False
-        try:
-            answer = _answer(repo_path, report, None if no_model else backend, model=review_model, reach=reach or "",
-                             max_issues=max_issues, draws=routed.draws if routed and time_budget is not None else draws, plain=plain, design=docs_context or bool(docs_roots), log=log,
-                             checks=routed.checks if routed else "",
-                             template=prompt_file.read_text() if prompt_file else None, graph_tools=graph_tools,
-                             description=said, extra=units_ran, alone=asking)
-        except (Exception, SystemExit):
-            if without:  # no answer will say it
-                note(without)
-            if units_ran is not None:  # the unit calls end with the review, never after it
-                with contextlib.suppress(Exception, SystemExit):
-                    units_ran()
-            raise
+        with _or_no_review(report, fmt, out_path, started, units=units_ran is not None):
+            try:
+                answer = _answer(repo_path, report, None if no_model else backend, model=review_model, reach=reach or "",
+                                 max_issues=max_issues, draws=routed.draws if routed and time_budget is not None else draws, plain=plain, design=docs_context or bool(docs_roots), log=log,
+                                 checks=routed.checks if routed else "",
+                                 template=prompt_file.read_text() if prompt_file else None, graph_tools=graph_tools,
+                                 description=said, extra=units_ran, alone=asking)
+            except (Exception, SystemExit):
+                if without:  # no answer will say it
+                    note(without)
+                if units_ran is not None:  # the unit calls end with the review, never after it
+                    with contextlib.suppress(Exception, SystemExit):
+                        units_ran()
+                raise
         answer.notes += [without] if without else []
     if units_ran is not None:
         _record_units(report, units_ran())
@@ -552,6 +555,48 @@ def _checked_beside(repo: Path, report: Report, says: str, source: str | None, c
     return wait
 
 
+@contextlib.contextmanager
+def _or_no_review(report: Report, fmt: str, out_path: Path | None, started: float, *, units: bool = False) -> Iterator[None]:
+    """A model is asked inside: when it gives no answer, the review ends with that (:func:`_no_review`). With *units* it is an error alone: the notes
+    on units that failed have a service's words."""
+    from code_intel.review.around import Unanswered
+
+    try:
+        yield
+    except Unanswered as exc:
+        if units:
+            _no_answer(exc)
+        _no_review(report, exc, fmt, out_path, started)
+
+
+def _no_answer(exc: Unanswered) -> NoReturn:
+    click.echo(f"Error: the model review failed ({exc}); --no-model runs code-intel's checks alone", err=True)
+    sys.exit(2)
+
+
+def _told(exc: Exception) -> str:
+    """What a report says of a call without an answer: a service's error can hold a piece of a key or an inner address, and a report is posted. So only the
+    error output has its words, and the end of an answer that nobody can read. "" where they can stand in both: of an end by a safety check."""
+    from code_intel.review.backend import UnreadAnswer, is_a_stop
+
+    if is_a_stop(exc):
+        return ""
+    return "its answer could not be read, and the error output has more" if isinstance(exc, UnreadAnswer) else "the error output has the reason"
+
+
+def _no_review(report: Report, exc: Unanswered, fmt: str, out_path: Path | None, started: float) -> NoReturn:
+    """The model was asked and gave no answer: say so in the form that was asked for, with what was noticed by then, and end with 2."""
+    from code_intel.review.issues import as_said
+
+    report.problems.append(f"the model gave no answer: {exc.told}")
+    answer = as_said(report, [], "")
+    answer.read = "nobody"
+    answer.notes += exc.noticed
+    _took(report, started)
+    _emit(report, answer, fmt, out_path, {})
+    _no_answer(exc)
+
+
 def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issues: int | None, cache: bool, rules_off: tuple[str, ...], fmt: str,
                     out_path: Path | None, started: float, note: Callable[[str], None], source: str | None = None) -> tuple[Answer | None, str]:
     """The answer of the agent that searches the code graph; or None and a line that says why nobody was asked. A model that was asked and gives no answer ends
@@ -573,15 +618,9 @@ def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issue
     try:
         found = around.found(_calls(report), lambda: note(f"building the code graph of both sides{', kept for the next time' if cache else ''}"))
     except Unanswered as exc:
-        report.problems.append(f"the model gave no answer ({exc}), so nobody has read this change")
         report.beside = exc.examined
-        answer = as_said(report, [], "")
-        answer.notes += exc.noticed
         report.stats["with_graph"] = around.stats
-        _took(report, started)
-        _emit(report, answer, fmt, out_path, {})
-        click.echo(f"Error: the model review failed ({exc}); --no-model runs code-intel's checks alone", err=True)
-        sys.exit(2)
+        _no_review(report, exc, fmt, out_path, started)
     report.stats["with_graph"] = around.stats
     report.beside = found.examined
     report.problems += found.first + found.problems
@@ -777,13 +816,14 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
             plain: bool, design: bool, log: Callable[[str], None], checks: str = "", template: str | None = None,
             description: str = "", graph_tools: bool = False, extra: Callable[[], Any] | None = None, alone: tuple[Form, int, Lines] | None = None) -> Answer:
     """The review's answer; *backend* None: code-intel's checks alone. *extra*: waits for the unit review, which runs
-    meanwhile; its claims are added to the drafts after the whole-change ones. A model that cannot answer is an error with its
-    reason, never a quiet fall back to the checks alone. ``design``: the model also names the change's design
+    meanwhile; its claims are added to the drafts after the whole-change ones. A model that gives no answer is
+    :class:`~code_intel.review.around.Unanswered` with its reason, never a quiet fall back to the checks alone. ``design``: the model also names the change's design
     decisions (the Design notes). ``graph_tools``: the codex model can call code-intel's graph while it reviews
     (:mod:`code_intel.review.graph_tools`); what each draw called goes into the report's stats. ``alone``: the question
     without code-intel's facts, in this form and asked so often at the same time, and every claim as the model made it
     (:func:`code_intel.review.issues.as_said`), with the number of the answer that made it."""
-    from code_intel.review.backend import NoBackend, export_tree, head_of, pick, pick_agent, pick_codex, why_it_ended
+    from code_intel.review.around import Unanswered
+    from code_intel.review.backend import NoBackend, export_tree, head_of, pick, pick_agent, pick_codex, why_there_is_none
     from code_intel.review.graph_tools import GraphTools
     from code_intel.review.issues import answer, as_said
     from code_intel.review.linemap import git_diff
@@ -817,9 +857,8 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
     except NoBackend as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(2)
-    except Exception as exc:  # noqa: BLE001 -- any model or network failure stops the review, loudly
-        click.echo(f"Error: the model review failed ({why_it_ended(exc)}); --no-model runs code-intel's checks alone", err=True)
-        sys.exit(2)
+    except Exception as exc:  # any model or network failure stops the review, loudly
+        raise Unanswered(why_there_is_none(exc), [], told=_told(exc)) from exc
     if alone:
         said = as_said(report, drafts.issues, f"{model} via {name}")
         said.read = said.read if drafts.asked else "none"
@@ -1145,6 +1184,7 @@ def _context(report: Report) -> str | None:
 def _llm_pass(repo: Path, report: Report, log: Callable[[str], None], *, model: str, reach: str,
               max_findings: int | None, draws: int) -> None:
     from code_intel.extras import MissingExtraError
+    from code_intel.review.around import Unanswered
     from code_intel.review.backend import UnreadAnswer
     from code_intel.review.llm import _anthropic_complete, llm_pass
     from code_intel.review.price import counted
@@ -1155,8 +1195,7 @@ def _llm_pass(repo: Path, report: Report, log: Callable[[str], None], *, model: 
     except MissingExtraError as exc:
         click.echo(f"Warning: LLM pass skipped ({exc})", err=True)
     except UnreadAnswer as exc:  # it was asked and it answered: without its answer the review is not what was asked for
-        click.echo(f"Error: the LLM pass failed ({type(exc).__name__}: {exc})", err=True)
-        sys.exit(2)
+        raise Unanswered(f"the LLM pass failed ({type(exc).__name__}: {exc})", [], told=_told(exc)) from exc
     except Exception as exc:  # noqa: BLE001 -- any model or network failure: the graph review stands on its own
         click.echo(f"Warning: LLM pass failed ({type(exc).__name__}: {exc})", err=True)
 

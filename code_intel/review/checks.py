@@ -506,6 +506,8 @@ class Context:
     unsettled_in_go: dict[str, int] = field(default_factory=dict)  # why -> of how many removed names it cannot be said that others lose them
     parsed: Coverage = field(default_factory=lambda: Coverage(set(), set(), [], []))  # the changed files that a side's graph lacks
     told: dict[str, dict[str, list[tuple[str, int]]]] = field(default_factory=dict)  # name -> id of what is gone -> each place found that uses it, or may
+    had: set[tuple[str, str, int]] = field(default_factory=set)  # (id, path, line) of those in `told` that only a link of before the change leads from
+    constants: set[str] = field(default_factory=set)  # the ids in `told` of constants: no link leads from some of their uses, so `told` is not all
     _ancestry: dict[Path, Ancestry] = field(default_factory=dict, repr=False)
 
     def ancestry(self, repo: str | Path) -> Ancestry:
@@ -1296,13 +1298,20 @@ def check_removed_references(ctx: Context) -> list[Finding]:
     from code_intel.review.ways.meant import Meant  # and that one, too
 
     findings: list[Finding] = []
+    # Python and Go have rules of their own for them (passed_on), and no graph has a link to one in Java, Kotlin, C or C++
+    of_these = (*ctx.names.ts.extensions, ".rs")
+    constants = {
+        n.id: n for had in ctx.bix.constants.values() for n in had if as_written(n).endswith(of_these)
+        # one whose file has another name now and still has it is not gone
+        and not {n.id, ctx.names.moved.get(n.file_path, n.file_path) + n.id.removeprefix(n.file_path)} & ctx.hix.nodes.keys()
+    }
+    went = {sid: ctx.bix.symbols[sid] for sid in sorted(ctx.removed_ids)} | constants
     parsed: dict[str, tuple[Tree | None, list[bytes]]] = {}
     looked_up = (".py", *ctx.names.ts.extensions)
-    left = uses_left(ctx.names, [ctx.bix.symbols[sid] for sid in sorted(ctx.removed_ids) if as_written(ctx.bix.symbols[sid]).endswith(looked_up)])
-    for sid in sorted(ctx.removed_ids):
-        bn = ctx.bix.symbols[sid]
-        if ctx.bix.is_test(bn) or (bn.name.startswith("__") and bn.name.endswith("__")):
-            continue
+    left = uses_left(ctx.names, [n for n in went.values() if as_written(n).endswith(looked_up)])
+    for sid, bn in went.items():
+        if (ctx.bix.is_test(bn) and sid not in constants) or (bn.name.startswith("__") and bn.name.endswith("__")):
+            continue  # a constant is no test: others can use it
         value = ctx.member_values.get(sid)
         if _inherited_in_head(ctx, bn):
             continue
@@ -1318,8 +1327,11 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         # who imports a default gives it any name, so no link of the graph and no word has to name it; one that is still there, in another file or
         # by another name, is not what they miss: that is told below
         default = _is_a_default(bn) and new_id is None
-        broken = {at for at, verdicts in said.items() if Verdict.BROKEN in verdicts and (default or ctx.head.is_python(at[0]))}
+        broken = {at for at, verdicts in said.items() if Verdict.BROKEN in verdicts and (default or sid in constants or ctx.head.is_python(at[0]))}
         found = {at for at, verdicts in said.items() if verdicts == {Verdict.FOUND}}  # not REBOUND: what takes the use over may not fit
+        if sid in constants and sid in left and _is_a_type_now(ctx, bn):  # who imports it finds that, and who reads its value nothing
+            home = ctx.names.moved.get(bn.file_path, bn.file_path)
+            broken |= {(path, line) for path in {at[0] for at in found} for line in ctx.names.ts.as_a_value(path, bn.name, home)}
         names_it = _Names(ctx, bn, said if sid in left else None)
         meant = Meant(ctx, [bn], left.get(sid)) if _function_around(ctx.bix, bn) is None else None  # else its name is nobody else's
         may_be: list[Evidence] = []
@@ -1328,7 +1340,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         site_conf = [0.95] * len(sites)
         sites += _handed_on(ctx, bn, left.get(sid, [])) if default else []
         seen_sites = {(s.path, s.line or 0) for s in sites}
-        for e in [*ctx.bix.incoming.get(sid, []), *_calls_of_itself(ctx, bn)]:
+        for e in _each_use(ctx.bix, sid) if sid in constants else [*ctx.bix.incoming.get(sid, []), *_calls_of_itself(ctx, bn)]:
             if sid in ctx.moved and (e.source_id == sid or e.source_id.startswith(sid.rsplit(":", 1)[0] + ".")):
                 continue  # itself and its members: its name went along
             if (e.metadata or {}).get("by_shape"):
@@ -1337,22 +1349,28 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             hline_owner = _now(ctx, src_b) if src_b is not None else None
             if hline_owner is None:
                 continue  # the referencing code is gone too
-            written = _still_written(ctx, e, bn, hline_owner, names_it)
+            as_ = _as_written_there(ctx, e, bn) if sid in constants else bn  # the graph has the place of each use of one
+            has_it = names_it if as_ is bn else _Names(ctx, as_, None)
+            written = _still_written(ctx, e, as_, hline_owner, has_it)
             if written is None:
                 continue
             hpath, hline, conf = written
             hline_owner = _around(ctx, hline_owner, hline)
             text = ctx.head.line(hpath, hline)
-            if (hpath, hline) in found or not names_it.at(hpath, hline):
+            if (hpath, hline) in found or not has_it.at(hpath, hline):
                 continue
             if in_go:
                 where = lost_to(ctx, bn, hpath, hline, hline_owner)
                 if where is None:
                     continue
                 lost_where.add(where)
+            elif sid in constants:  # of a function the links say it without the place
+                if _leads_on(ctx, e, as_.name, hline_owner, hline):
+                    continue
             elif _resolves_in_head(ctx, hline_owner, bn.name, e.type, hline if e.type == EdgeType.CALLS else None, bn):
                 continue
-            if conf == 0.95 and not (hpath.endswith(".go") or ctx.head.is_python(hpath)) and _led_elsewhere(ctx, e, hline_owner, hline, bn.name):
+            by_links = conf == 0.95 and not (sid in constants or hpath.endswith(".go") or ctx.head.is_python(hpath))
+            if by_links and _led_elsewhere(ctx, e, hline_owner, hline, bn.name):
                 continue  # Python and Go have been asked by their own rules: a use can lead to what moved and no longer compile
             tier = (e.metadata or {}).get("resolution_tier")
             if tier in _RECEIVER_TIERS:
@@ -1366,7 +1384,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             imported = _FROM_IMPORT.match(text) if e.type == EdgeType.IMPORTS else None
             note = f"ImportError: `{imported.group(1)}` no longer defines `{bn.name}`" if imported else f"still references `{bn.name}`"
             site = Evidence(hpath, hline, note, text.strip()[:160], "RIGHT", f"base {_ev_fact(e)} from {qual_of(e.source_id)}", ctx.in_diff(hpath, hline))
-            if meant is None or _means_it(ctx, e, bn, hpath, hline):
+            if meant is None or _means_it(ctx, e, as_, hpath, hline):
                 sites.append(site)
                 site_conf.append(conf)
                 if meant is not None and not _is_certain(ctx, meant, e, bn, hpath, hline, hline_owner, is_a_value=value is not None):
@@ -1375,7 +1393,8 @@ def check_removed_references(ctx: Context) -> list[Finding]:
                 may_be.append(site)
         # what a pattern takes out of the object there fails where it is used
         with_it = {(s.path, n) for s in sites if meant is not None and s.line is not None for n in meant.further(s.path, s.line)}
-        for site in (s for s in _text_references(ctx, bn, seen_sites) if (s.path, s.line or 0) not in found and names_it.at(s.path, s.line or 0)):
+        written = _text_references(ctx, bn, seen_sites) if sid not in constants else []  # each use of a constant is known by now
+        for site in (s for s in written if (s.path, s.line or 0) not in found and names_it.at(s.path, s.line or 0)):
             where = "" if not in_go else lost_to(ctx, bn, site.path, site.line) if site.line is not None else None
             if where is not None:
                 asked = meant if class_id_of(bn) is not None and (site.path, site.line) not in with_it else None
@@ -1384,6 +1403,12 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         if not sites and not may_be:
             continue
         ctx.told.setdefault(bn.name, {}).setdefault(sid, []).extend((s.path, s.line) for s in (*sites, *may_be) if s.line is not None)
+        if sid in constants:  # for who asks for them. A crate, a macro or a package can give the name there now, and no link says so
+            ctx.constants.add(sid)
+            ctx.had |= {(sid, s.path, s.line) for s in (*sites, *may_be) if s.line is not None and (s.path, s.line) not in broken}
+            if not broken or ctx.names.moved.get(bn.file_path, bn.file_path) not in ctx.names.files:
+                continue  # an error is only what the look-up by name calls one; and a file that git has no more can be made by an install step
+            sites, may_be, doubtful = [s for s in sites if (s.path, s.line) in broken], [], []
         graph_sites = [s for s in sites if not s.fact.startswith("text")]
         if value is not None:
             of_a_value = _value_findings(ctx, bn, *value, sites, bool(graph_sites), parsed, may_be)
@@ -1420,11 +1445,11 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             tests=ctx.bix.tests_reaching(sid, limit=8),
         )
         findings.append(f)
-    told = {(ctx.bix.symbols[f.symbol].name, e.path, e.line) for f in findings if f.rule == "removed-still-referenced" and f.symbol for e in f.places}
+    told = {(ctx.bix.nodes[f.symbol].name, e.path, e.line) for f in findings if f.rule == "removed-still-referenced" and f.symbol for e in f.places}
     lines = {(path, line) for _, path, line in told if line is not None}
     stays = {*ctx.moved, *ctx.renamed}
-    files = {ctx.bix.symbols[f.symbol].file_path for f in findings if f.rule == "removed-still-referenced" and f.symbol
-             and _is_a_default(ctx.bix.symbols[f.symbol]) and f.symbol not in stays}
+    files = {ctx.bix.nodes[f.symbol].file_path for f in findings if f.rule == "removed-still-referenced" and f.symbol
+             and _is_a_default(ctx.bix.nodes[f.symbol]) and f.symbol not in stays}
     # of a definition that is gone, the look-up is asked above for Python alone: elsewhere its links have told who calls it
     for gone, uses in passed_on(ctx.names, [n for sid in sorted(ctx.removed_ids - ctx.member_values.keys()) if is_python(n := ctx.bix.symbols[sid])]):
         ctx.told.setdefault(gone.name, {}).setdefault(gone.id, []).extend((u.path, u.line) for u in uses if u.verdict is Verdict.BROKEN)
@@ -1438,6 +1463,45 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             left = {builds[path, line] for path, line in at} or {""}
             findings.append(_passed_on_no_more(ctx, gone, sites, left.pop() if len(left) == 1 else " in some builds"))
     return findings
+
+
+def _each_use(ix: Index, sid: str) -> list[Edge]:
+    """The links to a constant, one for each place: a function has one link to it, whatever it does with it."""
+    return [replace(link, metadata={**(link.metadata or {}), "places": [at]}) for link in ix.used_by(sid) for at in places_of(link.metadata)]
+
+
+def _place_of(use: Edge) -> tuple[int, int | None]:
+    """The line of the one place of *use* (:func:`_each_use`) and its column there; in the body of a macro the graph has the line alone."""
+    [at] = places_of(use.metadata)
+    return at[0], at[1] if len(at) > 1 else None
+
+
+def _as_written_there(ctx: Context, use: Edge, gone: Node) -> Node:
+    """*gone* by the name that the line of a use has for it: after ``use crate::core::LIMIT as CAP`` that is ``CAP``."""
+    line, column = _place_of(use)
+    said = re.match(r"(?:r#)?(\w+)", ctx.base.line(ctx.bix.file_of(use.source_id), line)[column:]) if column is not None else None
+    return replace(gone, name=said[1]) if said is not None and said[1] != gone.name else gone
+
+
+def _leads_on(ctx: Context, use: Edge, name: str, src_id: str, now: int) -> bool:
+    """Whether what stands in the place of *use* on the line *now* leads to something: another link on that line, or in that function, says nothing of it. On a
+    line that was edited each place that has the *name* is asked, and without a column whether the line leads to a thing of that name."""
+    links = [(at, link.target_id) for link in ctx.hix.uses(src_id) for at in places_of(link.metadata) if at[0] == now]
+    before, column = _place_of(use)
+    if column is None:
+        return any((to := ctx.hix.nodes.get(target)) is not None and to.name == name for _, target in links)
+    was, line = ctx.base.line(ctx.bix.file_of(use.source_id), before), ctx.head.line(ctx.hix.file_of(src_id), now)
+    if was.strip() == line.strip():
+        places = {column + len(line.rstrip()) - len(was.rstrip())}  # it can stand further in now
+    else:
+        places = {found.start() for found in _word(name).finditer(line)}
+    return places <= {at[1] for at, _ in links if len(at) > 1}
+
+
+def _is_a_type_now(ctx: Context, was: Node) -> bool:
+    """Whether of a constant and a type of one name in one file the type alone is left: ``const Kind = ..`` and ``type Kind = ..``."""
+    same = {n.kind for n in ctx.hix.by_file.get(ctx.diff.map_line(was.file_path, 1)[0] or was.file_path, []) if n.name == was.name}
+    return bool(same) and same <= {NodeKind.TYPE_ALIAS, NodeKind.INTERFACE}
 
 
 def _handed_on(ctx: Context, gone: Node, uses: Iterable[Use]) -> list[Evidence]:

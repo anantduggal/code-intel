@@ -155,7 +155,7 @@ class Answer:
     meant: list[Accepted] = field(default_factory=list)  # left out as well, by the change itself or its pull request: --fail-on counts it
     unanswered: list[Issue] = field(default_factory=list)  # code-intel is certain of it, the agent said nothing of it: --fail-on counts it
     pull_request: int = 0  # whose text said so, when it was read by itself: then what is left out still counts for --fail-on
-    read: str = "whole"  # how much of the change was read: "part" when the report has a problem, "none" when no model was asked
+    read: str = "whole"  # how much of the change was read: "part" when the report has a problem, "none" when no model was asked, "nobody" when the one that was asked gave no answer
 
     @property
     def left_out(self) -> list[Accepted]:
@@ -176,6 +176,8 @@ class Answer:
         found = len(self.issues)
         short = f"; {len(self.left_out)} left out, which the author names and accepts" if self.left_out else ""
         short += "; the review is incomplete" if self.read == "part" else ""
+        if self.read == "nobody":
+            return "This change has no review"
         if not found and self.read == "none":
             return "Nothing was reviewed"
         if not found:
@@ -184,7 +186,7 @@ class Answer:
 
     def verdict(self) -> str:
         c = self.counts()
-        if self.read == "part":
+        if self.read in ("part", "nobody"):
             return "incomplete"  # as Report.verdict: before any count
         if self.read == "none" and not self.issues:
             return "not-reviewed"

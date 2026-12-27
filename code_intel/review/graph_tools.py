@@ -26,13 +26,13 @@ line for each thing that it uses and that uses it, nearest first (:mod:`code_int
 from __future__ import annotations
 
 import importlib
+import io
 import json
 import os
 import re
 import shutil
 import socket
 import socketserver
-import subprocess
 import sys
 import tempfile
 import threading
@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.constants import RUNS
+from code_intel.review.children import current, run_git
 
 if TYPE_CHECKING:
     from code_intel.review.checks import Context, Index
@@ -280,10 +281,10 @@ def impact(ix: Index, symbol: str, max_depth: int = 3, direction: str = "callers
 
 def _git(repo: Path, *args: str) -> str:
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
-    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=GIT_TIMEOUT, env=env, check=False)
+    proc = run_git(["git", "-C", str(repo), *args], timeout=GIT_TIMEOUT, env=env)
     if proc.returncode:
-        raise ValueError(proc.stderr.strip()[-300:] or f"git {args[0]} failed")
-    return proc.stdout
+        raise ValueError(io.TextIOWrapper(io.BytesIO(proc.stderr)).read().strip()[-300:] or f"git {args[0]} failed")
+    return io.TextIOWrapper(io.BytesIO(proc.stdout)).read()
 
 
 def coupling(repo: Path, base: str, file_path: str) -> str:
@@ -365,7 +366,9 @@ def answer(
         "context": lambda symbol, include=None: _each(symbol, lambda one, of: there(one, lambda: context(ix, one, include, of=of)), of),
         "callers": lambda symbol: _each(
             symbol,
-            lambda one, of: there(one, lambda: callers(ix, one, of=of, told=ctx.told, is_gone=is_taken_away(ctx, one))),
+            lambda one, of: there(
+                one, lambda: callers(ix, one, of=of, told=ctx.told, had=ctx.had, constants=ctx.constants, is_gone=is_taken_away(ctx, one))
+            ),
             of,
         ),
         "search": lambda pattern, path="": search(ix, pattern, path),
@@ -710,11 +713,14 @@ class GraphTools:
                     "bytes in all): give a shorter folder"
                 )
             self.folder = Path(tempfile.mkdtemp(prefix="ci-gt-", dir="/tmp"))  # the system's own temp folder was too long
-        tools = self
+        tools, children = self, current.get()
 
         class Handler(socketserver.StreamRequestHandler):
             def handle(self) -> None:
-                serve_one(tools, self.rfile, self.wfile)
+                if children is None:
+                    serve_one(tools, self.rfile, self.wfile)
+                else:
+                    children.call(serve_one, tools, self.rfile, self.wfile)
 
         try:
             self._server = _Server(str(self.socket), Handler)

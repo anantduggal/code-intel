@@ -22,13 +22,17 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.intent.pull_requests import PullRequest
-from code_intel.review import around, flows, snapshot
+from code_intel.review import around, backend, flows, snapshot, unit_pass
+from code_intel.review.accepted import leave_out
+from code_intel.review.after import explain
 from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL, EXEC_ENV, GRAPH_MODEL
 from code_intel.review.cli import _KEEPS_THE_AGENT, _asked_for
+from code_intel.review.crosscheck import verdicts_for
 from code_intel.review.engine import NOT_EXAMINED, review
-from code_intel.review.issues import OLDER
-from code_intel.review.model import EXAMINED
+from code_intel.review.issues import OLDER, Answer, Issue
+from code_intel.review.model import EXAMINED, Report
 from code_intel.review.pull_request import PushedChange
+from code_intel.tests.test_review_issues import FLAGGED
 from code_intel.tests.test_review_quick import EMPTY, Codex, codex, shop  # noqa: F401 -- fixtures
 
 LONG = 60  # seconds after which a test gives up; none waits so long when it is green
@@ -544,7 +548,7 @@ def test_a_model_that_is_asked_while_the_wait_ends_is_not_asked_again(shop, code
     graph(instead=[sys.executable, "-c", "import sys; sys.stdin.read(); print('asks the model', file=sys.stderr); sys.exit(143)"])
     monkeypatch.setattr(around, "GRAPH_SECONDS", 0.2)
     done = _review(shop, code=2)
-    assert codex.asked == [] and "the model gave no answer (it ended with 143)" in done.stdout, done.output
+    assert codex.asked == [] and "the model gave no answer: it ended with 143" in done.stdout, done.output
 
 
 def test_why_there_was_no_graph_is_said_also_when_the_other_way_fails(shop, codex, graph, monkeypatch):  # noqa: F811
@@ -1065,6 +1069,137 @@ def test_what_was_handed_in_stands_whatever_the_answer_looks_like(shop, monkeypa
     assert "NoRun" not in done.output, done.output  # a name of the program says nothing to a user
     if answer:
         assert "did not say what" not in done.output and data["stats"]["api_price"]["silent"] == 0, done.output
+
+
+def _ended(words: str, handed_in: bool, monkeypatch, tmp_path) -> None:
+    """codex is played, and the service ends its run with these *words*."""
+    said = {"type": "turn.failed", "error": {"message": words}}
+    ends = f"print(json.dumps({said!r}), flush=True)\nsys.exit(1)\nanswer = json.dumps("
+    _plays_codex(PLAYED.replace("if place in text:", f"if {handed_in}:").replace("answer = json.dumps(", ends), monkeypatch, tmp_path)
+
+
+@pytest.mark.parametrize("fmt", ["text", "json", "markdown"])
+@pytest.mark.parametrize(
+    ("way", "handed_in"),
+    [((), True), ((), False), (("--quick",), False), (("--plain", "--backend", "codex"), False)],
+    ids=["the agent, with one issue handed in", "the agent", "quick", "plain"],
+)
+def test_a_review_that_a_safety_check_ended_says_that_there_is_none_and_what_to_do(shop, monkeypatch, tmp_path, fmt, way, handed_in):  # noqa: F811
+    """The agent's said "No issues found in what was read", the others printed nothing, not even with --format json; and all told the user to rephrase a request that was not theirs."""
+    _ended(FLAGGED, handed_in, monkeypatch, tmp_path)
+    done = _review(shop, *way, "--format", fmt, code=2)
+    data = json.loads(done.stdout) if fmt == "json" else {}
+    assert ("This change has no review" in done.stdout) != handed_in and ("1 issue" in done.stdout) == handed_in, done.output
+    assert "No issues found" not in done.stdout and "code-intel checks only" not in done.stdout, done.output
+    [told] = [line for line in data.get("problems", done.stdout.splitlines()) if "safety check" in line]
+    for text in (told, done.stderr):
+        assert "OpenAI's safety check ended the run" in text and "says why" not in text, done.output
+        assert (
+            f'Codex passes on, and the request in it is code-intel\'s question (or your --prompt-file), not your change: "{FLAGGED}"'
+            in text
+        ), done.output
+    assert not data or (data["verdict"], len(data["issues"])) == ("incomplete", handed_in), done.output
+
+
+def test_a_quick_review_that_ended_for_another_reason_has_no_advice_of_ours(shop, monkeypatch, tmp_path):  # noqa: F811
+    _ended("You have hit your usage limit.", False, monkeypatch, tmp_path)
+    done = _review(shop, "--quick", code=2)
+    assert (
+        "This change has no review" in done.stdout
+        and "Error: the model review failed (codex has no answer and says why: You" in done.stderr
+    )
+    assert "second run" not in done.output and "--backend" not in done.output, done.output
+
+
+@pytest.mark.parametrize("fmt", ["text", "json", "markdown"])
+@pytest.mark.parametrize(
+    "way",
+    [("--quick",), ("--plain", "--backend", "codex"), ("--backend", "claude", "--checker", "none")],
+    ids=["quick", "plain", "Claude"],
+)
+def test_what_a_service_says_of_an_error_stays_out_of_the_report(shop, monkeypatch, tmp_path, fmt, way):  # noqa: F811
+    """It can hold a piece of a key or an inner address, and a report is posted: as before, these reviews say it on stderr alone."""
+    why = "401 Unauthorized: made-up-key at https://inner.example"
+
+    def refused(_prompt: str, _model: str) -> str:
+        raise backend.WasEnded("claude", why)
+
+    _ended(why, False, monkeypatch, tmp_path)
+    monkeypatch.setattr(backend, "pick", lambda _name: ("claude", refused))
+    done = _review(shop, *way, "--format", fmt, "--out", str(tmp_path / "out.json"), code=2)
+    for text in (done.stdout, (tmp_path / "out.json").read_text()):
+        assert "This change has no review" in text and "the model gave no answer: the error output has the reason" in text, text
+        assert "made-up-key" not in text and "inner.example" not in text, text
+    assert why in done.stderr, done.stderr
+
+
+@pytest.mark.parametrize("way", [("--quick",), ("--backend", "claude", "--checker", "none")], ids=["quick", "Claude"])
+def test_an_answer_that_nobody_can_read_is_not_quoted_in_the_report(shop, monkeypatch, tmp_path, way):  # noqa: F811
+    """A service can give its error as an answer: the end of it was in the report."""
+    why = "Request failed: 401 made-up-key at https://inner.example"
+    _plays_codex(PLAYED.replace("answer = json.dumps(", f"answer = {why!r} or json.dumps("), monkeypatch, tmp_path)
+    monkeypatch.setattr(backend, "pick", lambda _name: ("claude", lambda _prompt, _model: why))
+    done = _review(shop, *way, code=2)
+    assert "its answer could not be read, and the error output has more" in done.stdout and "made-up-key" not in done.stdout, done.stdout
+    assert "made-up-key" in done.stderr, done.stderr
+
+
+def test_with_units_a_review_without_an_answer_is_an_error_alone(shop, monkeypatch, tmp_path):  # noqa: F811
+    """As before: the note on the units that failed has the service's words, and there was no report for it to stand in."""
+    monkeypatch.setattr(unit_pass, "_wait", lambda _s: None)
+    _ended("401 Unauthorized: made-up-key at https://inner.example", False, monkeypatch, tmp_path)
+    done = _review(shop, "--units", "--backend", "codex", "--out", str(tmp_path / "out.json"), code=2)
+    assert not done.stdout and not (tmp_path / "out.json").exists(), done.stdout
+    assert "Error: the model review failed (codex has no answer and says why: 401 Unauthorized" in done.stderr
+
+
+@pytest.mark.parametrize(
+    ("config", "whose"),
+    [("", "OpenAI's safety check"), ('model_provider = "ours"', "the safety check of the service in your Codex config")],
+)
+def test_a_safety_check_is_openais_only_where_codex_asks_openai(monkeypatch, tmp_path, config, whose):
+    """codex has a sentence of its own for it, and a service of the user's can answer the same: both were called OpenAI's."""
+    (tmp_path / "config.toml").write_text(config)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    why = backend.why_there_is_none(backend.WasEnded("codex", "This request has been flagged for possible cybersecurity risk."))
+    assert why.startswith(f"{whose} ended the run. ") and why.count("OpenAI") == (not config), why
+
+
+@pytest.mark.parametrize(
+    ("claude", "key", "told"),
+    [(True, "", "--backend claude"), (False, "made-up", "--backend api"), (False, "", "A second run can go through. Codex")],
+)
+def test_claude_is_named_only_where_it_can_be_asked(monkeypatch, tmp_path, claude, key, told):
+    """Who has no Claude was sent to it, and the review ended with "needs the claude CLI on PATH"."""
+    if claude:
+        (tmp_path / "claude").write_text("#!/bin/sh\n")
+        (tmp_path / "claude").chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", key)
+    monkeypatch.setattr(backend, "find_spec", lambda _name: True)
+    why = backend.why_there_is_none(
+        backend.WasEnded("codex", "This request has been flagged for possible cybersecurity risk.")
+    )  # codex's own words, where the service has none
+    assert told in why and why.count("--backend") == bool(claude or key), why
+
+
+def test_the_service_s_words_stand_whole_in_every_note(shop, monkeypatch):  # noqa: F811
+    """Where the check, the author's text or the fixes end that way the review goes on, and its note was cut off in the middle of them."""
+
+    def stops(_prompt: str, _model: str) -> str:
+        raise backend.WasEnded("codex", FLAGGED)
+
+    monkeypatch.setattr(backend, "_claude_here", lambda: "claude")
+    report, answer = Report("a", "b", "HEAD~1", "HEAD"), Answer(issues=[Issue("major", "shop/cart.py", 1, "x")])
+    leave_out(answer, "An empty cart gives `None` from now on", stops, "m")
+    _none, unchecked = verdicts_for(shop.path, report, answer.issues, stops, "m", "", [None])
+    check = backend.Checking(("codex", stops, "m"), ("claude", lambda _prompt, _model: "{}", "m"))
+    check.complete("is it so?", "m")
+    told = [answer.notes[0], unchecked, explain(answer.issues, shop.path, report, stops, "m")().missing, check.errors[0]]
+    assert not [one for one in told if FLAGGED not in one]
+    longest = FLAGGED.ljust(600, ".")
+    ended = backend.NoRun(flows._how_it_ended(backend.WasEnded("codex", longest), False), backend.Use("m"))
+    assert longest in str(flows.Unread([ended], [], []))
 
 
 def test_the_whole_way_when_codex_fails(shop, monkeypatch, tmp_path):  # noqa: F811

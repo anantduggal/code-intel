@@ -162,6 +162,8 @@ list is under [Unreleased](#unreleased).
   build again.
 
 ### Added
+- **A constant that a change takes away while a file still imports it is a finding in TypeScript and JavaScript, too** (`removed-still-referenced`), as in Python and Go: in `code-intel review`, `pr` and `prepush`, with the places. They said nothing.
+  It is raised where the names in the code show that nothing gives the constant any more. Where something else can give the name now, such as a package or an object, nothing is raised, and neither where the whole file is gone from git: an install step can make it.
 - **A review by Codex answers at the speed that you chose in Codex.** With `/fast` or `/ultrafast` all else in Codex was quick, and `code-intel review` waited at the standard speed. It costs what that speed
   costs: with `gpt-6.2-sol` 2 times the standard price for fast and 3 times for ultrafast (6 times from 1 March 2027). The first line of the review says the speed and its price, and the last line has the dollars.
   `code-intel review --speed standard` is the way back to the standard price, and `--speed fast` or `--speed ultrafast` asks for one quick review. If you chose no speed, nothing changes.
@@ -509,6 +511,17 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Stopping a review by Codex ends it within a few seconds and leaves nothing behind.**
+  A search in git's history that had begun kept it alive until it was killed after five seconds,
+  and its temporary folders stayed.
+- **A review that OpenAI's safety check ends says that the change has no review, and what to do.** It said "No issues found in what was read; the review is incomplete" and "code-intel checks only (no model)", and passed on "try rephrasing
+  your request" for a question that was not the user's; `--quick` and `--plain` printed nothing at all, not even with `--format json`. Now the headline is "This change has no review", and below it stand that OpenAI's safety check, or that of the service
+  in your Codex config, ended the run, that a second run can go through, or Claude can read the change where it is installed or has a key, and the words that Codex passes on. Text, Markdown and JSON say the same. The headline is the same where the model gave no answer for
+  another reason; with `--quick`, `--plain` and Claude what the service said of it stays on stderr, for it can hold a piece of a key. A file of `--out` is written then, too, in place of an older one. Still `incomplete`, still exit 2, and what was handed in before the end is still shown. Where a review goes on without the stopped call, such as one of the two answers of `--quick`, its note gives the whole reason. In the JSON, `problems` says "the model gave no answer: ..." and no longer "so nobody has read this change".
+- **A review by Codex with the code graph gets the places that used a constant which the change takes away, also in TypeScript, JavaScript and Rust and beside others of its name.** The graph of before the change has a link from nearly each of them, and the review looked for such uses in Python and Go alone.
+  The agent got the lines that have the name in their place, and where two or more other things have it only where those are. The answer says "still use" only where the names in the code show it: elsewhere
+  an object, a declaration file, a crate or a macro can give the name now.
+- Rust projects with comments inside an attribute can build their graph and run reviews.
 - **`--min-severity`, `--max-findings`, `--flags-last`, `--rules-off` and `--context` no longer take the agent away from a review by Codex**, and neither does any other option but `--model` that is typed at its default (for `--draws` that is 1 here, for `--checker` none). Each of them gave the review without the agent, and nothing said so.
   An option that asks for another review, such as `--reach`, `--draws 2` or `--fail-on major`, still gives it, and with a codex login a line on stderr names the option. With `--rules-off` the agent does not get that rule's findings to check, and can still find the same in the graph.
 - **`code-intel review --fail-on high` with Codex ends with 1 where code-intel's own checks prove an error and the agent gave no answer to it.** The error stood in a note, "noticed by the graph, not checked", and the command ended with 0. A line on stderr names it. An error that the agent took back with a line of the project does not count, as before.
@@ -521,7 +534,7 @@ list is under [Unreleased](#unreleased).
   searches it; its issues are shown as it says them, and it is asked for no fix. The help names the options that keep the agent; any other one takes it away, also a harmless one such as `--min-severity`. What `--checker`, `--min-severity`, `--max-findings`, `--max-issues`, `--draws`, `--fail-on`, `--units` and others do is said as it is, too.
 - **A review by Codex ends at once again where no file of the change can be read**, such as one long generated file: it had built both code graphs before it said so. It says again before the answer in how many parts a long change is read, and below
   the issues how often the model was asked. And what the graph noticed is in the JSON where the note about it says (`stats.with_graph.leads`), also where the model gave no answer.
-- **A review by Codex gets far more of the lines that used a constant which the change takes away, in TypeScript and Rust too.** There the graph has no link from such a constant to those who use it. When the agent asked who used it, it
+- **A review by Codex gets far more of the lines that used a constant which the change takes away, in TypeScript and Rust too.** The graph of before the change has a link from each of these users; the review did not ask for them in TypeScript and Rust. When the agent asked who used it, it
   was shown at most 60 lines with the name, and which files have the rest. It gets up to 20,000 characters of these lines now, as for a function that is gone, and so for a field or a key whose name nothing else has; above that lines of
   as many files as fit, and how to get the rest.
 - **A bug that `code-intel review` with Codex finds in code that only moved is an issue again.** Where its line had the number of a line that your change deletes, it was taken for a question about the deleted line and stood in a note. Now a number is of
