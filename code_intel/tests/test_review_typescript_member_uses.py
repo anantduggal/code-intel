@@ -1,0 +1,452 @@
+"""A removed TypeScript member is rechecked at each use against the head type."""
+
+from pathlib import Path
+
+import pytest
+
+from code_intel.review import graph_tools
+from code_intel.review.engine import review, review_snapshots
+from code_intel.review.linemap import git_diff
+from code_intel.review.snapshot import SnapshotBuilder
+from code_intel.review.start import altered, front
+from code_intel.tests.graph_fixture import write_repo
+from code_intel.tests.review_fixture import git
+
+USER = (
+    'import type { Order } from "./order";\n'
+    "\n"
+    "export function price(order: Order) { return order.total; }\n"
+    "export function unrelated(other: { total: number }) { return other.total; }\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("head_type", "head_user", "breaks"),
+    [
+        ("export interface Order { id: string }\n", USER, True),
+        ("export interface Order { id: string; net: number }\n", USER, True),
+        (
+            "interface Parent { total: number }\nexport interface Order extends Parent { id: string }\n",
+            USER,
+            False,
+        ),
+        (
+            "export interface Order { id: string }\nexport interface Order { total: number }\n",
+            USER,
+            False,
+        ),
+        ("export interface Order { id: string; [key: string]: number | string }\n", USER, False),
+        ("export interface Order { id: string; net: number }\n", USER.replace("order.total", "order.net"), False),
+        ("export interface Purchase { id: string; total: number }\n", USER.replace("Order", "Purchase"), False),
+        ("export interface Purchase { id: string }\n", USER.replace("Order", "Purchase"), True),
+    ],
+    ids=("removed", "renamed", "inherited", "merged", "index-signature", "corrected", "receiver-renamed", "both-renamed"),
+)
+def test_removed_typescript_member_is_told_at_the_surviving_use(tmp_path: Path, head_type: str, head_user: str, breaks: bool) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {"order.ts": "export interface Order { id: string; total: number }\n", "pay.ts": USER},
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text(head_type, encoding="utf-8")
+    (root / "pay.ts").write_text(head_user, encoding="utf-8")
+    git(root, "commit", "-qam", "head")
+    report = review(root, "HEAD~1..HEAD")
+
+    places = {
+        (Path(place.path).name, place.line)
+        for finding in report.findings
+        if finding.severity == "error"
+        for place in finding.places
+        if Path(place.path).name == "pay.ts"
+    }
+    told = {(Path(path).name, line) for sites in report.context.told.get("total", {}).values() for path, line in sites}
+    answer = graph_tools.answer(report, root, "callers", {"symbol": "order.ts:Order.total"})
+    expected = {("pay.ts", 3)} if breaks else set()
+    assert places == expected, answer
+    # The tracer cannot say which names an index type supplies, so the linked use remains visible as uncertain.
+    expected_told = expected if "[key:" not in head_type else {("pay.ts", 3)}
+    assert told == expected_told, answer
+    if breaks:
+        assert "pay.ts:3" in answer and "pay.ts:4" not in answer
+
+
+def test_removed_member_in_contextual_keys_and_destructuring(tmp_path: Path) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": "export interface Order { id: string; total: number }\n",
+            "pay.ts": (
+                'import type { Order } from "./order";\n'
+                "function receive(order: Order) { return order.id; }\n"
+                'export const one = receive({ id: "a", total: 3 });\n'
+                "export function two({ total }: Order) { return total; }\n"
+                'export const draft = { id: "b", total: 4 };\n'
+                "export const three = receive(draft);\n"
+                "export function four(order: Order) { return (order as any).total; }\n"
+                "export function six(order: Order) {\n"
+                "  // @ts-ignore\n"
+                "  return order.total;\n"
+                "}\n"
+            ),
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text("export interface Order { id: string }\n", encoding="utf-8")
+    git(root, "commit", "-qam", "head")
+    report = review(root, "HEAD~1..HEAD")
+    broken = {
+        place.line
+        for finding in report.findings
+        if finding.severity == "error"
+        for place in finding.places
+        if Path(place.path).name == "pay.ts"
+    }
+    assert broken == {3, 4}
+
+
+def test_removed_jsx_attribute_is_reported_at_the_linked_tag(tmp_path: Path) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "item.tsx": (
+                "export interface ItemProps { label: string; color?: string }\n"
+                "export function Item(props: ItemProps) { return <span>{props.label}</span>; }\n"
+            ),
+            "use.tsx": (
+                "import { Item } from './item';\n"
+                "declare function Other(props: { color: string }): unknown;\n"
+                "export function view() { return <><Item label='a' color='red'/><Other color='blue'/></>; }\n"
+            ),
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    declaration = root / "item.tsx"
+    declaration.write_text(declaration.read_text().replace("; color?: string", ""), encoding="utf-8")
+    git(root, "commit", "-qam", "head")
+    report = review(root, "HEAD~1..HEAD")
+    assert report.context is not None
+    assert report.context.ts_member_breaks == [("item.tsx:ItemProps.color:Field", "use.tsx", 3)]
+
+
+def test_a_member_removal_has_the_same_places_after_a_refresh(tmp_path: Path) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": "export interface Order { id: string; total(): number }\n",
+            "pay.ts": (
+                'import type { Order } from "./order";\n'
+                'import type { Other } from "./other";\n'
+                "export function price(order: Order, other: Other) { return other.total() + order.total(); }\n"
+            ),
+            "other.ts": "export interface Other { total(): number }\n",
+            **{f"pad{n}.ts": f"export const pad{n} = {n}\n" for n in range(12)},
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text("export interface Order { id: string }\n", encoding="utf-8")
+    git(root, "commit", "-qam", "head")
+    logs: list[str] = []
+    with SnapshotBuilder(root, log=logs.append) as builds:
+        base = builds.at("HEAD~1")
+        refreshed = builds.at("HEAD", seed=base)
+        diff = git_diff(root, base.sha, refreshed.sha)
+        updated = review_snapshots(base, refreshed, diff)
+        assert any("Review graph refreshed" in log for log in logs), logs
+        full = review_snapshots(base, builds.at("HEAD"), diff)
+        assert updated.context is not None and full.context is not None
+        expected = updated.context.ts_member_breaks
+        assert expected == [("order.ts:Order.total:Method", "pay.ts", 3)]
+        assert full.context.ts_member_breaks == expected
+        assert altered(updated.context, front(updated.context)) == altered(full.context, front(full.context))
+
+
+def test_keeps_an_edited_use_with_a_derived_receiver_uncertain(tmp_path: Path) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": "export interface Order { id: string; total: number }\n",
+            "pay.ts": (
+                'import type { Order } from "./order";\n'
+                "interface Purchase extends Order { currency: string }\n"
+                "export function pay(order: Purchase) { return order.total; }\n"
+            ),
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text("export interface Order { id: string }\n", encoding="utf-8")
+    path = root / "pay.ts"
+    path.write_text(path.read_text().replace("order.total;", "order.total + 1;"))
+    git(root, "commit", "-qam", "head")
+    report = review(root, "HEAD~1..HEAD")
+    assert report.context is not None
+    assert report.context.ts_member_breaks == []
+    assert report.context.ts_member_leads == [("order.ts:Order.total:Field", "pay.ts", 3)]
+
+
+def test_guarded_reads_of_a_removed_member_stay_uncertain(tmp_path: Path) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": "export interface Order { id: string; fee: { total: number } }\n",
+            "pay.ts": (
+                'import type { Order } from "./order";\n'
+                "type Other = { tag: string };\n"
+                "interface Context { env: { order: Order | Other } }\n"
+                "export function pay(context: Context) {\n"
+                "  const order = context.env.order;\n"
+                '  if ("fee" in order) {\n'
+                "    const fee: unknown = order.fee;\n"
+                "    return order.fee?.total;\n"
+                "  }\n"
+                "}\n"
+            ),
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text("export interface Order { id: string }\n", encoding="utf-8")
+    git(root, "commit", "-qam", "head")
+    report = review(root, "HEAD~1..HEAD")
+    assert report.context is not None
+    assert report.context.ts_member_breaks == []
+    assert report.context.ts_member_leads == [
+        ("order.ts:Order.fee:Field", "pay.ts", 7),
+        ("order.ts:Order.fee:Field", "pay.ts", 8),
+    ]
+
+
+def test_a_different_receiver_does_not_take_over_a_base_link_on_its_line(tmp_path: Path) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": "export interface Order { id: string; total: number }\n",
+            "pay.ts": (
+                'import type { Order } from "./order";\n'
+                "interface Sale extends Order { paid: boolean }\n"
+                "interface Quote extends Order { expires: Date }\n"
+                "interface Other { total: number }\n"
+                "export function pay(first: Sale, second: Other) { return first.total + second.total; }\n"
+            ),
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text("export interface Order { id: string }\n", encoding="utf-8")
+    path = root / "pay.ts"
+    path.write_text(path.read_text().replace("first: Sale, second: Other", "first: Quote, second: Order"))
+    git(root, "commit", "-qam", "head")
+    report = review(root, "HEAD~1..HEAD")
+    assert report.context is not None
+    assert report.context.ts_member_breaks == []
+
+
+def test_an_empty_context_and_a_followup_type_guard_still_accept_the_use(tmp_path: Path) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": "export interface Order { total: string }\n",
+            "pay.ts": (
+                'import type { Order } from "./order";\n'
+                'export const pending: Order = { total: "5" };\n'
+                "export function size(order: Order) {\n"
+                '  if ("total" in order && typeof order.total === "string") return order.total.length;\n'
+                "}\n"
+            ),
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text("export interface Order {}\n", encoding="utf-8")
+    git(root, "commit", "-qam", "head")
+    report = review(root, "HEAD~1..HEAD")
+    assert report.context is not None
+    assert report.context.ts_member_breaks == []
+
+
+def test_keeps_the_previous_warning_where_the_receiver_cannot_be_typed(tmp_path: Path) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": "export class Order { updateTotal() { return 0; } }\n",
+            "pay.ts": (
+                'import { Order } from "./order";\n'
+                "declare function input(): unknown;\n"
+                "export const order = new Order();\n"
+                "export function update() { return input().updateTotal(); }\n"
+                "export function unrelated(other: { updateTotal: () => number }) { return other.updateTotal(); }\n"
+            ),
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text("export class Order {}\n", encoding="utf-8")
+    git(root, "commit", "-qam", "head")
+    report = review(root, "HEAD~1..HEAD")
+    [lead] = [finding for finding in report.findings if finding.rule == "removed-still-referenced"]
+    assert lead.severity == "warning"
+    assert lead.facts["may_be"] == ["pay.ts:4"]
+
+
+def test_renamed_method_retains_the_existing_finding_details(tmp_path: Path) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "cart.ts": "export class Cart {\n  total() { return 1 }\n  other() { return 2 }\n}\n",
+            "use.ts": (
+                'import { Cart } from "./cart";\n'
+                "export function confirmed(c: Cart) { return c.total(); }\n"
+                + "".join(f"export function unknown{i}(c) {{ return c.total(); }}\n" for i in range(12))
+            ),
+            "cart.test.ts": (
+                'import { confirmed } from "./use";\nimport { Cart } from "./cart";\ntest("total", () => confirmed(new Cart()));\n'
+            ),
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    cart = root / "cart.ts"
+    cart.write_text(cart.read_text().replace("total()", "sum()"), encoding="utf-8")
+    git(root, "commit", "-qam", "rename")
+    report = review(root, "HEAD~1..HEAD")
+    [finding] = [f for f in report.findings if f.rule == "removed-still-referenced"]
+    assert finding.severity == "error"
+    assert [(site.path, site.line) for site in finding.places] == [("use.ts", 2)]
+    assert "renamed to `sum`" in finding.title
+    assert "`total = sum`" in finding.suggestion
+    assert finding.facts["sites_outside_diff"] == 1
+    assert finding.facts["may_be"] == [f"use.ts:{i}" for i in range(3, 15)]
+    assert finding.tests
+    assert report.context is not None
+    assert len(report.context.ts_member_leads) == 10
+    assert report.context.omitted_ts_member_leads == 2
+
+
+def test_implementing_a_removed_type_member_is_not_a_remaining_use(tmp_path: Path) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "trail.ts": "export interface Trail { id: number; stop(): void }\n",
+            "use.ts": (
+                'import type { Trail } from "./trail";\n'
+                "export class Animated implements Trail {\n"
+                "  id = 1;\n"
+                "  stop() {}\n"
+                "}\n"
+                "export function stopTrail(trail: Trail) { return trail.stop(); }\n"
+            ),
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "trail.ts").write_text("export interface Trail { id: number }\n", encoding="utf-8")
+    git(root, "commit", "-qam", "remove stop")
+    report = review(root, "HEAD~1..HEAD")
+    [finding] = [f for f in report.findings if f.rule == "removed-still-referenced"]
+    assert finding.severity == "error"
+    assert [(site.path, site.line) for site in finding.places] == [("use.ts", 6)]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        """export const guarded = (order: Order) => "total" in order ? () => order.total : undefined;""",
+        """export const guarded = (orders: Order[]) => orders.filter(hasPaid).map(order => order.total);""",
+        """export const guarded = (orders: Order[]) => orders.filter(declaredGuard).map(order => order.total);""",
+        """export const guarded = (order: Order) => order instanceof Error ? order.total : 0;""",
+    ],
+    ids=("quoted-key", "imported-predicate", "imported-predicate-type", "instanceof"),
+)
+def test_a_narrowing_cue_affects_only_its_file(tmp_path: Path, body: str) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": "export class Order { id = 1; total = 2; }\n",
+            "guard.ts": (
+                'import type { Order } from "./order";\n'
+                "export function hasPaid(order: Order): order is Order & { paid: true } {\n"
+                '  return "paid" in order && order.paid === true;\n'
+                "}\n"
+                "type Guard = (order: Order) => order is Order & { paid: true };\n"
+                "export declare const declaredGuard: Guard;\n"
+            ),
+            "before.ts": (
+                'import { Order } from "./order";\n'
+                'import { hasPaid, declaredGuard } from "./guard";\n'
+                "export const earlier = (order: Order) => order.total;\n"
+                f"{body}\n"
+            ),
+            "separate.ts": 'import type { Order } from "./order";\nexport const exact = (order: Order) => order.total;\n',
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text("export class Order { id = 1; }\n", encoding="utf-8")
+    git(root, "commit", "-qam", "remove total")
+    result = review(root, "HEAD~1..HEAD")
+    [finding] = [f for f in result.findings if f.rule == "removed-still-referenced"]
+    assert finding.severity == "error"
+    assert [(place.path, place.line) for place in finding.places] == [("separate.ts", 2)]
+    assert "before.ts:3" in finding.facts["may_be"]
+
+
+def test_an_extensionless_javascript_program_can_declare_the_same_type(tmp_path: Path) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": "export interface Order { id: string; total: number }\n",
+            "pay.ts": USER,
+            "manage": "#!/usr/bin/env node\nclass Order { total = 3; }\nnew Order();\n",
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text("export interface Order { id: string }\n", encoding="utf-8")
+    git(root, "commit", "-qam", "remove total")
+    report = review(root, "HEAD~1..HEAD")
+    [finding] = [f for f in report.findings if f.rule == "removed-still-referenced"]
+    assert finding.severity == "warning"
+    assert finding.facts["may_be"] == ["pay.ts:3"]
+
+
+@pytest.mark.parametrize(
+    ("path", "derived"),
+    [
+        ("paid.ts", "export interface Paid extends Order { total: number }\n"),
+        ("paid.ts", "export class Paid implements Order { id = ''; total = 2; }\n"),
+        ("paid.ts", "export type Paid = Order & { total: number };\n"),
+        ("paid.d.ts", "export interface Paid extends Order { total: number }\n"),
+        ("paid.d.ts", "export declare class Paid implements Order { id: string; total: number; }\n"),
+        ("paid.ts", 'export const paid = (o: Order): o is Order & { total: number } => "total" in o;\n'),
+    ],
+    ids=("extends", "implements", "intersects", "declaration-file", "ambient-implements", "type-predicate"),
+)
+def test_another_project_type_built_on_the_receiver_can_keep_the_member(tmp_path: Path, path: str, derived: str) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": "export interface Order { id: string; total: number }\n",
+            path: 'import type { Order } from "./order";\n' + derived,
+            "pay.ts": USER,
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text("export interface Order { id: string }\n", encoding="utf-8")
+    git(root, "commit", "-qam", "remove total")
+    report = review(root, "HEAD~1..HEAD")
+    [finding] = [f for f in report.findings if f.rule == "removed-still-referenced"]
+    assert finding.severity == "warning"
+    assert finding.facts["may_be"] == ["pay.ts:3"]
+
+
+def test_a_file_cue_keeps_an_existing_method_error(tmp_path: Path) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": "export class Order { total() { return 1 } }\n",
+            "pay.ts": (
+                'import { Order } from "./order";\n'
+                "export const price = (order: Order) => order.total();\n"
+                "export const report = (error: unknown) => error instanceof Error;\n"
+            ),
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text("export class Order {}\n", encoding="utf-8")
+    git(root, "commit", "-qam", "remove total")
+    report = review(root, "HEAD~1..HEAD")
+    [finding] = [f for f in report.findings if f.rule == "removed-still-referenced"]
+    assert finding.severity == "error"
+    assert [(place.path, place.line) for place in finding.places] == [("pay.ts", 2)]

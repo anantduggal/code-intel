@@ -111,6 +111,14 @@ def altered(ctx: Context, of: Front, *, without: Collection[str] = ()) -> str:
     said += "".join(f"\n- {note}" for note in ctx.ignored_use_notes(without))
     if rest := _ways(more[""], 40):
         said += "\n- Places that it touches without a link to one of these\n" + "\n".join(rest)
+    if sites := [(sid, path, line) for sid, path, line in ctx.ts_member_breaks if path not in without]:
+        said += "\n- TypeScript uses of removed members\n"
+        said += "\n".join(f"  {path}:{line} requires `{qual_of(sid)}`" for sid, path, line in sites)
+    if ctx.ts_member_leads:
+        said += "\n- TypeScript member uses to check (the type could not be verified)\n"
+        said += "\n".join(f"  {path}:{line} may use `{qual_of(sid)}`" for sid, path, line in ctx.ts_member_leads)
+        if ctx.omitted_ts_member_leads:
+            said += f"\n  {ctx.omitted_ts_member_leads} more uses have an unverified type."
     said = said.lstrip("\n")
     return (
         said + "".join(f"\nNot looked up: {one}" for one in dict.fromkeys(failed))

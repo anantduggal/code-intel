@@ -48,6 +48,7 @@ from code_intel.review.written import ONLY_BEHIND, Does, _grammar, declared, doe
 from pipeline.languages.of_file import as_text_says, as_written, is_python, suffix
 from pipeline.source import parse_python, python_literal
 from pipeline.ts_fields import _of_a_body
+from pipeline.ts_file_walker import is_ts
 
 if TYPE_CHECKING:
     from code_intel.advanced.graphview import MemoryView
@@ -509,6 +510,9 @@ class Context:
     had: set[tuple[str, str, int]] = field(default_factory=set)  # (id, path, line) of those in `told` that only a link of before the change leads from
     constants: set[str] = field(default_factory=set)  # the ids in `told` of constants: no link leads from some of their uses, so `told` is not all
     ignored_uses: dict[str, set[tuple[str, int]]] = field(default_factory=dict)  # ignored source path -> remaining uses
+    ts_member_leads: list[tuple[str, str, int]] = field(default_factory=list)  # removed member, path, line
+    ts_member_breaks: list[tuple[str, str, int]] = field(default_factory=list)
+    omitted_ts_member_leads: int = 0
     _ancestry: dict[Path, Ancestry] = field(default_factory=dict, repr=False)
 
     def ignored_use_notes(self, without: Collection[str] = ()) -> list[str]:
@@ -1310,6 +1314,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
     their line and not which use on it is theirs (:func:`_led_elsewhere`). What a line means by the name is one question for the errors and for what
     a model is asked (:class:`code_intel.review.ways.meant.Meant`): where the code does not say it, the line may use it, and is no error."""
     from code_intel.review.removed_uses import Verdict, passed_on, uses_left  # here: that module reads this one
+    from code_intel.review.ts_member_uses import recheck_members  # uses the review snapshot and TypeScript call tracer
     from code_intel.review.ways.meant import Meant  # and that one, too
 
     findings: list[Finding] = []
@@ -1323,12 +1328,43 @@ def check_removed_references(ctx: Context) -> list[Finding]:
     went = {sid: ctx.bix.symbols[sid] for sid in sorted(ctx.removed_ids)} | constants
     parsed: dict[str, tuple[Tree | None, list[bytes]]] = {}
     looked_up = (".py", *ctx.names.ts.extensions)
-    left = uses_left(ctx.names, [n for n in went.values() if as_written(n).endswith(looked_up)])
-    for sid, bn in went.items():
+    ts_members: dict[str, tuple[str, str]] = {}
+    removed_fields = {
+        sid for sid in ctx.bix.other_in.keys() - ctx.hix.nodes.keys()
+        if (node := ctx.bix.nodes.get(sid)) is not None and node.kind == NodeKind.FIELD
+        and ctx.changed_file(node.file_path) and is_ts(node)
+        and ctx.diff.map_line(node.file_path, node.start_line or 1)[0] not in ctx.parsed.unread_head
+    }
+    for sid in sorted(ctx.removed_ids | removed_fields):
+        node = ctx.bix.nodes[sid]
+        if (node.kind not in (NodeKind.FIELD, NodeKind.METHOD) or not is_ts(node)
+                or node.file_path in ctx.names.ignored_removed or sid in ctx.member_values):
+            continue
+        if (owner := _defined_in(ctx.bix, node, (NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.TYPE_ALIAS))) is None:
+            continue
+        if (current := _now(ctx, ctx.bix.nodes[owner])) is not None:
+            ts_members[sid] = owner, current
+    legacy: dict[str, dict[tuple[str, int], Evidence]] = {}
+    for sid in ts_members:
+        bn = ctx.bix.nodes[sid]
+        if bn.kind != NodeKind.METHOD or ctx.bix.is_test(bn) or _inherited_in_head(ctx, bn):
+            continue
+        names_it = _Names(ctx, bn, None)
+        legacy[sid] = {
+            (site.path, site.line): site for site in _text_references(ctx, bn, set(), limit=None)
+            if site.line is not None and names_it.at(site.path, site.line)
+        }
+    checked = recheck_members(ctx, ts_members, {sid: set(sites) for sid, sites in legacy.items()})
+    if checked:
+        ctx.ts_member_breaks.clear()
+    open_members: list[tuple[str, str, int]] = []
+    left = uses_left(ctx.names, [bn for sid, bn in went.items() if sid not in checked and as_written(bn).endswith(looked_up)])
+    for sid, bn in (went | {sid: ctx.bix.nodes[sid] for sid in sorted(checked.keys() - went.keys())}).items():
+        member = checked.get(sid)
         if (ctx.bix.is_test(bn) and sid not in constants) or (bn.name.startswith("__") and bn.name.endswith("__")):
             continue  # a constant is no test: others can use it
         value = ctx.member_values.get(sid)
-        if _inherited_in_head(ctx, bn):
+        if member is None and _inherited_in_head(ctx, bn):
             continue
         in_go = bn.file_path.endswith(".go") and "#" not in qual_of(sid)  # with one it has no name of its own that others could write
         if class_id_of(bn) in ctx.removed_ids and sid not in left and not (in_go and type_stays(ctx, bn)):
@@ -1358,6 +1394,8 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         for e in _each_use(ctx.bix, sid) if sid in constants else [*ctx.bix.incoming.get(sid, []), *_calls_of_itself(ctx, bn)]:
             if sid in ctx.moved and (e.source_id == sid or e.source_id.startswith(sid.rsplit(":", 1)[0] + ".")):
                 continue  # itself and its members: its name went along
+            if member is not None and e.type == EdgeType.IMPLEMENTS:
+                continue  # the implementing declaration can keep its own member without using the removed one
             if (e.metadata or {}).get("by_shape"):
                 continue  # its type fits by the methods it has, without a word about the interface: it needs none
             src_b = ctx.bix.nodes.get(e.source_id)
@@ -1408,7 +1446,8 @@ def check_removed_references(ctx: Context) -> list[Finding]:
                 may_be.append(site)
         # what a pattern takes out of the object there fails where it is used
         with_it = {(s.path, n) for s in sites if meant is not None and s.line is not None for n in meant.further(s.path, s.line)}
-        written = _text_references(ctx, bn, seen_sites) if sid not in constants else []  # each use of a constant is known by now
+        # The model sees a capped sample of these member leads, but the finding keeps all of them.
+        written = [] if sid in constants else _text_references(ctx, bn, seen_sites, limit=None if member else 10)
         for site in (s for s in written if (s.path, s.line or 0) not in found and names_it.at(s.path, s.line or 0)):
             where = "" if not in_go else lost_to(ctx, bn, site.path, site.line) if site.line is not None else None
             if where is not None:
@@ -1421,6 +1460,32 @@ def check_removed_references(ctx: Context) -> list[Finding]:
                 for use in left.get(sid, ())
                 if use.verdict is Verdict.UNCLEAR and (use.path, use.line) not in seen_sites
             )
+        if member is not None:
+            was_method = bn.kind == NodeKind.METHOD
+            old_sites = [s for s in sites if was_method and (s.path, s.line) not in member.settled | member.broken]
+            old_places = {(s.path, s.line): s for s in may_be if was_method and s.line is not None}
+            old_places.update(legacy.get(sid, {}))
+            unresolved = (
+                (old_places.keys() | member.open)
+                - member.broken - member.settled - {(s.path, s.line) for s in old_sites}
+            )
+            may_be = [
+                replace(old_places[path, line], note=f"may still use `{bn.name}`")
+                if (path, line) in old_places else
+                Evidence(path, line, f"may still use `{bn.name}`", ctx.head.line(path, line).strip()[:160],
+                         "RIGHT", "the type at the linked use could not be verified", ctx.in_diff(path, line))
+                for path, line in sorted(unresolved)
+            ]
+            sites = old_sites + [
+                Evidence(path, line, f"`{bn.name}` is missing from this type", ctx.head.line(path, line).strip()[:160],
+                         "RIGHT", f"the base resolved `{qual_of(sid)}` here and the head type has no such member", ctx.in_diff(path, line))
+                for path, line in sorted(member.broken)
+            ]
+            retained = {f"{site.path}:{site.line}" for site in old_sites}
+            doubtful = [place for place in doubtful if place in retained]
+            site_conf = (site_conf if old_sites else []) + [0.95] * len(member.broken)
+            ctx.ts_member_breaks.extend((sid, path, line) for path, line in sorted(member.broken))
+            open_members.extend((sid, path, line) for path, line in unresolved)
         if not sites and not may_be:
             continue
         places = [(s.path, s.line) for s in (*sites, *may_be) if s.line is not None]
@@ -1441,7 +1506,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             continue
         conf = max(site_conf) if site_conf else 0.55 if sites else 0.5
         can = f"{len(may_be)} line(s) may still use `{bn.name}`"
-        where_it_can = [f"{s.path}:{s.line}" for s in may_be[:IN_A_REPORT]]
+        where_it_can = [f"{s.path}:{s.line}" for s in (may_be if member else may_be[:IN_A_REPORT])]
         outside = [s for s in sites if not ctx.changed_file(s.path)]
         what = f"renamed to `{new_name}`" if sid in ctx.renamed else ("moved" if sid in ctx.moved else "removed")
         if lost_where and "" not in lost_where:
@@ -1458,7 +1523,8 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             title=title,
             message=(f"{len(sites)} site(s) still use `{bn.name}`"
                      + (f", {len(outside)} of them in files this change does not touch" if outside else "")
-                     + ". They will fail at import or call time." + (f" {can}: {', '.join(where_it_can[:5])}." if may_be else "")
+                     + (". The receiver type no longer has this member." if member is not None else ". They will fail at import or call time.")
+                     + (f" {can}: {', '.join(where_it_can[:5])}." if may_be else "")
                      if sites else f"{can}: the code does not say what object it is read from there."),
             path=anchor_path, line=anchor_line, side=side, symbol=sid,
             evidence=(sites or may_be)[:IN_A_REPORT], more=(sites or may_be)[IN_A_REPORT:], doubtful=doubtful,
@@ -1470,6 +1536,20 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             tests=ctx.bix.tests_reaching(sid, limit=8),
         )
         findings.append(f)
+    def distance(use: tuple[str, str, int]) -> tuple[bool, int, int, str, int, str]:
+        sid, path, line = use
+        member = ctx.bix.nodes[sid]
+        source, target = PurePosixPath(path).parts, PurePosixPath(member.file_path).parts
+        shared = next((i for i, (a, b) in enumerate(zip(source, target)) if a != b), min(len(source), len(target)))
+        same_file = path == member.file_path
+        return not same_file, len(source) + len(target) - 2 * shared, (
+            abs(line - (member.start_line or 1)) if same_file else 0
+        ), path, line, sid
+
+    if checked:
+        open_members.sort(key=distance)
+        ctx.ts_member_leads = open_members[:10]
+        ctx.omitted_ts_member_leads = max(0, len(open_members) - len(ctx.ts_member_leads))
     told = {(ctx.bix.nodes[f.symbol].name, e.path, e.line) for f in findings if f.rule == "removed-still-referenced" and f.symbol for e in f.places}
     lines = {(path, line) for _, path, line in told if line is not None}
     stays = {*ctx.moved, *ctx.renamed}
@@ -1630,7 +1710,9 @@ class _Names:
         return not lines[line] <= another
 
 
-def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list[Evidence]:
+def _text_references(
+    ctx: Context, bn: Node, seen: set[tuple[str, int]], *, limit: int | None = 10,
+) -> list[Evidence]:
     """References the graph did not resolve: the name used as code (a call, an attribute, an import) in files that
     imported its module in the base graph, when no head symbol of that name could satisfy it."""
     name = bn.name
@@ -1662,7 +1744,7 @@ def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list
                                 "text: identifier in a file that imported its module (the graph did not resolve it)",
                                 ctx.in_diff(hpath, i)))
             seen.add((hpath, i))
-            if len(out) >= 10:
+            if limit is not None and len(out) >= limit:
                 return out
     return out
 
