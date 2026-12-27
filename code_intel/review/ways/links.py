@@ -6,9 +6,10 @@ import ast
 import re
 import textwrap
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 from code_intel.constants import ASIDE_KINDS, EdgeType, NodeKind
 from code_intel.graph import places_of
@@ -19,9 +20,11 @@ from code_intel.review.users_outside import UsedOutside, users_inside, users_out
 from pipeline.source import parse_python
 
 if TYPE_CHECKING:
-    from code_intel.models import Node
+    from code_intel.models import Edge, Node
     from code_intel.review.checks import Context, Index
 
+_T = TypeVar("_T")
+_U = TypeVar("_U")
 COMMON = 30  # who shares something with more others than that says little by it
 VALUES = (NodeKind.CONSTANT, *ASIDE_KINDS)
 CONSTRUCTORS = ("__init__", "__new__", "constructor", "__post_init__")
@@ -48,23 +51,46 @@ class Thing:
     lines: list[int] = field(default_factory=list)
 
 
+def _lines(e: Edge) -> list[int]:
+    return [place[0] for place in places_of(e.metadata)] or [0]
+
+
+class _Asked(Generic[_T]):
+    """What is found for one symbol, looked up when somebody asks for it: a change asks for few of the hundred thousands that a project has."""
+
+    def __init__(self, find: Callable[[str], _T]) -> None:
+        self._find, self._found = find, dict[str, _T]()
+
+    def __getitem__(self, sid: str) -> _T:
+        if sid not in self._found:
+            self._found[sid] = self._find(sid)
+        return self._found[sid]
+
+    def get(self, sid: str, nothing: _U = None) -> _T | _U:
+        return self[sid] or nothing
+
+
 class Links:
     """Who uses what on one side, by every kind of edge that is a use, fields included."""
 
     def __init__(self, ix: Index) -> None:
         self.ix = ix
-        self.to: defaultdict[str, defaultdict[str, dict[int, str]]] = defaultdict(
-            lambda: defaultdict(dict)
-        )  # target -> user -> line -> how
-        self.made: defaultdict[str, set[tuple[str, int, EdgeType]]] = defaultdict(set)  # user -> what it uses, on which line, how
-        for e in ix.snap.graph.iter_edges():
-            does = DOES.get(e.type)
-            if does is None or e.source_id == e.target_id or e.source_id not in ix.nodes or e.target_id not in ix.nodes:
-                continue
-            users, made = self.to[e.target_id][e.source_id], self.made[e.source_id]
-            for line in [place[0] for place in places_of(e.metadata)] or [0]:
-                users.setdefault(line, does)
-                made.add((e.target_id, line, e.type))
+        self.to = _Asked(self._into)  # target -> user -> line -> how
+        self.made = _Asked(self._out_of)  # user -> what it uses, on which line, how
+
+    def _is_use(self, e: Edge) -> bool:
+        return e.type in DOES and e.source_id != e.target_id and e.source_id in self.ix.nodes and e.target_id in self.ix.nodes
+
+    def _into(self, sid: str) -> dict[str, dict[int, str]]:
+        found: defaultdict[str, dict[int, str]] = defaultdict(dict)
+        for e in filter(self._is_use, self.ix.links_into(sid)):
+            users = found[e.source_id]
+            for line in _lines(e):
+                users.setdefault(line, DOES[e.type])
+        return found
+
+    def _out_of(self, sid: str) -> set[tuple[str, int, EdgeType]]:
+        return {(e.target_id, line, e.type) for e in filter(self._is_use, self.ix.links_out_of(sid)) for line in _lines(e)}
 
     def users(self, sid: str) -> dict[str, dict[int, str]]:
         """Who uses it, tests apart, and apart from the line of a file that only names it as a type."""
@@ -87,10 +113,7 @@ class Around(Links):
         self.inside = users_inside(ctx)
         self.things = altered(ctx)
         self.broken: set[tuple[str, int]] = set()  # the lines that do not fit any more (breaking.py)
-        self.fields: defaultdict[str, list[Node]] = defaultdict(list)  # the id of a class or type -> its fields
-        for node in ctx.hix.nodes.values():
-            if node.kind in VALUES and (owner := owner_of(ctx.hix, node)) is not None:
-                self.fields[owner.id].append(node)
+        self.fields = _Asked(self._fields)  # the id of a class or type -> its fields
         self.changed = {thing.node.id for thing in self.things}
         old = [
             node
@@ -98,6 +121,14 @@ class Around(Links):
             if sid not in self.changed and sid not in ctx.hix.nodes and (node := ctx.bix.nodes.get(sid)) is not None
         ]
         self.things += [Thing(node, "base") for node in old]  # moved or renamed, and somebody still looks for it where it was
+
+    def _fields(self, sid: str) -> list[Node]:
+        ix = self.ix
+        return [
+            n
+            for n in ix.in_files([ix.nodes[sid].file_path])
+            if n.kind in VALUES and (owner := owner_of(ix, n)) is not None and owner.id == sid
+        ]
 
 
 _COMMENT = re.compile(r"\s*(?:#(?!\[)|//|/\*|\*[\s/]|\*$|$)")  # `#[derive(..)]` is code
@@ -144,7 +175,8 @@ def altered(ctx: Context) -> list[Thing]:
     changed. Of a class and its method, the method."""
     ids = ctx.modified_ids | ctx.added_ids  # also what has another name or file now
     things = []
-    for node in ctx.hix.nodes.values():
+    paths = {*ctx.added_by_file, *(ctx.hix.nodes[sid].file_path for sid in ids if sid in ctx.hix.nodes)}
+    for node in ctx.hix.in_files(paths):
         if node.kind in (NodeKind.FILE, NodeKind.EXTERNAL_MODULE) or not node.start_line or ctx.hix.is_test(node):
             continue
         changed = sorted(ctx.added_by_file.get(node.file_path, ()))
@@ -164,7 +196,7 @@ def altered(ctx: Context) -> list[Thing]:
             things.append(Thing(node, "head", rest))
     gone = ctx.removed_ids - set(ctx.moved) - set(ctx.renamed)
     there = {
-        sid.rsplit(":", 1)[0] for sid in ctx.hix.nodes
+        n.id.rsplit(":", 1)[0] for n in ctx.hix.in_files(ctx.bix.nodes[sid].file_path for sid in gone if sid in ctx.bix.nodes)
     }  # by its name in its place, also as another kind of thing: a component is a function
     things += [
         Thing(node, "base")

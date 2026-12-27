@@ -536,8 +536,8 @@ def test_nobody_waits_for_what_is_looked_up_when_the_agent_is_through(change, mo
 def test_what_a_look_up_builds_lies_in_the_folder_of_the_review(change, monkeypatch, capsys):  # noqa: F811
     """A look-up can be ended while it removes its own folder, and then that stayed on the disk, with a database of the whole project. The review's own goes in any case."""
     repo, _ = change
-    made, begins = list[Path](), breaking.GraphStore
-    monkeypatch.setattr(breaking, "GraphStore", lambda path: (made.append(Path(path)), begins(path))[1])
+    made, begins = list[Path](), breaking._Asked
+    monkeypatch.setattr(breaking, "_Asked", lambda path, ix: (made.append(Path(path)), begins(path, ix))[1])
     _run(repo, monkeypatch, capsys, _model('{"issues": []}', [(gt.CHANGES, {})])[0])
     assert [any(part.startswith(scratch.PREFIX) for part in path.parts) for path in made] == [True], made
 

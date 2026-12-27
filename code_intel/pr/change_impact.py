@@ -38,7 +38,7 @@ from code_intel.pr.removed import RemovedImpact, removed_impact
 from code_intel.pr.verdict import USES_IT, Judge, Verdict
 from code_intel.review.linemap import Diff
 from code_intel.review.made_constructor import REFUSED, Constructors, changed_constructors
-from code_intel.review.removed_uses import runs_unnamed, unnoticed
+from code_intel.review.removed_uses import _Head, head_in_database, runs_unnamed, unnoticed
 from code_intel.review.sources import WORKTREE
 from code_intel.review.touched import not_followed, range_diff, touched_symbols
 from pipeline.languages import runs_through_its_class
@@ -84,26 +84,27 @@ def read_change(adapter: Any, repo: str, spec: str | None) -> Change:
     return change_of(adapter, root, diff)
 
 
-def change_of(adapter: Any, root: Path, diff: Diff, *, with_fields_named: bool = True) -> Change:
+def change_of(adapter: Any, root: Path, diff: Diff, *, with_fields_named: bool = True, read: _Head | None = None) -> Change:
     """The same of a diff that is read already. *with_fields_named*: what ``fields`` says, for which the whole project is searched for the name
-    of each changed field. Who judges the dependents alone does without: nothing of it leads to one."""
+    of each changed field. Who judges the dependents alone does without: nothing of it leads to one. *read*: see :func:`head_in_database`."""
     touched = touched_symbols(root, diff)
+    go = touched.go
+    head = head_in_database(adapter, root, diff, (lambda: go.sides) if go is not None else None, read)
     symbols = members_apart(adapter, touched.symbols)
     changed = touched_in_graph(adapter, symbols)
     callers = hub_scores(adapter, [c["id"] for c in changed])
     for c in changed:
         c["callers"] = callers.get(c["id"], 0)
-    unseen = unnoticed(adapter, root, diff, {t.node.id: t.dropped for t in symbols})
+    unseen = unnoticed(adapter, root, diff, {t.node.id: t.dropped for t in symbols}, head)
     code = [c for c in changed if c["change"] != "text" and c["id"] not in unseen]
     in_graph = {c["id"] for c in changed}
     fields = changed_fields(adapter, root, diff, symbols, in_graph, touched.values, touched.new_values) if with_fields_named else []
     alone = {t.node.id for t in symbols if t.only_fields}
     with_fields = [t.node.id for t in symbols if t.fields and is_python(t.node)]
-    made = changed_constructors(adapter, root, diff, with_fields) if with_fields else None
-    bases = Bases(adapter, root, diff, touched.removed)
+    made = changed_constructors(adapter, root, diff, with_fields, head) if with_fields else None
+    bases = Bases(adapter, root, diff, touched.removed, head)
     lost = lost_by_bases(bases, symbols)
-    go = touched.go
-    removed = removed_impact(adapter, str(root), diff, touched.removed, lost, (lambda: go.sides) if go is not None else None)
+    removed = removed_impact(adapter, str(root), diff, touched.removed, lost, (lambda: go.sides) if go is not None else None, head)
     judge = Judge(adapter, {t.node.id: t for t in symbols}, root, diff, bases, touched.sides, touched.go)
     # The graph has no link from who takes the type of a constant (``typeof LIMIT`` in TypeScript): who is known to read one is not all.
     of_file = [f for f in fields if not f["class"]]

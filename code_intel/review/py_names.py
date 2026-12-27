@@ -21,6 +21,41 @@ from code_intel.review.listed import DEFS
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 _COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 _DOTTED = re.compile(r"\w+(\.\w+)+")
+#: The nodes that bind a name or are looked up by it, those that name something, and those that alter the place of what is in them: most of a file is none of these.
+_NOTED = frozenset(
+    {
+        *DEFS,
+        *FUNCTIONS,
+        ast.Global,
+        ast.Nonlocal,
+        ast.Import,
+        ast.ImportFrom,
+        ast.AnnAssign,
+        ast.AugAssign,
+        ast.Name,
+        ast.ExceptHandler,
+        ast.MatchAs,
+        ast.MatchStar,
+        ast.MatchMapping,
+        ast.Call,
+    }
+)
+_REFERS = frozenset({ast.ImportFrom, ast.Name, ast.Attribute, ast.Call, ast.Constant})
+_PLACES = frozenset(
+    {
+        *DEFS,
+        ast.Lambda,
+        *_COMPREHENSIONS,
+        ast.comprehension,
+        ast.NamedExpr,
+        ast.If,
+        ast.Try,
+        ast.TryStar,
+        ast.With,
+        ast.AsyncWith,
+        ast.ExceptHandler,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -129,6 +164,8 @@ class Module:
             self._bound[id(to)][name].append(by)
 
     def _note(self, node: ast.AST, at: Place) -> None:
+        if type(node) not in _NOTED:
+            return
         scope = at.scopes[-1]
         if isinstance(node, DEFS):
             self._bind(scope, node.name)
@@ -436,8 +473,17 @@ class Module:
             and self.origin(node.func, at) == "builtins.hasattr"
         }
 
+    @cached_property
+    def _can_refer(self) -> list[tuple[ast.AST, Place]]:
+        return [(node, at) for node, at in self._nodes if type(node) in _REFERS]
+
+    @cached_property
+    def _brought(self) -> set[str]:
+        """The names that an import of the file takes from a module, whatever they are called here."""
+        return {a.name for node, _ in self._can_refer if isinstance(node, ast.ImportFrom) for a in node.names}
+
     def references(self, name: str) -> Iterator[Ref]:
-        for node, at in self._nodes:
+        for node, at in self._can_refer:
             ref = self._reference(node, at, name)
             if ref is not None:
                 yield replace(ref, optional=True) if (id(at.function), name) in self._asked else ref
@@ -489,7 +535,7 @@ class Module:
             hit = next((a for a in node.names if a.name == name), None)
             return Ref(hit.lineno, at, imported=Import("." * node.level + (node.module or ""), name, at)) if hit else None
         if isinstance(node, ast.Name) and (isinstance(node.ctx, ast.Load) or id(node) in self._added_to):
-            found = self.binding(node.id, at) if node.id != name else None
+            found = self.binding(node.id, at) if node.id != name and name in self._brought else None
             if node.id == name or (found is not None and any(b is not None and b.name == name for b in found[0])):
                 return Ref(node.lineno, at, bare=node.id, first=at.scopes == (self.tree,) and not bound_before(self.tree, node))
         elif isinstance(node, ast.Attribute) and node.attr == name and (not isinstance(node.ctx, ast.Store) or id(node) in self._added_to):
@@ -582,6 +628,8 @@ def _children(node: ast.AST, at: Place, lazy: bool) -> Iterator[tuple[ast.AST, P
 
 def _placed(node: ast.AST, part: str, child: ast.AST, at: Place, lazy: bool) -> Place:
     """The place of a *child* that is the *part* of *node*."""
+    if type(node) not in _PLACES and part not in ("annotation", "returns"):
+        return at
     if part in ("annotation", "returns") and (lazy or (isinstance(node, ast.AnnAssign) and isinstance(at.scopes[-1], FUNCTIONS))):
         at = replace(at, unread=True)  # of a function's own variables Python reads none, in any version
     if isinstance(node, (*DEFS, ast.Lambda)):

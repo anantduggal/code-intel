@@ -16,6 +16,8 @@ from functools import cached_property
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from tree_sitter import Tree
+
 from code_intel.constants import SCOPE_KINDS, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node, is_unnamed
@@ -42,7 +44,7 @@ from pipeline.languages.base import LanguagePlugin
 from pipeline.languages.grammars import syntax_tree
 from pipeline.languages.of_file import as_text_says, suffix
 from pipeline.parse_cache import with_parse_session
-from pipeline.scan import leads_out, read_file
+from pipeline.scan import leads_out
 from pipeline.source import parse_python, read_source
 
 _RUNS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.COMPONENT, NodeKind.HOOK})  # what has code, not fields
@@ -338,7 +340,6 @@ class _File:
         self.changed = changed
         self.path = path or ""
         self.quiet: set[int] = set()
-        self.lines: FieldLines | None = None
         self.definitions: dict[str, list[Definition]] = {}
         self.members: defaultdict[str, list[Node]] = defaultdict(list)  # qualified name -> the symbols in it, at any depth
         for n in self.symbols:
@@ -351,14 +352,22 @@ class _File:
         own = {qualified: (n.name, n.start_line) for qualified, n in self.variables.items() if n.start_line and n.start_line not in within}
         apart = {(n.start_line, n.end_line) for n in self.symbols if n.start_line and n.end_line}
         text = self.source() if variables is not None else None  # none for a submodule: that is a folder
-        self.values = file_values(self.path, text, own, apart) if text is not None else {}
+        self.values = file_values(self.path, text, own, apart, lambda: self.tree) if text is not None else {}
         if path and self.symbols:
-            source = read_source(self.snap.root / path, fresh=True)
             if self.snap.is_python(path):
-                self.definitions = python_code(source, {qual_of(n.id) for n in self.symbols}) or {}
+                self.definitions = python_code(self._bytes, {qual_of(n.id) for n in self.symbols}) or {}
             else:
-                self.quiet = quiet_lines(path, source)
-            self.lines = field_lines(path, source)
+                self.quiet = quiet_lines(path, self._bytes, changed, lambda: self.tree)
+
+    @cached_property
+    def _bytes(self) -> bytes:
+        """The file, read once: somebody may save it while it is looked at, and lines of one moment do not fit the tree of another."""
+        return read_source(self.snap.root / self.path, fresh=True)
+
+    @cached_property
+    def lines(self) -> FieldLines | None:
+        """The fields of the file, for who asks about a class of it."""
+        return field_lines(self.path, self._bytes) if self.path and self.symbols else None
 
     def only(self, other: _File) -> list[str]:
         """The names of the constants and variables that this side has and the other one does not declare: a ``let``, or a constant that is
@@ -382,22 +391,24 @@ class _File:
             return (self.changed - (lines_told - not_told)) & module_level_lines(source)
         own = {ln for n in self.symbols for a, b in self.spans(n) for ln in range(a, b + 1)}
         lines = as_lines(source.decode("utf-8", "replace"))
-        quiet = quiet_lines(self.path, source)
+        quiet = self.quiet if self.symbols else quiet_lines(self.path, source, self.changed)
         left = {ln for ln in self.changed - own - quiet - (lines_told - not_told) if ln <= len(lines) and lines[ln - 1].strip()}
         return left - comments_of(self.path, source, left)
 
     @cached_property
+    def tree(self) -> Tree | None:
+        """The file as the grammar of its language reads it, once for all that is asked of it; None where there is no grammar. What cannot be read
+        is an error in it: a macro in C is one, and no matter of the other functions."""
+        return syntax_tree(self.written, self._bytes, in_part=True) if self.path and self._bytes else None
+
+    @property
     def root(self) -> Any | None:
-        """The file as the grammar of its language reads it, once for all its symbols; None where there is no grammar. What cannot be read is an
-        error in it: a macro in C is one, and no matter of the other functions."""
-        source = read_source(self.snap.root / self.path, fresh=True) if self.path else b""
-        tree = syntax_tree(self.written, source, in_part=True) if source else None
-        return tree.root_node if tree is not None else None
+        return self.tree.root_node if self.tree is not None else None
 
     @cached_property
     def written(self) -> str:
         """The path with the ending of its language: a program has none of its own (``bin/ship``)."""
-        return self.path if suffix(self.path) else as_text_says(self.path, read_source(self.snap.root / self.path, fresh=True))
+        return self.path if suffix(self.path) else as_text_says(self.path, self._bytes)
 
     def head(self, n: Node, field_name: str | None = None) -> Head | None:
         """What the declaration of the symbol, or of this field in it, says beside its body."""
@@ -416,11 +427,12 @@ class _File:
 
     def source(self) -> bytes | None:
         """None for no file, or one in no language that a plug-in reads."""
-        return (
-            read_file(self.snap.root, self.path, source=True, fresh=True)
-            if suffix(self.path) in all_extensions() or self.snap.language(self.path)
-            else None
-        )
+        if suffix(self.path) not in all_extensions() and not self.snap.language(self.path):
+            return None
+        try:
+            return None if leads_out(self.snap.root, [self.path]) else self._bytes
+        except (OSError, ValueError):  # it went, or a folder; ValueError: a null character
+            return None
 
     def defined(self, n: Node) -> list[Definition]:
         return self.definitions.get(qual_of(n.id), [])
@@ -435,7 +447,7 @@ class _File:
     @cached_property
     def _python(self) -> ast.Module | None:
         try:
-            return parse_python(read_source(self.snap.root / self.path, fresh=True))
+            return parse_python(self._bytes)
         except (SyntaxError, ValueError, RecursionError, MemoryError):
             return None
 

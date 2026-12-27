@@ -22,6 +22,7 @@ from code_intel.review.heads import DECORATORS, _declaration, bases_of
 from code_intel.review.linemap import Diff
 from code_intel.review.made_constructor import TAKES_NOTHING, brings_nothing, made_for
 from code_intel.review.parameters import JS, TS
+from code_intel.review.removed_uses import _Head
 from code_intel.review.snapshot import working_files
 from code_intel.review.sources import WORKTREE, read_blob, read_listed
 from code_intel.review.touched import TouchedSymbol
@@ -54,9 +55,10 @@ class Built(NamedTuple):
 
 
 class Bases:
-    """*gone*: the symbols that the diff removed."""
+    """*gone*: the symbols that the diff removed. *head*: the new side, as who asks has read it."""
 
-    def __init__(self, adapter: Any, repo: Path, diff: Diff, gone: Collection[Node]) -> None:
+    def __init__(self, adapter: Any, repo: Path, diff: Diff, gone: Collection[Node], head: _Head | None = None) -> None:
+        self.head = head
         self.adapter, self.repo, self.diff, self.gone = adapter, repo, diff, gone
         self._lines: dict[str, list[str]] = {}
         self._lost: dict[str, dict[str, tuple[Node, str]]] = {}
@@ -120,7 +122,7 @@ class Bases:
             is_found = all(self._named(one, base) for base in one.differs.bases_gone)
             was_known = was is not None or (is_found and all(map(self._is_known, above)))
             return Built(was, now, was_known, now is not None or all(map(self._is_known, self._line(one.node.id))))
-        made = made_for(self.adapter, self.repo, self.diff, one.node.id)
+        made = made_for(self.adapter, self.repo, self.diff, one.node.id, self.head)
         had, has = (
             Node(f"{prefix}.{names[0]}:{NodeKind.METHOD}", names[0], NodeKind.METHOD, one.node.file_path, parameters=said)
             if said is not None and said != TAKES_NOTHING
@@ -231,7 +233,7 @@ class Bases:
         for base in one.differs.bases_gone:
             were = self._named(one, base)
             is_there = bool(were) and all(id_ in line or self._says(id_) in said for id_ in were)
-            if not is_there and not brings_nothing(self.adapter, self.repo, self.diff, one.node.id, base):
+            if not is_there and not brings_nothing(self.adapter, self.repo, self.diff, one.node.id, base, self.head):
                 return False
         return True
 

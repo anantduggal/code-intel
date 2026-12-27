@@ -449,3 +449,43 @@ def test_the_work_grows_with_the_definitions_of_a_file_and_not_with_their_square
         _touched(tmp_path / str(n), {"a.py": code}, {"a.py": code.replace("return 5\n", "return 6\n")})
         asked[n] = len(calls)
     assert asked[100] <= 2 * asked[50]
+
+
+SAVED = {
+    "a.ts": (
+        "export const LIMIT = 1\n",
+        "// one\n// two\nexport const LIMIT = [\n  2,\n]\nexport function f(x: number) {\n  // three\n  return x\n}\n",
+    ),
+    "a.go": (
+        "package c\n\nconst Limit = 1\n",
+        "package c\n\n// one\n// two\nconst Limit = 2\n\nfunc F(x int) int {\n\t// three\n\treturn x\n}\n",
+    ),
+    "a.py": ("LIMIT = 1\n", "# one\n# two\nLIMIT = [\n    2,\n]\n\n\ndef f(x):\n    # three\n    return x\n"),
+}
+
+
+@pytest.mark.parametrize("saved", ["shorter", "longer"])
+@pytest.mark.parametrize("path", SAVED)
+def test_a_file_that_is_saved_while_it_is_looked_at_is_seen_as_it_was_at_one_moment(
+    git_repo, monkeypatch: pytest.MonkeyPatch, path: str, saved: str
+) -> None:
+    before, edited = SAVED[path]
+    other, real, reads = before if saved == "shorter" else "\n" * 40 + edited, Path.read_bytes, [0, 0]
+    repo = git_repo("saved")
+    repo.write(path, before)
+    repo.commit("one")
+
+    def read_bytes(self: Path) -> bytes:
+        got = real(self)
+        if self.name == path:
+            reads[0] += 1
+            if reads[0] == reads[1]:
+                self.write_text(other)
+        return got
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    while reads[1] <= reads[0]:  # saved after the first reading, then after the second, ..
+        reads[:] = [0, reads[1] + 1]
+        repo.write(path, edited)
+        touched_symbols(repo.path, range_diff(repo.path, "HEAD"))
+    assert reads[1] > 1

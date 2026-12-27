@@ -93,7 +93,7 @@ def users_inside(ctx: Context) -> dict[str, list[User]]:
     gone = {sid for sid, _ in (*changed_ids(ctx), *_changed_values(ctx)) if sid not in ctx.hix.nodes}
     links = _links(ctx.bix, gone)
     files, touched = ctx.diff.by_old(), {f.new_path for f in ctx.diff.files}
-    again = _named_at(ctx.hix, {n.id for n in ctx.hix.nodes.values() if n.file_path in touched}) if links else set()
+    again = _named_at(ctx.hix, {n.id for n in ctx.hix.in_files(path for path in touched if path)}) if links else set()
     has_another = {(ctx.hix.file_of(source), line, name) for source, line, name in again}
     out: dict[str, list[User]] = {}
     for sid, edges in links.items():
@@ -155,15 +155,15 @@ def _changed_in_their_fields(ctx: Context, changed: dict[str, str]) -> set[str]:
 
 
 def _values(ix: Index, files: Collection[str]) -> dict[str, Node]:
-    return {n.id: n for n in ix.nodes.values() if n.kind in _VALUES and n.file_path in files}
+    return {n.id: n for n in ix.in_files(files) if n.kind in _VALUES}
 
 
 def _links(ix: Index, targets: Collection[str]) -> dict[str, list[Edge]]:
     """The links to each of *targets*, from the graph itself: :class:`Index` keeps those that the checks walk."""
     into: dict[str, list[Edge]] = defaultdict(list)
     if targets:
-        for e in ix.snap.graph.iter_edges():
-            if e.target_id in targets and e.type in _DOES and e.source_id != e.target_id and e.source_id in ix.nodes:
+        for e in ix.links_into(*targets):
+            if e.type in _DOES and e.source_id != e.target_id and e.source_id in ix.nodes:
                 into[e.target_id].append(e)
     return into
 
@@ -172,9 +172,7 @@ def _named_at(ix: Index, sources: Collection[str]) -> set[tuple[str, int, str]]:
     """Where each of *sources* uses a symbol for certain: itself, the line and the symbol's name."""
     if not sources:
         return set()
-    links = (
-        e for e in ix.snap.graph.iter_edges() if e.source_id in sources and e.type in _DOES and e.target_id in ix.nodes and _is_sure(e)
-    )
+    links = (e for e in ix.links_out_of(*sources) if e.type in _DOES and e.target_id in ix.nodes and _is_sure(e))
     return {(e.source_id, line, ix.nodes[e.target_id].name) for e in links for line in _lines(e)}
 
 

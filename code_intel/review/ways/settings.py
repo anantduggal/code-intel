@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import math
 import re
+from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Literal, TypeAlias
 
@@ -228,18 +230,51 @@ def _said(ctx: Context, names: list[str]) -> dict[Words, dict[_Block, list[int]]
     """Each name, by its words -> the definitions that say it in any spelling -> the lines; tests apart."""
     ix = ctx.hix
     folder, at = ix.snap.where_git_looks
-    asked = {spelled(name) for name in names}
-    out: defaultdict[Words, defaultdict[_Block, list[int]]] = defaultdict(lambda: defaultdict(list))
+    asked, files, means = {spelled(name) for name in names}, dict[str, _Laid | None](), dict[str, Words | None]()
+    out: defaultdict[Words, defaultdict[_Block, dict[int, None]]] = defaultdict(lambda: defaultdict(dict))
     for path, line, text in lines_spelled(folder, at, names):
-        if is_test_path(path) or NO_SETTINGS.search(path) or line > len(ix.snap.lines(path)):  # no line of a file whose name is no UTF-8
+        if path not in files:
+            files[path] = None if is_test_path(path) or NO_SETTINGS.search(path) else _Laid(ix, path)
+        file = files[path]
+        if file is None or line > len(file.lines):  # no line of a file whose name is no UTF-8
             continue
-        where = _block(ix, path, line) if language_for_path(path) is not None else _Block(path, 1, len(ix.snap.lines(path)), path)
-        if where is None:
-            where = _statement(ix.snap.lines(path), path, line)
-        for name in {spelled(word) for word in _NAME.findall(text[:2_000])} & asked:
-            if line not in (lines := out[name][where]):
-                lines.append(line)
-    return {name: dict(found) for name, found in out.items()}
+        where = None
+        for word in _NAME.findall(text[:2_000]):
+            if word not in means:
+                means[word] = name if (name := spelled(word)) in asked else None
+            if (name := means[word]) is not None:
+                where = where or file.around(line)
+                out[name][where][line] = None
+    return {name: {where: [*lines] for where, lines in found.items()} for name, found in out.items()}
+
+
+class _Laid:
+    """A file and its definitions, laid out once for all its lines that somebody asks for."""
+
+    def __init__(self, ix: Index, path: str) -> None:
+        self.lines, self._path = ix.snap.lines(path), path
+        self._is_code = language_for_path(path) is not None
+        spans = ix.spans_in(path) if self._is_code else ()
+        self._blocks = sorted(
+            (last - first, _Block(path, first, last, qual_of(n.id), n.id))
+            for first, last, n in spans
+            if n.kind not in (NodeKind.FILE, *VALUES)
+        )
+
+    @cached_property
+    def _edges(self) -> list[int]:
+        """The lines that begin at the edge."""
+        return [n for n, text in enumerate(self.lines, 1) if text.strip() and not text[0].isspace()]
+
+    def around(self, line: int) -> _Block:
+        """The smallest definition around it, else from the last line before it that begins at the edge to the next one, as ``register({`` to ``});``."""
+        if not self._is_code:
+            return _Block(self._path, 1, len(self.lines), self._path)
+        if (found := next((block for _, block in self._blocks if block.first <= line <= block.last), None)) is not None:
+            return found
+        at = bisect_right(self._edges, line)
+        last = self._edges[at] if at < len(self._edges) else len(self.lines)
+        return _Block(self._path, self._edges[at - 1] if at else 1, last, self._path)
 
 
 def _block(ix: Index, path: str, line: int) -> _Block | None:
@@ -265,7 +300,10 @@ def _statement(lines: list[str], path: str, line: int) -> _Block:
 
 def _as_before(ctx: Context, found: dict[_Block, list[int]]) -> dict[_Block, list[int]]:
     """Those of the lines that the change did not write."""
-    kept = {where: [n for n in lines if n not in ctx.added_by_file.get(where.path, ())] for where, lines in found.items()}
+    kept = {
+        where: [n for n in lines if n not in added] if (added := ctx.added_by_file.get(where.path)) else lines
+        for where, lines in found.items()
+    }
     return {where: lines for where, lines in kept.items() if lines}
 
 

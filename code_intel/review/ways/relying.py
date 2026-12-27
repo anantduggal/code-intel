@@ -270,8 +270,8 @@ def said_elsewhere(ctx: Context) -> Words:
             continue
         in_code = _is_code(new)
         still, how = "\n".join(after), "gone from"
-        for n in bix.nodes.values() if in_code else ():
-            if n.file_path == old and n.start_line in ctx.removed_by_file.get(old, ()) and n.name not in defined and len(n.name) > 1:
+        for n in bix.in_files([old]) if in_code else ():
+            if n.start_line in ctx.removed_by_file.get(old, ()) and n.name not in defined and len(n.name) > 1:
                 gone.setdefault(n.name, f"gone from {old}:{n.start_line}")
                 names.add(n.name)
                 nodes[n.name].append(n)

@@ -14,9 +14,8 @@ from code_intel.pr.bases import NOTHING_LOST, Lost
 from code_intel.pr.diff import symbols_in_files
 from code_intel.review.checks import qual_of
 from code_intel.review.go_uses import ReadOfGo
-from code_intel.review.ignored_paths import ignored_deleted
 from code_intel.review.linemap import Diff
-from code_intel.review.removed_uses import Use, Verdict, passed_on_uses, removed_uses, runs_unnamed
+from code_intel.review.removed_uses import Use, Verdict, _Head, head_in_database, passed_on_uses, removed_uses, runs_unnamed
 
 #: Confidence of a row: the name is gone from there, or another definition of it answers now.
 _PROVEN, _REBOUND = 1.0, 0.5
@@ -32,7 +31,13 @@ class RemovedImpact:
 
 
 def removed_impact(
-    adapter: Any, repo: str, diff: Diff, removed: list[Node], lost: Lost = NOTHING_LOST, go: ReadOfGo | None = None
+    adapter: Any,
+    repo: str,
+    diff: Diff,
+    removed: list[Node],
+    lost: Lost = NOTHING_LOST,
+    go: ReadOfGo | None = None,
+    head: _Head | None = None,
 ) -> RemovedImpact:
     """The *removed* definitions that the graph no longer has anywhere or that something still uses, most used first:
     ``referenced_by`` is where the code breaks, ``unclear`` where the code does not settle it, ``rebound`` where another
@@ -40,12 +45,11 @@ def removed_impact(
     somebody still takes from there. *lost*: what a class had from a base that is none of it any more, each as a member of that class: told only
     where something uses it. *go*: what is read of Go for the same diff.
     """
-    root = Path(repo)
-    ignored = ignored_deleted(root, diff)
-    passed = passed_on_uses(adapter, root, diff, removed, go, ignored=ignored)
+    head = head or head_in_database(adapter, Path(repo), diff, go)
+    passed = passed_on_uses(adapter, Path(repo), diff, removed, go, head)
     if not removed and not passed and not lost.nodes:
         return RemovedImpact([], {}, {}, {})
-    uses = removed_uses(adapter, root, diff, [*removed, *lost.nodes], go, ignored=ignored) | {n.id: found for n, found in passed}
+    uses = removed_uses(adapter, Path(repo), diff, [*removed, *lost.nodes], go, head) | {n.id: found for n, found in passed}
     gone = _defined_nowhere(adapter, sorted({n.name for n in removed}))
     removed = [*removed, *(n for n, _ in passed), *lost.nodes]
     listed = []
