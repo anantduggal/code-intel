@@ -512,6 +512,9 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A Python file in an old encoding no longer ends the build of the whole project.** Where a file declares latin-1, Shift JIS or another encoding and has a letter such as `ü` in a name,
+  the build could end with an IndexError, or names and places in that file were wrong. Builds, updates and reviews now read it as Python does. When a change removes a function with such a
+  letter in its name, a review can still miss a use of it in a file with an old encoding.
 - **A review no longer writes a service's own error message into the report.** Where one of several questions to a model failed and the review went on, its text, markdown and JSON had the
   message as it came: it can hold a piece of a key, the name of your organization or an inner address, and a report is posted. So it was with `--draws 2`, `--units`, the fixes of `--quick`,
   the checks, and the default review where Codex ended early. Now the report says that an answer is missing, and the error output has the reason. What a safety check says still stands in the report.
