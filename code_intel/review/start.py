@@ -16,7 +16,7 @@ from code_intel.review.blast import _entry
 from code_intel.review.checks import qual_of
 from code_intel.review.code_view import ranges
 from code_intel.review.context_sections import cochange
-from code_intel.review.contract_changes import contract_of
+from code_intel.review.contract_changes import contract_of, written_raises
 from code_intel.review.ways import BREAKS, OVERRIDES, RELIES, SAYS, Place, breaking, following, needing, order, relying, settings
 from code_intel.review.ways.links import (
     CONSTRUCTORS,
@@ -195,7 +195,8 @@ def _facts(ctx: Context, links: Around, thing: Thing, relied: list[Place]) -> li
     notes = []
     for sid in sorted({t for t, how in now if how in RUNS and ix.nodes[t].start_line}):
         what = contract_of(ctx.python_head, ix.nodes[sid])
-        can = [f"raises {', '.join(sorted(what.raises))}"] if what is not None and what.raises else []
+        raises = written_raises(ctx.python_head, ix.nodes[sid])
+        can = [f"raises {', '.join(sorted(raises))}"] if raises else []
         can += ["can give None"] if what is not None and what.may_return_none else []
         notes += [f"{qual_of(sid)} {' and '.join(can)}"] if can else []
     rows += [f"  it calls: {'; '.join(notes[:_NAMED])}"] if notes else []

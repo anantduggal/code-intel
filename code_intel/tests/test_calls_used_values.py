@@ -370,7 +370,8 @@ def test_a_review_says_what_breaks_of_a_call_that_is_sure_and_of_no_other(git_re
         repo.write(f"{name}/cart.py", changed.replace("total", name))
     repo.commit("change")
     told = {e.path for f in review(repo.path, "HEAD~1..HEAD").findings for e in f.evidence}
-    assert {path for path in told if path.endswith(("guess.py", "sure.py"))} == {f"{name}/sure.py" for name in named}
+    expected = {f"{name}/sure.py" for name in named if name != "it_raises"}
+    assert {path for path in told if path.endswith(("guess.py", "sure.py"))} == expected
 
 
 def test_a_reviewer_is_told_that_such_a_call_only_may_be_one(git_repo):
