@@ -4,17 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from code_intel.review import flows
+from code_intel.review import flows, views
 from code_intel.review.contract_changes import check_contracts
 from code_intel.review.engine import review
 from code_intel.review.model import Finding
 from code_intel.review.start import altered, front
 
-CATALOG = """class CardDeclined(LookupError):
-    pass
-
-
-def lookup_price(sku, prices):
+CATALOG = """def lookup_price(sku, prices):
     return prices[sku]
 
 
@@ -115,18 +111,42 @@ def _at_risk(f: Finding) -> list[str]:
 def test_a_new_none_return_flags_the_caller_in_another_file_that_uses_the_result_unchecked(git_repo):
     head = CATALOG.replace("    return prices[sku]", "    if sku not in prices:\n        return None\n    return prices[sku]")
     f = _contracts(git_repo, head)["returns None"]
-    assert (f.severity, f.path, f.line) == ("warning", "shop/catalog.py", 7)
+    assert (f.severity, f.path, f.line) == ("warning", "shop/catalog.py", 3)
     assert _at_risk(f) == ["shop/cart.py:5 `line_total` does arithmetic on the result without a None check"]  # describe checks it
     assert f.evidence[0].snippet == "return None" and f.tags == ["cross-file"]
     assert f.title.startswith("`lookup_price` now returns None on a path where it returned a value before; `line_total`")
 
 
-def test_a_swapped_exception_reports_the_added_raise(git_repo):
-    head = CATALOG.replace('raise KeyError("card")', 'raise CardDeclined("card")')
-    f = _contracts(git_repo, head)["raises"]
-    assert f.title.startswith("`charge` now raises CardDeclined;")
-    assert "no longer raises" not in f.title
-    assert f.severity == "info" and f.facts["at_risk"] == 0
+@pytest.mark.parametrize("case", ["already-raised-by-helper", "exception-variable", "already-raised-by-read-bytes"])
+def test_a_new_raise_statement_has_no_claim_in_the_report_or_model_text(git_repo, case):
+    repo = git_repo("shop")
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/cart.py", "from shop.catalog import charge\n\ndef pay(card):\n    return charge(card)\n")
+    if case == "already-raised-by-helper":
+        helper = '\n\ndef _missing_card():\n    raise KeyError("card")\n'
+        before = CATALOG.replace('raise KeyError("card")', "return _missing_card()") + helper
+        after = CATALOG + helper
+    elif case == "exception-variable":
+        before = CATALOG.replace('raise KeyError("card")', "return False")
+        after = CATALOG.replace('raise KeyError("card")', 'err = KeyError("card")\n        raise err')
+    else:
+        before = "from pathlib import Path\n\ndef charge(path: Path):\n    return path.read_bytes()\n"
+        after = before.replace(
+            "    return path.read_bytes()", "    if not path.exists():\n        raise FileNotFoundError(path)\n    return path.read_bytes()"
+        )
+    repo.write("shop/catalog.py", before)
+    repo.commit("base")
+    repo.write("shop/catalog.py", after)
+    repo.commit("change")
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, _):
+        assert report.context is not None
+        findings = [f.title for f in check_contracts(report.context) if f.facts["contract"] == "raises"]
+        text = altered(report.context, front(report.context))
+        assert (findings, "now raises" in text) == ([], False)
+        charge = next(n for n in report.context.hix.by_file["shop/catalog.py"] if n.name == "charge")
+        [view] = views.REGISTRY["contract"](report, report.context, charge.id)
+        written = {"already-raised-by-helper": "KeyError", "exception-variable": "err", "already-raised-by-read-bytes": "FileNotFoundError"}
+        assert f"raises {written[case]} (line " in view.split("head: ", 1)[1]
 
 
 @pytest.mark.parametrize("move_to_helper", [True, False], ids=["moved", "dropped"])
@@ -162,10 +182,11 @@ def test_a_body_change_that_keeps_the_contract_is_no_finding(git_repo):
 
 def test_a_contract_change_no_caller_relies_on_is_info_with_the_callers_as_evidence(git_repo):
     head = CATALOG.replace(
-        '        raise KeyError("card")\n', '        raise KeyError("card")\n    if card == "test":\n        raise ValueError(card)\n'
+        "    return True\n",
+        '    if card == "test":\n        return None\n    return True\n',
     )
-    f = _contracts(git_repo, head)["raises"]
-    assert (f.severity, f.facts["at_risk"]) == ("info", 0)  # pay still catches KeyError, which it still raises
+    f = _contracts(git_repo, head)["returns None"]
+    assert (f.severity, f.facts["at_risk"]) == ("info", 0)
     assert {e.note for e in f.evidence[1:]} == {"caller `pay`", "caller `pay_any`", "caller `pay_lookup`"}
 
 

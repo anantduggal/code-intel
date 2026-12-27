@@ -17,10 +17,15 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from code_intel.constants import NodeKind
-from code_intel.review.contract_changes import Contract, contract_of
+from code_intel.review.contract_changes import contract_of, written_raises
 from code_intel.review.facts import Fact, caller_facts
+
+if TYPE_CHECKING:
+    from code_intel.models import Node
+    from code_intel.review.python_sites import Sources
 
 MAX_LINES = 8  # per view and target: a view points the model at places, the evidence block shows their code
 _FUNCTIONS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD})
@@ -91,22 +96,24 @@ def _contract(report, ctx, target: str) -> list[str]:
     base, head = ctx.bix.symbols.get(target), ctx.hix.symbols.get(target)
     if (base or head) is None or (base or head).kind not in _FUNCTIONS:
         return []
-    sides = [
-        (label, n, contract_of(sources, n) if n is not None else None)
+    shown = [
+        f"{label}: {_describe(n, sources)}"
         for label, n, sources in (("base", base, ctx.python_base), ("head", head, ctx.python_head))
+        if n is not None
     ]
-    shown = [f"{label}: {_describe(n, c)}" for label, n, c in sides if n is not None]
     return [f"contract of `{(head or base).name}` ({'; '.join(shown)})"]
 
 
-def _describe(n, c: Contract | None) -> str:
+def _describe(n: Node, sources: Sources) -> str:
+    c = contract_of(sources, n)
     if c is None:
         return "async" if n.is_async else "sync"
+    raises = written_raises(sources, n)
     parts = [
         "async" if n.is_async else "sync",
         "a generator" if c.generator else ("returns a value" if c.returns_value else "returns nothing"),
         f"may return None (line {c.none_lines[0]})" if c.returns_value and c.none_lines else "",
-        ("raises " + ", ".join(f"{e} (line {line})" for e, line in c.raises.items())) if c.raises else "",
+        ("raises " + ", ".join(f"{e} (line {line})" for e, line in raises.items())) if raises else "",
     ]
     return ", ".join(p for p in parts if p)
 

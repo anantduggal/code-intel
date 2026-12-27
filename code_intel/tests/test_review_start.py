@@ -85,9 +85,9 @@ TEST = "from cart import total\n\n\ndef test_total():\n    assert total([1]) == 
 
 def test_who_relies_on_it_stands_there_with_its_code_and_its_question(start_of):
     text = start_of({"cart.py": TOTAL, "pay.py": PAY, "api.py": API, "test_cart.py": TEST}, {"cart.py": RAISES})
-    assert "- total (cart.py:1), lines 3\n" in text and "now raises ValueError" in text and "relied on at pay.py:5\n" in text, text
+    assert "- total (cart.py:1), lines 3\n" in text and "relied on at pay.py:5\n" in text, text
     assert "reached from  [GET /pay] pay_route (api.py:9) -> pay (pay.py:4) -> total (cart.py:1)" in text, text
-    assert "### pay.py\n    > calls total (" in text and "does it still hold here" in text, text
+    assert "### pay.py\n    > calls total, which is changed:" in text and "does it still hold here" in text, text
     assert "    5 |     due = total(items)\n" in text and "test_cart.py" not in text
 
 

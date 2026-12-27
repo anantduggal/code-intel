@@ -1,7 +1,7 @@
-"""Contract changes of a changed function, checked where its callers use it: what it returns and what it raises.
+"""Changes to what a function returns, checked where its callers use it.
 
 A change can keep a function's signature and still break its callers, in files the diff never touches: it now returns
-None on some path, it became a generator, or its body now raises another exception.
+None on some path, it became a generator, or a dict it returns lost a key.
 The graph knows every caller and its call line; this check reads the changed function's body at both sides (Python's
 ``ast``) and, at each call site, how the caller uses the call.
 
@@ -10,7 +10,6 @@ The graph knows every caller and its call line; this check reads the changed fun
   arithmetic, iteration, ``len``) with no None check of it in that function.
 - ``generator``: the head yields where the base did not. At risk: a caller that indexes the result, takes its
   ``len``, compares it, or tests its truth (a generator is always true).
-- ``raises``: a new exception name in a raise written directly in the body. This is an informational finding.
 - ``keys``: every value it returns is a dict literal at both sides, and a key the base returned is gone. At risk: a
   caller that reads that key of the result (``result["key"]`` or ``result.get("key")``).
 
@@ -52,7 +51,6 @@ class Contract:
     returns_value: bool = False
     generator: bool = False
     yield_line: int | None = None
-    raises: dict[str, int] = field(default_factory=dict)  # exception name -> its first raise line
     keys: dict[str, int] = field(default_factory=dict)  # keys of the dict literals it returns -> the first such line
     opaque: bool = False  # it returns a value that is not a dict literal of constant keys: its keys are unknown
     declares_none: bool = False  # its annotation says that the answer can be None
@@ -66,7 +64,7 @@ class Contract:
 class Change:
     """One contract change of a function: what changed, the head line that shows it, and the call sites at risk."""
 
-    kind: str  # returns None | generator | raises | keys
+    kind: str  # returns None | generator | keys
     what: str
     line: int
     names: tuple[str, ...] = ()  # the keys that are gone (keys)
@@ -86,8 +84,7 @@ def changed_contracts(ctx: Context) -> Iterator[tuple[Node, Change]]:
         if new is None or old is None:
             continue
         for change in _changes(new, old):
-            if change.kind != "raises":
-                change.at_risk = list(_at_risk(ctx, head, change))
+            change.at_risk = list(_at_risk(ctx, head, change))
             yield head, change
 
 
@@ -100,7 +97,7 @@ def check_contracts(ctx: Context) -> list[Finding]:
 
 
 def contract_of(sources: Sources, n: Node) -> Contract | None:
-    """What *n* (a Python function or method) returns and raises on this review side."""
+    """What *n* (a Python function or method) returns on this review side."""
     fn = _function(sources, n)
     if fn is None:
         return None
@@ -115,11 +112,19 @@ def contract_of(sources: Sources, n: Node) -> Contract | None:
                 _keys(c, node)
         elif isinstance(node, ast.Yield | ast.YieldFrom):
             c.generator, c.yield_line = True, c.yield_line or node.lineno
-        elif isinstance(node, ast.Raise) and (name := _exc_name(node.exc)):
-            c.raises.setdefault(name, node.lineno)
     if c.returns_value and not _always_exits(fn.body):
         c.none_lines.append(fn.end_lineno or fn.lineno)  # the end of the body: an implicit None
     return c
+
+
+def written_raises(sources: Sources, n: Node) -> dict[str, int]:
+    """Names written in the function's raise statements, with their source lines."""
+    found: dict[str, int] = {}
+    if (fn := _function(sources, n)) is not None:
+        for node in own_nodes(fn):
+            if isinstance(node, ast.Raise) and (name := _exc_name(node.exc)):
+                found.setdefault(name, node.lineno)
+    return found
 
 
 def _answers(value: ast.expr | None) -> Iterator[ast.expr | None]:
@@ -150,9 +155,6 @@ def _changes(new: Contract, old: Contract) -> Iterator[Change]:
         yield Change("returns None", "now returns None on a path where it returned a value before", new.none_lines[0])
     if new.generator and not old.generator and new.yield_line:
         yield Change("generator", "is now a generator (it yields), where it returned a value before", new.yield_line)
-    added = sorted(set(new.raises) - set(old.raises))
-    if added:
-        yield Change("raises", f"now raises {', '.join(added)}", new.raises[added[0]])
     gone = sorted(set(old.keys) - set(new.keys)) if new.keys and old.keys and not (new.opaque or old.opaque) else []
     if gone:
         what = f"no longer returns the key(s) {', '.join(map(repr, gone))} in its result"
