@@ -9,13 +9,16 @@ import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
 from code_intel.advanced.budget import estimate_tokens
+from code_intel.pr import fields
 from code_intel.review import code_of, flows, graph_tools, unread
 from code_intel.review.code_view import View, in_the_change
-from code_intel.review.start import start
+from code_intel.review.start import altered, front, start
+from code_intel.review.ways import relying
 
 
 @pytest.fixture
@@ -889,3 +892,26 @@ def test_a_function_that_is_a_component_now_is_not_gone(start_of):
     }
     text = start_of(files, {"label.tsx": label.replace("return props.text", "return <b>{props.text}</b>")})
     assert "- Label (label.tsx:1)" in text and "gone" not in text and "removed" not in text, text
+
+
+def test_the_project_is_searched_once_for_a_name_and_never_for_what_no_review_tells(git_repo, monkeypatch) -> None:
+    repo = git_repo("shop")
+    cart = "from dataclasses import dataclass\n\n\n@dataclass\nclass Cart:\n    total: int\n\n\ndef rebate():\n    return 1\n"
+    repo.write("cart.py", cart)
+    repo.write("shop.py", "from cart import Cart, rebate\n\n\ndef pay(cart: Cart):\n    return cart.total + rebate()\n")
+    repo.commit("a shop")
+    repo.write("cart.py", cart.replace("total: int", "total: float").replace("rebate", "discount"))
+    repo.commit("a cart")
+    searched: list[str] = []
+
+    def told(module: ModuleType, name: str) -> None:
+        search = getattr(module, name)
+        monkeypatch.setattr(module, name, lambda *given, **named: (searched.append(name), search(*given, **named))[1])
+
+    told(relying, "lines_with")  # who still says a name that is gone: three ways ask it
+    told(fields, "find_sites")  # who says the name of a changed field: diff-impact tells it
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, _):
+        assert report.context is not None
+        said = altered(report.context, front(report.context))
+    assert "rebate (cart.py:9), renamed" in said and "now: total: float" in said and said.count("shop.py:5") == 2, said
+    assert searched == ["lines_with"]

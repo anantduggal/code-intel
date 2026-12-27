@@ -308,8 +308,8 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
             click.echo(f"Error: {exc}{also}", err=True)
             sys.exit(2)
     log = (lambda m: click.echo(f"  {m}", err=True)) if verbose else (lambda _m: None)
-    # Codex asked with nothing else reads the pull request alone and then, with the code graph, what lies around it (code_intel.review.around), and all it
-    # says is shown; where there is no graph, it is asked one question about the pull request. Every other option works on the graph as before.
+    # Codex asked with nothing else is one agent that searches the code graph, with the change in it (code_intel.review.around), and all it says is shown;
+    # where there is no graph, it is asked one question about the pull request. Every other option works on the graph as before.
     alone = backend == "codex" and nothing_more
     if quick and not alone:
         raise click.BadParameter("is a review by Codex alone: no other model, and no option that needs the graph or a second answer",
@@ -489,9 +489,8 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
 
 def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issues: int | None, cache: bool, fmt: str, out_path: Path | None, started: float,
                     note: Callable[[str], None]) -> tuple[Answer | None, str]:
-    """The answer of a review that reads the pull request alone and then, with the code graph, what lies around it; or None and a line that says why
-    nobody was asked. A model that was asked about the pull request and gives no answer ends the review, as without the graph: the change is not sent a
-    second time. What the graph is certain of is shown."""
+    """The answer of the agent that searches the code graph; or None and a line that says why nobody was asked. A model that was asked and gives no answer ends
+    the review, as without the graph: the change is not sent a second time. What the graph is certain of is shown."""
     from code_intel.review.around import Around, Unanswered, Unasked, not_checked, one_list
     from code_intel.review.issues import as_said
     from code_intel.review.severity import worst_first
@@ -713,7 +712,7 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
     (:mod:`code_intel.review.graph_tools`); what each draw called goes into the report's stats. ``alone``: the question
     without code-intel's facts, in this form and asked so often at the same time, and every claim as the model made it
     (:func:`code_intel.review.issues.as_said`), with the number of the answer that made it."""
-    from code_intel.review.backend import NoBackend, export_tree, head_of, pick, pick_agent, pick_codex
+    from code_intel.review.backend import NoBackend, export_tree, head_of, pick, pick_agent, pick_codex, why_it_ended
     from code_intel.review.graph_tools import GraphTools
     from code_intel.review.issues import answer, as_said
     from code_intel.review.linemap import git_diff
@@ -748,8 +747,7 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
         click.echo(f"Error: {exc}", err=True)
         sys.exit(2)
     except Exception as exc:  # noqa: BLE001 -- any model or network failure stops the review, loudly
-        click.echo(f"Error: the model review failed ({type(exc).__name__}: {exc}); --no-model runs code-intel's "
-                   "checks alone", err=True)
+        click.echo(f"Error: the model review failed ({why_it_ended(exc)}); --no-model runs code-intel's checks alone", err=True)
         sys.exit(2)
     if alone:
         said = as_said(report, drafts.issues, f"{model} via {name}")

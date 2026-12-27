@@ -362,8 +362,11 @@ def test_a_file_that_is_too_much_for_git_does_not_end_the_search_elsewhere(index
     monkeypatch.setattr(word_search, "git", lambda folder, *args, **kw: asked.append(args) or real(folder, *args, **kw))
     ix = index({"src/pay.py": "routed = 1\n", "long.txt": f"{'a' * 26}! aab\n"})  # "match limit exceeded", says a git with Perl's patterns
     asked.clear()
-    assert code_of.search(ix, "(a+)+b|routed", path) == "1 lines match, in 1 files: src/pay.py (1)\n  (src/pay.py:1)  routed = 1"
-    assert {args[args.index("--") + 1 :] for args in asked if "--" in args} == {(":(glob)src/pay.py",)}
+    said, _, besides = code_of.search(ix, "(a+)+b|routed", path).rpartition("\n")
+    assert said == "1 lines match, in 1 files: src/pay.py (1)\n  (src/pay.py:1)  routed = 1" and "nobody has looked there" in besides
+    assert {args[args.index("--") + 1 :] for args in asked if "--" in args} == {(":(glob)src/pay.py",), ()}, (
+        "the rest is asked for by itself"
+    )
 
 
 def test_what_a_file_or_folder_is_called_is_no_pattern(index):
@@ -458,7 +461,7 @@ def test_a_file_that_git_takes_for_text_can_have_a_zero_byte(index):
     assert code_of.search(ix, "hay").startswith("1 lines match, in 1 files: wide.ai (1)")
     assert "files" in code_of.search(ix, r"\w+") and code_of.search(ix, "[A-Z]{3}", "z.py").startswith("1 lines match")
 
-    assert code_of.search(ix, "nowhere", "*.py") == "Nothing matches in *.py."
+    assert code_of.search(ix, "nowhere", "*.py") == "Nothing matches in *.py.\nNowhere else in the project."
     for path in ("*.go", "lib"):
         assert code_of.search(ix, "total", path) == f"No file of the project is at {path!r}."
 
@@ -471,3 +474,20 @@ def test_a_long_line_is_shown_around_the_name_and_not_around_a_longer_one(index)
 def test_a_function_inside_of_a_function_is_no_member(index):
     ix = index({"a.py": "def outer():\n    def nested():\n        return 1\n\n    return nested()\n"})
     assert code_of.context(ix, "self.nested").startswith("No symbol named `self.nested`")
+
+
+def test_a_search_in_one_folder_says_where_else_the_name_stands(index):
+    """The agent looked five times for the name that broke, each time in a folder that it had guessed, and read "nothing matches"."""
+    files = {
+        "core/meta.ts": "export const Host = makeParam('Host');\n",
+        "core/meta.spec.ts": "makeParam('A');\n",
+        "aio/docs.js": "// finds them by the call\nconst CALL = /makeParam/;\n",
+    }
+    ix = index(files | {f"locales/{n}.ts": "export const day = 1;\n" for n in range(30)})
+    assert code_of.search(ix, "makeParam", "locales") == (
+        "Nothing matches in locales.\nAlso outside of it: aio/docs.js:2, core/meta.ts:1, core/meta.spec.ts:1"
+    )
+    said = code_of.search(ix, "makeParam", "core/meta.ts")
+    assert said.startswith("1 lines match") and said.endswith("\nAlso outside of it: aio/docs.js:2, core/meta.spec.ts:1")
+    assert code_of.search(ix, "const", "core").endswith("\nAlso in 31 files outside of it, the loneliest first: aio/docs.js, locales/ (30)")
+    assert "outside" not in code_of.search(ix, "makeParam")

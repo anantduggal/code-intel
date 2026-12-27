@@ -1,8 +1,8 @@
-"""A review by Codex with the code graph: the pull request is read alone, then with the graph what lies around it.
+"""A review by Codex with the code graph: one agent that searches the graph, in which the change is built already.
 
-:mod:`code_intel.review.flows` does it, in a process of its own that ends with the review. Here it is started and waited for. The first step is asked at
-once, and what it finds is there before the second one: so a graph that cannot be built, or takes too long, costs what it would have added and nothing
-else, and that is said. Where the program cannot even ask, nothing was sent, and the pull request is asked about as in a review without a graph."""
+:mod:`code_intel.review.one_reader` does it, in a process of its own that ends with the review. Here it is started and waited for. Where the graph cannot be
+built the agent gets the pull request alone, and that is said. Where the graph takes too long, or the program cannot even ask, nothing was sent, and the pull
+request is asked about as in a review without a graph."""
 
 from __future__ import annotations
 
@@ -103,9 +103,8 @@ class Around:
         self._watch.start()
 
     def until_it_asks(self) -> None:
-        """Wait until the model is asked. :class:`Unasked` when it is not: the program could not begin, or a change that is too large for one review waits
-        for a graph that is not there in time. It is ended then, so it cannot ask any more. Where the first step is there and nobody was asked, no file of
-        the change can be read, and nobody waits for a graph."""
+        """Wait until the model is asked. :class:`Unasked` when it is not: the program could not begin, or the graph is not there in time. It is ended then,
+        so it cannot ask any more. Where an answer is there and nobody was asked, no file of the change can be read."""
         asks = ASKS.encode()
         while (
             asks not in self._steps()
@@ -135,13 +134,13 @@ class Around:
             unread += more
             calls.extend(Use(**use) for use in said["uses"])
         except Exception as exc:
-            calls.append(Use(self._model))  # it may have been billed, and nobody knows for how much
+            calls.extend(self._spent() or [Use(self._model)])  # it may have been billed, and nobody knows for how much
             raise Unanswered(exc, self._noticed()) from exc
         left, why = said.get("left"), [*filter(None, [self._late]), *(said.get("open") or [])]
         short = [f"The review was cut short, so there can be more: {left}"] if left else []
         short += [f"{unread} of the issues could not be read, so there are more"] if unread else []
         self.stats = {key: said.get(key) for key in ("seconds", "graph_seconds", "calls", "looked", "open", "unread", "steps")}
-        around = NOTHING if said.get("looked") else not_checked(why[0] if why else "the code graph knows none that this change touches")
+        around = NOTHING if said.get("calls") else not_checked(why[0] if why else "the model asked the code graph nothing")
         repeated = ()
         if rows := said.get("repeated_code"):
             from code_intel.review.already_there import Candidate
@@ -218,6 +217,12 @@ class Around:
             return [str(note) for note in json.loads(self._said[-1])["notes"]]
         return []
 
+    def _spent(self) -> list[Use]:
+        """What one that failed says that it took."""
+        with contextlib.suppress(Exception):
+            return [Use(**use) for use in json.loads(self._said[-1])["spent"]]
+        return []
+
     def _answer(self) -> dict[str, Any]:
         if self._watch.is_alive():
             raise TimeoutError(f"the search said nothing for {SILENT} seconds")
@@ -237,7 +242,7 @@ def _not_ready() -> str:
 def _command(repo: Path, report: Report, model: str, cache: Path | None, says: Path) -> list[str]:
     # -P: modules come from the installation, never from the folder it starts in, which may be the one under review
     asked = ["--repo", str(repo), "--base", report.base_sha, "--head", report.head_sha, "--model", model, "--says", str(says), "--early"]
-    return [sys.executable, "-P", "-m", "code_intel.review.flows", *asked, *(["--cache", str(cache)] if cache else [])]
+    return [sys.executable, "-P", "-m", "code_intel.review.one_reader", *asked, *(["--cache", str(cache)] if cache else [])]
 
 
 def _issues(rows: list[Any]) -> tuple[list[Issue], int]:

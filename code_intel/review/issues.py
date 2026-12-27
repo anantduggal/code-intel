@@ -100,6 +100,8 @@ class Issue:
     how: str = ""  # how it comes about, from the input to the wrong result: asked for after the search (code_intel.review.after)
     also: list[str] = field(default_factory=list)  # what another answer says of the same failure, with its place and its grade
     asking: int = field(default=0, repr=False, compare=False)  # which of several answers named it
+    #: the author's words that say that this is wanted, as the reader copied them: a review takes it out only where they stand (code_intel.review.on_purpose)
+    meant: str = field(default="", repr=False, compare=False)
 
     input_claim: object = field(default=None, repr=False, compare=False)
 
@@ -111,6 +113,7 @@ class Issue:
     def to_dict(self) -> dict[str, Any]:
         row = asdict(self)
         row.pop("asking")
+        row.pop("meant")
         if self.input_claim is None:
             row.pop("input_claim")
         if not self.side:
@@ -343,6 +346,7 @@ def as_one(first: Issue, other: Issue) -> Issue:
     if _shown_by(aside) < _shown_by(shown):
         shown.proof, shown.why = aside.proof, aside.why
     shown.fix, shown.how = shown.fix or aside.fix, shown.how or aside.how
+    shown.meant = aside.meant and shown.meant  # who of the two names it without such words says that it is an issue
     shown.source = shown.source if shown.source == aside.source else "model+graph"
     return shown
 

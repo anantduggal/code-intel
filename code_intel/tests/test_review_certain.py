@@ -4,8 +4,53 @@ from __future__ import annotations
 
 import pytest
 
+from code_intel.review import certain as certainty
 from code_intel.review.certain import certain
+from code_intel.review.checks import ALL_CHECKS, Context, Index, run_checks
 from code_intel.review.engine import review
+from code_intel.review.issues import Issue
+
+
+def _of_every_check(ctx: Context, monkeypatch: pytest.MonkeyPatch) -> list[Issue]:
+    """What would be certain if no check was left out. One that is left out finds no error."""
+    left_out = [check for check in ALL_CHECKS if check not in certainty._CHECKS]
+    assert not [found for found in run_checks(ctx, left_out) if found.severity == "error"]
+    with monkeypatch.context() as patch:
+        patch.setattr(certainty, "_CHECKS", (*ALL_CHECKS, *(check for check in certainty._CHECKS if check not in ALL_CHECKS)))
+        return certain(ctx)
+
+
+def test_what_only_somebody_has_to_look_at_is_not_looked_for(git_repo, monkeypatch) -> None:
+    """The tests that reach each changed function were searched for, more than half of the work, and what came of it was thrown away."""
+    repo = git_repo("shop")
+    repo.write("pyproject.toml", '[project]\nname = "shop"\nversion = "1"\n')
+    repo.write("shop/__init__.py", 'from shop.cart import rate, total\n\n__all__ = ["rate", "total"]\n')
+    desk = (
+        "class Desk:\n    def pay(self, cart):\n        return 1\n\n\nclass Card(Desk):\n    def pay(self, cart):\n        return 2\n\n\n"
+    )
+    cart = "def rate(cart):\n    if cart:\n        return 1\n    return 2\n\n\ndef total(cart):\n    return 3\n"
+    repo.write("shop/cart.py", desk + cart)
+    repo.write(
+        "shop/pay.py",
+        "from shop.cart import rate, total\n\n\ndef pay(cart):\n    return total(cart) + rate(cart)\n\n\ndef ask(cart):\n    return rate(cart)\n",
+    )
+    repo.commit("a shop")
+    altered = desk.replace("    def pay(self, cart):\n        return 2", "    def pay(self, cart, tip):\n        return 2")
+    repo.write(
+        "shop/cart.py", altered + cart.replace("if cart:", "if not cart:").partition("def total")[0] + "def alone():\n    return 4\n"
+    )
+    repo.commit("another shop")
+    ctx = review(repo.path, "HEAD~1..HEAD", checks=()).context
+    of = {(found.rule, (found.symbol or "").split(":")[-2]) for found in run_checks(ctx)}
+    assert {("logic-flip", "rate"), ("new-dead-code", "alone"), ("override-drift", "Card.pay")} <= of, of
+    assert {("public-api-break", "total"), ("removed-still-referenced", "total")} <= of, (
+        of
+    )  # both speak of what is gone, and one finds an error
+    searched, search = list[str](), Index.selected_tests
+    monkeypatch.setattr(Index, "selected_tests", lambda ix, sid: (searched.append(sid) if ix is ctx.hix else None, search(ix, sid))[1])
+    found = certain(ctx)
+    assert not searched and [issue.symbol for issue in found] == ["total"]
+    assert found == _of_every_check(ctx, monkeypatch) and searched
 
 
 def test_a_call_that_no_longer_fits_and_a_name_that_is_gone_are_certain(git_repo):
@@ -84,7 +129,7 @@ MEANS_IT = {
 
 
 @pytest.mark.parametrize(("old", "new", "lines"), MEANS_IT.values(), ids=MEANS_IT)
-def test_a_name_that_went_is_an_error_only_where_the_line_means_it(git_repo, old, new, lines):
+def test_a_name_that_went_is_an_error_only_where_the_line_means_it(git_repo, monkeypatch, old, new, lines):
     repo = git_repo("shop")
     for path, text in old.items():
         repo.write(path, text)
@@ -92,7 +137,9 @@ def test_a_name_that_went_is_an_error_only_where_the_line_means_it(git_repo, old
     for path, text in new.items():
         repo.write(path, text)
     repo.commit("after")
-    found = certain(review(repo.path, "HEAD~1..HEAD", checks=()).context)
+    ctx = review(repo.path, "HEAD~1..HEAD", checks=()).context
+    found = certain(ctx)
+    assert found == _of_every_check(ctx, monkeypatch)
     assert {(c.path, c.line) for i in found for c in i.evidence} == lines
 
 

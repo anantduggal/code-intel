@@ -9,8 +9,9 @@ also where the change moves it. The program collects these words, and it looks i
 from __future__ import annotations
 
 import ast
+import math
 import re
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from operator import itemgetter
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, NamedTuple
@@ -56,6 +57,8 @@ MOST = 24_000  # characters of the author's words in the question, half of them 
 _DOCS = frozenset({".md", ".mdx", ".rst", ".adoc"})
 _STAY = (SEVERITIES[0], UNGRADED)  # what nobody graded can be as bad as anything
 _WORD = re.compile(r"\w+")
+_BESIDE = 5  # lines before and behind a quote: so far a sentence goes on that has its beginning or its end in it
+_NUMBER = re.compile(r"(?:^|(?<=\s))[+-]?b?\d+ \| ")  # before a line of the change, as the question and the tools show it
 _SENTENCE = re.compile(r"(?<=[.!?:;])\s+")
 _TEXTS = ("string", "concatenated_string")  # as the grammar of Python calls them
 #: What begins and ends a comment: it is no word of it, and stands between two lines of one sentence.
@@ -67,24 +70,27 @@ class Words(NamedTuple):
 
     at: str
     text: str
+    lines: tuple[str, ...] = ()  # one below the other, from *at* on
+    whole: str = ""  # of a quote: the sentences that it is from
 
 
-def collected(ctx: Context, description: str, near: Collection[str] = ()) -> list[Words]:
-    """All that the pull request says itself, as far as :data:`MOST` goes: what stands in the files *near* the points comes first."""
+def collected(ctx: Context, description: str, near: Collection[str] = (), *, is_asked: bool = True) -> list[Words]:
+    """All that the pull request says itself. *is_asked*: a model gets it in a question, so it goes as far as :data:`MOST`, what stands in the files *near* the points first,
+    and has nothing that stood in the project before. Who looks for a quote gets all of it, and asks for the sentences of that alone (:func:`_stood_before`)."""
     said = words_of(description)
-    out = [Words("description", _cut(said, MOST // 2))] if said else []
-    room, lines = MOST - sum(len(one.text) for one in out), dict[tuple[str, int], str]()
+    out = [Words("description", _cut(said, MOST // 2) if is_asked else said)] if said else []
+    room, lines = (MOST - sum(len(one.text) for one in out)) if is_asked else math.inf, dict[tuple[str, int], str]()
     for path in sorted(ctx.added_by_file, key=lambda path: (path not in near, path)):
         for line, text in _added_words(ctx, path):
             if (room := room - len(text) - 1) < 0:  # and the space between two lines
                 break
             lines[path, line] = text
-    old = _old(ctx, lines.values())
+    old = _old(ctx, lines.values()) if is_asked else set[str]()
     run: list[tuple[str, int, str]] = []
     for (path, line), text in [*((at, text) for at, text in lines.items() if text not in old), (("", 0), "")]:
         if run and (path, line) != (run[-1][0], run[-1][1] + 1):
             if len(one := " ".join(text for *_, text in run)) >= QUOTE_MIN:
-                out.append(Words(f"{run[0][0]}:{run[0][1]}", one))
+                out.append(Words(f"{run[0][0]}:{run[0][1]}", one, tuple(text for *_, text in run)))
             run = []
         run.append((path, line, text))
     return out
@@ -111,11 +117,57 @@ def meant(ctx: Context, answer: str, issues: Sequence[Issue], words: Sequence[Wo
     said: dict[int, list[Words | None]] = {}
     for row in rows:
         if isinstance(row, dict) and type(n := row.get("n")) is int and 1 <= n <= len(issues) and issues[n - 1].severity not in _STAY:
-            quote = _flat(row["words"]) if isinstance(row.get("words"), str) and row.get("harm") == "none" else ""
-            there = next((one for one in words if quote in _flat(one.text)), None) if len(quote) >= QUOTE_MIN else None
-            said.setdefault(n - 1, []).append(there and Words(there.at, quote))
-    agreed = {n: found[0] for n, found in said.items() if found[0] is not None and len(set(found)) == 1}
-    return {n: one for n, one in agreed.items() if one.at == "description" or not _stood_before(ctx, one.text)}
+            quote = row["words"] if isinstance(row.get("words"), str) and row.get("harm") == "none" else ""
+            said.setdefault(n - 1, []).append(_there(ctx, quote, words))
+    return _of_this_change(ctx, {n: found[0] for n, found in said.items() if len(set(found)) == 1})
+
+
+def as_handed_in(ctx: Context, issues: Sequence[Issue], description: str) -> dict[int, Words]:
+    """The same for issues that whoever found them handed in with the words of the author (``Issue.meant``)."""
+    words = collected(ctx, description, is_asked=False) if issues else []
+    return _of_this_change(ctx, {n: _there(ctx, issue.meant, words) for n, issue in enumerate(issues) if issue.severity not in _STAY})
+
+
+def _there(ctx: Context, quote: str, words: Sequence[Words]) -> Words | None:
+    """The *quote* and where the author says it; None where it stands nowhere, or is too short to tell. By its words alone: who copies them from the change copies the
+    marks of a comment and its breaks with them, or the number that a review writes before each line, and these are not in *words*."""
+    for text in dict.fromkeys((quote, _NUMBER.sub(" ", quote))):  # the author can have written what looks like such a number
+        said = _plain(text).strip()
+        if len(said) < QUOTE_MIN or (there := next((one for one in words if said in _plain(one.text)), None)) is None:
+            continue
+        if not there.lines:
+            return Words(there.at, _flat(text))
+        first, last = _span(said, there.lines)
+        near = there.lines[max(first - _BESIDE, 0) : last + 1 + _BESIDE]
+        old = _old(ctx, near)
+        left = " ".join(line for line in near if line not in old)
+        path, _, line = there.at.rpartition(":")
+        return Words(f"{path}:{int(line) + first}", _flat(text), whole=_whole(said, left) if said in _plain(left) else "")
+    return None
+
+
+def _span(said: str, parts: Sequence[str]) -> tuple[int, int]:
+    """The first and the last of the *parts* in which *said* stands, which is somewhere in all of them together."""
+    begins, place, inside = _plain(" ".join(parts)).index(said), 1, list[int]()
+    for n, part in enumerate(parts):
+        if size := len(_plain(part)) - 2:  # its words, without the blanks around them
+            if place < begins + len(said) and place + size > begins:
+                inside.append(n)
+            place += size + 1
+    return inside[0], inside[-1]
+
+
+def _whole(said: str, text: str) -> str:
+    """The sentences of the *text* in which *said* stands. A half of a new one can be a half of an old one, too."""
+    parts = _SENTENCE.split(text)
+    first, last = _span(said, parts)
+    return " ".join(parts[first : last + 1])
+
+
+def _of_this_change(ctx: Context, said: Mapping[int, Words | None]) -> dict[int, Words]:
+    return {
+        n: one for n, one in said.items() if one is not None and (one.at == "description" or not _stood_before(ctx, one.whole or one.text))
+    }
 
 
 def is_code(ctx: Context, path: str, line: int) -> bool:

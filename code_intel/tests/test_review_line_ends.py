@@ -27,7 +27,7 @@ CUTS = {
     "describe.py": (5, "the text of a pull request, and what git prints"),
     "fix_history.py": (1, GIT),
     "go_release.py": (1, GIT),
-    "graph_tools.py": (3, "what git prints, and the tools' own log"),
+    "graph_tools.py": (4, "what git prints, the tools' own log, and what codex writes down of its scripts"),
     "package_contracts.py": (1, "the first lines of a docstring, joined again"),
     "peers.py": (1, "the first line of a docstring"),
     "render.py": (1, "a text of the review itself"),

@@ -27,7 +27,8 @@ def _broken(ctx: Context) -> list[Broken]:
     """The judge reads the files of a working tree as they are at that moment, and the review has them as they were when it began."""
     head = ctx.head
     repo = ctx.base.repo or head.repo or head.copied or head.root
-    found = broken_lines(head.graph, repo, ctx.diff)
+    own = ctx.base.root.parent  # both sides of a review lie in it, and it is gone when the review is over
+    found = broken_lines(head.graph, repo, ctx.diff, own if ctx.base.sha != WORKTREE and own.is_dir() else None)
     if head.sha != WORKTREE:
         return found
     files = working_files(repo)

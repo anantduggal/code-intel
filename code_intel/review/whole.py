@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 import tomllib
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -37,7 +38,7 @@ LOCK_FILES = frozenset(tomllib.loads(Path(__file__).with_name("linguist.toml").r
 #: (36 reviews of 12 changes), and keeps its question, the answers of its tools and its own text in one conversation.
 SHARE = 4
 CHARS_PER_TOKEN = 3  # code has more tokens than prose: a part must fit, so the count is on the safe side
-_HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$")
+HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$")
 _HUNK_LINES = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _START = re.compile(r"[\w@#/<]")  # how a definition starts, with its decorators, attributes and comment; a closing bracket does not
 
@@ -131,6 +132,50 @@ def split(repo: Path, head_sha: str, diff: str, size: int, opens_files: bool = F
     return out
 
 
+def side_by_side(repo: Path, head_sha: str, diff: str, count: int, aside: Mapping[str, Mapping[str, int]], most: int) -> Whole:
+    """*diff* in at most *count* parts of about the same length, for as many readers who can open the project. Files that lie beside each other stay together, in git's
+    order. *aside*: the files that belong to others, a test or a page of the docs, each with how much it has to do with each file: it goes where the code is that it
+    is about, or else where there is most room. What no person wrote comes last, and only where a part has at most *most* characters with it."""
+    files = patches(diff)
+    tools = written_by_tools(repo, head_sha, [f.path for f in files])
+    own = [f for f in files if f.path not in tools and f.path not in aside] or [f for f in files if f.path not in tools]
+    size = sum(len(f.text) for f in own) // count + 1
+    while len(held := _filled(own, size)) > count:
+        size += size // 20 + 1
+    lengths = [sum(len(text) for _, text in part) for part in held]
+    rest = sorted((f for f in files if f not in own), key=lambda f: (f.path in tools, -len(f.text)))
+    out, full = Whole(), sum(len(f.text) for f in files if f.path not in tools) * 3 // 2 // count  # no part gets all of the tests
+    for file in rest:
+        near = aside.get(file.path, {})
+        links = [sum(near.get(path, 0) for path in {path for path, _ in part}) for part in held]
+        n = min(range(len(held)), key=lambda n: (lengths[n] + len(file.text) > full, -links[n], lengths[n]))
+        if file.path in tools and lengths[n] + len(file.text) > most:
+            out.unread[file.path] = tools[file.path]
+            continue
+        held[n].append((file.path, file.text))
+        lengths[n] += len(file.text)
+    order = {file.path: n for n, file in enumerate(files)}
+    for part in held:
+        part.sort(key=lambda one: order[one[0]])  # the pieces of one file keep their order
+        out.parts.append("".join(text for _, text in part))
+        out.paths.append(list(dict.fromkeys(path for path, _ in part)))
+    out.others = [_others(files, tools, out, n, True) for n in range(len(held))] if len(held) > 1 else [""] * len(held)
+    return out
+
+
+def _filled(files: Sequence[Patch], size: int) -> list[list[tuple[str, str]]]:
+    """The files in parts of at most *size* characters, one after the other; a file that is longer is cut. A single line that is longer stands whole."""
+    out, last = list[list[tuple[str, str]]](), size
+    for file in files:
+        for text in cut_file(file.text, size):
+            if last + len(text) > size:
+                out.append([])
+                last = 0
+            out[-1].append((file.path, text))
+            last += len(text)
+    return out
+
+
 def about(diff: str, paths: set[str], size: int) -> str:
     """*diff* for a model that checks what was said of *paths*: all of it where it fits in *size* characters; else the files of
     *paths* first, then as many others as fit whole, and the names of the rest."""
@@ -168,7 +213,10 @@ def _others(files: list[Patch], tools: dict[str, str], whole: Whole, n: int, ope
         + ("; you can open them as they are after the change" if opens_files else "")
         + ". A problem between this part and another one is yours to report."
     ]
+    texts = dict[str, str]()  # a file of a very large change comes in pieces, each as a diff of its own
     for file in files:
+        texts[file.path] = texts.get(file.path, "") + file.text
+    for file in [Patch(path, text) for path, text in texts.items()]:
         if file.path in tools:
             continue
         if file.path in paths[n]:
@@ -176,7 +224,7 @@ def _others(files: list[Patch], tools: dict[str, str], whole: Whole, n: int, ope
             lines += [f"- {file.path} goes on in the other parts, at its lines {', '.join(rest)}"] if rest else []
             continue
         rows = _rows(file.text)
-        hunks = [m for row in rows if (m := _HUNK.match(row))]
+        hunks = [m for row in rows if (m := HUNK.match(row))]
         places = list(dict.fromkeys(place for m in hunks if (place := " ".join(m[3].split())[:80])))
         added, gone = (sum(row.startswith(sign) and not row.startswith(sign * 3) for row in rows) for sign in "+-")
         lines.append(f"- {file.path} (+{added} -{gone})" + (f": {'; '.join(places)}" if places else ""))
@@ -211,7 +259,7 @@ def _as_hunk(old: int, new: int, place: str, rows: list[str]) -> str:
 def _cut(hunk: str, size: int) -> list[str]:
     """A hunk in hunks of at most *size* characters (a single longer line stays whole), with line numbers that are right."""
     first, *rows = _rows(hunk)
-    m = _HUNK.match(first)
+    m = HUNK.match(first)
     if len(hunk) <= size or m is None:
         return [hunk]
     old, new, out = int(m[1]), int(m[2]), []
