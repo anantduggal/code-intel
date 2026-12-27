@@ -660,7 +660,8 @@ def _goes_out(
         said = ""
         if (left := tools.left(draw)) is not None and left < SOON_OVER:
             text += f"\n\n[About {max(left, 0):.0f} seconds are left for questions. Ask for the last that you need in one call, then {tools.first}write your answer.]"
-    text, shown = "\n\n".join(filter(None, (said, text))), tools.saw(draw, sites(text))
+    text = "\n\n".join(filter(None, (said, text)))
+    tools.saw(draw, shown := sites(text))
     for one, each in went.items():
         one.note(one.as_noted(each, len(each.text)))
 
@@ -775,7 +776,7 @@ class GraphTools:
         self._server: socketserver.ThreadingUnixStreamServer | None = None
         self._lock = threading.Lock()
         self._draws = 0
-        self._sites: dict[int, set[str]] = {}
+        self._sites: dict[int, Counter[str]] = {}  # draw -> each place that an answer has shown, and how many of them did
         self._since: dict[int, float] = {}  # draw -> when it asked first
         self._open: Counter[int] = Counter()  # draw -> its calls that wait for their answer
         self._counted: set[int] = set()  # draws whose turn has asked something by now
@@ -998,21 +999,17 @@ class GraphTools:
             return f"{text}\n\n[{said}]" if said else text, went, paid
 
     def take_back(self, draw: int, paid: _Paid, shown: set[str]) -> None:
-        """Nobody has heard an answer: what was *paid* for it and the places that it alone has *shown*."""
+        """Nobody has heard an answer: what was *paid* for it and the places that it has *shown*. What another one shows, too, stays shown."""
         with self._lock:
             self._given[draw] -= paid.wide
             self._exact[draw] -= paid.exact
-            self._sites[draw] -= shown
+            self._sites[draw] -= Counter(shown)
             if paid.ends:
                 self._ends.pop(draw, None)
 
-    def saw(self, draw: int, found: set[str]) -> set[str]:
-        """Those of them that no answer has shown before."""
+    def saw(self, draw: int, found: set[str]) -> None:
         with self._lock:
-            seen = self._sites.setdefault(draw, set())
-            new = found - seen
-            seen |= found
-            return new
+            self._sites.setdefault(draw, Counter()).update(found)
 
     def keep(self, draw: int, begun: float, said: dict[str, Any]) -> dict[str, Any]:
         """Note one call: when it came, in seconds from the first one of its draw, how long its answer took, and what was asked."""

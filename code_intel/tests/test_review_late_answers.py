@@ -3,6 +3,7 @@ was ready soon after, and the review took it for given: the agent paid for it, a
 
 from __future__ import annotations
 
+import io
 import json
 import signal
 import socket
@@ -317,6 +318,23 @@ def test_what_no_later_answer_brought_is_told_and_no_whole_review(change, monkey
     said = _run(repo, monkeypatch, capsys, ask)
     assert [run.complete for run in runs] == [False]
     assert "it never got the answer to changes(), which was not ready in time" in said["open"], said["open"]
+
+
+def test_a_place_that_was_heard_of_stays_shown_when_another_answer_with_it_is_lost(agent) -> None:
+    """An issue that cites a place which no answer has shown counts as unverified."""
+    heard = list[str]()
+    with agent(lambda: LIST) as (tools, ask):
+
+        class _Gone(io.BytesIO):
+            def write(self, _line: Any) -> int:
+                heard.append(ask("context", symbol="total"))  # between the booking of the lost one and its writing
+                raise BrokenPipeError
+
+        asked = {"tool": "context", "args": {"symbol": ["total", "pay"]}, "draw": 1}
+        gt.serve_one(tools, io.BytesIO(json.dumps(asked).encode() + b"\n"), _Gone())
+        shown = tools.draw(1)["sites"]
+    assert "shop/cart.py" in heard[0] and "def pay(" not in heard[0]
+    assert shown == sorted(gt.sites(heard[0]))  # and what the lost one alone had is not
 
 
 def test_who_goes_away_before_the_answer_leaves_no_traceback(agent, capfd) -> None:
