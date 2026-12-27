@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from code_intel.freshness.seen import Seen
 from pipeline.fingerprint import BuildManifest
 from pipeline.languages.of_file import as_text_says, suffix
-from pipeline.source import python_tree
+from pipeline.source import python_tree, read_source
 from search.text_repr import resolve_source_path, resolve_source_paths
 
 if TYPE_CHECKING:
@@ -117,7 +117,7 @@ class Source:
                 node.parameters,
             )
             row = again
-        return row if path is None or not there or _is_certain(source := path.read_bytes(), _ending(path, source), row) else None
+        return row if path is None or not there or _is_certain(source := read_source(path), _ending(path, source), row) else None
 
     def why_gone(self, row: Row) -> str:
         """Why :meth:`now` finds no symbol, and where it was."""
@@ -125,7 +125,7 @@ class Source:
         was = f"In the last build it began at line {row[_LINE]}."
         if path is None or not path.is_file():
             return f"{row[_PATH]} is not there as a file of the project now. {was}"
-        source = path.read_bytes()
+        source = read_source(path)
         fault = _fault(source, _ending(path, source))
         if fault is not None:
             return f"{row[_PATH]}: its parser cannot read line {fault}, so which lines are the code of this is not certain. {was}"
@@ -137,14 +137,14 @@ class Source:
         if row[_LINE] is None or path is None or not path.is_file():
             return None
         first, last = row[_LINE], row[_END] or row[_LINE]
-        source = path.read_bytes()
+        source = read_source(path)
         first = _with_head(source, _ending(path, source), first, last)
         return Code(row[_PATH], first, _lines(source)[first - 1 : last])
 
     def lines_of(self, file_paths: Collection[str]) -> dict[str, list[str]]:
         """The lines of each of these files that is there to be read."""
         found = resolve_source_paths(file_paths, self.roots)
-        return {path: _lines(place.read_bytes()) for path, place in found.items() if place.is_file()}
+        return {path: _lines(read_source(place)) for path, place in found.items() if place.is_file()}
 
     def edited(self, file_paths: Collection[str]) -> set[str]:
         """Those of the files that are known to have changed since the build read them."""

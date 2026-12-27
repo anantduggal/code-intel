@@ -15,6 +15,7 @@ import pytest
 from tree_sitter import Parser
 
 from code_intel.constants import EdgeType, NodeKind
+from code_intel.review import flows
 from pipeline.build import build_languages, legacy_plans
 from pipeline.languages import load_plugins
 from pipeline.parse_cache import cached_parse, parse_session
@@ -83,6 +84,26 @@ def test_a_whole_file_keeps_every_symbol_and_call_and_records_its_gaps(git_repo)
     assert any(b == "shop.cart:helper" for a, b in named if a.endswith(":File"))  # the module-level starred call
     [file_node] = [n for n in graph.iter_nodes() if n.kind == NodeKind.FILE and n.file_path == "shop/cart.py"]
     assert (file_node.metadata or {}).get("parse_gaps") == [[8, 8, "unstarred"], [14, 14, "unstarred"]]
+
+
+@pytest.mark.parametrize("encoding", ("utf-8", "latin-1", "cp1252"))
+def test_review_keeps_python_names_and_calls_in_the_declared_encoding(git_repo, encoding):
+    repo = git_repo("encoded")
+    source = f"# coding: {encoding}\ndef grün():\n    return 1\n\n\ndef caller():\n    return 'é', grün()\n"
+    (repo.path / "encoded.py").write_bytes(source.encode(encoding))
+    repo.write("other.py", "VALUE = 1\n")
+    repo.commit("base")
+    repo.write("other.py", "VALUE = 2\n")
+    repo.commit("head")
+
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, _):
+        assert report.context is not None
+        index = report.context.hix
+        assert "encoded.py:grün:Function" in index.nodes
+        calls = [edge for edge in index.outgoing["encoded.py:caller:Function"] if edge.type == EdgeType.CALLS]
+        assert [(edge.target_id, (edge.metadata or {})["call_at"]) for edge in calls] == [
+            ("encoded.py:grün:Function", [7, 16]),
+        ]
 
 
 def test_a_file_cpython_rejects_is_still_left_out_and_says_why():

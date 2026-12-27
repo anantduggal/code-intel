@@ -26,6 +26,7 @@ IS_ASKED = "asks for the program, too"
 OF_SYMBOLS = "of files that have symbols in the graph: one without an ending is a program"
 WHY = {
     "pipeline/languages/of_file.py:is_python_text": "the place itself",
+    "pipeline/source.py:source_utf8": "a coding cookie is read in Python source and stubs, and the first line can name Python without an ending",
     "code_intel/review/sources.py:is_python": IS_ASKED,
     "code_intel/review/file_values.py:file_values": IS_ASKED,
     "code_intel/review/config_keys.py:file_type": "of a path alone; who has the revision asks it first",
