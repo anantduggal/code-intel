@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import fields
 from pathlib import Path
@@ -219,8 +220,7 @@ class Around:
         try:
             self._process.wait(GRACE)
         except subprocess.TimeoutExpired:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(self._process.pid, signal.SIGKILL)  # and the model's program, which it cannot end any more
+            _kill_review(self._process.pid)
             self._process.wait()
         self._watch.join()
 
@@ -290,6 +290,30 @@ def _command(repo: Path, report: Report, model: str, cache: Path | None, says: P
 def _leads(said: dict[str, Any]) -> list[dict[str, Any]]:
     """All that the program noticed by itself, and whether the model says that it holds: a note names this list where it has no room for each."""
     return [{key: row.get(key) for key in ("path", "line", "side", "what", "holds")} for row in said.get("leads") or []]
+
+
+def _kill_review(pid: int) -> None:
+    """The stopped review cannot reap its separate Git groups. End those owned groups too."""
+    try:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pid, signal.SIGSTOP)  # no review worker can start a new group while it is being listed
+        lines = subprocess.check_output(["/bin/ps", "-axo", "pid=,ppid=,pgid="], text=True, timeout=1).split("\n")
+        children: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        for line in filter(str.strip, lines):
+            child, parent, group = map(int, line.split())
+            children[parent].append((child, group))
+        behind = [pid]
+        while behind:
+            for child, group in children.pop(behind.pop(), ()):
+                behind.append(child)
+                if child == group:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(group, signal.SIGKILL)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass  # The review's own group can still be stopped if the process table is unavailable.
+    finally:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pid, signal.SIGKILL)
 
 
 def _issues(rows: list[Any]) -> tuple[list[Issue], int]:

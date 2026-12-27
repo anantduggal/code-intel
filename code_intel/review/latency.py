@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from contextvars import copy_context
 from typing import TypeVar
+
+from code_intel.review.children import current
 
 _First = TypeVar("_First")
 _Second = TypeVar("_Second")
@@ -14,7 +17,7 @@ _Result = TypeVar("_Result")
 def together(first: Callable[[], _First], second: Callable[[], _Second]) -> tuple[_First, _Second]:
     """Overlap two independent reads, joining both before the caller mutates the report."""
     with ThreadPoolExecutor(max_workers=1) as pool:
-        pending = pool.submit(second)
+        pending = pool.submit(copy_context().run, second)
         return first(), pending.result()
 
 
@@ -36,7 +39,13 @@ def in_order(calls: Sequence[Callable[[], _Result]], workers: int) -> list[_Resu
     if workers <= 1 or len(calls) <= 1:
         return [call() for call in calls]
     with ThreadPoolExecutor(max_workers=min(workers, len(calls))) as pool:
-        futures = [pool.submit(call) for call in calls]
+
+        def run(call: Callable[[], _Result]) -> _Result:
+            if (children := current.get()) is not None:
+                children.check()
+            return call()
+
+        futures = [pool.submit(copy_context().run, run, call) for call in calls]
         done, _ = wait(futures, return_when=FIRST_EXCEPTION)
         if any(f.exception() is not None for f in done):
             for f in futures:

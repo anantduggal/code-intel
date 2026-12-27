@@ -34,6 +34,7 @@ from code_intel.review.backend import (
     why_it_ended,
 )
 from code_intel.review.checks import Context, build_context, is_test_path, span
+from code_intel.review.children import Children, current
 from code_intel.review.code_of import lines_given, named_place
 from code_intel.review.coverage import coverage
 from code_intel.review.describe import parse
@@ -550,16 +551,16 @@ def _leave_out(found: Flows, new: Sequence[Issue], meant: Mapping[int, on_purpos
 
 
 @contextmanager
-def _beside(stopped: threading.Event, many: int = 1) -> Iterator[ThreadPoolExecutor]:
+def _beside(stopped: Children, many: int = 1) -> Iterator[ThreadPoolExecutor]:
     """A thread for a run of the model, or *many*. When the review ends before it, also by a stop, it hears so by *stopped* and is waited for: it ends the model's
     program, and a second stop does not come between."""
-    pool = ThreadPoolExecutor(many)
+    pool = ThreadPoolExecutor(many, initializer=lambda: current.set(stopped))
     try:
         yield pool
     finally:
-        stopped.set()
         with stop_waits():
-            pool.shutdown()
+            stopped.stop()
+            pool.shutdown(cancel_futures=True)
 
 
 def _by_tools(repo: Path, report: Report, change: str) -> dict[str, str]:

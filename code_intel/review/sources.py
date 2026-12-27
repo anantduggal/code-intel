@@ -14,9 +14,11 @@ from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Self
+from weakref import WeakKeyDictionary
 
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
+from code_intel.review.children import Children, current, run_git, start_git
 from pipeline.languages.of_file import LANGUAGE
 from pipeline.repo_files import RepoReads
 from pipeline.scan import read_file
@@ -60,7 +62,7 @@ def _identity(path: Path) -> tuple[int, int] | None:
 
 def stored(repo: Path, rel_path: str) -> bytes | None:
     """The bytes that git holds of a file of the working tree, without the changes of the disk."""
-    said = subprocess.run(["git", "cat-file", "blob", f":./{rel_path}"], cwd=repo, capture_output=True, check=False)
+    said = run_git(["git", "cat-file", "blob", f":./{rel_path}"], cwd=repo)
     return said.stdout if said.returncode == 0 else None
 
 
@@ -165,6 +167,7 @@ class Snapshot:
 #: this many, idle ones close (a long-running server reviews many commits); a reader in use is never closed
 MAX_READERS = 8
 _READERS: dict[tuple[str, str], _Blobs] = {}
+_REVIEW_READERS: WeakKeyDictionary[Children, dict[tuple[str, str], _Blobs]] = WeakKeyDictionary()
 _READERS_LOCK = threading.Lock()
 
 
@@ -176,9 +179,7 @@ class _Blobs:
     def __init__(self, repo: Path, sha: str) -> None:
         self.sha = sha
         self.lock = threading.Lock()
-        self.proc = subprocess.Popen(
-            ["git", "cat-file", "--batch"], cwd=repo, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
-        )
+        self.proc = start_git(["git", "cat-file", "--batch"], cwd=repo, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     def read(self, rel_path: str) -> bytes | None:
         """The file's bytes at the commit; None when git says it is absent there or not a file. Raises OSError when
@@ -213,19 +214,35 @@ class _Blobs:
         try:
             self.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
+            self.kill()
+        finally:
+            if (children := current.get()) is not None:
+                children.forget(self.proc)
+
+    def kill(self) -> None:
+        if (children := current.get()) is None:
             self.proc.kill()
+        else:
+            children.kill_git(self.proc)
+        self.proc.wait()
+        if children is not None:
+            children.forget(self.proc)
 
 
 def read_blob(repo: Path, sha: str, rel_path: str) -> bytes | None:
     """*rel_path*'s bytes at commit *sha*: None only when git says it is absent there or not a file. A reader that
     fails mid-read is dropped and the read retried once on a fresh one; past that, one ``git cat-file blob`` reads it."""
+    children = current.get()
     for _ in range(2 if "\n" not in rel_path else 0):  # the batch protocol is line-based
         reader = _reader(repo, sha)
         try:
-            return reader.read(rel_path)
+            data = reader.read(rel_path)
+            if children is not None:
+                children.check()
+            return data
         except (OSError, ValueError):
             _drop(repo, sha, reader)
-    res = subprocess.run(["git", "cat-file", "blob", f"{sha}:{rel_path}"], cwd=repo, capture_output=True, timeout=60, check=False)
+    res = run_git(["git", "cat-file", "blob", f"{sha}:{rel_path}"], cwd=repo, timeout=60)
     return res.stdout if res.returncode == 0 else None
 
 
@@ -236,15 +253,26 @@ def read_text(repo: Path, sha: str, rel_path: str) -> str | None:
     return None if data is None else data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _readers() -> dict[tuple[str, str], _Blobs]:
+    children = current.get()
+    if children is None:
+        return _READERS
+    children.check()
+    return _REVIEW_READERS.setdefault(children, {})
+
+
 def _reader(repo: Path, sha: str) -> _Blobs:
     key = (str(repo), sha)
     with _READERS_LOCK:
-        reader = _READERS.get(key)
+        readers = _readers()
+        reader = readers.get(key)
         if reader is None or reader.proc.poll() is not None:
-            reader = _READERS[key] = _Blobs(repo, sha)
-            idle = [(k, r) for k, r in _READERS.items() if r is not reader and r.lock.acquire(blocking=False)]
-            for k, r in idle[: max(0, len(_READERS) - MAX_READERS)]:  # the oldest idle ones
-                del _READERS[k]
+            if reader is not None:
+                reader.close()
+            reader = readers[key] = _Blobs(repo, sha)
+            idle = [(k, r) for k, r in readers.items() if r is not reader and r.lock.acquire(blocking=False)]
+            for k, r in idle[: max(0, len(readers) - MAX_READERS)]:  # the oldest idle ones
+                del readers[k]
                 r.close()
             for _, r in idle:  # a thread that took a closed one before this fails its write, and retries afresh
                 r.lock.release()
@@ -253,10 +281,11 @@ def _reader(repo: Path, sha: str) -> _Blobs:
 
 def _drop(repo: Path, sha: str, reader: _Blobs) -> None:
     with _READERS_LOCK:
-        if _READERS.get((str(repo), sha)) is reader:
-            del _READERS[(str(repo), sha)]
-    reader.proc.kill()
-    reader.proc.wait()
+        children = current.get()
+        readers = _READERS if children is None else _REVIEW_READERS.get(children, {})
+        if readers.get((str(repo), sha)) is reader:
+            del readers[(str(repo), sha)]
+    reader.kill()
 
 
 atexit.register(lambda: [r.close() for r in list(_READERS.values())])

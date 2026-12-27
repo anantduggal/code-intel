@@ -38,6 +38,7 @@ from code_intel.freshness.revisions import STATE_DIR, LinkedState, make_state_di
 from code_intel.git_settings import without_writing
 from code_intel.gitref import unknown
 from code_intel.graph import GraphReader, KnowledgeGraph
+from code_intel.review.children import run_git
 from code_intel.review.scratch import PREFIX, STALE_AFTER_S, ScratchDir, stop_waits
 from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, one_line_end, read_listed, stored
 from code_intel.review.sources import read_blob as read_blob
@@ -87,7 +88,7 @@ def git(repo: Path, *args: str, check: bool = True, binary: bool = False, stdin:
     review. No hook of the repository runs: a diff of the open folder can start one. *ok*: the exit codes that are no failure."""
     plain = ["-c", "core.hooksPath=/dev/null", *PLAIN_SETTINGS.get(args[0], ()), args[0], *PLAIN_GIT.get(args[0], ())]
     try:
-        res = subprocess.run(["git", *plain, *args[1:]], cwd=repo, capture_output=True, check=False,
+        res = run_git(["git", *plain, *args[1:]], cwd=repo,
                              input=stdin.encode() if stdin is not None else None, timeout=timeout,
                              env=os.environ | dict(env) if env else None)
     except subprocess.TimeoutExpired:

@@ -75,7 +75,7 @@ def program(git_repo, tmp_path, monkeypatch):
     monkeypatch.setenv("CODE_INTEL_TEST_ISSUE", json.dumps(ISSUE))
     monkeypatch.setenv("PYTHONPATH", str(HERE))
 
-    def start(played: str, *more: str, writing: float | None = None) -> subprocess.Popen[str]:
+    def start(played: str, *more: str, writing: float | None = None, own_group: bool = False) -> subprocess.Popen[str]:
         codex = tmp_path / "bin" / "codex"
         codex.parent.mkdir(exist_ok=True)
         codex.write_text(f"#!{sys.executable}\n{PLAYED}{played}")
@@ -84,7 +84,12 @@ def program(git_repo, tmp_path, monkeypatch):
         how = "import code_intel.review.flows as f, code_intel.review.one_reader as one"
         how += f"; one.WRITING = {writing if writing is not None else 'one.WRITING'}; f.main({asked!r}, one.review, one.questions)"
         return subprocess.Popen(
-            [sys.executable, "-P", "-c", how], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            [sys.executable, "-P", "-c", how],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            process_group=0 if own_group else None,
         )
 
     return start
