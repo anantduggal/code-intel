@@ -1,8 +1,8 @@
-"""The first step of a review: a model reads the pull request alone.
+"""The pull request as the model gets it.
 
-It has what a reviewer has who sees a pull request and not the project: what its author says, the diff, and the changed files, whole. Nothing that
-code-intel knows is in its question, so a review is never worse for having the code graph: what this step finds stays, and the graph adds what
-cannot be seen from here (:mod:`code_intel.review.flows`). It needs no graph, so it is asked at once, while the graph is built."""
+It has what a reviewer has who sees a pull request and not the project: what its author says, the diff, and the code around each change, but for a part of a large
+change, of which the agent opens that code itself; without a graph the changed files, whole. No finding of code-intel is in it: what the program noticed stands
+below (:mod:`code_intel.review.one_reader`)."""
 
 from __future__ import annotations
 
@@ -10,16 +10,13 @@ import math
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from itertools import zip_longest
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.review import cited
-from code_intel.review.after import one_list
 from code_intel.review.checks import is_test_path
-from code_intel.review.issues import Issue, as_said
-from code_intel.review.llm import _answer_rows, _ask, _issue_row, _readable, issues_prompt
+from code_intel.review.llm import _issue_row, issues_prompt
 from code_intel.review.whole import CHARS_PER_TOKEN, HUNK, Whole, patches, room, side_by_side, split, written_by_tools
 from pipeline.doc_paths import is_docs
 
@@ -32,7 +29,6 @@ if TYPE_CHECKING:
 class Questions:
     texts: list[str]  # one, or one for each part of a change that the model cannot hold in one (:func:`code_intel.review.whole.split`)
     whole: Whole = field(default_factory=Whole)  # those parts, and the files whose change is in none, or not all of it
-    shown: set[str] = field(default_factory=set)  # the files that stand in them whole
 
 
 #: Tokens of a change, with the code around it, up to which one reader with the graph gets it whole, and in how many parts a longer one is read at most.
@@ -41,13 +37,13 @@ class Questions:
 ONE_READER, MOST_READERS = 22_000, 3
 
 
-def questions(repo: Path, report: Report, change: str, says: str, model: str, *, near: bool = False) -> Questions:
-    """*change*: the text of the diff. *says*: what its author writes about it. The changed files stand below the diff, the shortest first, as many as
-    there is room for. *near*, for a reader who can look at the rest himself: of each file only the code around what is changed (:func:`near_the_change`), and of a
-    large change each reader gets a part."""
+def questions(repo: Path, report: Report, change: str, says: str, model: str) -> Questions:
+    """*change*: the text of the diff. *says*: what its author writes about it. Below the diff stands of each changed file the code around
+    what is changed (:func:`near_the_change`), for the agent can open the rest, and of a large change each agent gets a part. Where there is no graph to ask, the files
+    stand there whole, the shortest first, as many as there is room for."""
     whole = split(repo, report.head_sha, change, room(model))
-    out = _questions(repo, report, whole, says, model, near)
-    if not near or (ctx := report.context) is None or len(out.texts) != 1:
+    out = _questions(repo, report, whole, says, model)
+    if (ctx := report.context) is None or len(out.texts) != 1:
         return out
     if not whole.unread.keys().isdisjoint(
         whole.paths[0]
@@ -59,7 +55,7 @@ def questions(repo: Path, report: Report, change: str, says: str, model: str, *,
     if count < 2:
         return out
     whole = side_by_side(repo, report.head_sha, change, count, _aside(ctx), ONE_READER * CHARS_PER_TOKEN)
-    return _questions(repo, report, whole, says, model, near)
+    return _questions(repo, report, whole, says, model)
 
 
 def on_one_line(text: str, paths: Iterable[str]) -> str:
@@ -81,15 +77,15 @@ def _aside(ctx: Context) -> dict[str, dict[str, int]]:
     return {path: dict(found) for path, found in out.items()}
 
 
-def _questions(repo: Path, report: Report, whole: Whole, says: str, model: str, near: bool) -> Questions:
+def _questions(repo: Path, report: Report, whole: Whole, says: str, model: str) -> Questions:
     lines_of = cited.sides(report, repo)
     said = f"{issues_prompt(facts=False, form='brief')}\n\n## What the author says\n{says.strip() or '(nothing)'}\n"
     out = Questions([], whole)
     tools = written_by_tools(repo, report.head_sha, [path for paths in whole.paths for path in paths])
     for diff, paths, others in zip(whole.parts, whole.paths, whole.others, strict=True):
-        shown = numbered(diff) if near else diff
+        shown = numbered(diff)
         text = "\n".join([said, f"## The diff\n{shown}", *([others] if others else []), ""])
-        if near and report.context is not None:
+        if report.context is not None:
             around = near_the_change(report.context, [path for path in paths if path not in tools], room(model) - len(shown))
             out.texts.append(
                 text + (around if len(whole.parts) == 1 else "")
@@ -101,7 +97,6 @@ def _questions(repo: Path, report: Report, whole: Whole, says: str, model: str, 
             if len(code) <= left:
                 left -= len(code)
                 text += f"\n## {path}, whole, after the change\n{code}\n"
-                out.shown.add(path)
         out.texts.append(text)
     named = {path for paths in whole.paths for path in paths}
     out.texts = [on_one_line(text, named) for text in out.texts]
@@ -177,38 +172,8 @@ def _is_text(lines: list[str]) -> bool:
     return bool(lines) and not any("\0" in line for line in lines)
 
 
-def answers(asked: Questions, model: str, complete: Callable[[str, str], str]) -> list[str | Exception]:
-    """An answer to each question, all asked at the same time, or why it has none that can be read. Where none has one, the first error ends the review."""
-    if not asked.texts:
-        return []  # nobody could read a file of it (Questions.whole.unread)
-    [said], _ = _ask(_readable(complete, _rows), asked.texts, model, 1)
-    return said
-
-
-def _rows(answer: str) -> list[dict[str, object]] | None:
-    """The points of an answer; None where it is none, also where none of them has a sentence: then it says something in another form."""
-    rows = _answer_rows(answer)
-    return rows if not rows or any(row.get(key) for row in rows for key in SENTENCE) else None
-
-
 #: Where a point has its sentence (:func:`code_intel.review.llm._issue_row`).
 SENTENCE = ("what", "title", "body", "description", "message", "explanation")
-
-
-def issues(said: Sequence[str | Exception], report: Report, repo: Path, model: str, *, named: bool = True) -> list[Issue]:
-    """What the answers name, the worst of each part first; each with the code that stands at the places that it cites. *named*: with the function that each stands in, for which the files are parsed: never beside the building of a graph, which keeps its parsed
-    files in one place for all threads."""
-    lines_of, parts = cited.sides(report, repo), list[list[dict[str, Any]]]()
-    for answer in (one for one in said if isinstance(one, str)):
-        claims = [claim_of(row, lines_of) for row in _rows(answer) or []]
-        parts.append([claim for claim in claims if claim is not None])
-    found = [(n, claim) for row in zip_longest(*parts) for n, claim in enumerate(row) if claim is not None]
-    claims = [claim for _, claim in found]
-    answer = as_said(report, cited.named(repo, report, claims) if named else claims, model)
-    for issue, (n, _) in zip(answer.issues, found, strict=True):
-        issue.asking = n
-    one_list(answer)  # what two parts say of one place is one
-    return answer.issues
 
 
 def claim_of(row: dict[str, Any], lines_of: Callable[[str, str], list[str]]) -> dict[str, Any] | None:

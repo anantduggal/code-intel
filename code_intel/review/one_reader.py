@@ -1,13 +1,15 @@
-"""The review as one run of a model, beside the one in two steps (:mod:`code_intel.review.flows`), which is as it was.
+"""The review as one run of a model that searches the code graph.
 
-Who sees the fault of a pull request has to be the one who can look: the line that decides it often stands in no changed file. So the model gets the question of the
-first step, letter for letter (:mod:`code_intel.review.alone`), and in the same run the graph's tools (:mod:`code_intel.review.graph_tools`), with which it can read
+Who sees the fault of a pull request has to be the one who can look: the line that decides it often stands in no changed file. So the model gets the pull request
+(:mod:`code_intel.review.alone`), and in the same run the graph's tools (:mod:`code_intel.review.graph_tools`), with which it can read
 whatever a model with the project open to it could read. It asks as often as it wants, and what a review may cost ends it. What the program itself is certain of
-stands below as leads. There is no second step, and no question before or after it.
+stands below as leads. There is no question before or after it.
 
     python -P -m code_intel.review.one_reader --repo .. --base .. --head .. --model .. --out ..
 
-The arguments are those of ``flows``. With ``--out`` codex keeps its own record of the run there, with the times, the tokens of each round and what it says of its thinking."""
+It prints one JSON object. On its standard error it says each step, and "asks the model" right before it does: until then it can be ended at no cost. Exit 2: there is no
+review, and the last line of the standard error says why; where the model was asked, the JSON names what the program noticed, not checked. It ends when its input is closed
+(``--stays``: not). With ``--out`` codex keeps its own record of the run there, with the times, the tokens of each round and what it says of its thinking."""
 
 from __future__ import annotations
 
@@ -33,12 +35,10 @@ from code_intel.review.certain import certain
 from code_intel.review.checks import Context, is_test_path
 from code_intel.review.flows import (
     AGAIN,
-    CODE,
     CUT,
     FOR_WRITING,
     SECONDS,
     WRITING,
-    First,
     Flows,
     Unread,
     _apart,
@@ -56,7 +56,7 @@ from code_intel.review.flows import (
     _opened,
     _without_what_was_handed_in_as_meant,
     graphs,
-    left_of,
+    left_after,
     main,
     on_one_line,
     read_answer,
@@ -65,7 +65,7 @@ from code_intel.review.graph_tools import Clock, GraphTools
 from code_intel.review.issues import Issue, as_one
 from code_intel.review.llm import AT_ONCE, _answer_object, in_parts, unread_in
 from code_intel.review.model import Report
-from code_intel.review.price import Reply, Use
+from code_intel.review.price import Use
 from code_intel.review.scratch import scratch_folder
 from code_intel.review.snapshot import WORKTREE
 from code_intel.review.start import MOST_LEADS, Lead, altered, front, tried
@@ -78,7 +78,7 @@ OFFERED = (graph_tools.CHANGES, "context", "callers", "search", "impact", graph_
 MOST_RULED_OUT = 12
 MOST_AWAY = 60  # files that are named where the change does not stand in the question whole
 
-#: What stands below the question of the first step.
+#: What stands below the pull request.
 LOOK = """
 ## You are an agent: search the project
 Above stand{above}; the number before a line is its place in the new file, b48 one in the old file. The whole project is open to you through code-intel's graph, which has this change built into it. You decide what to look at, and \
@@ -180,15 +180,14 @@ class Run:
 
 
 def _question(ctx: Context | None, text: str, leads: Sequence[Lead], missing: Collection[str]) -> tuple[str, int, int]:
-    """The question of the first step with all that a reader who can look gets besides; how many tokens it has, and how many the reader may read with it. *missing*: the
+    """The question with all that an agent who can look gets besides the pull request; how many tokens it has, and how many the reader may read with it. *missing*: the
     files of the change that do not stand in it whole."""
     size = estimate_tokens(text)
     if ctx is None:
         return text, size, size
     # what this run may cost is what a whole review may, also where it reads one part of three: with less it could not look around. The question is paid for like all that is
     # read, and there is one answer
-    limits = left_of([Use("", int(size / CODE))], [text], once=True)
-    reads = size + int(limits.reads * (1 - FOR_WRITING))
+    reads = size + int(left_after(size) * (1 - FOR_WRITING))
     away = [path for path in missing if not (is_test_path(path) or is_docs(path))]
     asked = text + LOOK.format(
         most=graph_tools.MOST_AT_ONCE,
@@ -220,21 +219,16 @@ def _run(
     model: str,
     seconds: float,
     out: Path | None,
-    given: Reply | None,
     changes: Callable[[], str],
     missing: Collection[str],
     stopped: threading.Event,
 ) -> Run:
-    """Ask once. *changes*: what the change alters in the graph, for when the agent asks for it. *missing*: the files that do not stand in the question whole. *out*: a folder that keeps the question, each call, the events, the answer and codex's own record. *given*: the answer, which nobody is asked for then.
-    *stopped*: nobody waits for the answer any more, so the model's program is ended."""
+    """Ask once. *changes*: what the change alters in the graph, for when the agent asks for it. *missing*: the files that do not stand in the question whole. *out*: a folder that keeps the question, each call, the events, the answer and codex's own record. *stopped*: nobody waits for the answer any more, so the model's program is ended."""
     asked, size, reads = _question(report.context, text, leads, missing)
     keep = partial(_keep, out)
     keep("question.txt", asked)
-    if given is not None:
-        said, is_cut = _finished(given)
-        return Run(said, read_answer(said, report, repo, model), given.use, left=CUT if is_cut else "", is_ended=is_cut)
-    with GraphTools(report, repo, OFFERED, Clock(seconds, None, reads, size, AGAIN), changes) as tools:
-        draw, tools.asks_of_changes = tools.next_draw(), False
+    with GraphTools(report, repo, OFFERED, Clock(seconds, reads, size, AGAIN), changes) as tools:
+        draw = tools.next_draw()
         summary = ['model_reasoning_summary="detailed"'] if out is not None else []  # it alters no question
         mcp = [*(tools.overrides(draw) if report.context is not None else []), *_effort(model), *summary]
         keep(
@@ -289,15 +283,12 @@ def review(
     model: str,
     *,
     says: str = "",
-    given: Reply | None = None,
     cache: Path | None = None,
     seconds: float = SECONDS,
     out: Path | None = None,
     strict: bool = False,
-    early: Callable[[Flows], None] = lambda _found: None,
 ) -> Flows:
-    """The review by one reader. The arguments are those of :func:`code_intel.review.flows.review`; there is no first step to be *early* with. Where the graph cannot be built,
-    the model has the pull request alone, and that is told."""
+    """The review. Where the graph cannot be built, the model has the pull request alone, and that is told."""
     begun, stopped, failed = time.perf_counter(), threading.Event(), list[str]()
     known: dict[str, Any] = {}
     with scratch_folder() as scratch, ExitStack() as end, _beside(stopped, AT_ONCE) as pool:  # who asks the graph ends before it goes
@@ -338,7 +329,7 @@ def review(
             """What the change alters, but for what stands in the parts of the others alone."""
             others = {path for paths in asked.whole.paths for path in paths} - set(own)
             others |= {old for path in others if (old := renamed.get(path))}
-            return altered(ctx, there, numbers=False, without=others) if ctx is not None and (there := of.result()) is not None else ""
+            return altered(ctx, there, without=others) if ctx is not None and (there := of.result()) is not None else ""
 
         said = [seen.submit(changes, paths) for paths in asked.whole.paths]
         repeated = seen.submit(lambda: candidates(ctx) if ctx is not None else [])
@@ -354,7 +345,6 @@ def review(
                     model,
                     seconds,
                     folder,
-                    given if n == 0 else None,
                     said[n].result,
                     list(read.unread),
                     stopped,
@@ -386,7 +376,7 @@ def review(
 def _asked(
     repo: Path, report: Report, change: str, says: str, model: str, failed: list[str]
 ) -> tuple[Read, list[Issue], list[Lead], alone.Questions, Around | None]:
-    """What is read of the *change*, what the program is certain of, that as leads, and the question of the first step; and the links of the change, where they
+    """What is read of the *change*, what the program is certain of, that as leads, and the question; and the links of the change, where they
     choose what is read. What else the graph knows of it is looked up while the agent reads."""
     ctx, how = report.context, (change, _by_tools(repo, report, change), most_lines(repo))
     read, links = Read(change), None
@@ -394,7 +384,7 @@ def _asked(
         links = tried(failed, lambda: Around(ctx), None) if ctx is not None else None
         read = read_of(*how, ctx, links)
     sure = tried(failed, lambda: certain(ctx), [])[:MOST_LEADS] if ctx is not None else []
-    return read, sure, [_lead(issue) for issue in sure], alone.questions(repo, report, read.text, says, model, near=True), links
+    return read, sure, [_lead(issue) for issue in sure], alone.questions(repo, report, read.text, says, model), links
 
 
 def _found(
@@ -409,7 +399,7 @@ def _found(
     open_: list[str],
     says: str,
 ) -> Flows:
-    """One list of what the runs gave, in the form of the review in two steps."""
+    """One list of what the runs gave."""
     problems, notes = unread_in(asked.whole, [[one.answer if isinstance(one, Run) else one for one in runs]])
     for one, paths in zip(runs, asked.whole.paths, strict=True):
         if isinstance(one, Run) and one.is_ended:  # else a gate opens for what nobody read to its end
@@ -429,10 +419,8 @@ def _found(
     second.open = [second.left] if second.left else []
     second.leads = [row | {"by": "program"} for row in _checked(said.get("leads"), leads, report.context, sure)]
     second.looked = len({place[0] for one in done for place in _opened(report, one.calls)}) if report.context is not None else 0
-    found = _joined(First(read, asked, [], [], [], problems, notes), second, sure, open_, report, repo)
-    if report.context is None:  # then nothing of the runs is taken over there
-        found.issues, found.uses, found.answer = second.issues, second.uses, second.answer
-    else:
+    found = _joined(read, asked.whole, second, sure, report, open_, problems, notes)
+    if report.context is not None:
         _without_what_was_handed_in_as_meant(found, report.context, says)
     found.steps, found.ruled_out = len(runs), _ruled_out(done)
     return found
@@ -468,11 +456,8 @@ def _list_of(said: object) -> list[dict[str, Any]]:
     return [row if isinstance(row, dict) else {"what": row} for row in said] if isinstance(said, list) else []
 
 
-def questions(
-    repo: Path, base: str, head: str, model: str, *, says: str = "", given: Reply | None = None, cache: Path | None = None
-) -> list[str]:
-    """What would be asked, letter for letter. *given* changes nothing: there is one step."""
-    del given
+def questions(repo: Path, base: str, head: str, model: str, *, says: str = "", cache: Path | None = None) -> list[str]:
+    """What would be asked, letter for letter."""
     known: dict[str, Any] = {}
     with graphs(repo, base, head, cache, lambda report, change: known.update(change=change)) as (report, _):
         read, _sure, leads, asked, _ = _asked(repo, report, known["change"], says, model, [])
@@ -480,4 +465,4 @@ def questions(
 
 
 if __name__ == "__main__":
-    main(run=review, ask=questions)
+    main(None, review, questions)

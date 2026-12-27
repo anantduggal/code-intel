@@ -1,5 +1,5 @@
-"""What stands below a pull request when a model reads it with the code graph: what is altered and new, and the code of the places that this touches,
-each with the question that it raises. One test for each way that leads from a change to such a place."""
+"""What the agent hears when it asks what a change alters: each thing that is altered or new, and the places that this touches, each with the question that it
+raises. One test for each way that leads from a change to such a place."""
 
 from __future__ import annotations
 
@@ -7,25 +7,29 @@ import os
 import re
 import subprocess
 import sys
-from collections import Counter
+from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
 
 import pytest
 
-from code_intel.advanced.budget import estimate_tokens
 from code_intel.pr import fields
-from code_intel.review import code_of, flows, graph_tools, unread
-from code_intel.review.code_view import View, in_the_change
-from code_intel.review.start import altered, front, start
+from code_intel.review import code_of, flows, graph_tools, one_reader, start
+from code_intel.review.certain import certain
+from code_intel.review.code_view import in_the_change
+from code_intel.review.model import Report
+from code_intel.review.start import altered, front
 from code_intel.review.ways import relying
+from code_intel.tests.lines_shown import opened
 
 
 @pytest.fixture
 def start_of(git_repo):
-    """The text for a change of *old* to *new* (None: the file goes), with what stands in the change itself left out."""
+    """What the agent hears of a change of *old* to *new* (None: the file goes), and below it each place that the ways found, with its question and its lines."""
 
-    def of(old: dict[str, str], new: dict[str, str | None], tokens: int = 20_000, *, bare: bool = False, numbers: bool = False) -> str:
+    def of(old: dict[str, str], new: dict[str, str | None]) -> str:
         repo = git_repo("shop")
         for path, text in old.items():
             repo.write(path, text)
@@ -33,17 +37,43 @@ def start_of(git_repo):
         for path, text in new.items():
             repo.write(path, text) if text is not None else repo.remove(path)
         repo.commit("after")
-        with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
+        with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, _):
             assert report.context is not None
-            made = start(report.context, None if bare else in_the_change(change), tokens)
-            text = made.text
-            for n, lead in enumerate(
-                made.leads if not numbers else (), 1
-            ):  # its question stands in the list in front, and here only its number
-                text = text.replace(f"    > lead {n}\n", f"    > {lead.asks}\n")
-            return text
+            found = front(report.context)
+            out = [altered(report.context, found), "\n"]
+            for place in sorted(found.places, key=lambda place: place.rank):
+                code = report.context.head.lines(place.path)
+                out.append(f"### {place.path}\n    > {' '.join(place.question.split())}\n")
+                out += [f"{n:>5} | {code[n - 1]}\n" for n in place.lines or (1,)]
+            return "".join(out)
 
     return of
+
+
+def _question(repo) -> str:
+    """What the agent reads first: what a check of the graph is certain of stands in it as leads."""
+    [asked] = one_reader.questions(repo.path, "HEAD~1", "HEAD", "gpt-6.2-sol")
+    return asked
+
+
+@contextmanager
+def _reviewed(repo) -> Iterator[Report]:
+    """The graph as the agent asks it: the checks have run over it, so it has the places that used what is gone."""
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, _):
+        assert report.context is not None
+        certain(report.context)
+        yield report
+
+
+def _claims(repo) -> dict[str, set[str]]:
+    """What a way is certain of, with the places that it claims it of."""
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, _):
+        assert report.context is not None
+        out = defaultdict[str, set[str]](set)
+        for place in front(report.context).places:
+            if place.claims:
+                out[place.claims] |= {f"{place.path}:{line}" for line in place.lines}
+        return out
 
 
 TOTAL = "def total(items):\n    if not items:\n        return None\n    return sum(items)\n"
@@ -57,23 +87,42 @@ def test_who_relies_on_it_stands_there_with_its_code_and_its_question(start_of):
     text = start_of({"cart.py": TOTAL, "pay.py": PAY, "api.py": API, "test_cart.py": TEST}, {"cart.py": RAISES})
     assert "- total (cart.py:1), lines 3\n" in text and "now raises ValueError" in text and "relied on at pay.py:5\n" in text, text
     assert "reached from  [GET /pay] pay_route (api.py:9) -> pay (pay.py:4) -> total (cart.py:1)" in text, text
-    assert "### pay.py\n    4 | def pay(items):\n    > calls total (" in text and "does it still hold here" in text, text
-    assert "    5 |     due = total(items)\n    6 |     if due is None:" in text and "test_cart.py" not in text
+    assert "### pay.py\n    > calls total (" in text and "does it still hold here" in text, text
+    assert "    5 |     due = total(items)\n" in text and "test_cart.py" not in text
 
 
-def test_what_stands_in_the_change_is_not_shown_again(start_of):
-    text = start_of({"cart.py": TOTAL, "pay.py": PAY}, {"cart.py": RAISES})
-    assert "### cart.py" not in text
-    long = "def total(items):\n" + "".join(f"    items = [*items, {n}]\n" for n in range(20)) + "    return sum(items)\n"
-    text = start_of({"cart.py": long, "pay.py": PAY}, {"cart.py": long.replace("return sum(items)", "return 2")})
-    assert "### cart.py\n    1 | def total(items):" in text and "   18 |     items = [*items, 16]" in text and "   20 | " not in text, text
-
-
-def test_what_has_no_room_is_named(start_of):
+def test_of_many_who_rely_on_it_eight_are_named_and_the_rest_counted(start_of):
     users = {f"pay_{n}.py": PAY.replace("def pay", f"def pay_{n}") for n in range(12)}
-    text = start_of({"cart.py": TOTAL} | users, {"cart.py": RAISES}, tokens=450)
+    text = start_of({"cart.py": TOTAL} | users, {"cart.py": RAISES})
     assert "relied on at pay_0.py:5, " in text and " and 4 more: callers(name)" in text, text
-    assert "NO ROOM for the code at " in text and "pay_11.py:5" in text and "### pay_0.py" in text and len(text) < 4 * 700
+
+
+def test_a_way_from_where_something_starts_is_told_up_to_six_calls_long(start_of):
+    """A longer one says nothing any more, and a search for it would go through the whole project."""
+
+    def files(calls: int) -> dict[str, str]:
+        steps = {f"s{n}.py": f"from s{n - 1} import s{n - 1}\n\n\ndef s{n}(items):\n    return s{n - 1}(items)\n" for n in range(2, calls)}
+        first = {"s1.py": "from cart import total\n\n\ndef s1(items):\n    return total(items)\n"}
+        return (
+            {"cart.py": TOTAL}
+            | first
+            | steps
+            | {"api.py": API.replace("from pay import pay", f"from s{calls - 1} import s{calls - 1} as pay")}
+        )
+
+    for calls, is_told in ((6, True), (7, False)):
+        text = start_of(files(calls), {"cart.py": RAISES})
+        assert ("reached from  [GET /pay] pay_route" in text) == is_told and "relied on at s1.py:5" in text, text
+
+
+def test_what_has_no_room_is_named(start_of, monkeypatch):
+    monkeypatch.setattr(start, "_FACTS", 200)
+    cart = "\n\n".join(TOTAL.replace("total", f"total_{n}") for n in range(12))
+    pay = f"from cart import {', '.join(f'total_{n}' for n in range(12))}\n\n\ndef pay(items):\n    return {' + '.join(f'total_{n}(items)' for n in range(12))}\n"
+    text = start_of({"cart.py": cart, "pay.py": pay}, {"cart.py": cart.replace("return None", "raise ValueError('empty')")})
+    told, _, named = text.partition("Also altered, no room to say more: ")
+    left = re.findall(r"total_\d+", named.partition("\n")[0])
+    assert left and sorted({*re.findall(r"- (total_\d+) ", told), *left}) == sorted(f"total_{n}" for n in range(12)), text
 
 
 def test_who_makes_a_class_relies_on_its_constructor(start_of):
@@ -116,44 +165,37 @@ def test_who_carries_the_siblings_of_a_new_field_is_asked_whether_it_knows_that_
         {"options.py": options, "copy.py": copy, "one.py": one, "knows.py": knows}, {"options.py": f"{options}        self.notes = ''\n"}
     )
     asks = "    > has to do with host, port of Options, and not with its new notes: does it have to know that?\n"
-    assert text.count("not with its new notes") == 1 and f"{asks}    6 |     new.host = old.host" in text, text
+    assert text.count(asks) == 1 and f"{asks}    6 |     new.host = old.host" in text, text
     assert "    7 |     new.port = old.port" in text
 
 
-def test_what_claims_nothing_is_no_lead_and_a_part_of_a_function_says_so(git_repo):
-    """``pay`` calls ``total`` without what that asks for now: a lead. That it is called at all, has a sister, or raises where it gave ``None``, is none:
-    that is asked beside the code. The place lies deep in a long function."""
-    long = "from cart import total\n\n\ndef pay(items):\n" + "".join(f"    n{n} = {n}\n" for n in range(60)) + "    due = total(items)\n"
-    long += "".join(f"    m{n} = {n}\n" for n in range(60)) + "    return due\n"
-    for n, (new, leads) in enumerate(
-        ((TOTAL.replace("(items)", "(items, day)", 1), 1), (RAISES, 0), (TOTAL.replace("sum(items)", "sum(items) + 0"), 0))
+def test_who_does_not_fit_any_more_is_claimed_and_who_is_only_asked_is_not(git_repo):
+    """``pay`` calls ``total`` without what that asks for now: that is claimed. That it is called at all, has a sister, or raises where it gave ``None``, is a question."""
+    unfit = "does not fit `total` any more: missing required argument 'day'"
+    for n, (new, claims) in enumerate(
+        (
+            (TOTAL.replace("(items)", "(items, day)", 1), {unfit: {"pay.py:5"}}),
+            (RAISES, {}),
+            (TOTAL.replace("sum(items)", "sum(items) + 0"), {}),
+        )
     ):
         repo = git_repo(f"shop{n}")
         repo.write("cart.py", TOTAL)
-        repo.write("pay.py", long)
+        repo.write("pay.py", PAY)
         repo.commit("before")
         repo.write("cart.py", new)
         repo.commit("after")
-        with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
-            assert report.context is not None
-            made = start(report.context, in_the_change(change), 500)
-        unfit = "does not fit `total` any more: missing required argument 'day'"
-        assert [(lead.places, lead.what) for lead in made.leads] == [([("pay.py", 65)], unfit)] * leads
-        assert ("    > lead 1\n   65 |     due = total(items)" in made.text) == bool(leads), made.text
-        assert re.search(r"\n\.\.\. \[pay: lines 4, \d+-\d+ of 4-126\](\n|$)", made.text), made.text
+        assert _claims(repo) == claims
 
 
-def test_what_is_only_laid_out_anew_and_what_a_function_calls_its_own_is_no_lead(git_repo):
+def test_what_is_only_laid_out_anew_and_what_a_function_calls_its_own_is_not_claimed(git_repo):
     repo = git_repo("shop")
     repo.write("cart.py", "LIMIT = 3\n\n\ndef total(items, day):\n    ids = list(items)\n    return sum(ids)\n")
     repo.write("pay.py", "from cart import LIMIT, total\n\n\ndef pay(items):\n    ids = [LIMIT]\n    return total(items, ids)\n")
     repo.commit("before")
     repo.write("cart.py", "def total(\n    items,\n    day,\n):\n    return sum(items)\n")
     repo.commit("after")
-    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
-        assert report.context is not None
-        made = start(report.context, in_the_change(change), sure=[])
-    assert [lead.what.partition(",")[0] for lead in made.leads] == ["still says `LIMIT`"], made.leads
+    assert {claim.partition(",")[0] for claim in _claims(repo)} == {"still says `LIMIT`"}
 
 
 def test_only_a_definition_or_a_key_that_went_is_a_name_that_is_gone(git_repo):
@@ -166,18 +208,11 @@ def test_only_a_definition_or_a_key_that_went_is_a_name_that_is_gone(git_repo):
     repo.write("conf.yml", "name: x\n")
     repo.write("new.yml", text)
     repo.commit("after")
-    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
+    assert _claims(repo) == {"still says `wait_days`, gone from conf.yml: it may find nothing now, or something else": {"app.py:2"}}
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, _):
         assert report.context is not None
-        made = start(report.context, in_the_change(change))
-    assert [lead.what for lead in made.leads] == ["still says `wait_days`, gone from conf.yml: it may find nothing now, or something else"]
-    assert not any(word in place.question for place in made.places for word in ("SOFTWARE", "due_date", "paidAt")), made.places
-
-
-def test_a_question_that_stands_for_many_places_stands_once(start_of):
-    users = {f"pay_{n}.py": PAY.replace("def pay", f"def pay_{n}") for n in range(4)}
-    text = start_of({"cart.py": TOTAL} | users, {"cart.py": TOTAL.replace("sum(items)", "sum(items) + 1")})
-    assert text.count("does it still hold here") == 1 and "by their number there:\nQ1. calls total, which is changed" in text, text
-    assert text.count("    > Q1\n    5 |     due = total(items)") == 4
+        places = front(report.context).places
+    assert not any(word in place.question for place in places for word in ("SOFTWARE", "due_date", "paidAt")), places
 
 
 def test_a_sister_is_who_reads_the_same_field_or_calls_the_same_function(start_of):
@@ -217,7 +252,7 @@ def test_a_sister_is_who_reads_the_same_field_or_calls_the_same_function(start_o
 )
 def test_who_hands_a_function_over_and_what_stands_beside_it_in_the_list(start_of, ending, steps, app, at):
     text = start_of(
-        {f"steps.{ending}": steps, f"app.{ending}": app}, {f"steps.{ending}": steps.replace("return world.b", "return world.c")}, bare=True
+        {f"steps.{ending}": steps, f"app.{ending}": app}, {f"steps.{ending}": steps.replace("return world.b", "return world.c")}
     )
     assert f"relied on at app.{ending}:{at}" in text and f"\n{at:>5} | {app.splitlines()[at - 1]}" in text, text
     asks = f"    > a sister of second, not changed (handed over beside it at app.{ending}:{at}): does it have to follow?"
@@ -259,7 +294,7 @@ def test_what_the_changed_lines_call_and_what_the_function_calls_elsewhere(start
     rate = "def rate(kind):\n    if kind == 'gold':\n        return None\n    return 3\n\n\ndef publish(kind):\n    return {'kind': kind}\n"
     pay = "from rate import publish, rate\n\n\ndef pay(kind):\n    due = 1\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n    return publish(kind)\n"
     text = start_of({"rate.py": rate, "pay.py": pay}, {"pay.py": pay.replace("due = 1", "due = 2 * rate(kind)")})
-    assert "it calls: rate can give None" in text and "    3 |         return None" in text, text
+    assert "it calls: rate can give None" in text, text
     assert "    > called by pay, on a line that is not changed: does it get what is new?\n    7 | def publish(kind):" in text, text
 
 
@@ -273,7 +308,16 @@ def test_what_the_changed_lines_call_and_what_the_function_calls_elsewhere(start
     ids=["a constant", "a function", "a function that is called"],
 )
 def test_of_what_is_new_the_end_that_is_missing_is_said(start_of, more, said):
-    assert said in (text := start_of({"cart.py": TOTAL, "pay.py": PAY}, {"cart.py": f"{TOTAL}\n{more}"}, bare=True)), text
+    assert said in (text := start_of({"cart.py": TOTAL, "pay.py": PAY}, {"cart.py": f"{TOTAL}\n{more}"})), text
+
+
+def test_of_a_new_constant_in_java_nobody_says_that_it_has_no_reader(start_of):
+    """The graph has none of those who read one there."""
+    shop = "class Shop {\n    static int due() {\n        return 1;\n    }\n}\n"
+    text = start_of(
+        {"Shop.java": shop}, {"Shop.java": shop.replace("{\n    static", "{\n    static final int LIMIT = 3;\n\n    static", 1)}
+    )
+    assert "LIMIT" in text and "no reader of it" not in text, text
 
 
 def test_a_class_of_the_same_shape_that_lacks_the_new_member_is_named(start_of):
@@ -332,27 +376,7 @@ def test_changed_lines_outside_of_any_function_are_a_place_too(start_of):
     rate = "def rate(kind):\n    if kind == 'gold':\n        return None\n    return 3\n"
     job = "from rate import rate\n\nprint(1)\n"
     text = start_of({"rate.py": rate, "job.py": job}, {"job.py": job.replace("print(1)", "print(2 * rate('gold'))")})
-    assert "- the top of the file (job.py:1), lines 3\n  it calls: rate can give None" in text and "    3 |         return None" in text, (
-        text
-    )
-
-
-def test_the_view_takes_the_first_rank_first_and_goes_on_with_what_fits(git_repo):
-    repo = git_repo("shop")
-    repo.write("a.py", "".join(f"a_{n} = {n}\n" for n in range(1, 41)))
-    repo.write("b.py", "b_1 = 1\nb_2 = 2\n")
-    repo.commit("before")
-    repo.write("b.py", "b_1 = 1\nb_2 = 3\n")
-    repo.commit("after")
-    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, _change):
-        assert report.context is not None
-        view = View(report.context.hix, {"b.py": {2}})
-        view.want((2,), "a.py", range(1, 41))
-        view.want((1,), "a.py", (7, 8, 11, 99))
-        view.want((3,), "b.py", (1, 2))
-        view.note("a.py", 8, "why")
-        view.fill(100)
-        assert view.text() == "### a.py\n    7 | a_7 = 7\n    > why\n    8 | a_8 = 8\n...\n   11 | a_11 = 11\n\n### b.py\n    1 | b_1 = 1"
+    assert "- the top of the file (job.py:1), lines 3\n  it calls: rate can give None" in text, text
 
 
 def test_the_lines_that_stand_in_a_change():
@@ -434,7 +458,7 @@ def test_the_same_change_has_the_same_question_each_time(git_repo):
         sys.executable,
         "-P",
         "-m",
-        "code_intel.review.flows",
+        "code_intel.review.one_reader",
         "--repo",
         str(repo.path),
         "--base",
@@ -454,34 +478,7 @@ def test_the_same_change_has_the_same_question_each_time(git_repo):
         ).stdout
         for seed in ("1", "2", "3")
     }
-    assert len(said) == 1 and b"still says `name_3`" in said.pop()
-
-
-def test_every_place_has_its_line_before_any_has_more(start_of):
-    """Three users of a hundred lines each in little room: each is there with the line that decides, and none at length."""
-    filler = "".join(f"    x_{n} = {n}\n" for n in range(100))
-    users = {f"pay_{n}.py": f"from cart import total\n\n\ndef pay_{n}(items):\n{filler}    return total(items)\n" for n in range(3)}
-    text = start_of({"cart.py": TOTAL} | users, {"cart.py": RAISES}, tokens=700)
-    assert text.count("  105 |     return total(items)") == 3 and "NO ROOM" not in text and len(text) < 4 * 700, text
-    assert "   40 |" not in text
-    text = start_of({"cart.py": TOTAL} | users, {"cart.py": RAISES}, tokens=6_000)
-    assert text.count("   40 |     x_35 = 35") == 3, text  # and where there is room, the whole of it
-
-
-def test_the_ninth_place_with_the_same_question_is_named_and_not_shown(start_of):
-    users = {f"pay_{n}.py": PAY.replace("def pay", f"def pay_{n}") for n in range(10)}
-    text = start_of({"cart.py": TOTAL} | users, {"cart.py": RAISES})
-    assert (
-        text.count("### pay_") == 8 and " and 2 more: callers(name)" in text and "NO ROOM for the code at pay_8.py:5, pay_9.py:5" in text
-    ), text
-
-
-def _listed(repo) -> list[str]:
-    """The rows of LEADS in the text that the model reads: each with its number, what may be wrong, and the places."""
-    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
-        assert report.context is not None
-        text = flows.question(report, change, sure=flows.certain(report.context)).text
-    return text.partition("## LEADS\n")[2].partition("\n\n## ")[0].split("\n")
+    assert len(said) == 1 and all(said)
 
 
 def test_an_interface_of_go_that_asks_for_more_is_told_at_the_values_without_it(git_repo) -> None:
@@ -497,8 +494,8 @@ def test_an_interface_of_go_that_asks_for_more_is_told_at_the_values_without_it(
     repo.commit("before")
     repo.write("shop/shop.go", shop.replace(asks, asks.replace(" }", "; Shut() error }")) + "func (Cart) Shut() error { return nil }\n")
     repo.commit("after")
-    told = [re.search(r"no such method: (.*) At (.*?)(?: in \w+)?$", row) for row in _listed(repo)]
-    assert [found.groups() for found in told if found] == [("`Order`", "use/use.go:7"), ("`Gift`", "use/use.go:9")]
+    told = {claim.partition("no such method: ")[2]: at for claim, at in _claims(repo).items() if "no such method: " in claim}
+    assert told == {"`Order`": {"use/use.go:7"}, "`Gift`": {"use/use.go:9"}}
 
 
 def test_every_line_that_does_not_fit_any_more_is_told_with_what_is_wrong(git_repo):
@@ -539,37 +536,14 @@ def test_every_line_that_does_not_fit_any_more_is_told_with_what_is_wrong(git_re
     repo.write("shop/cart.py", cart)
     repo.write("shop/near.py", near.format(2))
     repo.commit("after")
-    rows = _listed(repo)
+    claims = _claims(repo)
     for word, at in {
         "price": [f"{path}:6" for path in calls],
         "rate": [f"{path}:5" for path in takes],
         "fee": [f"shop/often.py:{n}" for n in (5, 11, 17)],
         "weight": ["shop/near.py:7"],
     }.items():
-        said = re.findall(r"([\w/]+\.py):(\d+(?:, \d+)*)", " ".join(row for row in rows if f"`{word}`" in row))
-        assert set(at) <= {f"{path}:{line}" for path, lines in said for line in lines.split(", ")}, (word, rows)
-
-
-def test_a_line_that_a_check_is_sure_of_stands_in_no_other_lead(git_repo):
-    """A constant of Go that goes: its check is certain, and the search for the word finds the same lines, in a test, too. The model gets each of
-    them, more than a finding shows without it."""
-    repo = git_repo("shop")
-    core = "package shop\n\nconst Limit = 5\n\nvar other = 6\n"
-    for path, text in {
-        "go.mod": "module example.com/shop\n\ngo 1.24\n",
-        "core.go": core,
-        "pay.go": "package shop\n\nfunc pay() (sum int) {\n" + "\tsum += Limit\n" * 25 + "\treturn\n}\n",
-        "pay_test.go": 'package shop\n\nimport "testing"\n\nfunc TestPay(t *testing.T) {\n\tif pay() != Limit+1 {\n\t\tt.Fail()\n\t}\n}\n',
-    }.items():
-        repo.write(path, text)
-    repo.commit("before")
-    repo.write("core.go", core.replace("const Limit = 5\n\n", ""))
-    repo.commit("after")
-    rows = _listed(repo)
-    said = Counter(
-        f"{path}:{line}" for path, lines in re.findall(r"(\w+\.go):(\d+(?:, \d+)*)", "\n".join(rows)) for line in lines.split(", ")
-    )
-    assert said == Counter([*(f"pay.go:{n}" for n in range(4, 29)), "pay_test.go:6"]) and "does not give `Limit`" in rows[0], rows
+        assert set(at) <= {place for claim, places in claims.items() if f"`{word}`" in claim for place in places}, (word, claims)
 
 
 def test_a_name_that_all_the_project_uses_is_told_in_part_and_counted(git_repo):
@@ -584,8 +558,7 @@ def test_a_name_that_all_the_project_uses_is_told_in_part_and_counted(git_repo):
     repo.commit("before")
     repo.write("shop/core.py", "def price(a, b):\n    return a * b\n")
     repo.commit("after")
-    rows = _listed(repo)
-    [row] = [row for row in rows if "`price`" in row and "pay_0.py" in row]
+    [row] = [row for row in _question(repo).split("\n") if "`price`" in row and "pay_0.py" in row]
     assert re.search(r"and 50 more in \d files: callers\(name\) has them", row) and "test_pay" not in row and row.count(".py:") < 12, row
 
 
@@ -618,11 +591,11 @@ def test_who_asks_for_the_rest_of_a_long_lead_gets_each_place_of_a_name_that_is_
     for path, text in after.items():
         repo.write(path, text)
     repo.commit("after")
-    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
-        assert "callers(name) has them" in flows.question(report, change, sure=flows.certain(report.context)).text
+    assert "callers(name) has them" in _question(repo)
+    with _reviewed(repo) as report:
         for asked in ("price", "shop.core.price", "shop/core.py:price:Function"):
             said = graph_tools.answer(report, repo.path, "callers", {"symbol": asked})
-            seen = unread.opened(said, users)
+            seen = opened(said, users)
             assert all(set(range(5, 25)) <= seen[path] for path in users), said
             # of a bare name that two others have it asks which is meant, as it does without the places
             rest = "ask again with one id" if beside[1:] and asked == "price" else "The price is net."
@@ -649,15 +622,14 @@ def test_no_place_of_what_is_gone_lies_where_no_line_is_any_more(git_repo):
     repo.remove("shop/was.py")
     repo.write("shop/now.py", use + "    x()\n")
     repo.commit("after")
-    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
-        flows.question(report, change, sure=flows.certain(report.context))
+    with _reviewed(repo) as report:
         said = graph_tools.answer(report, repo.path, "callers", {"symbol": "price"})
         lines = {"shop/short.py": {1, 2}, "shop/now.py": {1, *range(5, 41)}}
-        seen = unread.opened(said, [*lines, "shop/gone.py", "shop/was.py"])
+        seen = opened(said, [*lines, "shop/gone.py", "shop/was.py"])
         assert {path: at for path, at in seen.items() if at} == lines, said
 
 
-def test_who_asks_for_the_rest_of_a_lead_on_a_constant_gets_it_too(git_repo):
+def test_who_asks_for_the_users_of_a_constant_that_is_gone_gets_each(git_repo):
     """In TypeScript and Rust a constant is no symbol of the graph, and what uses it is found by the word."""
     repo = git_repo("shop")
     repo.write("core.ts", "export const LIMIT = 5;\nexport const OTHER = 6;\n")
@@ -669,8 +641,7 @@ def test_who_asks_for_the_rest_of_a_lead_on_a_constant_gets_it_too(git_repo):
     repo.commit("before")
     repo.write("core.ts", "export const OTHER = 6;\n")
     repo.commit("after")
-    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
-        assert "callers(name) has them" in flows.question(report, change, sure=flows.certain(report.context)).text
+    with _reviewed(repo) as report:
         assert graph_tools.answer(report, repo.path, "callers", {"symbol": "LIMIT"}).count("x += LIMIT;") == 180
 
 
@@ -686,8 +657,7 @@ def test_a_name_with_a_dollar_that_is_gone_has_its_own_places(git_repo):
     repo.commit("before")
     repo.write("core.ts", "export const OTHER = 7;\n")
     repo.commit("after")
-    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
-        flows.question(report, change, sure=flows.certain(report.context))
+    with _reviewed(repo) as report:
         for asked, use in {
             "LIMIT": "x += LIMIT;",
             "LIMIT$": "x -= LIMIT$;",
@@ -707,8 +677,7 @@ def test_each_file_that_uses_what_is_gone_is_named(git_repo):
     repo.commit("before")
     repo.write("core.py", COST)
     repo.commit("after")
-    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
-        flows.question(report, change, sure=flows.certain(report.context))
+    with _reviewed(repo) as report:
         said = graph_tools.answer(report, repo.path, "callers", {"symbol": "price"})
         assert all(path.rpartition("/")[2] in said for path in users) and len(said) < 30_000, said[:9_000]
     many = code_of._by_folder({f"{top}/{n}/a_file_with_a_long_name_{n}.py": [0] for top in ("lib", "app") for n in range(400)})
@@ -728,26 +697,25 @@ def test_what_callers_says_beside_the_places_of_what_is_gone(git_repo):
     repo.commit("before")
     repo.write("shop/core.py", "class Order:\n    pass\n\n\nclass Cart:\n    def cost(self):\n        return 2\n")
     repo.commit("after")
-    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
-        flows.question(report, change, sure=flows.certain(report.context))
+    with _reviewed(repo) as report:
 
         def said(symbol):
             return graph_tools.answer(report, repo.path, "callers", {"symbol": symbol})
 
         assert said("package.json") == code_of.callers(report.context.hix, "package.json")
         assert "it defines no symbol named `price`" in said("Order.price") and "`Cart.price`, gone from shop/core.py" in said("Order.price")
-        assert set(range(5, 185)) <= unread.opened(said(list(names)), ["shop/pay.py"])["shop/pay.py"], said(list(names))
+        assert set(range(5, 185)) <= opened(said(list(names)), ["shop/pay.py"])["shop/pay.py"], said(list(names))
 
 
 def test_a_name_that_the_language_reads_is_not_said_to_have_no_reader(start_of):
-    text = start_of({"cart.py": TOTAL, "pay.py": PAY}, {"cart.py": f"__all__ = ['total']\n__version__ = '1'\n{TOTAL}"}, bare=True)
+    text = start_of({"cart.py": TOTAL, "pay.py": PAY}, {"cart.py": f"__all__ = ['total']\n__version__ = '1'\n{TOTAL}"})
     assert "no reader of it" not in text, text
 
 
 def test_what_others_rely_on_comes_first_in_what_is_said(start_of):
     new = "".join(f"def a_{n}(x):\n    return x + {n}\n\n\n" for n in range(60))
-    text = start_of({"zebra.py": TOTAL, "pay.py": PAY.replace("cart", "zebra")}, {"zebra.py": RAISES, "apple.py": new}, tokens=900)
-    assert text.startswith("- total (zebra.py:1)") and "Also altered, no room to say more: " in text, text
+    text = start_of({"zebra.py": TOTAL, "pay.py": PAY.replace("cart", "zebra")}, {"zebra.py": RAISES, "apple.py": new})
+    assert text.startswith("- total (zebra.py:1)") and "- a_59 (apple.py:237)" in text, text
 
 
 def test_a_function_in_a_file_with_a_new_name_is_not_new_and_what_is_other_in_it_is_told(start_of):
@@ -755,7 +723,6 @@ def test_a_function_in_a_file_with_a_new_name_is_not_new_and_what_is_other_in_it
     text = start_of(
         {"cart.py": TOTAL + more, "pay.py": PAY},
         {"cart.py": None, "till.py": RAISES.replace("total(items)", "total(items, day=1)") + more, "pay.py": PAY.replace("cart", "till")},
-        bare=True,
     )
     assert "- total (till.py:1)" in text and "before: it takes (items); now: (items, day=1)" in text, text
     assert "till.py says now" not in text and ": NEW" not in text and "- more (till.py" not in text, text
@@ -815,36 +782,8 @@ def test_what_was_not_looked_for_is_told(start_of, monkeypatch):
 def test_what_changed_itself_is_no_sister(start_of):
     steps = "def first(world):\n    return world.a\n\n\ndef second(world):\n    return world.b\n"
     app = "from steps import first, second\n\n\ndef build(app):\n    app.add((first, second))\n"
-    text = start_of({"steps.py": steps, "app.py": app}, {"steps.py": steps.replace("world.", "world.new.")}, bare=True)
+    text = start_of({"steps.py": steps, "app.py": app}, {"steps.py": steps.replace("world.", "world.new.")})
     assert "- first (steps.py:1)" in text and "- second (steps.py:5)" in text and "a sister of" not in text, text
-
-
-def test_eight_places_have_a_line_each_before_one_has_more_around_it(start_of):
-    filler = "".join(f"    x_{n} = {n}\n" for n in range(20))
-    users = {f"pay_{n}.py": f"from cart import total\n\n\ndef pay_{n}(items):\n{filler}    return total(items)\n" for n in range(8)}
-    text = start_of({"cart.py": TOTAL} | users, {"cart.py": RAISES}, tokens=600)
-    assert text.count("   25 |     return total(items)") == 8, text
-
-
-def test_the_changed_function_itself_comes_before_the_whole_of_who_uses_it(start_of):
-    filler = "".join(f"    x_{n} = {n}\n" for n in range(100))
-    long = f"def total(items):\n{filler}    return sum(items)\n"
-    users = {f"pay_{n}.py": f"from cart import total\n\n\ndef pay_{n}(items):\n{filler}    return total(items)\n" for n in range(3)}
-    text = start_of({"cart.py": long} | users, {"cart.py": long.replace("return sum(items)", "return None")}, tokens=1_300)
-    assert "### cart.py\n    1 | def total(items):\n    2 |     x_0 = 0" in text and "   40 |     x_38 = 38" in text, text
-    assert "   40 |     x_35 = 35" not in text
-
-
-def test_it_is_never_longer_than_its_room_however_much_has_none(start_of):
-    folder = "a/folder/with/a/long/name/for/every/kind/of/payment"
-    users = {
-        f"{folder}/pay_{n:03}.py": f"from cart import total_{n}\n\n\ndef pay(items):\n    return total_{n}(items)\n" for n in range(150)
-    }
-    cart = "".join(f"def total_{n}(items):\n    return {n}\n\n\n" for n in range(150))
-    for tokens in (1_500, 6_000):
-        text = start_of({"cart.py": cart} | users, {"cart.py": cart.replace("(items):", "(items, day):")}, tokens=tokens, numbers=True)
-        assert "NO ROOM for the code at " in text and " more: ask for what could decide something." in text
-        assert estimate_tokens(text) <= tokens, (tokens, estimate_tokens(text))
 
 
 def test_what_is_new_and_has_both_its_ends_in_the_change_is_named_too(start_of):

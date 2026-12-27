@@ -10,7 +10,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.pr.markdown import GITHUB_LIMIT
-from code_intel.review import flows
+from code_intel.review import one_reader
 from code_intel.review.already_there import Candidate, Place
 from code_intel.review.issues import Answer
 from code_intel.review.model import Report
@@ -241,17 +241,15 @@ def test_review_keeps_graph_findings_if_reuse_search_has_a_fault(git_repo, monke
     assert showed["issues"] == expected
     assert "repeated_code" not in showed
 
-    def use_saved_answer():
-        answer = Reply(
-            '{"issues": [{"path": "new.py", "line": 2, "what": "The returned constant is wrong for this fixture."}]}',
-            Use("gpt-6.2-sol", input=1_000_000),
-        )
-        return flows.review(repo.path, "HEAD~1", "HEAD", "gpt-6.2-sol", given=answer)
-
-    monkeypatch.setattr(flows, "candidates", fail)
-    saved = use_saved_answer()
-    assert [issue.what for issue in saved.issues] == ["The returned constant is wrong for this fixture."]
-    assert saved.repeated_code == []
+    answer = Reply(
+        '{"issues": [{"path": "new.py", "line": 2, "what": "The returned constant is wrong for this fixture."}]}',
+        Use("gpt-6.2-sol", input=1_000_000),
+    )
+    monkeypatch.setattr(one_reader, "_without_a_shell", lambda *_a, **_k: answer)
+    monkeypatch.setattr(one_reader, "candidates", fail)
+    found = one_reader.review(repo.path, "HEAD~1", "HEAD", "gpt-6.2-sol")
+    assert [issue.what for issue in found.issues] == ["The returned constant is wrong for this fixture."]
+    assert found.repeated_code == []
 
 
 def test_review_skips_two_implementations_of_the_same_interface_method(git_repo):

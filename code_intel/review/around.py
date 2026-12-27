@@ -94,7 +94,7 @@ class Around:
         self._model, self._words, self._began, self._late = model, words, time.monotonic(), ""
         here = str(Path(__file__).resolve().parents[2])  # this code-intel, first on its path
         env = os.environ | {"PYTHONPATH": os.pathsep.join(filter(None, [here, os.environ.get("PYTHONPATH", "")]))}
-        self._errors, self._said = tempfile.TemporaryFile(), list[bytes]()  # each line has all that was found by then
+        self._errors, self._said = tempfile.TemporaryFile(), list[bytes]()
         self.stats: dict[str, object] = {}  # what the JSON says of this review, also of one that failed
         # It ends when its input does: that is so however the review ends, also when it is killed. A group of its own, since a terminal sends
         # Ctrl-C to all of a group, and a second stop would come while it removes its folders.
@@ -158,7 +158,7 @@ class Around:
         )
 
     def _asks_nobody(self) -> bool:
-        """Whether the first step is there and says so itself. One that failed says something as well."""
+        """Whether the answer is there and says so itself. One that failed says something as well."""
         return bool(self._said) and b'"steps": 0' in self._said[0]  # as it is written: a program that dies can leave half a line
 
     def told(self) -> list[str]:
@@ -195,7 +195,7 @@ class Around:
         return "" if last == ASKS else last
 
     def _wait(self, say: Callable[[], None] = lambda: None) -> None:
-        """Until it ends, or has said nothing for too long; or until it is ended, because the graph is not there in time and the first step is."""
+        """Until it ends, or has said nothing for too long."""
         said, since, told = -1, time.monotonic(), False
         while self._watch.is_alive() and (now := time.monotonic()) - since < SILENT:
             if (size := os.fstat(self._errors.fileno()).st_size) != said:
@@ -204,10 +204,6 @@ class Around:
                 if not told and now - self._began >= _QUIET:
                     told = True
                     say()
-                if self._said and now - self._began >= GRAPH_SECONDS:
-                    self._late = _not_ready()
-                    self._stop()
-                    return
             self._watch.join(0.1)
 
     def _read(self) -> None:
@@ -232,7 +228,9 @@ class Around:
         if self._watch.is_alive():
             raise TimeoutError(f"the search said nothing for {SILENT} seconds")
         failed, last = self._process.wait(), self._said[-1] if self._said else b""
-        if failed and last and not self._late and (said := json.loads(last)).get("uses"):  # it broke off after the first step, which stands
+        if (
+            failed and last and not self._late and (said := json.loads(last)).get("uses")
+        ):  # it had written its answer, and broke off while it ended
             self._late = self._reason() or f"it ended with {failed}"
             return said
         if failed and not self._late:
@@ -246,7 +244,7 @@ def _not_ready() -> str:
 
 def _command(repo: Path, report: Report, model: str, cache: Path | None, says: Path) -> list[str]:
     # -P: modules come from the installation, never from the folder it starts in, which may be the one under review
-    asked = ["--repo", str(repo), "--base", report.base_sha, "--head", report.head_sha, "--model", model, "--says", str(says), "--early"]
+    asked = ["--repo", str(repo), "--base", report.base_sha, "--head", report.head_sha, "--model", model, "--says", str(says)]
     return [sys.executable, "-P", "-m", "code_intel.review.one_reader", *asked, *(["--cache", str(cache)] if cache else [])]
 
 
@@ -292,14 +290,13 @@ def _line(raw: dict[str, Any]) -> int | None:
     return None if raw.get("line") is None else int(raw["line"])
 
 
-def one_list(sure: list[Issue], said: list[Issue], *, beside: int = SAME_PLACE) -> list[Issue]:
-    """What the graph is certain of and what the model *said*: a row for each, and one for both where they name the same failure, at most so many lines *beside*
-    each other."""
+def one_list(sure: list[Issue], said: list[Issue]) -> list[Issue]:
+    """What the graph is certain of and what the model *said*: a row for each, and one for both where they name the same failure."""
     of: dict[int, Issue] = {}
     new = []
     for issue in said:
         # Two of the model's are two. And each row is compared as the graph wrote it: one that took another in cites its places.
-        n = next((n for n, row in enumerate(sure) if n not in of and _is_the_same(row, issue, beside)), None)
+        n = next((n for n, row in enumerate(sure) if n not in of and _is_the_same(row, issue)), None)
         if n is None:
             new.append(issue)
         else:
@@ -307,15 +304,15 @@ def one_list(sure: list[Issue], said: list[Issue], *, beside: int = SAME_PLACE) 
     return [as_one(row, of[n]) if n in of else row for n, row in enumerate(sure)] + new
 
 
-def _is_the_same(row: Issue, issue: Issue, beside: int) -> bool:
+def _is_the_same(row: Issue, issue: Issue) -> bool:
     if not one_row(row, issue):
         return False
     broken = (issue.path, issue.line)
-    if row.side == issue.side and _near((row.path, row.line), broken, beside):
+    if row.side == issue.side and _near((row.path, row.line), broken):
         return True
     cause = any(c.kind == "diff" and _near((c.path, c.line), (row.path, row.line)) for c in issue.evidence)
     return cause and any(_near((c.path, c.line), broken) for c in row.evidence)
 
 
-def _near(one: tuple[str, int | None], other: tuple[str, int | None], lines: int = SAME_PLACE) -> bool:
-    return one[0] == other[0] and one[1] is not None and other[1] is not None and abs(one[1] - other[1]) <= lines
+def _near(one: tuple[str, int | None], other: tuple[str, int | None]) -> bool:
+    return one[0] == other[0] and one[1] is not None and other[1] is not None and abs(one[1] - other[1]) <= SAME_PLACE

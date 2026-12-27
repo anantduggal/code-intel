@@ -46,17 +46,6 @@ def _claimed(repo) -> dict[tuple[str, int], str]:
     return out
 
 
-def _asked(repo) -> dict[tuple[str, int], str]:
-    """What the reader has to answer at each line."""
-    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
-        leads = flows.question(report, change).first.leads
-    out = defaultdict[tuple[str, int], str](str)
-    for lead in leads:
-        for at in lead.places:
-            out[at] += lead.what
-    return out
-
-
 @pytest.mark.parametrize("now", ONLY_A_TYPE, ids=["an interface", "a type"])
 def test_who_uses_a_class_as_a_value_that_is_only_a_type_now(git_repo, now: str) -> None:
     repo = git_repo("shop")
@@ -159,11 +148,11 @@ def test_who_sets_a_field_of_rust_to_what_it_was(git_repo) -> None:
     repo.commit("before")
     repo.write("src/mask.rs", f"use crate::low::*;\n\n{MASK_NOW}")
     repo.commit("after")
-    says = _asked(repo)  # each line by itself, though one file and one cause have them all
+    says = _claimed(repo)  # each line by itself, though one file and one cause have them all
     said = {
         sets: next((how for how in ("does not fit", "may not fit") if how in says.get(("src/sets.rs", n), "")), "")
         for sets, n in at.items()
     }
     assert said == SETS
-    assert "does not fit" in says.get(("src/sets.rs", second), "") and ("src/sets.rs", first) not in says
-    assert "does not fit" in says.get(("src/sets.rs", len(lines) - 2), "") and ("src/sets.rs", len(lines) - 1) not in says
+    assert "does not fit" in says.get(("src/sets.rs", second), "") and not says.get(("src/sets.rs", first))
+    assert "does not fit" in says.get(("src/sets.rs", len(lines) - 2), "") and not says.get(("src/sets.rs", len(lines) - 1))

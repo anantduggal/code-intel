@@ -9,17 +9,14 @@ from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 from code_intel.constants import RUNS, EdgeType, NodeKind
-from code_intel.review import unread
 from code_intel.review.checks import own_span, qual_of
-from code_intel.review.ways import Place
+from code_intel.review.ways import CALLED, Place
 from code_intel.review.ways.links import COMMON, DOES, VALUES, Around, Thing, before_it, on_changed_lines, owner_of
 
 if TYPE_CHECKING:
     from code_intel.models import Node
     from code_intel.review.checks import Context
     from code_intel.review.sources import Snapshot
-
-_SHORT = 25  # lines: what is no longer is shown whole at once
 
 
 def places(ctx: Context, links: Around) -> Iterator[Place]:
@@ -60,7 +57,7 @@ def _declared(ctx: Context, links: Around, thing: Thing, now: set[tuple[str, Edg
     for sid in sorted(named - links.changed):
         node = ix.nodes[sid]
         if node.start_line and node.kind != NodeKind.EXTERNAL_MODULE and not _uses_as_before(ctx, thing, node.name):
-            first, last = own_span(node, ix.snap)
+            first, _ = own_span(node, ix.snap)
             asks = "what is it when it is empty or not set, and how is it written out?"
             yield Place(
                 node.file_path,
@@ -68,7 +65,6 @@ def _declared(ctx: Context, links: Around, thing: Thing, now: set[tuple[str, Edg
                 f"{node.name}, on a changed line of {qual_of(thing.node.id)}: {asks}",
                 3,
                 thing.node.id,
-                long=min(last - first + 1, 30),
             )
 
 
@@ -90,8 +86,7 @@ def _called(ctx: Context, links: Around, thing: Thing, now: set[tuple[str, EdgeT
             said,
             3,
             thing.node.id,
-            unread.CALLED if again else "",
-            last - first + 1 if last - first < _SHORT else 4,
+            CALLED if again else "",
         )
     if thing.node.kind == NodeKind.FILE:
         return
@@ -99,14 +94,13 @@ def _called(ctx: Context, links: Around, thing: Thing, now: set[tuple[str, EdgeT
     few = [t for t in rest if not t.startswith(own) and ix.nodes[t].start_line and len(links.users(t)) == 1]  # a part of what it does
     for sid in sorted(few, key=lambda t: (len(links.users(t)), t)):
         node = ix.nodes[sid]
-        first, last = own_span(node, ix.snap)
+        first, _ = own_span(node, ix.snap)
         yield Place(
             node.file_path,
             (first,),
             f"called by {name}, on a line that is not changed: does it get what is new?",
             5,
             thing.node.id,
-            long=min(last - first + 1, 12),
         )
 
 

@@ -12,11 +12,10 @@ from typing import TYPE_CHECKING
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.models import Node
-from code_intel.review import unread
 from code_intel.review.checks import is_test_path, qual_of, span
 from code_intel.review.cited import RUN
 from code_intel.review.users_outside import UsedOutside, User, _code
-from code_intel.review.ways import Place
+from code_intel.review.ways import OVERRIDES, READS, RELIES, SAYS, Place
 from code_intel.review.ways.links import (
     COMMON,
     CONSTRUCTORS,
@@ -56,7 +55,7 @@ def places(ctx: Context, links: Around) -> Iterator[Place]:
                     f"{does} {other}: {asks}",
                     1,
                     node.id,
-                    unread.RELIES,
+                    RELIES,
                 )
         if thing.side == "head":
             direct = links.users(node.id)
@@ -69,7 +68,7 @@ def places(ctx: Context, links: Around) -> Iterator[Place]:
                         continue  # it came with the change, and is read there
                     does = at[lines[0]] if lines[0] in at else next(iter(at.values()))
                     so = f"{does.partition(' ')[0]} {other}"
-                    yield Place(ix.file_of(who), lines, f"{so}: {asks}", 1, node.id, unread.RELIES)
+                    yield Place(ix.file_of(who), lines, f"{so}: {asks}", 1, node.id, RELIES)
             for one in overriding(ix, links, node):
                 yield Place(
                     one.file_path,
@@ -77,7 +76,7 @@ def places(ctx: Context, links: Around) -> Iterator[Place]:
                     f"runs in place of {other}: does it still fit?",
                     1,
                     node.id,
-                    unread.OVERRIDES,
+                    OVERRIDES,
                 )
             yield from _by_its_base(ix, links, node, name)
         yield from _other_end(ctx, links, thing, name)
@@ -152,7 +151,7 @@ def _other_end(ctx: Context, links: Around, thing: Thing, name: str) -> Iterator
                 question = (
                     f"{other.removesuffix(' it')} {qual_of(shared)}, which {name} {does} now: is that still what this one means by it?"
                 )
-                yield Place(ix.file_of(who), lines, question, 3 if len(ends) <= COMMON else 7, thing.node.id, unread.READS)
+                yield Place(ix.file_of(who), lines, question, 3 if len(ends) <= COMMON else 7, thing.node.id, READS)
 
 
 # -- by the word alone: where no edge leads --
@@ -370,13 +369,13 @@ def _users_of_what_went(ctx: Context, links: Around) -> Iterator[Place]:
             if lost:  # one question for one name that is gone, however it is found
                 said = f"still says `{node.name}`, {gone}"
                 lost = tuple(sorted({*lost, *(more for n in lost for more in meant.further(user.path, n))}))
-                yield Place(user.path, lost, f"{said}: what does it find now?", 1, node.id, unread.SAYS, claims=f"{said}: {_NOTHING_THERE}")
+                yield Place(user.path, lost, f"{said}: what does it find now?", 1, node.id, SAYS, claims=f"{said}: {_NOTHING_THERE}")
             if by_type:  # it broke by its type; whether each object is of the class below, somebody has to look
                 said = f"still says `{node.name}`, {gone}"
-                yield Place(user.path, by_type, f"{said}: which class is it of?", 2, node.id, unread.SAYS, claims=f"{said}: {_ONE_BELOW}")
+                yield Place(user.path, by_type, f"{said}: which class is it of?", 2, node.id, SAYS, claims=f"{said}: {_ONE_BELOW}")
             if can_be:
                 question = f"{' and '.join(user.does)} `{node.name}`, {gone}: what does it find now?"
-                yield Place(user.path, can_be, question, 4, node.id, unread.SAYS)
+                yield Place(user.path, can_be, question, 4, node.id, SAYS)
 
 
 def _gone(ctx: Context, links: Around) -> Iterator[Place]:
@@ -405,7 +404,7 @@ def _gone(ctx: Context, links: Around) -> Iterator[Place]:
                     f"{'still says' if claims else 'has the word'} `{word}`, {words.gone[word]}: what does it find now?",
                     1 if named and claims else 4,
                     words.defined.get(word, ""),
-                    unread.SAYS,
+                    SAYS,
                     claims=f"still says `{word}`, {words.gone[word]}: {_NOTHING_THERE}" if claims else "",
                 )
 

@@ -162,10 +162,11 @@ def test_each_call_is_claimed_of_the_function_that_it_calls(git_repo, path) -> N
     repo.commit("before")
     repo.write(path, new)
     repo.commit("after")
-    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
-        leads = flows.question(report, change).first.leads
-    said = {line: [name for name in ("first", "second") if f"`{name}`" in lead.what] for lead in leads for _, line in lead.places}
-    assert said == {5: ["first"], 6: ["second"]}, leads
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, _):
+        assert report.context is not None
+        claimed = [place for place in front(report.context).places if place.claims]
+    said = {line: [name for name in ("first", "second") if f"`{name}`" in place.claims] for place in claimed for line in place.lines}
+    assert said == {5: ["first"], 6: ["second"]}, claimed
 
 
 def test_what_a_function_gives_back_now_is_claimed_only_of_who_cannot_take_it(git_repo) -> None:
@@ -182,9 +183,10 @@ def test_what_a_function_gives_back_now_is_claimed_only_of_who_cannot_take_it(gi
     repo.commit("before")
     repo.write("cart.py", now)
     repo.commit("after")
-    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
-        leads = flows.question(report, change).first.leads
-    said = {path: lead.what for lead in leads for path, _ in lead.places}
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, _):
+        assert report.context is not None
+        claimed = [place for place in front(report.context).places if place.claims]
+    said = {place.path: place.claims for place in claimed}
     wrong = {
         n: said.get(f"{n}.py", "")
         for n, says in zip(names, DOES.values())

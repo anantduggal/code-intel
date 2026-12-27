@@ -51,7 +51,6 @@ from code_intel.constants import RUNS
 if TYPE_CHECKING:
     from code_intel.review.checks import Context, Index
     from code_intel.review.model import Report
-    from code_intel.review.start import Lead
 
 SERVER = "code_intel"
 #: The folder the socket and the call log go in (a fresh subfolder per review); default: the system temp folder.
@@ -62,14 +61,10 @@ MAX_SOCKET_PATH = 100
 TOOLS = ("review_context", "context", "callers", "search", "impact", "coupling", "why")
 #: Only for who is asked for it: the reader hands in an issue the moment it is proven, so a stop does not take it away.
 FOUND = "found"
-#: Only there, too: what is other now for whoever relies on the change; the answer names everybody who may (:mod:`code_intel.review.altered`).
-CHANGED = "changed"
 #: And only for a reader who has no other way to the project: which files there are (:mod:`code_intel.review.one_reader`).
 FILES = "files"
 #: What the change alters in the graph: the reader looks at it when it wants to.
 CHANGES = "changes"
-#: The agent's word on each part of the change and on each thing that others rely on; the answer says which ones have none yet.
-CHECKED = "checked"
 REACHES = (
     "CALLS",
     "IMPORTS",
@@ -89,12 +84,12 @@ HAND_IN_FIRST = "hand in with found(..) what you have found and not handed in ye
 _WIDE_USED = "There is no room left for a wide answer. Ask for exact file and line ranges in the rounds that are left."
 A_TURN = 1.0  # seconds without a question: the next one comes from another turn of the model, those of one turn follow each other at once. Only for what no script asks
 ROOM = "what it may read"
+COST = "what a review may cost"
 _TOO_LITTLE = 2_000  # tokens: with less room no answer worth a turn fits
 _CUT = "[cut here: there is no room for more]"
 SOON_OVER = 60  # seconds before that, each answer says so: a model has no clock
 #: What one call can ask at once, and the room that the code of all of them has together.
 MOST_AT_ONCE = 8
-NOTHING_OPEN = {"", "nothing", "none", "no", "n/a"}  # how a model says that it has nothing to look up
 MAX_PLACE_LINES = 200
 ROOM_TOKENS = 12_000
 MAX_LINES = 40
@@ -144,17 +139,10 @@ DESCRIPTIONS = {
     FOUND: "Hand in one issue, as soon as it is proven, beside your next questions: then it counts, also if your time ends before you have "
     "written the answer. Call it once for each issue, with the fields of the answer (new: false for one that the base already had); "
     + _THE_REST,
-    CHANGED: "Hand in what is other now for whoever relies on the changed code, and get every place in the project that may rely on it. Call it in your first round, beside your "
-    "other questions, with all of them in one list. Each row: at (the changed line), before (what was so, for somebody outside), now (what is so), and words: the "
-    "names or pieces of text that stand in the code of whoever relies on it, for example the path of a route, the key of a setting, the name of a field, an option or a function. They are looked for in every "
-    "file of the project, in any spelling. Each place that comes back wants an answer.",
     FILES: "Which files of the project there are: below a folder, or whose path matches a pattern (`shop/**/*.py`); all of them without a path. Call it to find a "
     "test, a settings file or a neighbour whose name you do not know.",
     CHANGES: "What this change alters in the graph of the project: each function, type and field that it adds, alters or takes away; who uses it, now and "
     "before; what it uses now and did not before. It shows where the change reaches beyond its own lines.",
-    CHECKED: "Hands in what you found out about the numbered parts (P1, P2, .. of the change; O1, O2, .. of changes()), many at once. Each row: n, worst (the case that comes closest "
-    "to breaking it) or, of a condition, lets and turns (what it lets through and should not, what it turns away and should take), then (what the code does with it, and whether that is right), open (what you have yet to look up; none where you know). A row for one that was open: n, holds (whether it goes wrong), by "
-    "(file:line that decides it). It answers which numbers have no row yet and which are still open.",
     "why": "The commits that shaped X's lines, up to the change's base, newest first. Call it before calling a "
     "change a regression, to see why the code was as it was.",
 }
@@ -351,13 +339,12 @@ def answer(
     repo: Path,
     tool: str,
     args: dict[str, Any],
-    left: list[tuple[str, int]] | None = None,
     of: int = 1,
     altered: Callable[[], str] | None = None,
 ) -> str:
     """One tool call, by name, as the relay forwards it. An unknown tool or a bad argument is an answer, not an error:
-    the model reads it and asks again. *left* gets the lines that callers and search found and had no room for. *of*: among so many names one that is asked by itself
-    shares the room of the call. *altered*: what the change alters in the graph."""
+    the model reads it and asks again. *of*: among so many names one that is asked by itself shares the room
+    of the call. *altered*: what the change alters in the graph."""
     from code_intel.review.code_of import (
         callers,
         context,
@@ -378,10 +365,10 @@ def answer(
         "context": lambda symbol, include=None: _each(symbol, lambda one, of: there(one, lambda: context(ix, one, include, of=of)), of),
         "callers": lambda symbol: _each(
             symbol,
-            lambda one, of: there(one, lambda: callers(ix, one, of=of, left=left, told=ctx.told, is_gone=is_taken_away(ctx, one))),
+            lambda one, of: there(one, lambda: callers(ix, one, of=of, told=ctx.told, is_gone=is_taken_away(ctx, one))),
             of,
         ),
-        "search": lambda pattern, path="": search(ix, pattern, path, left),
+        "search": lambda pattern, path="": search(ix, pattern, path),
         FILES: lambda path="": _files(ix, path),
         CHANGES: altered or (lambda: "Not offered here."),
         "impact": lambda symbol, max_depth=3, direction="callers", include=None: impact(ix, symbol, max_depth, direction),
@@ -394,19 +381,6 @@ def answer(
         return calls[tool](**args)
     except Exception as exc:  # noqa: BLE001 -- the relay would say that there is no graph; so the model asks on, and the review tells that one failed
         return f"{tool} could not answer: {type(exc).__name__}: {exc}"
-
-
-def _is_open(row: dict[str, Any]) -> bool:
-    """Whether the word on a number leaves something to look up, and no place was named since that decides it."""
-    return str(row.get("open") or "").strip(" .-").lower() not in NOTHING_OPEN and not re.search(r":b?\d", str(row.get("by") or ""))
-
-
-def _meant(said: str, most: int) -> list[str]:
-    """Which numbers a row is about: ``P3``, ``p1, P2``, ``P1-P4``; one without its letter is a part's. *most*: so many of a span at the most."""
-    out = list[str]()
-    for letter, first, last in re.findall(r"([PO]?)\s*(\d+)(?:\s*(?:-|TO|\.\.)\s*[PO]?\s*(\d+))?", said.upper()):
-        out += [f"{letter or 'P'}{n}" for n in range(int(first), min(int(last or first), int(first) + most) + 1)]
-    return out
 
 
 def _files(ix: Index, path: str) -> str:
@@ -449,7 +423,6 @@ class _ReplyPart(NamedTuple):
     text: str
     wide: bool = True
     omitted: str = ""
-    on_top: bool = False  # it has room of its own, which its maker keeps, and takes nothing from what the draw may read
 
 
 def _of_before_alone(ctx: Context, name: str) -> str:
@@ -508,7 +481,6 @@ def _with_places(
     args: dict[str, Any],
     places: dict[str, Callable[[], list[_ReplyPart]]],
     has_room: bool,
-    left: list[tuple[str, int]],
 ) -> tuple[list[_ReplyPart], list[str], list[str]]:
     """Mixed replies and the names they left unanswered. Exact ranges and old-only notices do not spend wide answer room."""
     symbol = args["symbol"]
@@ -523,7 +495,7 @@ def _with_places(
             parts.append(_ReplyPart(f"=== {name}\n{first.text}", False))
             parts.extend(extra)
         elif has_room:
-            text = answer(tools.report, tools.repo, tool, {**args, "symbol": name}, left, len(names))
+            text = answer(tools.report, tools.repo, tool, {**args, "symbol": name}, len(names))
             parts.append(_ReplyPart(f"=== {name}\n{text}"))
         else:
             no_room.append(name)
@@ -559,7 +531,7 @@ def serve_one(tools: GraphTools, rfile: Any, wfile: Any) -> None:
     request = json.loads(rfile.readline())
     draw, args = int(request.get("draw") or 0), request.get("args") or {}
     # an issue that is handed in asks nothing: alone it is no round of questions
-    with nullcontext() if request["tool"] in (FOUND, CHECKED) else tools.a_call(draw, asks=request["tool"] != CHANGED):
+    with nullcontext() if request["tool"] == FOUND else tools.a_call(draw):
         text = "\n\n".join(filter(None, (_served(tools, draw, request["tool"], args), tools.board.new(tools._place))))
     wfile.write((json.dumps({"text": text}) + "\n").encode())
 
@@ -570,25 +542,18 @@ def _served(tools: GraphTools, draw: int, tool: str, args: dict[str, Any]) -> st
         text = tools.hand_in(draw, args)
         tools.keep(draw, begun, {"tool": FOUND, "args": args, "chars": len(text), "first": text, "in_time": False})
         return text
-    if tool == CHECKED:
-        text = tools.check(draw, args.get("rows"))
-        tools.keep(draw, begun, {"tool": CHECKED, "args": args, "chars": len(text), "first": text[:200], "in_time": False})
-        return text
-    left_out: list[tuple[str, int]] = []
     not_shown: list[str] = []
     places = _requested_places(tools.report, tool, args) if tool in ("context", "callers") else {}
-    if not (gone := tools.used_up(draw, wide=not places and tool != CHANGED)):
+    if not (gone := tools.used_up(draw, wide=not places)):
         if places:
             wide_gone = tools.used_up(draw)
-            parts, no_room, later = _with_places(tools, tool, args, places, not wide_gone, left_out)
+            parts, no_room, later = _with_places(tools, tool, args, places, not wide_gone)
             not_shown = [*no_room, *later]
             if no_room:
                 gone = wide_gone
-        elif tool == CHANGED:  # each of its places wants an answer: they come whole, and take nothing from the other questions
-            parts = [_ReplyPart(tools.take(draw, args), False, on_top=True)]
         else:
-            parts = [_ReplyPart(answer(tools.report, tools.repo, tool, args, left_out, altered=tools.altered))]
-        text = tools.gave(draw, parts, left_out)
+            parts = [_ReplyPart(answer(tools.report, tools.repo, tool, args, altered=tools.altered))]
+        text = tools.gave(draw, parts)
         if (left := tools.left(draw)) is not None and left < SOON_OVER:
             text += f"\n\n[About {max(left, 0):.0f} seconds are left for questions. Ask for the last that you need in one call, then {tools.first}write your answer.]"
     else:
@@ -604,11 +569,10 @@ def _served(tools: GraphTools, draw: int, tool: str, args: dict[str, Any]) -> st
 
 @dataclass
 class Clock:
-    """How long the calls of one draw get an answer, from the first one on; and, where they are given, in how many turns and with how much text. Each
-    turn sends all that was read before once more, so these two are what a review costs."""
+    """How long the calls of one draw get an answer, from the first one on; and, where it is given, with how much text. Each turn sends all that was read
+    before once more, so that counts in it."""
 
     seconds: float = ASKING_SECONDS
-    turns: int | None = None
     tokens: int | None = None  # the question and all answers; when they are used up one more turn is answered
     question: int = 0  # of these the question's
     again: float = 0.0  # what a token costs that is sent once more, where a new one costs 1: each turn takes so much of all before it
@@ -690,12 +654,11 @@ class GraphTools:
         self.report, self.repo, self.offered = (
             report,
             Path(repo),
-            [tool for tool in (*TOOLS, CHANGES, FILES, CHECKED, CHANGED, FOUND) if tool in offered],
+            [tool for tool in (*TOOLS, CHANGES, FILES, FOUND) if tool in offered],
         )
         self.folder: Path | None = None
         self._server: socketserver.ThreadingUnixStreamServer | None = None
         self._lock = threading.Lock()
-        self._altering = threading.Lock()  # two that hand in at once get numbers of their own
         self._draws = 0
         self._sites: dict[int, set[str]] = {}
         self._since: dict[int, float] = {}  # draw -> when it asked first
@@ -708,21 +671,14 @@ class GraphTools:
         self._given: Counter[int] = Counter()  # draw -> the tokens of its wide answers
         self._exact: Counter[int] = Counter()  # draw -> those of the lines that it asked for by their numbers
         self._resent: dict[int, float] = defaultdict(float)  # draw -> what its turns took by sending these once more
-        self._ends: dict[int, int] = {}  # draw -> its last turn, where all that it may read was used up before the turns were
+        self._ends: dict[int, int] = {}  # draw -> its last turn, once all that it may read is used up
         self._again: dict[int, float] = {}  # draw -> what its turns took by sending all once more, in tokens
         self.records: list[dict[str, Any]] = []
         self.asked: dict[int, list[dict[str, Any]]] = {}  # draw -> its calls, in order
         self.issues: dict[int, list[dict[str, Any]]] = {}  # draw -> what it handed in
-        self.checks: dict[int, dict[str, dict[str, Any]]] = {}  # draw -> number -> its word on it
         self.answers: dict[int, list[str]] = {}  # draw -> what it was told
-        self.numbers: dict[int, list[str]] = {}  # draw -> the numbers that want a word: of the parts, and of what changes() named
-        self.asks_of_changes = True  # what changes() names wants a word, too
         self.first = f"{HAND_IN_FIRST}, and " if FILES in offered else ""
         self.no_more = f"{NO_MORE} found(..) alone is still taken: {self.first}write your answer." if self.first else NO_MORE
-        self.leads: dict[int, list[Lead]] = {}  # draw -> what it said is other now, each with the places that may rely on it
-        self._placed: Counter[int] = Counter()  # draw -> characters of the places that it got with them
-        self.numbered = 0  # how many leads stand in the question already
-        self.left_out: dict[int, set[tuple[str, int]]] = {}  # draw -> the lines (path, line) that answers found and had no room for
         self.on_call: Callable[[], None] = lambda: None  # hears of each call that was answered
 
     @property
@@ -795,13 +751,12 @@ class GraphTools:
         return not self._open[draw] and time.monotonic() - self._quiet.get(draw, -A_TURN) >= A_TURN
 
     @contextmanager
-    def a_call(self, draw: int, asks: bool = True) -> Iterator[None]:
-        """While a call of *draw* is answered. It belongs to the same turn as the last one, or begins the next. A turn counts with the first of its calls that *asks*
-        something: one in which the reader only says what is other now takes no round from its questions."""
+    def a_call(self, draw: int) -> Iterator[None]:
+        """While a call of *draw* is answered. It belongs to the same turn as the last one, or begins the next."""
         with self._lock:
             if self._begins(draw):
                 self._counted.discard(draw)
-            if asks and draw not in self._counted:
+            if draw not in self._counted:
                 self._counted.add(draw)
                 self._turns[draw] += 1
                 self._again[draw] = self._again.get(draw, 0.0) + self.clock.again * (self.clock.question + self._given[draw])
@@ -821,18 +776,14 @@ class GraphTools:
         """Of *tokens*, how many are left when the lines that were asked for by their numbers count as well."""
         return max(int(self._room(draw, tokens) - self._exact[draw] - self._resent[draw]), 0)
 
-    def _last_turn(self, draw: int) -> int | None:
-        return self._ends.get(draw, self.clock.turns)
-
     def used_up(self, draw: int, *, wide: bool = True) -> str:
         """What there is no more of for this call of *draw*, "" where it still gets an answer."""
         with self._lock:
             now, most = time.monotonic(), self.clock
             if now - self._since.setdefault(draw, now) > most.seconds:
                 return f"its {most.seconds:.0f} seconds"
-            last = self._last_turn(draw)
-            if last is not None and self._turns[draw] > last:
-                return "what a review may cost" if most.turns is None else f"its {last} rounds of questions"
+            if self._turns[draw] > self._ends.get(draw, self._turns[draw]):
+                return COST
             return ROOM if wide and most.tokens is not None and self._room(draw, most.tokens) <= 0 else ""
 
     def left(self, draw: int) -> float | None:
@@ -847,40 +798,7 @@ class GraphTools:
             self.board.add(self._place, issue)
             return f"Noted, {len(self.issues[draw])} in all."
 
-    def check(self, draw: int, rows: object) -> str:
-        """A word on some of the numbered parts; a later one is laid into the first. What is none is passed over; the answer names the numbers that have no row yet or are open."""
-        with self._lock:
-            had, numbers = self.checks.setdefault(draw, {}), self.numbers.get(draw, [])
-            for row in rows if isinstance(rows, list) else [rows]:
-                if isinstance(row, dict):
-                    had |= {n: {**had.get(n, {}), **row} for n in _meant(str(row.get("n") or ""), len(numbers))}
-        return f"Noted. {self.without_a_word(draw) or 'Each number has its row.'}"
-
-    def without_a_word(self, draw: int) -> str:
-        """Which numbers still want one, and which had one that leaves something open; "" where there are none. It stands under each answer, so that the agent cannot end without having seen it."""
-        had, numbers = self.checks.get(draw, {}), self.numbers.get(draw, [])
-        left = [n for n in numbers if n not in had]
-        still = [n for n in numbers if n in had and _is_open(had[n])]
-        return " ".join(f"{says}: {', '.join(those)}." for says, those in (("No row yet", left), ("Still open", still)) if those)
-
-    def take(self, draw: int, args: dict[str, Any]) -> str:
-        """What *draw* says is other now, as leads with their places."""
-        from code_intel.review import altered  # not at the top: the relay loads this file and answers nothing itself
-
-        ctx = self.report.context
-        if ctx is None:
-            return "No graph for this review."
-        with self._altering:
-            leads = self.leads.setdefault(draw, [])
-            try:
-                text, new = altered.take(ctx, args.get("rows"), self.numbered + len(leads) + 1, max(altered.ROOM - self._placed[draw], 0))
-            except Exception as exc:  # noqa: BLE001 -- as for the other tools: the model reads it and asks on
-                return f"{CHANGED} could not answer: {type(exc).__name__}: {exc}"
-            leads += new
-            self._placed[draw] += len(text) if new else 0
-        return text
-
-    def gave(self, draw: int, parts: list[_ReplyPart], left: list[tuple[str, int]]) -> str:
+    def gave(self, draw: int, parts: list[_ReplyPart]) -> str:
         """Explicit file ranges go out in full, and a wide answer as far as there is room. All of it was paid for: when what the draw may read is used up, one more
         turn gets answers like the others, and nothing that names its lines was refused by then."""
         with self._lock:
@@ -901,37 +819,18 @@ class GraphTools:
                         self._given[draw] += spent
                         share, wide = share - spent, wide - 1
                         body[n] = text
-                if self.asks_of_changes:  # only for what it got to read
-                    numbers = self.numbers.setdefault(draw, [])
-                    numbers += [n for n in re.findall(r"(?m)^(O\d+)\. ", "\n".join(body)) if n not in numbers]
-                self._exact[draw] += sum(estimate_tokens(part.text) for part in parts if not part.wide and not part.on_top)
-                room, ends = self._left(draw, most.tokens), self._last_turn(draw)
-                if room < _TOO_LITTLE:
-                    one_after = self._turns[draw] + 1
-                    ends = self._ends[draw] = one_after if ends is None else min(ends, one_after)
-                turns = f"Rounds of questions left: {ends - self._turns[draw]}. " if ends is not None and most.turns is not None else ""
-                last = ends is not None and self._turns[draw] >= ends
-                open_ = self.without_a_word(draw)
-                wants, _, still = open_.partition("Still open: ")
-                now = (
-                    f"{wants.strip()} Hand in checked(rows) for them, and then write your answer."
-                    if wants
-                    else f"{self.first}write your answer now."
-                )
-                if (
-                    still
-                ):  # nothing can be looked up any more, so no line is wanted for them: a suspicion that nobody disproved is not dropped
-                    now += f" Nobody has disproved {still.rstrip('.')}: judge each by what you have read; is it likely, hand it in, and say in it what you could not see."
-                said = (
-                    f"This was the last round: {now}" if last else f"{turns}Tokens of answers left: {room:,}.{f' {open_}' if open_ else ''}"
-                )
-                if ends is not None and self._turns[draw] == ends - 1:  # said before it, for afterwards nothing can be asked any more
+                self._exact[draw] += sum(estimate_tokens(part.text) for part in parts if not part.wide)
+                if (room := self._left(draw, most.tokens)) < _TOO_LITTLE:
+                    self._ends.setdefault(draw, self._turns[draw] + 1)
+                more = self._ends[draw] - self._turns[draw] if draw in self._ends else None
+                is_last = more is not None and more <= 0
+                said = f"This was the last round: {self.first}write your answer now." if is_last else f"Tokens of answers left: {room:,}."
+                if more == 1:  # said before it, for afterwards nothing can be asked any more
                     said += (
                         f" The next round of questions is the last one: ask all that is still open, and then {self.first}write your answer."
                     )
             text = "\n\n".join(filter(None, body))
             self.answers.setdefault(draw, []).append(text)
-            self.left_out.setdefault(draw, set()).update(left)
             return f"{text}\n\n[{said}]" if said else text
 
     def saw(self, draw: int, found: set[str]) -> None:
@@ -1026,21 +925,7 @@ def _ask(sock: str, draw: int, tool: str, args: dict[str, Any]) -> str:
         return f"The graph is not reachable ({type(exc).__name__}: {exc}); read the files instead."
 
 
-#: One thing that is other now, as the model is shown it: the words are a list and not one text. It is only shown so: a call has many rows, and one of them with a
-#: null or a number in it, or without its words, would have all of them refused.
-OTHER_NOW: dict[str, object] = {
-    "type": "object",
-    "properties": {
-        "now": {"type": "string"},
-        "words": {"type": "array", "items": {"type": "string"}},
-        "before": {"type": "string"},
-        "at": {"type": "string"},
-    },
-    "required": ["now", "words"],
-}
-
-
-#: The same for the one reader (:mod:`code_intel.review.one_reader`), whose question says how to look.
+#: What the server says of itself to the agent of :mod:`code_intel.review.one_reader`, whose question says how to look.
 FOR_ONE = """code-intel's graph of the project as it is with the change, read only: who calls what across the whole repository, and any line of any file."""
 
 
@@ -1100,10 +985,6 @@ def relay(sock: str, log: str, draw: int, *, one: bool = False) -> Any:
     def changes() -> str:
         return forward(CHANGES)
 
-    @offered(description=DESCRIPTIONS[CHECKED])
-    def checked(rows: list[object] | object) -> str:  # as loosely as an answer is read: an odd row takes none of the others along
-        return forward(CHECKED, rows=rows)
-
     @offered(name=FILES, description=DESCRIPTIONS[FILES])
     def files_of(path: str = "") -> str:
         return forward(FILES, path=path)
@@ -1119,13 +1000,6 @@ def relay(sock: str, log: str, draw: int, *, one: bool = False) -> Any:
     @offered(description=DESCRIPTIONS["why"])
     def why(symbol: str, max_commits: int = 8) -> str:
         return forward("why", symbol=symbol, max_commits=max_commits)
-
-    @offered(description=DESCRIPTIONS[CHANGED])
-    def changed(rows: list[object]) -> str:
-        return forward(CHANGED, rows=rows)
-
-    if (tool := mcp._tool_manager.get_tool(CHANGED)) is not None:
-        tool.parameters = {**tool.parameters, "properties": {"rows": {"type": "array", "items": OTHER_NOW}}}
 
     by_itself = "it is the only way to hand one in: your answer names none."
 
@@ -1172,7 +1046,7 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--socket", required=True)
     r.add_argument("--log", required=True)
     r.add_argument("--draw", type=int, required=True)
-    r.add_argument("--one", action="store_true", help="for the one reader, whose question says how to look")
+    r.add_argument("--one", action="store_true", help="for the agent of one_reader, whose question says how to look")
     args = ap.parse_args(argv)
     relay(args.socket, args.log, args.draw, one=args.one).run(transport="stdio")
 

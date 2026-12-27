@@ -663,7 +663,7 @@ CODEX_REVIEW_CONFIG: dict[str, object] = {
 }
 #: How many tokens of one answer of a tool codex hands to the model. Of more than 10,000 it cuts the middle out by itself: of 1,600 lines that code-intel gave, 585
 #: arrived. Where all the tools are ours, they say how much comes. A script of the model that asks for several has the same limit once more, and only the model can
-#: raise that one: the question says how (:mod:`code_intel.review.flows`).
+#: raise that one: the question says how (:mod:`code_intel.review.one_reader`).
 MOST_OF_AN_ANSWER = 100_000
 #: What codex keeps a login in, the locks that keep two calls from writing it at once, and the file of variables it reads
 #: at its start, where the key of the user's own service can stand.

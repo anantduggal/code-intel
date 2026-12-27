@@ -9,10 +9,11 @@ import sys
 
 import pytest
 
-from code_intel.review import code_of, unread, word_search
+from code_intel.review import code_of, word_search
 from code_intel.review.engine import review
 from code_intel.review.graph_tools import impact
 from code_intel.review.snapshot import tracked_at
+from code_intel.tests.lines_shown import opened
 
 
 @pytest.fixture
@@ -87,7 +88,7 @@ def test_lines_that_are_asked_for_say_where_what_they_use_is_defined(index):
     ix = index(files)
     said = code_of.context(ix, "web.py:5-5")
     assert said.split("\n\n")[1] == "WHERE WHAT THEY USE IS DEFINED, by the graph:\n  models/rights.py  Level :4 (line 5)"
-    assert unread.opened(said, set(files)) == {"web.py": {5}}  # a place that is only named was not seen
+    assert opened(said, set(files)) == {"web.py": {5}}  # a place that is only named was not seen
     assert "DEFINED" not in code_of.context(ix, "web.py:1") and "show" not in code_of.context(ix, "web.py:4-9").split("\n\n")[-1]
 
 

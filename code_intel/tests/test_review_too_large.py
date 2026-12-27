@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from code_intel.review import flows, too_large
+from code_intel.review import flows, one_reader, too_large
 from code_intel.review.code_view import in_the_change
 from code_intel.review.too_large import MOST_LINES, MOST_TOKENS, is_too_large, read_of
 from code_intel.review.ways.links import Around
@@ -108,14 +108,18 @@ def test_one_line_that_no_question_holds_is_read_from_its_beginning(git_repo, mo
     repo.commit("before")
     repo.write("packed.js", "x=[" + "1," * 250_000 + "]\n")
     repo.commit("after")
-    monkeypatch.setattr(flows, "_without_a_shell", lambda *_a, **_k: '{"issues": []}')
-    flows.main(["--repo", str(repo.path), "--base", "HEAD~1", "--head", "HEAD", "--model", "gpt-6.2-sol", "--stays"])
+    monkeypatch.setattr(one_reader, "_without_a_shell", lambda *_a, **_k: '{"issues": []}')
+    flows.main(
+        ["--repo", str(repo.path), "--base", "HEAD~1", "--head", "HEAD", "--model", "gpt-6.2-sol", "--stays"],
+        one_reader.review,
+        one_reader.questions,
+    )
     said = json.loads(capsys.readouterr().out)
     assert "packed.js" in said["unread"] and any("packed.js" in why for why in said["open"])
 
 
 @pytest.mark.parametrize("graph", [True, False], ids=["with the graph", "without"])
-def test_both_readers_get_what_is_read_and_the_review_says_first_that_it_is_not_all(git_repo, monkeypatch, capsys, graph):
+def test_the_agent_gets_what_is_read_and_the_review_says_first_that_it_is_not_all(git_repo, monkeypatch, capsys, graph):
     repo, asked = git_repo("shop"), list[str]()
     repo.write(".code-intel.toml", "[review]\nmost_lines = 100\n")
     repo.commit("a project that wants less")
@@ -127,15 +131,17 @@ def test_both_readers_get_what_is_read_and_the_review_says_first_that_it_is_not_
         asked.append(prompt)
         return '{"issues": []}'
 
-    monkeypatch.setattr(flows, "_without_a_shell", reader)
+    monkeypatch.setattr(one_reader, "_without_a_shell", reader)
     if not graph:
         monkeypatch.setattr(flows.SnapshotBuilder, "at", lambda *_a, **_k: [][0])
-    flows.main(["--repo", str(repo.path), "--base", "HEAD~1", "--head", "HEAD", "--model", "m", "--stays"])
+    flows.main(
+        ["--repo", str(repo.path), "--base", "HEAD~1", "--head", "HEAD", "--model", "m", "--stays"], one_reader.review, one_reader.questions
+    )
     said = json.loads(capsys.readouterr().out)
     [first] = said["first"]
     assert first.startswith("180 changed lines, more than one review can judge well: split it.") and said["open"][0] == first
-    assert len(asked) == (2 if graph else 1) and all("def m0_1(x):" in one or "def m1_1(x):" in one for one in asked)
-    assert 60 < len(_rows(asked[0].partition("## The diff\n")[2].partition("\n## m")[0])) <= 100
+    assert len(asked) == 1 and all("def m0_1(x):" in one or "def m1_1(x):" in one for one in asked)
+    assert 60 < len(_rows(asked[0].partition("## The diff\n")[2].partition("\n## ")[0])) <= 100
 
 
 def test_a_number_that_is_none_is_not_taken(git_repo):

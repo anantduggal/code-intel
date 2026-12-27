@@ -9,10 +9,9 @@ from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 from code_intel.constants import ASIDE_KINDS, RUNS, EdgeType, NodeKind
-from code_intel.review import unread
 from code_intel.review.checks import class_bases, is_test_path, qual_of
 from code_intel.review.graph_tools import where
-from code_intel.review.ways import Place
+from code_intel.review.ways import SHAPE, Place
 from code_intel.review.ways.links import DOES, VALUES, Around, Thing, on_changed_lines, owner_of
 from code_intel.review.word_search import lines_with
 from pipeline.frameworks.context import language_for_path
@@ -43,7 +42,7 @@ def places(ctx: Context, links: Around) -> Iterator[Place]:
         for path, line, _ in at if word in words.new and len(at) <= _FEW else ():
             yield Place(path, (line,), f"says `{word}`, which {words.new[word]} says now, too: do both mean the same by it?", 3)
     for node, why in _same_shape(ctx)[:12]:
-        yield Place(node.file_path, (node.start_line or 1,), f"{why}: is it met where that one is?", 4, "", unread.SHAPE)
+        yield Place(node.file_path, (node.start_line or 1,), f"{why}: is it met where that one is?", 4, "", SHAPE)
 
 
 def _carrying_its_siblings(ctx: Context, links: Around, thing: Thing) -> Iterator[Place]:

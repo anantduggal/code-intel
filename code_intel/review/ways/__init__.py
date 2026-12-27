@@ -5,6 +5,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+#: How a place relies on the change.
+BREAKS = "not fitting what is changed"
+RELIES = "relying on what is changed"
+READS = "reading what the changed lines set"
+OVERRIDES = "overriding what is changed"
+CALLED = "called in another way now"
+SAYS = "saying a name or a text that the change takes away"
+SHAPE = "of the same shape as a class that got something new"
+
 
 @dataclass(frozen=True)
 class Place:
@@ -12,11 +21,10 @@ class Place:
 
     path: str
     lines: tuple[int, ...]  # those that decide, in the new state
-    question: str  # one line, above the code: what this place may take for granted
+    question: str  # one line: what this place may take for granted
     rank: int  # 1: it breaks when the answer is no; 3: it may have to follow; 6: a step further
     of: str = ""  # the id of what is altered
-    relies: str = ""  # it relies on the change (one of :mod:`code_intel.review.unread`'s kinds): until it was looked at nobody can say that all is well
-    long: int = 1  # so many lines are wanted from the first one on
+    relies: str = ""  # how it relies on the change, in one of the words above; "" where it only may have to follow
     claims: str = (
         ""  # what may be wrong there, where the program can say it and does not only show where to look: a lead, which has to be answered
     )
