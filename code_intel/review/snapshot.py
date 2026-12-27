@@ -537,7 +537,7 @@ class SnapshotBuilder:
     def _open_files(self, copy: bool = False) -> tuple[list[str], frozenset[str], Path]:
         files, hidden = sorted(set(tracked_worktree(self.repo))), hidden_files(self.repo)
         # the parsers read the folder, so what the user hides from git takes a copy too
-        return files, hidden, lay_out(self.repo, self._scratch.path / "working-files") if hidden or copy else self.repo
+        return files, hidden, lay_out(self.repo, self._scratch.path / "working-files", as_links=True) if hidden or copy else self.repo
 
     def _start(self, seed: Snapshot | None, sha: str, kept: Path | None = None) -> _Seed | None:
         """The graph of another side, for that of *sha* to start from; none of open files, which change. *kept*: see :func:`differing`."""
@@ -827,14 +827,37 @@ class NamedFiles:
         return path.read_bytes() if self._ignored else read_listed(top, name, files)
 
 
-def lay_out(repo: Path, into: Path) -> Path:
+def lay_out(repo: Path, into: Path, *, as_links: bool = False) -> Path:
     """The files of the working tree as a review reads them, written under *into*: tracked and new ones, none that git ignores, none behind
-    a link that leads out and none that cannot be read; of a hidden change what git holds."""
+    a link that leads out and none that cannot be read; of a hidden change what git holds. *as_links*: a link is one here, too, as it is written and
+    also one to a folder, for a graph that is to be the one of the folder itself; else the file that it leads to stands in its place."""
     files = working_files(repo)
-    for name in files:
-        data = read_listed(repo, name, files)
-        if data is not None:  # it can be gone since, as an editor's own files
-            to = into / name
+    links = [name for name in {*files, *_linked_folders(repo)} - files.hidden if (repo / name).is_symlink()] if as_links else []
+    for name in files.difference(links):
+        _lay_down(repo, name, files, into)
+    for name in sorted(links, reverse=True):  # git still lists the files of a folder that became a link and is not committed: these stand there then
+        leads, to = os.readlink(repo / name), into / name
+        if not os.path.lexists(to):
             to.parent.mkdir(parents=True, exist_ok=True)
-            to.write_bytes(data)
+            to.symlink_to(os.path.relpath(leads, (repo / name).parent) if os.path.isabs(leads) else leads)
+    here = Path(os.path.realpath(into))
+    for to in (into / name for name in links if (into / name).is_symlink()):
+        if not (end := Path(os.path.realpath(to))).exists() or not end.is_relative_to(here):  # git ignores what it leads to
+            to.unlink()
+            _lay_down(repo, to.relative_to(into).as_posix(), files, into)
     return into
+
+
+def _lay_down(repo: Path, name: str, files: WorkingFiles, into: Path) -> None:
+    data = read_listed(repo, name, files)
+    if data is not None:  # it can be gone since, as an editor's own files
+        (into / name).parent.mkdir(parents=True, exist_ok=True)
+        (into / name).write_bytes(data)
+
+
+def _linked_folders(repo: Path) -> list[str]:
+    """The links to folders that git holds or would take, but for those that lead out: :func:`tracked_worktree` has none, for they are no files."""
+    out = str(git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard"))
+    links = [name for name in out.split("\x00") if name and (repo / name).is_symlink() and (repo / name).is_dir()]
+    outside = set(leads_out(repo, links))
+    return [name for name in links if name not in outside]

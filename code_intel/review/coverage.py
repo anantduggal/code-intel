@@ -39,6 +39,9 @@ if TYPE_CHECKING:
     from code_intel.review.snapshot import Snapshot
     from pipeline.languages.base import LanguagePlugin
 
+#: What the note on files that no graph has says of them. Where a model reads them that is not so.
+UNREAD, READ_BY_A_MODEL = "so not reviewed", "so no graph check covers them"
+
 
 @dataclass(frozen=True)
 class Coverage:
@@ -163,7 +166,7 @@ def _line(side: str, why: str, paths: list[str]) -> str:
 
 
 def _left_out(side: str, why: str, paths: list[str]) -> str:
-    return f"{len(paths)} changed source file(s) not in the {side} graph, so not reviewed: {why} (e.g. {paths[0]})"
+    return f"{len(paths)} changed source file(s) not in the {side} graph, {UNREAD}: {why} (e.g. {paths[0]})"
 
 
 def _languages() -> dict[str, LanguagePlugin]:

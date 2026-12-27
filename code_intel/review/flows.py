@@ -36,6 +36,8 @@ from code_intel.review.backend import (
 from code_intel.review.checks import Context, build_context, is_test_path, span
 from code_intel.review.code_of import lines_given, named_place
 from code_intel.review.coverage import coverage
+from code_intel.review.describe import parse
+from code_intel.review.engine import examined
 from code_intel.review.graph_tools import COST, ROOM
 from code_intel.review.issues import SAME_PLACE, Issue, as_said
 from code_intel.review.linemap import git_diff, parse_unified
@@ -166,6 +168,9 @@ class Flows:
     answer: str = ""  # as it came
     repeated_code: list[Candidate] = field(default_factory=list)
     ruled_out: list[dict[str, str]] = field(default_factory=list)  # what the agent took for a bug and dropped
+    examined: dict[str, Any] | None = (
+        None  # what the checks and the graph say of the change (Report.examined); None: there was no graph, or a check broke
+    )
 
     def to_dict(self) -> dict[str, Any]:
         rows: dict[str, Any] = {
@@ -182,6 +187,8 @@ class Flows:
             rows["repeated_code"] = [pair.to_dict() for pair in self.repeated_code]
         if self.ruled_out:
             rows["ruled_out"] = self.ruled_out
+        if self.examined is not None:
+            rows["examined"] = self.examined
         return {"issues": [issue.to_dict() for issue in self.issues], **rows}
 
 
@@ -632,9 +639,16 @@ def _at_line(row: dict[str, Any]) -> str:
 class Unread(Exception):
     """Nobody read the pull request: why, for each that was asked, and what the program noticed, which nobody checked: as *leads* and as *notes*. *spent*: what it took."""
 
-    def __init__(self, why: Sequence[Exception], leads: list[dict[str, Any]], notes: list[str], spent: Sequence[Use] = ()) -> None:
+    def __init__(
+        self,
+        why: Sequence[Exception],
+        leads: list[dict[str, Any]],
+        notes: list[str],
+        spent: Sequence[Use] = (),
+        examined: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__("; ".join(dict.fromkeys(why_it_ended(one)[:800] for one in why)))
-        self.leads, self.notes, self.spent = leads, notes, spent
+        self.leads, self.notes, self.spent, self.examined = leads, notes, spent, examined
 
 
 def main(argv: list[str] | None, run: Callable[..., Flows], ask: Callable[..., list[str]]) -> None:
@@ -645,11 +659,13 @@ def main(argv: list[str] | None, run: Callable[..., Flows], ask: Callable[..., l
     ap.add_argument("--head", required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--says", type=Path, help="a file with what the author writes about the change")
+    ap.add_argument("--source", help="where that stands: then it is checked against the change, too")
     ap.add_argument("--seconds", type=int, default=SECONDS, help="how long the graph answers the model")
     ap.add_argument("--effort", choices=("low", "medium", "high", "xhigh"), help=f"how long the model thinks ({EFFORT})")
     ap.add_argument("--cache", type=Path)
     ap.add_argument("--out", type=Path, help="a folder for the questions, the answers, the calls and the events")
     ap.add_argument("--question-only", action="store_true", help="print the questions and ask nobody")
+    ap.add_argument("--checks-only", action="store_true", help="print what code-intel's own checks say of the change and ask nobody")
     ap.add_argument("--strict", action="store_true", help="ask nobody where the graph lacks a changed file")
     ap.add_argument("--stays", action="store_true", help="go on when the standard input is closed")
     args = ap.parse_args(argv)
@@ -665,12 +681,17 @@ def main(argv: list[str] | None, run: Callable[..., Flows], ask: Callable[..., l
             if args.question_only:
                 print("\n".join(ask(repo, base, head, model, says=says, cache=args.cache)), end="")
                 return
-            more = {"seconds": args.seconds, "out": args.out, "strict": args.strict}
+            if args.checks_only:
+                with graphs(repo, base, head, args.cache) as (report, _):  # without a context: what was open is taken back by now
+                    words = parse(says, args.source) if args.source is not None else None
+                    print(json.dumps({"examined": examined(report, words) if report.context is not None else None}), flush=True)
+                return
+            more = {"seconds": args.seconds, "out": args.out, "strict": args.strict, "source": args.source}
             found = run(repo, base, head, model, says=says, cache=args.cache, **more)
     except Exception as exc:
         why = str(exc) if isinstance(exc, Unread) else f"{type(exc).__name__}: {exc}"[:600]
         if isinstance(exc, Unread):
-            nothing = Flows([], [], 0.0, 0, [], why, 0, [why], leads=exc.leads, notes=exc.notes)
+            nothing = Flows([], [], 0.0, 0, [], why, 0, [why], leads=exc.leads, notes=exc.notes, examined=exc.examined)
             print(json.dumps(nothing.to_dict() | {"spent": [asdict(use) for use in exc.spent]}), flush=True)
         print(why, file=sys.stderr)
         raise SystemExit(2) from exc

@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Collection
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from code_intel.gitref import default_branches, target_branch
 from code_intel.qa.history import attach_fix_tests, check_undoes_recent_fix, cut_history_note, recent_fix_findings
@@ -25,12 +26,14 @@ from code_intel.review.checks import (
 from code_intel.review.config_keys import check_config_keys
 from code_intel.review.contract_changes import check_contracts
 from code_intel.review.contracts import check_unchecked_none
-from code_intel.review.coverage import before_build, coverage, empty_range
+from code_intel.review.coverage import READ_BY_A_MODEL, UNREAD, before_build, coverage, empty_range
+from code_intel.review.describe import Description, check_description
 from code_intel.review.drift import check_design_drift
 from code_intel.review.exception_flow import check_exception_flow
-from code_intel.review.facts import changed_symbol_facts, in_symbol
+from code_intel.review.facts import Fact, changed_symbol_facts, in_symbol
 from code_intel.review.fields import check_field_contracts
 from code_intel.review.fix_history import check_readds_fixed_code
+from code_intel.review.issues import text_only
 from code_intel.review.latency import together
 from code_intel.review.linemap import Diff, git_diff
 from code_intel.review.model import SEVERITIES, ChangedSymbol, Finding, Report
@@ -64,6 +67,10 @@ DEFAULT_CHECKS = (
     *HISTORY_CHECKS,
     check_config_keys,  # Also reads config files and documentation in the head tree.
 )
+
+
+#: For the JSON of a review that has no list of what the checks found.
+NOT_EXAMINED = "code-intel's own checks did not run, or not to their end, so what they would find is not in here: --no-model runs them alone"
 
 
 def parse_range(repo: Path, spec: str | None) -> tuple[str, str]:
@@ -187,6 +194,7 @@ def review(
             report.stats = {"timings": timings, "elapsed_s": round(time.perf_counter() - t0, 3)}
             return report
         if not graphs:
+            report.is_examined, report.not_seen = False, [NOT_EXAMINED]
             report.stats = {"timings": timings, "elapsed_s": round(time.perf_counter() - t0, 3)}
             return report
         files = working_files(repo) if head_sha == WORKTREE else frozenset()
@@ -201,13 +209,6 @@ def review(
             from code_intel.review.start import tried
 
             report.repeated_code = tried(report.notes, lambda: candidates(report.context), [])
-        if refused := sorted({*bsnap.refused, *hsnap.refused}):
-            names = [name.encode(errors="surrogateescape").decode(errors="backslashreplace") for name in refused]
-            report.notes.append(f"not in the graph, this disk cannot hold their names: {some(names, '--format json')}")
-            report.stats["not_on_this_disk"] = names
-        if head_sha == WORKTREE and (outside := leads_out(repo, sorted(diff.changed_paths()))):
-            report.notes.append(f"not read, {LINKED}: {some(outside, '--format json')}")
-            report.stats["not_read"] = outside
         report.stats["elapsed_s"] = round(time.perf_counter() - t0, 3)
     return report
 
@@ -239,7 +240,23 @@ def review_snapshots(
     parsed = coverage(diff, bix, hix)
     ctx = build_context(bix, hix, diff, parsed)
     report.context = ctx
-    findings = _default_findings(ctx) if checks is DEFAULT_CHECKS and bsnap.repo is not None else run_checks(ctx, checks)
+    selected = _examine(report, checks)
+    timings["checks_s"] = round(time.perf_counter() - t, 3)
+    report.stats = _stats(bsnap, hsnap, ctx, report, timings, tests_selected=selected)
+    report.stats["not_in_graph"] = parsed.files
+    if names := _not_on_this_disk(ctx):
+        report.stats["not_on_this_disk"] = names
+    if outside := _behind_a_link(ctx):
+        report.stats["not_read"] = outside
+    report.not_in_graph += parsed.not_in_graph
+    return report
+
+
+def _examine(report: Report, checks=DEFAULT_CHECKS) -> int:
+    """What the checks and the graph say of the change: findings, changed symbols, tests, units and facts, and as notes what the checks could not
+    see, from the report's context into the *report*. How many tests the selection finds."""
+    ctx = report.context
+    findings = _default_findings(ctx) if checks is DEFAULT_CHECKS and ctx.base.repo is not None else run_checks(ctx, checks)
     report.findings = _merge(findings)
     report.changed = changed_symbols(ctx)
     selected = _tests_to_run(ctx, report.changed)
@@ -250,19 +267,60 @@ def review_snapshots(
     report.facts += inside
     if checks is DEFAULT_CHECKS:  # flags with the default checks; a caller that names its checks gets just those
         report.findings = _merge([*report.findings, *inside_findings])
-    timings["checks_s"] = round(time.perf_counter() - t, 3)
-    report.stats = _stats(bsnap, hsnap, ctx, report, timings, tests_selected=len(selected))
-    report.stats["not_in_graph"] = parsed.files
-    report.not_in_graph += parsed.not_in_graph
-    report.notes += parsed.notes
-    if check_undoes_recent_fix in checks and (note := cut_history_note(ctx)):
-        report.notes.append(note)
-    if note := missing_tags_note(ctx):
-        report.notes.append(note)
-    if _has_non_python_code(report, bsnap, hsnap):
-        report.notes.append("signature checks cover Python and Go; removed-symbol and dead-code checks cover every "
-                            "indexed language")
-    return report
+    report.notes += _not_seen(ctx, checks)
+    return len(selected)
+
+
+def _not_seen(ctx: Context, checks) -> list[str]:
+    """What the checks could not see of the change, a note for each cause: a list of findings says nothing of that, also an empty one."""
+    names, outside = _not_on_this_disk(ctx), _behind_a_link(ctx)
+    notes = (
+        *ctx.parsed.notes,
+        cut_history_note(ctx) if check_undoes_recent_fix in checks else "",
+        missing_tags_note(ctx),
+        "signature checks cover Python and Go; removed-symbol and dead-code checks cover every indexed language" if _has_non_python_code(ctx) else "",
+        f"not in the graph, this disk cannot hold their names: {some(names, '--format json')}" if names else "",
+        f"not read, {LINKED}: {some(outside, '--format json')}" if outside else "",
+    )
+    return [note for note in notes if note]
+
+
+def _not_on_this_disk(ctx: Context) -> list[str]:
+    return [name.encode(errors="surrogateescape").decode(errors="backslashreplace") for name in sorted({*ctx.base.refused, *ctx.head.refused})]
+
+
+def _behind_a_link(ctx: Context) -> list[str]:
+    """The changed files that are not committed and that a link leads to, out of the repository."""
+    return leads_out(ctx.base.repo, sorted(ctx.diff.changed_paths())) if ctx.head.sha == WORKTREE and ctx.base.repo is not None else []
+
+
+def examined(report: Report, description: Description | None = None) -> dict[str, Any]:
+    """What the JSON of every review says of the change in the *report*'s context, for a report that has none (:func:`with_the_checks`). *description*: the author's
+    words, which are checked against it."""
+    own = Report(report.base, report.head, report.base_sha, report.head_sha, not_in_graph=report.not_in_graph, context=report.context)
+    own.files = _files(own.context.diff)
+    selected = _examine(own)
+    if description is not None:
+        own.findings = _merge(own.findings + check_description(own, description, repo=report.context.base.repo))
+    rows = [found.to_dict() | {"confidence": found.confidence} for found in own.ranked()]  # not rounded: they are ranked again
+    notes = [note.replace(UNREAD, READ_BY_A_MODEL) for note in (*text_only(own), *own.notes)]
+    return {"tests_selected": selected, "not_seen": notes, **own.examined(), "findings": rows}
+
+
+def with_the_checks(report: Report) -> Report:
+    """The report as the JSON has it: with what was :func:`examined` beside a model, here or by another process. The text for people is made without that: it shows
+    the issues of the model."""
+    said = report.beside
+    if said is None or "findings" not in said:  # none, or a check ended with an error
+        return report if said is None else replace(report, not_seen=[*report.not_seen, *said["not_seen"]])
+    changed, facts = [ChangedSymbol(**row) for row in said["changed_symbols"]], [Fact(**row) for row in said["facts"]]
+    same = {key: said[key] for key in ("tests_to_run", "units", "not_in_graph")}
+    whole = replace(report, findings=[Finding.from_dict(row) for row in said["findings"]], changed=changed, facts=facts, **same, notes=[*report.notes],
+                    not_seen=[*said["not_seen"]], stats=report.stats | {"tests_selected": said["tests_selected"]}, is_examined=True)
+    whole = filter_report(whole, *report.limits)
+    if whole.findings_cut:
+        whole.not_seen.append(f"{whole.findings_cut} lower-ranked finding(s) not shown (--max-findings {report.limits[1]})")
+    return whole
 
 
 def _default_findings(ctx: Context) -> list[Finding]:
@@ -309,9 +367,10 @@ def _stats(bsnap: Snapshot, hsnap: Snapshot, ctx: Context, report: Report, timin
     }
 
 
-def _has_non_python_code(report: Report, base: Snapshot, head: Snapshot) -> bool:
+def _has_non_python_code(ctx: Context) -> bool:
     endings = (".ts", ".tsx", ".js", ".jsx", ".vue", ".svelte", ".go")
-    return any(f["path"].endswith(endings) or "typescript" in (head.language(f["path"]), base.language(f["path"])) for f in report.files)
+    paths = [f.new_path or f.old_path or "" for f in ctx.diff.files]
+    return any(path.endswith(endings) or "typescript" in (ctx.head.language(path), ctx.base.language(path)) for path in paths)
 
 
 UNIT_MAX_LINES = 300

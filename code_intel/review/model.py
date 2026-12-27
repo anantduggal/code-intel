@@ -117,6 +117,12 @@ class Finding:
         d["confidence"] = round(self.confidence, 2)
         return d
 
+    @classmethod
+    def from_dict(cls, row: dict[str, Any]) -> Finding:
+        """The finding that :meth:`to_dict` wrote."""
+        own = {key: value for key, value in row.items() if key not in ("id", "evidence")}
+        return cls(**own, evidence=[Evidence(**one) for one in row["evidence"]])
+
 
 @dataclass
 class ChangedSymbol:
@@ -133,6 +139,11 @@ class ChangedSymbol:
     tests_selected: int = 0  # how many it finds
     public: bool = False
     hub: bool = False
+
+
+#: What the checks and the graph say of a change, by its names in the JSON, there and in the summary.
+EXAMINED = ("findings", "changed_symbols", "tests_to_run", "units", "not_in_graph", "facts")
+_COUNTED = ("findings", "by_severity", "changed_symbols", "verdict")
 
 
 @dataclass
@@ -152,6 +163,10 @@ class Report:
     not_in_graph: list[str] = field(default_factory=list)  # changed files the graphs lack: reviewed from diff + text
     compared: str = ""  # what was compared, in words, when the review was given no range of commits
     facts: list[Any] = field(default_factory=list)  # review.facts.Fact: what a model review can cite, by id
+    is_examined: bool = True  # False: no graph was built, or nobody handed over what the checks say, so it is not known what they would find
+    beside: dict[str, Any] | None = field(default=None, repr=False, compare=False)  # what the checks say beside a model (engine.examined): for the JSON alone
+    limits: tuple[str, int | None] = ("info", None)  # of the findings that are shown: from which severity on, and how many
+    not_seen: list[str] = field(default_factory=list)  # what the checks could not see, or that they did not run, where the text does not show what they found: for the JSON alone
     findings_cut: int = 0  # ranked findings past --max-findings, left out (engine.filter_report)
     context: Any = field(default=None, repr=False, compare=False)  # the checks' Context (graph lookups); not serialized
     tree: Head | None = field(default=None, repr=False, compare=False)  # of changes that are not committed: the files as the model reads them
@@ -170,6 +185,22 @@ class Report:
         return out
 
     def to_dict(self) -> dict[str, Any]:
+        """The JSON. Where it is not known what the checks and the graph would say, it is absent: an empty list says that the checks found nothing."""
+        d = self._whole()
+        if not self.is_examined:
+            for key in EXAMINED:
+                del d[key]
+            for key in _COUNTED:
+                if key != "verdict" or not self.problems:  # that the review is incomplete is known
+                    del d["summary"][key]
+        return d
+
+    def examined(self) -> dict[str, Any]:
+        """What the checks and the graph say of the change (:func:`code_intel.review.engine.examined`)."""
+        d = self._whole()
+        return {key: d[key] for key in EXAMINED}
+
+    def _whole(self) -> dict[str, Any]:
         return {
             "schema": SCHEMA,
             "base": {"ref": self.base, "sha": self.base_sha},
@@ -188,7 +219,7 @@ class Report:
             "tests_to_run": self.tests_to_run,
             "units": self.units,
             "stats": self.stats,
-            "notes": self.notes,
+            "notes": [*self.notes, *(note for note in self.not_seen if note not in self.notes)],
             "problems": self.problems,
             "not_in_graph": self.not_in_graph,
             "compared": self.compared,
@@ -216,7 +247,9 @@ REPORT_SCHEMA: dict[str, Any] = {
     "schema": "const 'code-intel.review/1'",
     "base / head": "{ref, sha}; head.sha is 'WORKTREE' for uncommitted changes",
     "summary": "{findings, by_severity{error,warning,info}, changed_symbols, files, verdict}; verdict is "
-               "'incomplete' whenever problems[] is not empty",
+               "'incomplete' whenever problems[] is not empty. Where there is no graph, as with --quick and --plain, or a check or the "
+               "agent's program broke off, it is not known what the checks would find: then only files is here (and verdict, when it is 'incomplete'), and "
+               "findings, changed_symbols, tests_to_run, units, not_in_graph and facts are absent, and a note says so",
     "problems[]": "what was not reviewed, and why: an explicit range with no changes (a wrong base or head; no model is "
                   "asked), or the files of a part of a long change that the model gave no answer for; the CLI exits 2",
     "not_in_graph[]": "changed source files the graphs lack (a syntax error the parser drops, syntax newer than its "
