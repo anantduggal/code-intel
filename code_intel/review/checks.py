@@ -1406,7 +1406,9 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         if sid in constants:  # for who asks for them. A crate, a macro or a package can give the name there now, and no link says so
             ctx.constants.add(sid)
             ctx.had |= {(sid, s.path, s.line) for s in (*sites, *may_be) if s.line is not None and (s.path, s.line) not in broken}
-            continue
+            if not broken or ctx.names.moved.get(bn.file_path, bn.file_path) not in ctx.names.files:
+                continue  # an error is only what the look-up by name calls one; and a file that git has no more can be made by an install step
+            sites, may_be, doubtful = [s for s in sites if (s.path, s.line) in broken], [], []
         graph_sites = [s for s in sites if not s.fact.startswith("text")]
         if value is not None:
             of_a_value = _value_findings(ctx, bn, *value, sites, bool(graph_sites), parsed, may_be)
@@ -1443,11 +1445,11 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             tests=ctx.bix.tests_reaching(sid, limit=8),
         )
         findings.append(f)
-    told = {(ctx.bix.symbols[f.symbol].name, e.path, e.line) for f in findings if f.rule == "removed-still-referenced" and f.symbol for e in f.places}
+    told = {(ctx.bix.nodes[f.symbol].name, e.path, e.line) for f in findings if f.rule == "removed-still-referenced" and f.symbol for e in f.places}
     lines = {(path, line) for _, path, line in told if line is not None}
     stays = {*ctx.moved, *ctx.renamed}
-    files = {ctx.bix.symbols[f.symbol].file_path for f in findings if f.rule == "removed-still-referenced" and f.symbol
-             and _is_a_default(ctx.bix.symbols[f.symbol]) and f.symbol not in stays}
+    files = {ctx.bix.nodes[f.symbol].file_path for f in findings if f.rule == "removed-still-referenced" and f.symbol
+             and _is_a_default(ctx.bix.nodes[f.symbol]) and f.symbol not in stays}
     # of a definition that is gone, the look-up is asked above for Python alone: elsewhere its links have told who calls it
     for gone, uses in passed_on(ctx.names, [n for sid in sorted(ctx.removed_ids - ctx.member_values.keys()) if is_python(n := ctx.bix.symbols[sid])]):
         ctx.told.setdefault(gone.name, {}).setdefault(gone.id, []).extend((u.path, u.line) for u in uses if u.verdict is Verdict.BROKEN)
