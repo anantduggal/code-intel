@@ -12,6 +12,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Mapping, Sequence
 from functools import cache
+from pathlib import PurePosixPath
 from types import MappingProxyType
 
 from code_intel.advanced.budget import estimate_tokens
@@ -21,7 +22,7 @@ from code_intel.models import Node
 from code_intel.review.checks import Index, is_named, is_test_path, own_span, qual_of, span
 from code_intel.review.cited import RUN
 from code_intel.review.drift import words
-from code_intel.review.graph_tools import ROOM_TOKENS, beside, capped, linked, resolve, where
+from code_intel.review.graph_tools import MAX_PLACE_LINES, ROOM_TOKENS, beside, capped, linked, resolve, where
 from code_intel.review.reach import Reached, walk
 from code_intel.review.word_search import files_meant, lines_with, places_matching
 
@@ -48,7 +49,11 @@ _RUNS = {USES[str(kind)] for kind in RUNS}  # who does one of these is a caller,
 def no_symbol(ix: Index, symbol: str, side: str, apart: Collection[tuple[str, int]] = ()) -> str:
     """What *symbol* is, if no function, class or constant of the graph: a model also asks for fields, columns and keys. The lines where the
     name stands, each with the function around it, but for those *apart*, which are told already; and for ``Owner.member`` with a known owner, where
-    the owner is."""
+    the owner is. A path that names no file is none of these: the lines that have its ending say nothing of it."""
+    if (place := _PLACE.fullmatch(symbol.strip())) and _is_path(ix, place[1]):
+        called = [path for path in ix.snap.files if PurePosixPath(path).name == PurePosixPath(place[1]).name]
+        others = f" Files called so: {', '.join(called[:8])}{f' and {len(called) - 8} more' if called[8:] else ''}." if called else ""
+        return f"There is no file `{place[1]}` in the project {'after' if side == 'head' else 'before'} the change.{others}"
     name = _last_of(symbol)
     owner = symbol.strip()[: symbol.strip().rfind(name)].rstrip(".:") if name else ""
     ids = ix.names.find(owner)[0] if owner and ix.names.file(owner) is None else []
@@ -115,6 +120,82 @@ def _inside(ix: Index, path: str, line: int) -> str:
 
 #: ``shop/cart.py``, ``shop/cart.py:12``, ``shop/cart.py:12-40``, ``shop/cart.py:12:5`` with a column
 _PLACE = re.compile(r"([^:]+?)(?::(\d+)(?:-(\d+)|:\d+)?)?")
+
+
+#: ``shop/cart.py:b12-40``: the same lines before the change, in the form in which an issue names them
+_OLD_PLACE = re.compile(r"([^:]+):b(\d+)(?:-b?(\d+))?")
+
+
+def file_request(name: str) -> tuple[str, bool] | None:
+    """The path part of a file or line request, and whether its line is from before the change."""
+    name = name.strip()
+    if old := _OLD_PLACE.fullmatch(name):
+        return old[1], True
+    return (place[1], False) if (place := _PLACE.fullmatch(name)) else None
+
+
+def _is_path(ix: Index, said: str) -> bool:
+    """Whether it is written as a file: with an ending that files of the project have, or with a folder. What is defined by the word behind the last point, as
+    ``Rate`` in ``shop/cart.Rate``, is asked for by that name: then only a folder and an ending of the project make it a file."""
+    ending = PurePosixPath(said).suffix
+    if ending == "":
+        return False
+    is_known, is_name = any(path.endswith(ending) for path in ix.snap.files), bool(ix.names.defined(ending[1:]))
+    return (is_known or not is_name) if "/" in said else (is_known and not is_name)
+
+
+def named_place(ix: Index, name: str, *, is_old: bool = False) -> tuple[str, int, int] | None:
+    """An exact file and line request, with an unambiguous path and a forward range. *is_old*: one for lines as they were before the change, whose index *ix* is."""
+    if (place := (_OLD_PLACE if is_old else _PLACE).fullmatch(name.strip())) and place[2] and (path := ix.names.file(place[1])):
+        try:
+            first, last = int(place[2]), int(place[3] or place[2])
+        except ValueError:  # Python limits integer conversion of unusually long strings of digits
+            return None
+        if 0 < first <= last:
+            return path, first, last
+    return None
+
+
+def lines_given(ix: Index, path: str, first: int, last: int) -> tuple[int, int] | None:
+    """Of the lines *first* to *last* of a file those that one answer gives: it ends after so many, and so does the file. None where it has none of them."""
+    end = min(last, len(ix.snap.lines(path)), first + MAX_PLACE_LINES - 1)
+    return (first, end) if first <= end else None
+
+
+def place_lines(ix: Index, path: str, first: int, last: int, *, is_old: bool = False) -> str:
+    """The requested lines themselves. Long lines use the same clipping as any other code excerpt."""
+    b, before = ("b", ", as they were before the change") if is_old else ("", "")
+    length = len(ix.snap.lines(path))
+    if (given := lines_given(ix, path, first, last)) is None:
+        return f"{path} has {length} lines{before}."
+    end, last = given[1], min(last, length)
+    rows = _numbered(ix, path, first, end)
+    if end < last:
+        rows.append(f'      … ask context("{path}:{b}{end + 1}-{last}")')
+    return "\n".join([f"The lines at {path}:{b}{first}-{end}{before}", *rows])
+
+
+def place_context(ix: Index, path: str, first: int, last: int, of: int, *, is_old: bool = False) -> str:
+    """After the exact lines, the rest of the function, as far as these leave room for it, and the definitions that the displayed lines use. *of*: so many names
+    share the room of one answer."""
+    if (given := lines_given(ix, path, first, last)) is None:
+        return ""
+    end, length = given[1], len(ix.snap.lines(path))
+    last = min(last, length)
+    out: list[str] = []
+    _, through, node = _continuing(ix, path, last) if end == last else (0, 0, None)
+    through = min(through, length)
+    if node is not None and end < through:
+        b, before = ("b", ", as they were before the change") if is_old else ("", "")
+        start = end + 1
+        rows = _as_far(_numbered(ix, path, first, through), _room(of))[start - first :]
+        end += len(rows)
+        more = [f'      … ask context("{path}:{b}{end + 1}-{through}")'] if end < through else []
+        shown = f"The lines at {path}:{b}{start}-{end}{before}, the rest of {qual_of(node.id)}" if rows else f"More of {qual_of(node.id)}:"
+        out.append("\n".join([shown, *rows, *more]))
+    if used := _definitions(ix, path, first, end, MOST_AROUND if of == 1 else MOST_AROUND // 3):
+        out.append(used)
+    return "\n\n".join(out)
 
 
 _WENT = 20_000  # characters for the uses of what is gone: a lead sends its reader here for those that it only counts
@@ -501,9 +582,7 @@ def _place(ix: Index, path: str, first: int, last: int, of: int) -> str:
             for n in sorted(ix.by_file.get(path, []), key=lambda n: n.start_line or 0)
         ]
         return capped(rows, f"{path}, {len(ix.snap.lines(path))} lines, holds:", most=120, chars=8_000)
-    around = [(*own_span(n, ix.snap), n) for n in ix.by_file.get(path, []) if n.kind in RUN and n.start_line]
-    around = [one for one in around if one[0] <= min(last, len(ix.snap.lines(path))) < one[1]]  # a function that goes on behind them
-    begins, ends, node = min(around, key=lambda one: one[1] - one[0], default=(0, 0, None))
+    begins, ends, node = _continuing(ix, path, last)
     rows = _as_far(_numbered(ix, path, first, max(last, ends)), _room(of))  # to its end, where there is room: what decides can stand there
     if not rows:
         return f"{path} has {len(ix.snap.lines(path))} lines."
@@ -512,8 +591,21 @@ def _place(ix: Index, path: str, first: int, last: int, of: int) -> str:
     last = min(max(last, ends), len(ix.snap.lines(path)))
     more = f'\n      … ask context("{path}:{end + 1}-{last}")' if end < last else ""
     out = "\n".join([f"The lines at {path}:{first}-{end}{whole}", *rows]) + more
-    used, most = _used_on(ix, path, first, end), MOST_AROUND if of == 1 else MOST_AROUND // 3
-    return f"{out}\n\n{capped(used, 'WHERE WHAT THEY USE IS DEFINED, by the graph:', most=most)}" if used else out
+    most = MOST_AROUND if of == 1 else MOST_AROUND // 3
+    used = _definitions(ix, path, first, end, most)
+    return f"{out}\n\n{used}" if used else out
+
+
+def _continuing(ix: Index, path: str, last: int) -> tuple[int, int, Node | None]:
+    """The innermost function that goes on past the last requested line."""
+    last = min(last, len(ix.snap.lines(path)))
+    spans = ((*own_span(node, ix.snap), node) for node in ix.by_file.get(path, ()) if node.kind in RUN and node.start_line)
+    return min((one for one in spans if one[0] <= last < one[1]), key=lambda one: one[1] - one[0], default=(0, 0, None))
+
+
+def _definitions(ix: Index, path: str, first: int, last: int, most: int) -> str:
+    used = _used_on(ix, path, first, last)
+    return capped(used, "WHERE WHAT THEY USE IS DEFINED, by the graph:", most=most) if used else ""
 
 
 def _used_on(ix: Index, path: str, first: int, last: int) -> list[str]:

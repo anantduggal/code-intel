@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import itertools
 import json
 import re
 import sys
@@ -17,6 +18,7 @@ import pytest
 from code_intel.review import code_of
 from code_intel.review import graph_tools as gt
 from code_intel.review.engine import review
+from code_intel.review.flows import _late_questions, _opened
 
 BASE_CART = "def total(items):\n    return sum(items)\n\n\ndef helper():\n    return 1\n"
 HEAD_CART = (
@@ -508,27 +510,28 @@ def test_a_budget_of_turns_and_text_is_told_with_each_answer_and_kept(change, mo
     repo, report = change
     now = [100.0]
     monkeypatch.setattr(gt.time, "monotonic", lambda: now[0])
-    with gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=2, tokens=9_000)) as tools:
-        draw = tools.next_draw()
+    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=2, tokens=9_000))
+    draw = tools.next_draw()
 
-        def ask(**args: str) -> str:
-            return gt._ask(str(tools.socket), draw, "callers", {"symbol": "total"} | args)
+    def ask() -> str:
+        return _forwarded(tools, draw, "callers", "total")
 
-        first, beside = ask(), ask()  # one turn: nothing lies between them
-        said = "[Rounds of questions left: 1. Tokens of answers left: 8,"
-        left = [int(more) for more in re.findall(r"left: 8,(\d+)\.", first + beside)]
-        assert said in first and said in beside and left[1] < left[0]
-        assert beside.endswith(" The next round of questions is the last one: ask all that is still open, and then write your answer.]")
-        now[0] += gt.A_TURN
-        assert ": 3 callers" in (last := ask()) and last.endswith("[This was the last round: write your answer now.]")
-        now[0] += gt.A_TURN
-        assert ask() == gt.NO_MORE
+    first, beside = ask(), ask()  # one turn: nothing lies between them
+    said = "[Rounds of questions left: 1. Tokens of answers left: 8,"
+    left = [int(more) for more in re.findall(r"left: 8,(\d+)\.", first + beside)]
+    assert said in first and said in beside and left[1] < left[0]
+    assert beside.endswith(" The next round of questions is the last one: ask all that is still open, and then write your answer.]")
+    now[0] += gt.A_TURN
+    assert ": 3 callers" in (last := ask()) and last.endswith("[This was the last round: write your answer now.]")
+    now[0] += gt.A_TURN
+    assert ask() == gt.NO_MORE
 
-    with gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=9, tokens=20)) as tools:
-        draw = tools.next_draw()
-        short = ask()
-        assert "[cut here: there is no room for more]" in short and short.endswith("[This was the last round: write your answer now.]")
-        assert gt.estimate_tokens(tools.answers[draw][0]) <= 20 + 12 and ask() == gt.NO_MORE
+    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=9, tokens=20))
+    draw = tools.next_draw()
+    short = ask()
+    assert "[cut here: there is no room for more]" in short and gt.estimate_tokens(tools.answers[draw][0]) <= 20 + 12
+    assert "Rounds of questions left: 1. " in short and "The next round of questions is the last one" in short
+    assert "The lines at shop/cart.py:1-2" in _forwarded(tools, draw, "context", "shop/cart.py:1-2")
 
 
 def test_one_call_answers_several_names(change):
@@ -541,6 +544,259 @@ def test_one_call_answers_several_names(change):
     assert gt.answer(report, repo.path, "callers", {"symbol": ["total", "checkout"]}).count(" callers\n") == 2
     many = gt.answer(report, repo.path, "context", {"symbol": [f"shop/web.py:{n}" for n in range(1, 12)]})
     assert many.count("=== ") == gt.MOST_AT_ONCE and many.endswith("ask again: shop/web.py:9, shop/web.py:10, shop/web.py:11")
+
+
+def test_a_long_answer_is_whole_and_the_lines_that_are_asked_for_after_it_come(change, monkeypatch):
+    """It took all the room, and the next call, for the very lines that decide, was refused. A share for each round to come cut the answer instead."""
+    repo, report = change
+    now = [100.0]
+    monkeypatch.setattr(gt.time, "monotonic", lambda: now[0])
+    broad = "one more caller and its source line\n" * 1_100  # 9,900 tokens of the 11,000 that are left
+    exact = "The lines at shop/web.py:2-4\n    2 | \n    3 | \n    4 | def handle(request):"
+    monkeypatch.setattr(gt, "answer", lambda _report, _repo, _tool, _args, _left, **_options: broad)
+    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=4, tokens=16_000, question=5_000, again=0.04))
+    draw = tools.next_draw()
+
+    def ask(tool, symbol="shop/web.py:2-4"):
+        return _forwarded(tools, draw, tool, symbol)
+
+    first = ask("callers")
+    assert first.startswith(broad) and "The next round of questions is the last one" in first
+    now[0] += gt.A_TURN
+    assert ask("context").startswith(exact)
+    now[0] += gt.A_TURN
+    assert ask("context") == gt.NO_MORE
+
+
+def test_the_lines_of_before_the_change_are_there_in_the_form_in_which_an_issue_names_them(change):
+    repo, report = change
+    tools = gt.GraphTools(report, repo.path)
+    draw = tools.next_draw()
+    said = _forwarded(tools, draw, "context", ["shop/cart.py:b1-2", "shop/cart.py:b5", "shop/cart.py:1-2"])
+    assert (
+        "The lines at shop/cart.py:b1-2, as they were before the change\n    1 | def total(items):\n    2 |     return sum(items)\n" in said
+    )
+    assert "The lines at shop/cart.py:b5-5, as they were before the change\n    5 | def helper():" in said
+    assert "The lines at shop/cart.py:1-2\n    1 | def total(items):\n    2 |     if not items:" in said
+
+
+@pytest.mark.parametrize("tokens", [12_000, 0])
+def test_exact_ranges_keep_their_lines_and_share_room_for_the_surrounding_code(change, tokens):
+    repo, report = change
+    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(tokens=tokens))
+    draw = tools.next_draw()
+
+    reply = _forwarded(tools, draw, "context", ["shop/cart.py:1-2", "shop/api.py:4-5", "shop/cart.py:b1"])
+
+    assert "The lines at shop/cart.py:1-2\n    1 | def total(items):\n    2 |     if not items:" in reply
+    assert "The lines at shop/api.py:4-5\n    4 | def checkout(items):\n    5 |     return total(items)" in reply
+    assert "The lines at shop/cart.py:b1-1, as they were before the change\n    1 | def total(items):" in reply
+    if tokens:
+        assert "    3 |         raise ValueError('empty')" in reply
+        assert "shop/cart.py  total :1 (line 5)" in reply
+        assert "shop/cart.py:b2-2" in reply and "    2 |     return sum(items)" in reply
+        assert 0 < tools._given[draw] < gt.estimate_tokens(tools.answers[draw][0])
+    else:
+        assert "raise ValueError" not in reply and "WHERE WHAT THEY USE IS DEFINED" not in reply
+        assert "return sum(items)" not in reply
+        assert "More context for `shop/api.py` (lines 4-5) was left out" in reply
+        assert tools._given[draw] == 0
+
+
+def test_a_path_that_names_no_file_is_said_to_be_none_and_no_word_that_stands_somewhere(change):
+    """The ending of ``docs/conf.yml`` stood in 142 lines: the answer was these, and the model wrote that the file is no longer read."""
+    ix = change[1].context.hix
+    assert (
+        code_of.context(ix, "docs/api.py:12")
+        == "There is no file `docs/api.py` in the project after the change. Files called so: shop/api.py."
+    )
+    for path in ("docs/py.py", "docs/items.yaml", "conf.py"):  # with a folder also where no file of the project ends so
+        assert code_of.callers(ix, path) == f"There is no file `{path}` in the project after the change."
+    assert "No symbol named `items.yaml`" in code_of.context(ix, "items.yaml") and "No symbol named `cart.items`" in code_of.context(
+        ix, "cart.items"
+    )
+    assert "No symbol named `shop/cart.total`" in (said := code_of.context(ix, "shop/cart.total")) and "shop/cart.py:total:Function" in said
+    assert "shop/api.py" in code_of.context(ix, "shop/api.py") and "No symbol named `shop/nothing`" in code_of.context(ix, "shop/nothing")
+
+
+def test_a_place_in_a_file_that_is_there_is_never_said_to_be_in_none(change):
+    """Only a path without a line was looked up as a file: of a range, or of a line outside of each function, callers said that there is no such file."""
+    ix = change[1].context.hix
+    assert code_of.callers(ix, "shop/cart.py:2").startswith("shop/cart.py:total:Function")  # a line of a function asks for that function
+    for place in (
+        "shop/cart.py",
+        "shop/cart.py:1-4",
+        "cart.py:1-4",
+        "shop/cart.py:900",
+        "./shop/cart.py:1-4",
+        "shop//cart.py",
+        "shop/../shop/cart.py:900",
+    ):
+        path = place.partition(":")[0]
+        assert code_of.callers(ix, place).startswith(f"`{path}` is a file, and no function or class: ask for something in it."), place
+        assert "There is no file" not in code_of.context(ix, place), place
+    assert code_of.context(ix, "./shop/cart.py:1-2") == code_of.context(ix, "shop/cart.py:1-2")
+    assert code_of.callers(ix, "docs/api.py:12").startswith("There is no file `docs/api.py`")
+
+
+def _forwarded(tools: gt.GraphTools, draw: int, tool: str, symbol: str | list[str]) -> str:
+    request = {"draw": draw, "tool": tool, "args": {"symbol": symbol}}
+    out = io.BytesIO()
+    gt.serve_one(tools, io.BytesIO(json.dumps(request).encode()), out)
+    return json.loads(out.getvalue())["text"]
+
+
+def test_context_says_a_removed_reference_is_in_the_base(git_repo):
+    repo = git_repo("old-reference")
+    old = "docs/configurations-ref.rst"
+    repo.write(old, "Old name\n========\n\nSee the previous options.\n")
+    repo.commit("the previous reference")
+    (repo.path / old).unlink()
+    repo.write(f"archive/{old}", "The new reference.\n")
+    repo.commit("move the reference")
+    tools = gt.GraphTools(review(repo.path, "HEAD~1..HEAD"), repo.path, clock=gt.Clock(tokens=0))
+    draw = tools.next_draw()
+
+    for tool, request in (("context", old), ("callers", old), ("context", f"{old}:4")):
+        reply = _forwarded(tools, draw, tool, request)
+        assert f"`{old}` exists before the change only." in reply
+        assert f'context("{old}:b1-200")' in reply
+    assert "See the previous options." in _forwarded(tools, draw, "context", f"{old}:b4")
+
+
+def test_exact_places_are_whole_until_the_last_round_even_with_no_wide_room(git_repo, monkeypatch):
+    repo = git_repo("range-budget")
+    rows = [f"line_{n} = {n}" for n in range(1, 241)]
+    rows[205] = "ending = " + "x" * 1100
+    repo.write("range.py", "\n".join(rows) + "\n")
+    repo.write("extra.py", "def extra():\n    return 1\n")
+    repo.commit("one long file")
+    repo.write("changed.py", "changed = 1\n")
+    repo.commit("add one file")
+    report = review(repo.path, "HEAD~1..HEAD")
+    now = [100.0]
+    monkeypatch.setattr(gt.time, "monotonic", lambda: now[0])
+    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=3, tokens=100, question=100, again=0.04))
+    draw = tools.next_draw()
+
+    reply = _forwarded(tools, draw, "context", "range.py:6-205")
+    assert "The lines at range.py:6-205" in reply and "  205 | line_205 = 205" in reply
+    assert reply.count(" | ") == gt.MAX_PLACE_LINES
+    assert reply.endswith(" The next round of questions is the last one: ask all that is still open, and then write your answer.]")
+    now[0] += gt.A_TURN
+
+    mixed = _forwarded(tools, draw, "context", ["extra", "range.py:191-240"])
+    assert "The lines at range.py:191-240" in mixed and mixed.count(gt._WIDE_USED) == 1
+    assert "  240 | line_240 = 240" in mixed
+    [call] = tools.asked[draw][-1:]
+    assert _opened(report, [call]) == [("range.py:191-240", "range.py", 191, 240)]
+    assert "Not shown: extra." in mixed
+    assert call["not_shown"] == ["extra"]
+    assert call["in_time"] is False and call["used_up"] == gt.ROOM
+    assert _late_questions([call]) == f"{gt.ROOM} was used up, with 1 question still open"
+    second = _forwarded(tools, draw, "context", "range.py:6-240")
+    assert 'ask context("range.py:206-240")' in second
+    assert _opened(report, tools.asked[draw][-1:]) == [("range.py:6-240", "range.py", 6, 205)]  # what was given, not what was asked for
+    assert "line_205 = 205" in second and "line_206 = 206" not in second
+    past_its_end = _forwarded(tools, draw, "context", ["range.py:220-340", "range.py:250-260"])
+    assert "The lines at range.py:220-240" in past_its_end and "range.py has 240 lines." in past_its_end
+    assert _opened(report, tools.asked[draw][-1:]) == [("range.py:220-340", "range.py", 220, 240)]  # and nothing where the file has no line
+    clipped = _forwarded(tools, draw, "context", "range.py:206")
+    assert "  206 | ending = " in clipped and "x" * 1100 not in clipped
+    assert tools._given[draw] == 0
+    many = _forwarded(tools, draw, "context", [f"range.py:{n}" for n in range(1, 251)])
+    assert many.count("The lines at range.py:") == gt.MOST_AT_ONCE
+    assert "=== range.py:9\n" not in many
+    assert "Not answered, for 8 fit in one call; ask again: range.py:9, range.py:10, " in many and "range.py:250" in many
+    now[0] += gt.A_TURN
+    assert _forwarded(tools, draw, "context", "range.py:206") == gt.NO_MORE
+
+
+def test_lines_asked_for_by_their_numbers_count_and_none_is_refused_before_the_last_round(git_repo, monkeypatch):
+    """They were free: a review of four cases read 750,000 characters that way and went on to its eighth round each time."""
+    repo = git_repo("paid-ranges")
+    repo.write("range.py", "".join(f"line_{n} = '{'x' * 45}'\n" for n in range(1, 201)))  # 3,200 tokens, as the tools show it
+    repo.write("shop.py", "def total():\n    return 1\n\n\ndef pay():\n    return total()\n")
+    repo.commit("one long file")
+    repo.write("changed.py", "changed = 1\n")
+    repo.commit("add one file")
+    now = [100.0]
+    monkeypatch.setattr(gt.time, "monotonic", lambda: now[0])
+    clock = gt.Clock(500, turns=8, tokens=14_000, question=2_000, again=0.04)
+    tools = gt.GraphTools(review(repo.path, "HEAD~1..HEAD"), repo.path, clock=clock)
+    draw, left = tools.next_draw(), []
+    for _ in range(3):
+        reply = _forwarded(tools, draw, "context", "range.py:1-200")
+        left.append(int(re.findall(r"Tokens of answers left: ([\d,]+)", reply)[0].replace(",", "")))
+        now[0] += gt.A_TURN
+    assert 14_000 - 2_000 > left[0] > left[1] > gt._TOO_LITTLE > left[2]  # what the model hears is what is left
+    assert "[Rounds of questions left: 1. " in reply and "The next round of questions is the last one" in reply
+
+    assert _forwarded(tools, draw, gt.FOUND, "total") == "Noted, 1 in all."  # it asks nothing: the round is still there
+    now[0] += gt.A_TURN
+    reply, beside = _forwarded(tools, draw, "context", "range.py:1-200"), _forwarded(tools, draw, "callers", "total")
+    assert reply.count(" | ") == 200 and "shop.py:pay" in beside
+    assert reply.endswith("[This was the last round: write your answer now.]") and beside.endswith("write your answer now.]")
+    monkeypatch.setattr(gt, "answer", lambda *_args, **_options: "one more line that uses it\n" * 5_000)
+    wide = _forwarded(tools, draw, "callers", "total")
+    assert gt._CUT in wide and gt.estimate_tokens(wide) > 1_000  # as in each round: lines come whole, a wide answer as far as there is room
+    now[0] += gt.A_TURN
+    assert _forwarded(tools, draw, "context", "range.py:1-2") == gt.NO_MORE
+    questions = [call for call in tools.asked[draw] if call["tool"] != gt.FOUND]
+    assert _late_questions(questions) == "its 4 rounds of questions were used up, with 1 question still open"
+
+
+def test_an_answer_that_has_no_room_says_so_and_is_never_empty(git_repo, monkeypatch):
+    """The one before it was cut a few characters below the end of the room. An empty answer reads as if nothing had been found."""
+    repo = git_repo("little-room")
+    repo.write("shop.py", "def total():\n    return 1\n\n\ndef pay():\n    return total()\n")
+    repo.commit("a shop")
+    repo.write("changed.py", "changed = 1\n")
+    repo.commit("add one file")
+    report, replies = review(repo.path, "HEAD~1..HEAD"), {}
+    for width in range(20, 100, 4):
+        long = ("x" * (width - 1) + "\n") * 4_000
+        monkeypatch.setattr(gt, "answer", lambda *_args, long=long, **_options: long)
+        tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=8, tokens=3_000, question=1_000))
+        draw = tools.next_draw()
+        assert gt._CUT in _forwarded(tools, draw, "callers", "total")
+        replies[width] = _forwarded(tools, draw, "callers", "pay")
+    assert {width: reply for width, reply in replies.items() if not reply.startswith((gt._CUT, gt._WIDE_USED))} == {}
+
+
+def test_names_beside_lines_asked_for_by_number_share_the_room_of_one_call(git_repo):
+    """As many share it as are asked for in one call, whether or not lines are among them: else one call reads as much as three."""
+    repo = git_repo("shared-room")
+    uses = "".join(f"def use_{n}():\n    return {n}\n\n\n" for n in range(40))
+    calls = "".join(f"    use_{n}()\n" for n in range(40))
+    steps = "".join(f"    step_{n} = 'an ordinary line, number {n}, with somewhat more text in it than others have'\n" for n in range(400))
+    repo.write("uses.py", uses)
+    repo.write("long.py", "from uses import *\n\n\ndef many():\n" + calls + "\n\ndef long():\n" + steps)
+    repo.write("large.py", "from uses import *\n" + "".join(f"\n\ndef large_{n}():\n{calls}{steps}" for n in range(7)))
+    repo.commit("a long function")
+    repo.write("changed.py", "changed = 1\n")
+    repo.commit("add one file")
+    report = review(repo.path, "HEAD~1..HEAD")
+    assert report.context is not None
+    ix, tools = report.context.hix, gt.GraphTools(report, repo.path, clock=gt.Clock(tokens=200_000))
+    asked = ["many", "long.py:50-60", "use_1"]
+    many, _place, one = (part.split("\n", 1)[1] for part in _forwarded(tools, tools.next_draw(), "context", asked).split("=== ")[1:])
+    assert many.strip() == code_of.context(ix, "many", of=3).strip() and one.startswith(code_of.context(ix, "use_1", of=3))
+
+    def shown(text: str) -> set[int]:
+        return {int(n) for n in re.findall(r"(?m)^ *(\d+) \| ", text)}
+
+    for of, (first, last) in itertools.product((1, 2, 3, 8), ((48, 48), (50, 60), (50, 249), (300, 330), (400, 447), (430, 460))):
+        place = f"long.py:{first}-{last}"
+        text = _forwarded(tools, tools.next_draw(), "context", [place, *(f"use_{n}" for n in range(1, of))]).split("=== ")[1]
+        assert shown(text) == shown(code_of.context(ix, place, of=of)) | set(range(first, min(last, 447) + 1)), (of, place)
+    assert 'ask context("long.py:250-447")' in _forwarded(tools, tools.next_draw(), "context", ["many", "long.py:50-249", "use_1"])
+
+    large = [f"large_{n}" for n in range(7)]
+    parts = _forwarded(tools, tools.next_draw(), "context", ["long.py:50-60", *large]).rpartition("\n\n[")[0].split("=== ")[2:]
+    assert [part.strip() for part in parts] == [f"{name}\n{code_of.context(ix, name, of=8)}".strip() for name in large]  # none of it is cut
+    four = _forwarded(tools, tools.next_draw(), "context", [f"large.py:{n}-{n + 199}" for n in (1, 301, 601, 901)])
+    assert four.count(" | ") >= 800 and gt._CUT not in four
 
 
 def test_the_relay_hands_a_list_of_names_on(change):
