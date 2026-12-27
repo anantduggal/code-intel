@@ -31,6 +31,7 @@ WHY = {
     "code_intel/review/config_keys.py:file_type": "of a path alone; who has the revision asks it first",
     "code_intel/review/anchor.py:__init__": IS_ASKED,
     "code_intel/review/llm.py:_python_lines": IS_ASKED,
+    "code_intel/review/kept_answer.py:_version": "hashes the files shipped with code-intel itself, by their file extensions",
     "code_intel/skills/source.py:view_of": IS_ASKED,
     "code_intel/synthesis/module_docs.py:module_doc": IS_ASKED,
     "code_intel/intent/comment_extractor.py:take_back_hidden": "of the files whose comments are uploaded, and these have the ending",

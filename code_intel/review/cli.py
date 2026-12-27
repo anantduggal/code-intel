@@ -391,8 +391,6 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
         if more and Around.sees(report) and (codex_is_here() if by_default else backend == "codex"):
             names = " and ".join(p.opts[0] for p in ctx.command.params if p.name in more)
             note(f"{names}: this is not the review by Codex as an agent that searches the code graph, which goes without {'it' if len(more) == 1 else 'them'}")
-    if refresh_review and (backend != "codex" or quick or plain or no_model):
-        raise click.BadParameter("requires a Codex review without --quick, --plain or --no-model", param_hint="--refresh-review")
     by_graph = (named or graph_model()) if with_graph else ""
 
     def announce_reader() -> None:

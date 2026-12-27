@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from code_intel.constants import ASIDE_KINDS, DEFINITION_KINDS
 from code_intel.models import Node
@@ -41,7 +41,7 @@ from code_intel.review.engine import examined
 from code_intel.review.graph_tools import COST, ROOM
 from code_intel.review.issues import SAME_PLACE, Issue, as_said
 from code_intel.review.linemap import git_diff, parse_unified
-from code_intel.review.llm import _answer_object, as_json, diff_text
+from code_intel.review.llm import _answer_object, _exact_answer_object, as_json, diff_text
 from code_intel.review.model import IN_A_REPORT, Report
 from code_intel.review.price import Reply, Use
 from code_intel.review.replies import closes_a_row, object_of, repaired
@@ -201,18 +201,19 @@ class Flows:
 _NOTHING = re.compile(r"\W*(?:none|no|n/?a|empty)?\W*", re.I)
 
 
-def read_answer(text: str, report: Report, repo: Path, model: str, handed_in: Sequence[dict[str, Any]] = ()) -> list[Issue]:
+def read_answer(
+    text: str, report: Report, repo: Path, model: str, handed_in: Sequence[dict[str, Any]] = (), *, parsed: dict[str, object] | None = None
+) -> list[Issue]:
     """The issues of an answer, in the form of the review's own: the place that breaks, the chain as how it comes about, and as evidence first
     the changed line that it comes from. An answer that is none is an error, not "no issues". *handed_in*: what came before it; the answer adds to that,
-    or takes it back. Another one at the same line is another one."""
-    said = _answer_object(text)
+    or takes it back. Another one at the same line is another one. *parsed* is the object already read by :func:`_finished`, when available."""
+    said = _answer_object(text) if parsed is None else parsed
     if "issues" not in said and said.keys() & {"withdrawn", "ruled_out"}:  # of a reader who hands in each by itself
         said["issues"] = []
-    if not isinstance(said.get("issues"), list):
+    issue_rows = said.get("issues")
+    if not isinstance(issue_rows, list):
         raise UnreadAnswer(f"the answer has no list of issues: {text[:200]!r}")
-    rows = [
-        row if isinstance(row, dict) else {"what": row} for row in said["issues"] if not (isinstance(row, str) and _NOTHING.fullmatch(row))
-    ]
+    rows = [row if isinstance(row, dict) else {"what": row} for row in issue_rows if not (isinstance(row, str) and _NOTHING.fullmatch(row))]
     back = said.get("withdrawn")
     again = {_same(row) for row in rows}
     kept = {same: row for row in handed_in if (same := _same(row)) not in again}  # the same one twice is one
@@ -468,19 +469,31 @@ def _how_it_ended(exc: Exception, had: bool) -> str:
     return f"its time was over {by_then}" if isinstance(exc, subprocess.TimeoutExpired) else f"it ended {by_then}: {why_it_ended(exc)}"
 
 
-def _finished(answer: str) -> tuple[str, bool]:
-    """The *answer*, or what is finished of one that is cut off; and whether there can be more in it."""
+class _Finished(NamedTuple):
+    text: str
+    cut: bool
+    parsed: dict[str, object]
+    whole: bool = False
+
+
+def _finished(answer: str) -> _Finished:
+    """Read the answer and record whether it was a whole, standalone list of issues."""
     text = as_json(answer)
+    exact = _exact_answer_object(text) if text == answer else None
+    if exact is not None and isinstance(exact.get("issues"), list):
+        return _Finished(answer, False, exact, True)
     is_half = closes_a_row(text)
-    if not is_half and isinstance(_answer_object(answer).get("issues"), list):
-        return answer, False
+    parsed = _answer_object(answer)
+    if not is_half and isinstance(parsed.get("issues"), list):
+        return _Finished(answer, False, parsed)
     text, is_all = repaired(text)
     said = object_of(text) or {}
     if said.keys() & {"leads", "issues"}:
-        return Reply(json.dumps({"issues": []} | said), getattr(answer, "use", Use(""))), not is_all
+        normalized: dict[str, object] = {"issues": [], **said}
+        return _Finished(Reply(json.dumps(normalized), getattr(answer, "use", Use(""))), not is_all, normalized)
     if is_half:
         raise UnreadAnswer("its answer is cut off before anything in it is finished")
-    return answer, False  # it is no answer to the question
+    return _Finished(answer, False, parsed)  # it is no answer to the question
 
 
 def _opened(report: Report, calls: Iterable[dict[str, Any]]) -> list[tuple[str, str, int, int]]:

@@ -36,6 +36,7 @@ from code_intel.tests.test_review_issues import FLAGGED
 from code_intel.tests.test_review_quick import EMPTY, Codex, codex, shop  # noqa: F401 -- fixtures
 
 LONG = 60  # seconds after which a test gives up; none waits so long when it is green
+_ELAPSED = re.compile(r"(?<= · )\d+(?:\.\d+)? ?s(?=\n|$)")
 CODEX = ("--backend", "codex")
 CHANGED = {"kind": "diff", "text": "return None", "path": "shop/cart.py", "line": 3}
 INSIDE = {"path": "shop/cart.py", "line": 4, "what": "The sum is not rounded.", "severity": "medium", "evidence": []}
@@ -244,7 +245,7 @@ def test_the_json_has_what_the_checks_found_and_where_nobody_looked_it_says_noth
     ]
     assert "one was not looked at" in said["notes"] and NOT_EXAMINED not in said["notes"]
     graph([OUTSIDE])  # its checks were not through
-    assert re.sub(r"\d+\.\d+ ?s", "", _review(shop).stdout) == re.sub(r"\d+\.\d+ ?s", "", text)  # who reads the text sees the issues alone
+    assert _ELAPSED.sub("", _review(shop).stdout) == _ELAPSED.sub("", text)  # who reads the text sees the issues alone
     for options in ((), ("--quick",)):
         said = json.loads(_review(shop, *options, "--format", "json").stdout)
         assert said["summary"] == {"files": 1} and not {*EXAMINED} & said.keys() and NOT_EXAMINED in said["notes"], (options, said["notes"])
@@ -261,7 +262,7 @@ def test_who_reads_the_text_sees_nothing_of_what_the_checks_found_beside_the_age
         graph([OUTSIDE], **more, examined=rows)
         text, said = _review(shop, code=code).stdout, json.loads(_review(shop, "--format", "json", code=code).stdout)
         graph([OUTSIDE], **more)
-        assert re.sub(r"\d+\.\d+ ?s", "", _review(shop, code=code).stdout) == re.sub(r"\d+\.\d+ ?s", "", text)
+        assert _ELAPSED.sub("", _review(shop, code=code).stdout) == _ELAPSED.sub("", text)
         assert len(said["findings"]) == 50 and "2 lower-ranked finding(s) not shown (--max-findings 50)" in said["notes"], said["notes"]
 
 
@@ -1273,6 +1274,31 @@ def test_worktree_review_cache_reads_open_edits_and_reasks_after_an_edit(shop, m
     changed = CliRunner().invoke(cli, cli_args)
     assert changed.exit_code == 0 and "nothing paid" not in changed.stderr
     assert calls.read_text().splitlines() == ["asked"] * 2
+
+
+@pytest.mark.parametrize(
+    ("answer", "reused"),
+    [
+        ('{"issues": []', False),
+        ('{"issues": [], "line": b12}', False),
+        (r'{"issues": [], "description": "\ud83d"}', False),
+        ('I could not review. An example is {"issues": []}.', False),
+        ('```json\n{"issues": []}\n```', True),
+    ],
+    ids=["repaired bracket", "repaired value", "repaired escape", "quoted example", "fenced answer"],
+)
+def test_a_parsed_agent_answer_is_saved_only_when_it_is_whole(shop, monkeypatch, tmp_path, answer, reused):  # noqa: F811
+    played = PLAYED.replace("if place in text:", "if False:").replace(
+        'with open(out, "w") as file:', f'answer = {answer!r}\nwith open(out, "w") as file:'
+    )
+    _plays_codex(played, monkeypatch, tmp_path)
+
+    first = _review(shop, "--format", "json")
+    assert json.loads(first.stdout)["issues"] == []
+    again = _review(shop, "--format", "json")
+    assert ("nothing paid" in again.stderr) is reused
+    entries = (shop.path / ".code-intel" / "review-cache").glob("answer-*.json")
+    assert any(entries) is reused
 
 
 def test_a_review_with_a_size_advisory_reuses_the_answer(shop, monkeypatch, tmp_path):  # noqa: F811

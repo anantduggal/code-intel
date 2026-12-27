@@ -66,7 +66,7 @@ from code_intel.review.flows import (
 )
 from code_intel.review.graph_tools import Clock, GraphTools
 from code_intel.review.issues import Issue, as_one
-from code_intel.review.llm import AT_ONCE, _answer_object, as_json, in_parts, unread_in
+from code_intel.review.llm import AT_ONCE, _answer_object, in_parts, unread_in
 from code_intel.review.model import Report
 from code_intel.review.price import Use
 from code_intel.review.scratch import scratch_folder
@@ -240,10 +240,9 @@ def _run(
             "codex.json",
             json.dumps({"argv": codex_review_argv(model, "answer.txt", mcp), "off": CODEX_REVIEW_OFF, "shell": False}, indent=1),
         )
-        begun, is_cut = time.monotonic(), False
+        begun, is_cut, whole = time.monotonic(), False, False
         ended: Exception | None = None
         use: Use | None = None
-        answer = ""
 
         def time_left() -> float:
             if stopped.is_set():
@@ -259,8 +258,8 @@ def _run(
             answer = _without_a_shell(asked, model, timeout=time_left, mcp=mcp, events=events, record=record)
             keep("answer.txt", answer)
             use = getattr(answer, "use", None)
-            said, is_cut = _finished(answer)
-            issues = read_answer(said, report, repo, model, tools.issues.get(draw, ()))
+            said, is_cut, parsed, whole = _finished(answer)
+            issues = read_answer(said, report, repo, model, tools.issues.get(draw, ()), parsed=parsed)
         except Exception as exc:
             ended = exc
             keep("ended.txt", f"{type(exc).__name__}: {exc}\n")
@@ -273,19 +272,11 @@ def _run(
             keep("calls.json", json.dumps(calls, indent=1))
     questions = [call for call in calls if call["tool"] != graph_tools.FOUND]
     left = _how_it_ended(ended, True) if ended is not None else CUT if is_cut else ""
-    complete = False
-    if ended is None and not is_cut:
-        raw = as_json(answer).strip()
-        if raw.startswith(("```json\n", "```\n")) and raw.endswith("```"):
-            raw = raw.partition("\n")[2][:-3]
-        try:
-            object_ = json.loads(raw)
-        except ValueError:
-            pass
-        else:
-            complete = isinstance(object_, dict) and isinstance(object_.get("issues"), list)
-    complete = complete and all(
-        call["in_time"] and not call.get("not_shown") and "could not answer:" not in call["first"] for call in questions
+    complete = (
+        ended is None
+        and whole
+        and not is_cut
+        and all(call["in_time"] and not call.get("not_shown") and "could not answer:" not in call["first"] for call in questions)
     )
     return Run(said, issues, use or Use(model), questions, left or _late_questions(questions), bool(left), complete)
 

@@ -217,9 +217,10 @@ recomputes code-intel's own checks.
 
 Use `--refresh-review` to ask the agent again and replace its saved answer on
 success. Use `--no-cache` to skip reading and writing both caches. Stopped,
-refused, cut-off, and otherwise incomplete reviews are never saved. Reviews
-with `--quick`, `--plain`, or another backend always ask anew. For a docs-only
-change, Codex reviews without the graph and is asked on every run.
+refused, cut-off, and otherwise incomplete reviews are never saved.
+`--refresh-review` has no effect with `--quick`, `--plain`, `--no-model`, or a
+backend other than Codex. For a docs-only change, Codex reviews without the
+graph and is asked on every run.
 
 ### Choosing the model
 

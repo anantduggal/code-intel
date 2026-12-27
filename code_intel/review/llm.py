@@ -561,6 +561,7 @@ class Drafts:
 
 
 _ANSWER_KEYS = frozenset({"verdict", "issues", "findings", "comments", "bugs", "verdicts", "walk", "wrong_at_this_commit"})
+_JSON_FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
 
 
 _OLD_LINE = re.compile(r'((?<!\\)"line"\s*:\s*)(b\d+)\b')
@@ -569,6 +570,17 @@ _OLD_LINE = re.compile(r'((?<!\\)"line"\s*:\s*)(b\d+)\b')
 def as_json(text: str) -> str:
     """The *text* of an answer without what JSON refuses in it: an escape, and a bare ``b12``."""
     return _OLD_LINE.sub(r'\1"\2"', plain_escapes(text))
+
+
+def _exact_answer_object(text: str) -> dict[str, object] | None:
+    """Read a whole JSON object, with at most one enclosing Markdown fence."""
+    text = text.strip()
+    fenced = _JSON_FENCE.fullmatch(text)
+    try:
+        answer = json.loads(fenced[1] if fenced else text)
+    except ValueError:
+        return None
+    return answer if isinstance(answer, dict) else None
 
 
 def _answer_object(text: str) -> dict[str, Any]:
@@ -634,7 +646,7 @@ def _listed(text: str) -> list[dict[str, object]] | None:
     """The first list of problems in an answer, read by :func:`_objects`."""
     text = plain_escapes(text)
     answers: list[object] = [_answer_object(text)]
-    for block in (text, *re.findall(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)):
+    for block in (text, *_JSON_FENCE.findall(text)):
         with contextlib.suppress(json.JSONDecodeError):
             answers.append(json.loads(block))
     for data in answers:
