@@ -171,10 +171,12 @@ class Flows:
     examined: dict[str, Any] | None = (
         None  # what the checks and the graph say of the change (Report.examined); None: there was no graph, or a check broke
     )
+    unanswered: list[Issue] = field(default_factory=list)  # what the program is certain of and the agent said nothing of
 
     def to_dict(self) -> dict[str, Any]:
         rows: dict[str, Any] = {
             "certain": [issue.to_dict() for issue in self.certain],
+            "unanswered": [issue.to_dict() for issue in self.unanswered],
             "seconds": round(self.seconds, 1),
             "calls": self.calls,
         }
@@ -597,6 +599,7 @@ def _joined(
         # the model was shown every place; whoever reads the review gets as many of them as of a finding
         asked = [(replace(issue, evidence=issue.evidence[:IN_A_REPORT]), row) for issue, row in zip(sure, second.leads, strict=False)]
         out.certain = [issue for issue, row in asked if row["holds"]]
+        out.unanswered = [issue for issue, row in asked if row["holds"] is None]
         out.dropped = [
             issue.to_dict() | {"by": "code-intel", "at": row["at"], "why": row["why"]} for issue, row in asked if row["holds"] is False
         ]

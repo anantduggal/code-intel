@@ -872,6 +872,42 @@ def test_a_gate_counts_what_the_change_itself_calls_meant(shop, monkeypatch, tmp
     ) == stands, done.stderr
 
 
+@pytest.mark.parametrize(
+    ("row", "remarks", "code"),
+    [
+        (None, [], 1),
+        (None, [{"path": "shop/cart.py", "line": 1, "what": "Another name for total would be easier to read.", "severity": "low"}], 1),
+        ({"holds": True, "at": "shop/api.py:5", "code": "return total(items) + 1", "why": "The currency is missing."}, [], 1),
+        ({"holds": False, "at": "shop/api.py:5", "code": "return total(items) + 1", "why": "Nobody calls it."}, [], 0),
+    ],
+    ids=["no answer", "no answer, and a remark at its line", "it holds", "taken back with a line"],
+)
+def test_a_gate_does_not_open_for_a_proven_break_that_the_agent_gave_no_answer_to(shop, monkeypatch, tmp_path, row, remarks, code):  # noqa: F811
+    """The check had proven that a call no longer fits. The agent said nothing of it, so it stood in a note, and the review ended with 0."""
+    shop.write("shop/cart.py", "def total(items, currency):\n    return 1\n")
+    shop.commit("a currency")
+    leads = json.dumps([{"n": 1, "issue": "", "fits": []} | row] if row else [])
+    answer = f'{{"issues": json.loads({json.dumps(remarks)!r}), "leads": json.loads({leads!r}), "withdrawn"'
+    _plays_codex(PLAYED.replace('{"issues": [], "withdrawn"', answer).replace("if place in text:", "if False:"), monkeypatch, tmp_path)
+    done = _review(shop, "--format", "json", "--fail-on", "high", code=code)
+    data, said = (
+        json.loads(done.stdout),
+        "code-intel's own checks find an error that the agent did not answer, and it counts here: shop/cart.py:1 ",
+    )
+    assert ([i["path"] for i in data["issues"]], said in done.stderr) == (
+        ["shop/cart.py"] if remarks or (row and code) else [],
+        row is None,
+    ), done.output
+    assert any(note.startswith("noticed by the graph, not checked: shop/cart.py:1") for note in data["notes"]) == (row is None), data[
+        "notes"
+    ]
+    ways = (("medium",), ("low",), ("high", "--context"), ("high", "--min-severity", "warning"), ("high", "--max-findings", "5"))
+    for way in ways if row is None else ():
+        _review(shop, "--fail-on", *way, code=1)
+    for open_ in ((), ("--fail-on", "never")):
+        assert said not in _review(shop, *open_).stderr
+
+
 CUT = '{"issues": [{"path": "shop/cart.py", "line": 3, "what": "It is None.", "severity": "low"}, {"path": "shop/cart.py", "what": "An em'
 
 

@@ -75,6 +75,7 @@ class Found(NamedTuple):
     examined: dict[str, Any] | None = (
         None  # what the checks and the graph say of the change, for the JSON; None: there was no graph, or a check broke
     )
+    unanswered: tuple[Issue, ...] = ()  # what the graph is certain of and the model gave no answer to: a gate counts it
 
 
 class Around:
@@ -174,6 +175,7 @@ class Around:
             repeated,
             meant,
             said.get("examined"),
+            tuple(_issues(said.get("unanswered") or [])[0]),
         )
 
     def checks(self, say: Callable[[], None]) -> dict[str, Any] | None:
