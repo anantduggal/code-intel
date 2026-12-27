@@ -62,7 +62,7 @@ FILES = {
 # once it calls ``look_for`` or ``look_for_module``: a file it would find later is seen only by the name noted.
 LISTS_FOLDERS = {
     "pipeline/scan.py:held",  # the TypeScript API modules: of what the disk shows, only what git holds
-    "pipeline/import_resolver.py:_maybe_submodule",
+    "pipeline/import_resolver.py:beside",  # once a package; ``_maybe_submodule``, which alone asks it, notes each name
     "pipeline/languages/cfamily.py:names_in",  # C headers, and the build files cfamily_builds names
     "pipeline/languages/go.py:_module_paths",
     "pipeline/scan.py:files_named",  # AGENTS.md, for the two stages that look for it

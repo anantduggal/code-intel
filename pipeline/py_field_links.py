@@ -115,29 +115,30 @@ def set_on_a_type(target: SyntaxNode) -> SyntaxNode | None:
 def one_line(node: SyntaxNode | None, longest: int = 400) -> str:
     """The text of a syntax node as it is written, at most ``longest`` characters of it. Only a line break between its parts becomes a
     space: what stands in quotes stays, letter by letter."""
-    if node is None or node.text is None:
+    text = node.text if node is not None else None  # a new copy each time it is asked for
+    if node is None or text is None:
         return ""
-    found, at = b"", 0
-    for start, end in sorted(_strings_in(node)):
-        found += _LINE_BREAK.sub(b" ", node.text[at:start]) + node.text[start:end]
+    found, at = "", 0
+    for start, end in _strings_in(node):
+        found = (found + (_LINE_BREAK.sub(b" ", text[at:start]) + text[start:end]).decode("utf-8", errors="replace")).lstrip()
         at = end
-    return (found + _LINE_BREAK.sub(b" ", node.text[at:])).decode("utf-8", errors="replace").strip()[:longest]
+        if len(found) >= longest:  # what comes behind it is seen by nobody, and a table of data goes on for megabytes
+            return found[:longest]
+    return (found + _LINE_BREAK.sub(b" ", text[at:]).decode("utf-8", errors="replace")).strip()[:longest]
 
 
 _LINE_BREAK = re.compile(rb"\s*\n\s*")
 
 
-def _strings_in(node: SyntaxNode) -> list[tuple[int, int]]:
-    """Where in the text of a node its strings stand: from byte, to byte."""
-    found: list[tuple[int, int]] = []
+def _strings_in(node: SyntaxNode) -> Iterator[tuple[int, int]]:
+    """Where in the text of a node its strings stand, one behind the other: from byte, to byte."""
     todo = [node]
     while todo:
         part = todo.pop()
         if part.type == "string":
-            found.append((part.start_byte - node.start_byte, part.end_byte - node.start_byte))
+            yield part.start_byte - node.start_byte, part.end_byte - node.start_byte
         else:
-            todo.extend(part.children)
-    return found
+            todo.extend(reversed(part.children))
 
 
 #: Where a link stands: the line, and the column in characters of the field's own name. No column where a value gets into a field without its
