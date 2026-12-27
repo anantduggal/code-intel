@@ -4382,6 +4382,7 @@ class _ClassResolver:
         self._behind_cache: dict[str, _Kept] = {}
         self._alias_values: dict[str, dict[str, tuple[list[RawCall], list[str]]]] = {}
         self._alias_uses: dict[tuple[str, str], tuple[list[RawCall], frozenset[str]]] = {}
+        self._module_scopes: dict[str, ModuleScope | None] = {}
         self._hints_cache: dict[str, dict[str, tuple[str, str]]] = {}
         self._defs_cache: dict[str, dict[int, Any]] = {}
         self._overloads: dict[str, set[tuple[int, str]]] = {}
@@ -6108,7 +6109,9 @@ class _ClassResolver:
         return out
 
     def _scope(self, file_path: str) -> ModuleScope | None:
-        return read_module_scope(self.repo_path / file_path) if self.repo_path is not None else None
+        if file_path not in self._module_scopes:
+            self._module_scopes[file_path] = read_module_scope(self.repo_path / file_path) if self.repo_path is not None else None
+        return self._module_scopes[file_path]
 
     def _method(self, owner: str, name: str, on: tuple[str, str] | None = None, file_path: str = "") -> Node | None:
         """``name`` as an object of ``owner`` has it. ``on``: the hint of what it is taken from, in ``file_path``; from ``super()`` it is

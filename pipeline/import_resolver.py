@@ -47,12 +47,30 @@ class _ReExports:
     """The names packages re-export, and per package the ``__init__.py`` files a lookup in it reads: its own and those
     of the packages it imports from, transitively (a hop that resolves nothing was still read). ``read`` gathers what
     the lookups since the last ``take`` read, and the modules ``_module_binding`` followed: the import sources of the
-    file being resolved. ``held``: the files git holds, None without such a list."""
+    file being resolved. ``held``: the files git holds, None without such a list. What a module binds, and what lies beside
+    a package, is looked up once: a large project asks for thousands of names of one package."""
 
     names: ReExportMap
     reads: dict[str, frozenset[str]]
+    repo_path: Path
     held: frozenset[str] | None = None
     read: set[str] = field(default_factory=set)
+    _scopes: dict[str, ModuleScope | None] = field(default_factory=dict)
+    _beside: dict[str, frozenset[str] | None] = field(default_factory=dict)
+
+    def scope(self, module_file: str) -> ModuleScope | None:
+        if module_file not in self._scopes:
+            self._scopes[module_file] = read_module_scope(self.repo_path / module_file)
+        return self._scopes[module_file]
+
+    def beside(self, package_file: str) -> frozenset[str] | None:
+        """What lies in the folder of an ``__init__.py``, each up to its first dot; None where nobody can say."""
+        if package_file not in self._beside:
+            try:
+                self._beside[package_file] = frozenset(p.name.partition(".")[0] for p in (self.repo_path / package_file).parent.iterdir())
+            except OSError:
+                self._beside[package_file] = None
+        return self._beside[package_file]
 
     def lookup(self, module: str, name: str) -> str | None:
         self.read |= self.reads.get(module, frozenset())
@@ -123,7 +141,7 @@ def resolve_imports(
         len(reexport_map),
         sum(len(v) for v in reexport_map.values()),
     )
-    reexports = _ReExports(reexport_map, _package_reads(modules, repo_path), None if files is None else frozenset(files))
+    reexports = _ReExports(reexport_map, _package_reads(modules, repo_path), repo_path, None if files is None else frozenset(files))
 
     # Pass 1b: extract raw imports from all files
     # Prefer pre-cached metadata from parser (no file re-read); fall back to disk
@@ -1387,17 +1405,17 @@ def _binding(
 ) -> _Binding:
     """One module's part of ``_module_binding``."""
     reexports.read.add(module_file)
-    scope = read_module_scope(repo_path / module_file)
+    scope = reexports.scope(module_file)
     if scope is None:
         return True
     if name in scope.imports:
         dots, module, original = scope.imports[name]
         return (yield from _imported_binding(module_file, dots, module, original, modules, symbol_table, reexports))
-    own = name in scope.names or name in _MODULE_ATTRIBUTES or _maybe_submodule(name, module_file, repo_path)
+    own = name in scope.names or name in _MODULE_ATTRIBUTES or _maybe_submodule(name, module_file, reexports)
     maybe = own or scope.dynamic
     for dots, module in reversed(scope.after.get(name, ()) if own else scope.stars):  # the last star import that binds the name wins
         source = modules.find(module_file, dots, module)
-        there = read_module_scope(repo_path / source) if source is not None else None
+        there = reexports.scope(source) if source is not None else None
         if source is not None and there is not None and not there.gives(name):
             reexports.read.add(source)
             continue
@@ -1418,16 +1436,14 @@ def _stub_binds(name: str, module_file: str, repo_path: Path, held: frozenset[st
     return stub is not None and (name in stub.names or name in stub.imports or bool(stub.stars) or stub.dynamic)
 
 
-def _maybe_submodule(name: str, module_file: str, repo_path: Path) -> bool:
+def _maybe_submodule(name: str, module_file: str, reexports: _ReExports) -> bool:
     """A package can import a submodule the index does not hold: a compiled extension (``_np_utils.*.so``, its
     ``.pyx``/``.c`` source), a folder without ``__init__.py``."""
     if not module_file.endswith("__init__.py"):
         return False
     repo_files.look_for_module(f"{module_file.removesuffix('__init__.py')}{name}")
-    try:
-        return any(p.name == name or p.name.startswith(name + ".") for p in (repo_path / module_file).parent.iterdir())
-    except OSError:
-        return True
+    beside = reexports.beside(module_file)
+    return beside is None or name in beside
 
 
 def _imported_binding(

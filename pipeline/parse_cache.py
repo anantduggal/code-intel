@@ -6,16 +6,17 @@ entry points) each read and tree-sitter-parse the same files. Inside a
 same bytes and grammar, so each distinct file content is parsed once. Outside a
 session it parses directly, so long-running processes keep no trees.
 
-The key is the content digest plus the grammar, not the path: an edited file
+The key is the content plus the grammar, not the path: an edited file
 never gets a stale tree, and identical files (empty ``__init__.py``) share one.
-Trees are only read by the stages (never edited), so sharing them is safe.
+Trees are only read by the stages (never edited), so sharing them is safe. Python works out the hash of a ``bytes`` once and keeps it in the
+object, and a build reads each file once: so asking again costs the same however long the file is, and a file of ten thousand functions is
+asked for that often.
 """
 
 from __future__ import annotations
 
 import contextlib
 import functools
-import hashlib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
@@ -86,7 +87,7 @@ def cached_parse(parser: Parser, source: bytes) -> Tree:
     session = _session
     if session is None:
         return _parse(parser, source)
-    key = (hashlib.blake2b(source, digest_size=16).digest(), parser.language)
+    key = (source, parser.language)
     tree = session.trees.get(key)
     if tree is None:
         tree = _parse(parser, source)
