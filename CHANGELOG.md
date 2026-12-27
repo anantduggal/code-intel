@@ -2091,6 +2091,9 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`code-intel review` with Codex lists what it left out because the author says that it is wanted.** Where the description, a comment, a docstring or the docs of the change call a fault of medium or low grade wanted, it was no
+  issue, and the review did not say which one it had left out. Only `--fail-on` named it, and only where nothing else shut the gate. Now it stands under LEFT OUT, as in the other reviews, with its grade, its place and the words of the
+  author, and here also with the place of these words. The first line says how many there are, and the JSON has them in `accepted`. What a gate counts does not change.
 - **`code-intel review` with Codex is one agent that searches your project through the code graph.** The graph has your change built in already. The agent gets what you write about the change and the diff, of a small change with the
   code around it, and looks up whatever it needs, inside of the pull request and outside of it: what the change alters and who uses that, also by an interface or by an old name, the code of any name, any lines of any file, and a text
   anywhere in the project. It hands in each issue as soon as it has proven it, so what it found stands also when the review is ended early. Such a review says why, calls itself `incomplete` and ends with exit 2. The agent begins when
