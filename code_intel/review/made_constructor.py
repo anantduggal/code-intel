@@ -32,6 +32,7 @@ _HINTS: dict[str | None, object] = {
     "typing.ClassVar": ClassVar[int],
 }
 TAKES_NOTHING = "(self)"
+REFUSED = "what it gives to build one is refused now"
 _UNHASHABLE = (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)
 
 
@@ -51,21 +52,32 @@ class Constructors:
         """The classes that Python no longer lets be defined."""
         return {cid for cid, (_, now) in self.changed[seed].items() if isinstance(now, Exception)}
 
-    def refuses(self, seed: str, cid: str, path: str, line: int | None) -> bool:
-        """A call of *cid* in the definition that starts at *line* of the file (None: outside of all) built an object before,
-        and now fails or gives a value to another field. What the text does not settle is no such call."""
+    def breaks(self, seed: str, cid: str, path: str, line: int | None) -> str:
+        """Why a call of *cid* in the definition that starts at *line* of the file (None: outside of all) does not build what it built
+        before: it fails now, or gives a value to another field. "" where none does, or where the text does not settle it."""
         was, now = self.changed[seed][cid]
         if isinstance(now, Exception):
-            return True
+            return REFUSED
         module = self.head.module(path)
         if module is None:
-            return False
+            return ""
+        why = ""
         for call, at in module.calls():
             if (line in at.owners) if line is not None else not at.owners:
                 thing = self.head.type_of(module, call.func, at)
-                if thing is not None and thing.what == "class" and thing.id == cid and _fails(call, was, now):
-                    return True
-        return False
+                if thing is not None and thing.what == "class" and thing.id == cid and (said := _breaks(call, was, now)):
+                    if said == REFUSED:
+                        return said
+                    # one that the diff wrote was written for the fields as they are now
+                    why = why or ("" if self._is_new(path, call) else said)
+        return why
+
+    def _is_new(self, path: str, call: ast.Call) -> bool:
+        """Whether the diff wrote any of the lines on which a call stands, or took one out from between them."""
+        file, first, last = self.head.diff.by_new().get(path), call.lineno, call.end_lineno or call.lineno
+        return file is not None and any(
+            first < h.new_start + h.new_len and h.new_start <= last if h.new_len else first <= h.new_start < last for h in file.hunks
+        )
 
 
 def changed_constructors(adapter: Queryable, repo: Path, diff: Diff, classes: list[str]) -> Constructors:
@@ -149,25 +161,29 @@ def _signatures(made: type) -> list[inspect.Signature | None]:
     return [inspect.signature(way) if isinstance(way, types.FunctionType) and way is not _own else None for way in ways]
 
 
-def _fails(call: ast.Call, was: type, now: type) -> bool:
+def _breaks(call: ast.Call, was: type, now: type) -> str:
     if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
-        return False
+        return ""
     given, named = range(1, len(call.args) + 1), {k.arg: k.arg for k in call.keywords if k.arg is not None}
+    why = ""
     for before, after in zip(_signatures(was), _signatures(now), strict=True):
         if before is None or after is None:
             continue
         try:
             held = before.bind(None, *given, **named).arguments
         except TypeError:
-            return False  # it built nothing before either
+            return ""  # it built nothing before either
         try:
             holds = after.bind(None, *given, **named).arguments
         except TypeError:
-            return True
-        # a field that is only renamed takes what its place in the call gives it, as before
-        if any(held.get(name) != holds.get(name) for name in before.parameters.keys() & after.parameters.keys()):
-            return True
-    return False
+            return REFUSED
+        goes_to = {value: name for name, value in holds.items() if value is not None}  # None: the object itself
+        for name, value in held.items():
+            other = goes_to.get(value, name)
+            # a field that is only renamed takes what its place in the call gives it, as before
+            if other != name and (name in after.parameters or other in before.parameters):
+                why = why or f"what it gives for `{name}` goes to `{other}` now"
+    return why
 
 
 def _own(self: object, *args: object, **kwargs: object) -> None:

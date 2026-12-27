@@ -37,7 +37,7 @@ from code_intel.pr.fields import changed_fields, members_apart
 from code_intel.pr.removed import RemovedImpact, removed_impact
 from code_intel.pr.verdict import USES_IT, Judge, Verdict
 from code_intel.review.linemap import Diff
-from code_intel.review.made_constructor import Constructors, changed_constructors
+from code_intel.review.made_constructor import REFUSED, Constructors, changed_constructors
 from code_intel.review.removed_uses import runs_unnamed, unnoticed
 from code_intel.review.sources import WORKTREE
 from code_intel.review.touched import not_followed, range_diff, touched_symbols
@@ -131,8 +131,8 @@ def dependents(adapter: Any, change: Change, depth: int) -> Dependents:
         _add_direct(merged, row, {seed}, tier, why)
         merged[row["id"]]["unread"] = merged[row["id"]].get("unread", False) or is_open
         _add_best(per_seed[seed], row, tier)
-    for row, seed in built:
-        _add_direct(merged, row, {seed}, _TIER_WILL_BREAK, "what it gives to build one is refused now")
+    for row, seed, why in built:
+        _add_direct(merged, row, {seed}, _TIER_WILL_BREAK, why)
         _add_best(per_seed[seed], row, _TIER_WILL_BREAK)
     for user, seed, said in change.judge.builders_below(per_seed.keys()) if change.judge is not None else ():
         if (sure := _classify_tier(user["confidence"], user["confidence"])) != _TIER_USES_IT:
@@ -246,9 +246,9 @@ def _direct_user(row: dict[str, Any]) -> dict[str, Any]:
     return {**_affected_symbol(row, 1, row["confidence"]), "uses": dict([linked_to(row)])}
 
 
-def _through_constructors(adapter: Any, made: Constructors, seeds: Collection[str]) -> list[tuple[dict[str, Any], str]]:
-    """What the changed fields of a class break, with its id: a call that builds an object of it, or of a class below it, and
-    that Python refuses now, and a class below it that Python no longer lets be defined."""
+def _through_constructors(adapter: Any, made: Constructors, seeds: Collection[str]) -> list[tuple[dict[str, Any], str, str]]:
+    """What the changed fields of a class break, with its id and why: a call that builds an object of it, or of a class below it, and
+    that Python refuses now or that gives a value to another field, and a class below it that Python no longer lets be defined."""
     changed = {seed: classes for seed, classes in made.changed.items() if seed in seeds}
     lost = {seed: made.undefined(seed) - {seed} for seed in changed}
     bases = as_view(adapter).bases(sorted({cid for undefined in lost.values() for cid in undefined}))
@@ -262,12 +262,12 @@ def _through_constructors(adapter: Any, made: Constructors, seeds: Collection[st
         for cid in classes:
             for user in users.get(cid, ()):
                 line = user["start_line"] if user["kind"] != "File" else None
-                if user["via"] == "CALLS" and made.refuses(seed, cid, user["file_path"], line):
-                    out.append((_direct_user(user), seed))
+                if user["via"] == "CALLS" and (why := made.breaks(seed, cid, user["file_path"], line)):
+                    out.append((_direct_user(user), seed, why))
         for cid, base in bases:
             if cid in lost[seed]:
                 found = (u for u in users.get(base, ()) if u["id"] == cid and u["via"] == "EXTENDS")
-                out += [(_direct_user(u), seed) for u in found]
+                out += [(_direct_user(u), seed, REFUSED) for u in found]
     return out
 
 

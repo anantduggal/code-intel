@@ -107,5 +107,5 @@ def test_who_gives_it_is_told_of_a_type_that_may_not_take_it(tmp_path: Path) -> 
         "a_default": ("will_break", "`a_default_`: missing required argument 'm'"),
         "newer": ("may_not_fit", "`newer_`: its return type changed"),
         "body_not_read": ("may_not_fit", "`unread_`: its type of a parameter changed"),
-        "builds": ("will_break", "`Box`: what it gives to build one is refused now"),
+        "builds": ("will_break", "`Box`: what it gives for `note` goes to `size` now"),
     }
