@@ -56,10 +56,10 @@ def one_list(answer: Answer) -> None:
     rows = _rows(answer.issues)
     answer.repeats += len(answer.issues) - len(rows)
     answer.issues = [functools.reduce(as_one, row) for row in rows]
-    left_out: dict[str, list[Issue]] = {}
+    left_out: dict[tuple[str, str], list[Issue]] = {}
     for accepted in answer.accepted:
-        left_out.setdefault(accepted.words, []).append(accepted.issue)
-    answer.accepted = [Accepted(functools.reduce(as_one, row), words) for words, issues in left_out.items() for row in _rows(issues)]
+        left_out.setdefault((accepted.words, accepted.at), []).append(accepted.issue)
+    answer.accepted = [Accepted(functools.reduce(as_one, row), *said) for said, issues in left_out.items() for row in _rows(issues)]
 
 
 def _rows(issues: list[Issue]) -> list[list[Issue]]:

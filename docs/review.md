@@ -71,7 +71,7 @@ comment's report, read locally) run the checks by default; `--no-checks` turns t
 
 **What you did on purpose.** If the branch has an open pull request, the review reads its title and text by itself, from the event of the GitHub run or
 through `gh` where you are logged in, and says so. The review by Codex with the graph reads them as a reviewer does, with the change. What this text, or a
-comment that the change adds, says you did on purpose is not told ([Choosing the model](#choosing-the-model) has the rule).
+comment that the change adds, says you did on purpose is no issue: it is listed below the issues, under LEFT OUT, with your words ([Choosing the model](#choosing-the-model) has the rule).
 
 Every other review (by Claude, `--quick`, of a change without code, Codex with an option such as `--reach` or `--draws 2` or with `CODE_INTEL_CODEX_EXEC`, and Codex where the graph cannot be asked) leaves out an issue that the title and
 text of your pull request name and accept. The text is read by itself where the pull request's last commit is part of what is reviewed, as it is with plain `code-intel review` on the branch: there is
@@ -258,7 +258,8 @@ issues only. A review by Codex has no list of its own for bugs already there: th
 
   What you say is wanted, in the description, or in a comment, a docstring or a line of the docs that your change adds, is not among the issues, but for one of the grade high or
   without a grade, and one that the agent takes for a security hole, a secret that gets out or lost data. The agent hands it in with your words, and code-intel looks whether they stand there: else it is an issue as any
-  other. With `--fail-on` what was left out still counts; where no issue in the list ends the gate, a line on stderr names it. Only the text that you give with `--description` changes that. The JSON of `python -m
+  other. It stands below the issues, under LEFT OUT, with its grade, its place, your words and where they stand (`accepted` in the JSON, with `words` and `at`), so whoever reads the review sees the
+  fault and the reason side by side. With `--fail-on` what was left out still counts; where no issue in the list ends the gate, a line on stderr names it. Only the text that you give with `--description` changes that. The JSON of `python -m
   code_intel.review.one_reader` names what the agent took for a bug and dropped, each with the line that decided it.
 
   What your change writes again although the project has it stands apart, as a suggestion: the function that you added or made longer, the one that is much

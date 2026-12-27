@@ -1401,7 +1401,7 @@ def _without_what_was_handed_in_as_meant(found: Flows, ctx: Context, says: str) 
 
 def _leave_out(found: Flows, new: Sequence[Issue], meant: Mapping[int, on_purpose.Words]) -> None:
     for n, one in meant.items():
-        found.dropped.append(new[n].to_dict() | {"by": BY_THE_AUTHOR, "at": one.at, "in": "", "why": one.text})
+        found.dropped.append(new[n].to_dict() | {"by": BY_THE_AUTHOR, "at": one.at, "in": "", "why": one.written or one.text})
     gone = {id(new[n]) for n in meant}
     found.issues = [issue for issue in found.issues if id(issue) not in gone]
 

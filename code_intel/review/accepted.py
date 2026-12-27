@@ -46,13 +46,15 @@ Answer with one JSON object and nothing else:
 
 @dataclass
 class Accepted:
-    """An issue that is left out, and the author's words that name and accept it."""
+    """An issue that is left out, and the author's words that name and accept it. *at*: where they stand, ``description`` or a line of the change, where the
+    reader said it with the issue."""
 
     issue: Issue
     words: str
+    at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return self.issue.to_dict() | {"words": self.words}
+        return self.issue.to_dict() | {"words": self.words} | ({"at": self.at} if self.at else {})
 
 
 def words_of(description: str) -> str:
