@@ -296,8 +296,8 @@ def _summary(report: Report, answer: Answer) -> str:
     parts = [answer.headline()]
     if UNRANKED in answer.proof_counts():
         twice = report.stats.get("model_prompt", {}).get("draws") == 2
-        both = report.stats.get("with_graph", {}).get("steps") == 2  # of the pull request, and of the code around it
-        parts.append(f"one model, asked {'twice' if twice or both else 'once'}: another run can say other things; {'without --quick, ' if twice else ''}"
+        many = max(1 + twice, report.stats.get("with_graph", {}).get("steps") or 1)  # a long change is read in parts
+        parts.append(f"one model, asked {('once', 'twice')[many - 1] if many < 3 else f'{many} times'}: another run can say other things; {'without --quick, ' if twice else ''}"
                      "--checker claude has Claude check it")
     elif answer.model:
         drops = ", ".join(f"{why}: {n}" for why, n in answer.dropped.most_common())

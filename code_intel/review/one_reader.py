@@ -27,7 +27,7 @@ from code_intel.advanced.budget import estimate_tokens
 from code_intel.review import alone, graph_tools
 from code_intel.review.after import one_row
 from code_intel.review.already_there import candidates
-from code_intel.review.around import ASKS
+from code_intel.review.around import ASKS, TELLS
 from code_intel.review.backend import CODEX_REVIEW_OFF, MOST_OF_AN_ANSWER, NoRun, _without_a_shell, codex_review_argv, head_of
 from code_intel.review.certain import certain
 from code_intel.review.checks import Context, is_test_path
@@ -63,7 +63,7 @@ from code_intel.review.flows import (
 )
 from code_intel.review.graph_tools import Clock, GraphTools
 from code_intel.review.issues import Issue, as_one
-from code_intel.review.llm import AT_ONCE, _answer_object, unread_in
+from code_intel.review.llm import AT_ONCE, _answer_object, in_parts, unread_in
 from code_intel.review.model import Report
 from code_intel.review.price import Reply, Use
 from code_intel.review.scratch import scratch_folder
@@ -71,6 +71,7 @@ from code_intel.review.snapshot import WORKTREE
 from code_intel.review.start import MOST_LEADS, Lead, altered, front, tried
 from code_intel.review.too_large import Read, is_too_large, most_lines, read_of
 from code_intel.review.ways.links import Around, one_line
+from code_intel.review.whole import room, split
 from pipeline.doc_paths import is_docs
 
 OFFERED = (graph_tools.CHANGES, "context", "callers", "search", "impact", graph_tools.FILES, graph_tools.FOUND)
@@ -160,6 +161,10 @@ class LookUp:
 def is_there(future: Future[Any]) -> bool:
     """Whether it was looked up, or failed by itself, and was not ended."""
     return future.done() and not future.cancelled() and not isinstance(future.exception(), SystemExit)
+
+
+class NothingToRead(Exception):
+    """No file of the change can be read: a program wrote each of them, and none has room in a question."""
 
 
 @dataclass
@@ -301,10 +306,14 @@ def review(
             if report.head_sha == WORKTREE:
                 report.tree = head_of(repo, WORKTREE, scratch)
             known.update(report=report, change=change)
+            if change.strip() and not split(repo, report.head_sha, change, room(model)).parts:
+                raise NothingToRead
 
         why = ""
         try:
             report, _ = end.enter_context(graphs(repo, base, head, cache, at_once))
+        except NothingToRead:  # nobody is asked, so nobody waits for the graphs
+            report = known["report"]
         except Exception as exc:
             if strict or not known:
                 raise
@@ -318,6 +327,8 @@ def review(
         if strict and report.not_in_graph:
             raise ValueError(f"nobody was asked: {'; '.join(report.not_in_graph)}")
         read, sure, leads, asked, links = _asked(repo, report, change, says, model, failed)
+        for line in in_parts(asked.whole, model):
+            _say(TELLS + line)
         seen = LookUp()  # while the agents read the diff: once, and then written down for each of them
         end.callback(seen.end)
         of = seen.submit(lambda: front(ctx, links) if ctx is not None else None)
@@ -423,7 +434,7 @@ def _found(
         found.issues, found.uses, found.answer = second.issues, second.uses, second.answer
     else:
         _without_what_was_handed_in_as_meant(found, report.context, says)
-    found.steps, found.ruled_out = int(bool(done)), _ruled_out(done)
+    found.steps, found.ruled_out = len(runs), _ruled_out(done)
     return found
 
 

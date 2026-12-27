@@ -510,6 +510,7 @@ def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issue
         report.problems.append(f"the model gave no answer ({exc}), so nobody has read this change")
         answer = as_said(report, [], "")
         answer.notes += exc.noticed
+        report.stats["with_graph"] = around.stats
         _took(report, started)
         _emit(report, answer, fmt, out_path, {})
         click.echo(f"Error: the model review failed ({exc}); --no-model runs code-intel's checks alone", err=True)

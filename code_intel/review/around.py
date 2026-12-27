@@ -94,6 +94,7 @@ class Around:
         here = str(Path(__file__).resolve().parents[2])  # this code-intel, first on its path
         env = os.environ | {"PYTHONPATH": os.pathsep.join(filter(None, [here, os.environ.get("PYTHONPATH", "")]))}
         self._errors, self._said = tempfile.TemporaryFile(), list[bytes]()  # each line has all that was found by then
+        self.stats: dict[str, object] = {}  # what the JSON says of this review, also of one that failed
         # It ends when its input does: that is so however the review ends, also when it is killed. A group of its own, since a terminal sends
         # Ctrl-C to all of a group, and a second stop would come while it removes its folders.
         self._process = subprocess.Popen(
@@ -135,11 +136,14 @@ class Around:
             calls.extend(Use(**use) for use in said["uses"])
         except Exception as exc:
             calls.extend(self._spent() or [Use(self._model)])  # it may have been billed, and nobody knows for how much
+            with contextlib.suppress(Exception):
+                self.stats = {"leads": _leads(json.loads(self._said[-1]))}
             raise Unanswered(exc, self._noticed()) from exc
         left, why = said.get("left"), [*filter(None, [self._late]), *(said.get("open") or [])]
         short = [f"The review was cut short, so there can be more: {left}"] if left else []
         short += [f"{unread} of the issues could not be read, so there are more"] if unread else []
         self.stats = {key: said.get(key) for key in ("seconds", "graph_seconds", "calls", "looked", "open", "unread", "steps")}
+        self.stats["leads"] = _leads(said)
         around = NOTHING if said.get("calls") else not_checked(why[0] if why else "the model asked the code graph nothing")
         repeated = ()
         if rows := said.get("repeated_code"):
@@ -243,6 +247,11 @@ def _command(repo: Path, report: Report, model: str, cache: Path | None, says: P
     # -P: modules come from the installation, never from the folder it starts in, which may be the one under review
     asked = ["--repo", str(repo), "--base", report.base_sha, "--head", report.head_sha, "--model", model, "--says", str(says), "--early"]
     return [sys.executable, "-P", "-m", "code_intel.review.one_reader", *asked, *(["--cache", str(cache)] if cache else [])]
+
+
+def _leads(said: dict[str, Any]) -> list[dict[str, Any]]:
+    """All that the program noticed by itself, and whether the model says that it holds: a note names this list where it has no room for each."""
+    return [{key: row.get(key) for key in ("path", "line", "side", "what", "holds")} for row in said.get("leads") or []]
 
 
 def _issues(rows: list[Any]) -> tuple[list[Issue], int]:

@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from code_intel.pr import breaking
-from code_intel.review import alone, flows, one_reader, scratch
+from code_intel.review import alone, around, flows, one_reader, scratch
 from code_intel.review import graph_tools as gt
 from code_intel.review.alone import near_the_change, numbered
 from code_intel.review.engine import review
@@ -165,6 +165,29 @@ def test_who_reads_what_a_change_sets_stands_in_what_it_alters(git_repo):
     assert "reading what the changed lines set: pay.py:5" in altered(ctx, front(ctx))
 
 
+@pytest.mark.parametrize("beside", ["", "shop/cart.py"])
+def test_a_change_of_which_no_file_can_be_read_ends_before_a_graph_is_built(git_repo, monkeypatch, capsys, beside):
+    """One long generated file: nobody is asked, and the review waited for both graphs to say so, up to two minutes the first time."""
+    for module in (alone, one_reader):
+        monkeypatch.setattr(module, "room", lambda _model: 7_000)
+    repo = git_repo("made")
+    repo.write(".gitattributes", "client.py linguist-generated\n")
+    for n in (1, 2):
+        repo.write("client.py", "".join(f"client{row} = {n}\n" for row in range(800)))
+        if beside:
+            repo.write(beside, f"def total():\n    return {n}\n")
+        repo.commit(f"client {n}")
+    built = []
+    at = flows.SnapshotBuilder.at
+    monkeypatch.setattr(flows.SnapshotBuilder, "at", lambda *args, **how: built.append(1) or at(*args, **how))
+    ask, seen = _model(EMPTY)
+    said = _run(repo, monkeypatch, capsys, ask)
+    assert (len(built), len(seen["prompts"]), said["steps"]) == ((2, 1, 1) if beside else (0, 0, 0)), said
+    assert ["client.py" in line for line in (*said["notes"], *said["open"])] == [True, True] and said["issues"] == said["problems"] == [], (
+        said
+    )
+
+
 def test_a_large_change_is_read_in_parts_side_by_side_each_with_the_room_of_a_whole_review(git_repo, monkeypatch, capsys):
     repo = git_repo("large")
     code = "def {name}_{n}(x):\n    return x + {n}\n\n\n"
@@ -179,7 +202,7 @@ def test_a_large_change_is_read_in_parts_side_by_side_each_with_the_room_of_a_wh
     for path, text in files.items():
         repo.write(path, text.replace("return x +", "return x *").replace("== 2", "== 1"))
     repo.commit("after")
-    parts, lock, is_late = dict[str, tuple[str, str]](), threading.Lock(), False
+    parts, lock, is_late, is_silent = dict[str, tuple[str, str]](), threading.Lock(), False, False
 
     def room(text: str) -> int:
         said = re.search(r"may be ([\d,]+) tokens", text)
@@ -189,6 +212,8 @@ def test_a_large_change_is_read_in_parts_side_by_side_each_with_the_room_of_a_wh
     def ask(prompt, _model, *, mcp, **_more):
         args = next(json.loads(v.split("=", 1)[1]) for v in mcp if ".args=" in v)
         mine = "cart" if "+++ b/shop/cart.py" in prompt else "pay"
+        if mine == "cart" and is_silent:
+            raise TimeoutError("too long")
         issue = BUG | {"path": f"shop/{mine}.py", "line": 6, "what": f"{mine}_1 gives another number."}
         socket = args[args.index("--socket") + 1]
         with lock:
@@ -202,7 +227,11 @@ def test_a_large_change_is_read_in_parts_side_by_side_each_with_the_room_of_a_wh
     whole = one_reader.questions(repo.path, "HEAD~1", "HEAD", "m")
     monkeypatch.setattr(alone, "ONE_READER", flows.estimate_tokens(whole[0]) // 2 + 1)
     assert len(whole) == 1 and len(one_reader.questions(repo.path, "HEAD~1", "HEAD", "m")) == 2
+    told, say = list[str](), flows.say
+    monkeypatch.setattr(flows, "say", lambda line: (told.append(line), say(line))[1])
     said = _run(repo, monkeypatch, capsys, ask)
+    parts_told = f"{around.TELLS}this change is long: m reads it in 2 parts, each asked by itself"
+    assert told.index(parts_told) < told.index(around.ASKS) and said["steps"] == 2, told  # the user hears it before the answer
     assert sorted(issue["path"] for issue in said["issues"]) == ["shop/cart.py", "shop/desk.py", "shop/pay.py"]
     desk = json.dumps(next(issue for issue in said["issues"] if issue["path"] == "shop/desk.py"))
     assert (
@@ -220,6 +249,10 @@ def test_a_large_change_is_read_in_parts_side_by_side_each_with_the_room_of_a_wh
     [why] = late["problems"]
     assert why.startswith("not read to the end: shop/cart.py: it ended before") and "shop/pay.py" not in why and not late["left"]
     assert len(late["issues"]) == 3
+    is_silent = True
+    silent = _run(repo, monkeypatch, capsys, ask)
+    # both were asked, and one gave an answer
+    assert silent["steps"] == 2 and len(silent["issues"]) == 2 and "shop/cart.py" in silent["problems"][0], silent
 
 
 @pytest.mark.parametrize(("other", "stays"), [("It is free now.", "It is free now."), ("", "")], ids=["both", "one of them"])

@@ -20,7 +20,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.intent.pull_requests import PullRequest
-from code_intel.review import around
+from code_intel.review import around, flows
 from code_intel.review.backend import EXEC_ENV
 from code_intel.review.issues import OLDER
 from code_intel.review.pull_request import PushedChange
@@ -290,6 +290,27 @@ def test_nobody_waits_for_a_graph_where_no_file_of_the_change_can_be_read(shop, 
         assert codex.asked and data["issues"] and UNCHECKED + "it broke" in data["notes"], data
 
 
+def test_the_list_that_a_note_names_is_in_the_json(shop, codex, graph):  # noqa: F811
+    """Of what the program noticed and nobody checked ten are named, and the note about the others led to nothing."""
+    leads = [flows.Lead(f"total does not fit `pay_{n}`", [("shop/pay.py", n)]) for n in range(1, 13)]
+    rows = flows._checked(None, leads, None)
+    rows[0]["side"] = "LEFT"  # it stands on a line that the change deletes
+    notes = flows._apart([], rows, None, "")
+    more, _, where = notes[-1].partition(" more (--format json: ")
+    assert len(notes) == 11 and more == "noticed by the graph, not checked: 2", notes
+    asks = "import sys; print('asks the model', file=sys.stderr, flush=True)"
+    fails = f"{asks}; print({json.dumps({'leads': rows, 'notes': notes})!r}); sys.exit('the service is down')"
+    for code in (0, 2):  # also where the model gave no answer
+        graph([INSIDE], looked=3, leads=rows, notes=notes, instead=[sys.executable, "-c", fails] if code else None)
+        found = json.loads(_review(shop, "--format", "json", code=code).stdout)
+        assert notes[-1] in found["notes"] and bool(found["issues"]) == (code == 0), found
+        for key in where.removesuffix(")").split("."):
+            found = found[key]
+        assert [(row["path"], row["line"], row["side"], row["what"], row["holds"]) for row in found] == [
+            ("shop/pay.py", n, "LEFT" if n == 1 else "", leads[n - 1].what, None) for n in range(1, 13)
+        ]
+
+
 def test_in_how_many_parts_a_long_change_is_read_is_said_before_the_answer(shop, codex, graph):  # noqa: F811
     parts = "this change is long: gpt-6.3-astra reads it in 2 parts, each asked by itself"
     said = json.dumps({"issues": [INSIDE], "certain": [], "uses": USES, "looked": 3, "steps": 2})
@@ -297,8 +318,9 @@ def test_in_how_many_parts_a_long_change_is_read_is_said_before_the_answer(shop,
     graph(instead=[sys.executable, "-c", script])
     done = _review(shop)
     assert f"Note: {parts}\n" in done.stderr and "one model, asked twice" in done.stdout, done.output
-    graph([INSIDE], looked=3, steps=1)
-    assert "one model, asked once" in _review(shop).stdout
+    for steps, often in ((1, "once"), (3, "3 times")):
+        graph([INSIDE], looked=3, steps=steps)
+        assert f"one model, asked {often}: " in _review(shop).stdout
 
 
 def test_what_was_done_around_the_change_is_said_where_nothing_was_found_there(shop, codex, graph):  # noqa: F811
@@ -622,3 +644,4 @@ def test_the_whole_way_when_codex_fails(shop, monkeypatch, tmp_path):  # noqa: F
     data = json.loads(done.stdout)
     assert (data["verdict"], data["issues"], asked.read_text()) == ("incomplete", [], "x"), done.output
     assert any(note.startswith("noticed by the graph, not checked: shop/cart.py:") for note in data["notes"]), done.output
+    assert [row["path"] for row in data["stats"]["with_graph"]["leads"]] == ["shop/cart.py"], data["stats"]["with_graph"]
