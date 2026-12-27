@@ -291,9 +291,10 @@ def review(
     out: Path | None = None,
     strict: bool = False,
     source: str | None = None,
+    rules_off: Collection[str] = (),
 ) -> Flows:
     """The review. Where the graph cannot be built, the model has the pull request alone, and that is told. *source*: where what the author *says* stands,
-    if it is to be checked against the change."""
+    if it is to be checked against the change. *rules_off*: the rules whose findings the agent does not get to check."""
     begun, stopped, failed = time.perf_counter(), threading.Event(), list[str]()
     known: dict[str, Any] = {}
     with scratch_folder() as scratch, ExitStack() as end, _beside(stopped, AT_ONCE) as pool:  # who asks the graph ends before it goes
@@ -322,7 +323,7 @@ def review(
             return Flows([], [], 0.0, 0, [])
         if strict and report.not_in_graph:
             raise ValueError(f"nobody was asked: {'; '.join(report.not_in_graph)}")
-        read, sure, leads, asked, links = _asked(repo, report, change, says, model, failed)
+        read, sure, leads, asked, links = _asked(repo, report, change, says, model, failed, rules_off)
         for line in in_parts(asked.whole, model):
             _say(TELLS + line)
         seen = LookUp()  # while the agents read the diff: once, and then written down for each of them
@@ -340,7 +341,7 @@ def review(
         repeated = seen.submit(lambda: candidates(ctx) if ctx is not None else [])
 
         def checks() -> dict[str, Any]:
-            return examined(report, parse(says, source) if source is not None else None)
+            return examined(report, parse(says, source) if source is not None else None, rules_off)
 
         checked = seen.submit(checks) if ctx is not None else None  # the last: no answer to the agent waits for it
 
@@ -394,7 +395,7 @@ def review(
 
 
 def _asked(
-    repo: Path, report: Report, change: str, says: str, model: str, failed: list[str]
+    repo: Path, report: Report, change: str, says: str, model: str, failed: list[str], rules_off: Collection[str] = ()
 ) -> tuple[Read, list[Issue], list[Lead], alone.Questions, Around | None]:
     """What is read of the *change*, what the program is certain of, that as leads, and the question; and the links of the change, where they
     choose what is read. What else the graph knows of it is looked up while the agent reads."""
@@ -403,7 +404,7 @@ def _asked(
     if is_too_large(*how):
         links = tried(failed, lambda: Around(ctx), None) if ctx is not None else None
         read = read_of(*how, ctx, links)
-    sure = tried(failed, lambda: certain(ctx), [])[:MOST_LEADS] if ctx is not None else []
+    sure = tried(failed, lambda: certain(ctx, rules_off), [])[:MOST_LEADS] if ctx is not None else []
     return read, sure, [_lead(issue) for issue in sure], alone.questions(repo, report, read.text, says, model), links
 
 
@@ -476,11 +477,13 @@ def _list_of(said: object) -> list[dict[str, Any]]:
     return [row if isinstance(row, dict) else {"what": row} for row in said] if isinstance(said, list) else []
 
 
-def questions(repo: Path, base: str, head: str, model: str, *, says: str = "", cache: Path | None = None) -> list[str]:
+def questions(
+    repo: Path, base: str, head: str, model: str, *, says: str = "", cache: Path | None = None, rules_off: Collection[str] = ()
+) -> list[str]:
     """What would be asked, letter for letter."""
     known: dict[str, Any] = {}
     with graphs(repo, base, head, cache, lambda report, change: known.update(change=change)) as (report, _):
-        read, _sure, leads, asked, _ = _asked(repo, report, known["change"], says, model, [])
+        read, _sure, leads, asked, _ = _asked(repo, report, known["change"], says, model, [], rules_off)
         return [_question(report.context, text, leads if n == 0 else [], list(read.unread))[0] for n, text in enumerate(asked.texts)]
 
 

@@ -302,8 +302,9 @@ An error that code-intel's own checks prove and that the review by Codex gave no
   were when it began. On 36 changes, 30 of them known from other tests, it found about as many serious problems as the longer review without the graph,
   usually in about 60 % of the time and for about one and a half times the price: a tie, no proof that it is as good.
 
-  An option that needs the graph gives codex the facts and says how well its issues are proven, as for Claude: `--reach`,
-  `--fail-on major`, `--draws 2` (asks twice) and others; `--fail-on high|medium|low` does not need it. `--checker claude` has Claude check its issues. `--checker auto` does
+  An option that asks for more gives codex the facts and says how well its issues are proven, as for Claude: `--reach`,
+  `--fail-on major`, `--draws 2` (asks twice) and others. This is not the agent that searches the graph. An option that only cuts, orders or prints keeps
+  the agent: `--min-severity`, `--max-findings`, `--flags-last`, `--rules-off`, `--context`, also `--fail-on high|medium|low`, and any other option but `--model` at its default (for `--draws` that is 1 here, for `--checker` none). `--checker claude` has Claude check its issues. `--checker auto` does
   so too when Claude is there; without it codex checks its own issues, which is weaker, and the review says so.
   `--checker codex` is refused for a Codex review. With `--units` both are as for Claude.
 - `--model` picks the model (default `claude-opus-5-5`; with `--backend codex`, `gpt-6.2-sol` where the graph is in the question and codex lists that model for your account, else `gpt-6.3-astra`,

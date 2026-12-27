@@ -822,7 +822,7 @@ def issues_pass(
                 context,
                 reach=reach if facts else "",
                 instructions=issues_prompt(max_issues, facts, design, steps=not graph_tools, form=form),
-                depends=(_python_lines if lines == "python" else _depends)(repo, report, part),
+                depends=_python_lines(repo, report, part) if lines == "python" else _depends(repo, report, part, facts),
                 checks=checks if facts else "",
                 flags=flags,
                 unseen=unseen,
@@ -908,12 +908,12 @@ PYTHON_NOTE = (
 _DEF = re.compile(r"^[+-]?\s*(?:async\s+)?def\s+(\w+)|^@@.*@@.*\bdef\s+(\w+)", re.MULTILINE)
 
 
-def _depends(repo: Path, report: Report, diff: str) -> str:
-    """What depends on the change, prefetched for the model: from code-intel's graph, or, for the plain-model control
-    (no graph), from git grep, so the two arms get the same kind of list and differ in where it comes from."""
+def _depends(repo: Path, report: Report, diff: str, facts: bool = True) -> str:
+    """What depends on the change, prefetched for the model: from code-intel's graph, or, for a question without its *facts*, from git grep, so
+    both get the same kind of list and differ in where it comes from. The report can hold a graph all the same, for what is printed."""
     from code_intel.review.facts import evidence_block
 
-    if report.context is not None:
+    if facts and report.context is not None:
         return evidence_block(report, cap=DEPENDS_CAP, tools=False)  # one call: the model cannot open files
     outside = lines_that_name(repo, parse_unified(diff, report.base_sha, report.head_sha), DEPENDS_ROOM)
     listed = [GREP_NOTE.format(names=", ".join(f"`{name}`" for name in outside.names)), *outside.rows] if outside.rows else []

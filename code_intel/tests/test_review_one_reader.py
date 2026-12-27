@@ -301,6 +301,10 @@ def test_what_the_program_is_certain_of_is_a_lead_and_counts_where_the_reader_co
     said = _run(repo, monkeypatch, capsys, _model(json.dumps({"issues": [], "leads": [elsewhere]}))[0])
     [lead] = said["leads"]
     assert {place["at"]: place["holds"] for place in lead["places"]}["shop/cart.py:12"] and lead["holds"] and len(said["certain"]) == 1
+    ask, seen = _model('{"issues": []}')  # the user wants to hear nothing of that rule: nor does the agent, and it does not come back
+    said = _run(repo, monkeypatch, capsys, ask, "--rules-off=broken-call")
+    assert "## LEADS" not in seen["prompts"][0] and said["leads"] == said["certain"] == []
+    assert "broken-call" not in [found["rule"] for found in said["examined"]["findings"]] and said["examined"]["changed_symbols"]
     ask, _ = _model('{"issues": []}')  # no word on it: nobody is asked once more, and it is told
     said = _run(repo, monkeypatch, capsys, ask)
     assert any("noticed by the graph, not checked" in note for note in said["notes"])

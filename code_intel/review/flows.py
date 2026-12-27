@@ -669,6 +669,13 @@ def main(argv: list[str] | None, run: Callable[..., Flows], ask: Callable[..., l
     ap.add_argument("--out", type=Path, help="a folder for the questions, the answers, the calls and the events")
     ap.add_argument("--question-only", action="store_true", help="print the questions and ask nobody")
     ap.add_argument("--checks-only", action="store_true", help="print what code-intel's own checks say of the change and ask nobody")
+    ap.add_argument(
+        "--rules-off",
+        action="append",
+        default=[],
+        metavar="RULE",
+        help="a rule whose findings the agent does not get to check (repeatable)",
+    )
     ap.add_argument("--strict", action="store_true", help="ask nobody where the graph lacks a changed file")
     ap.add_argument("--stays", action="store_true", help="go on when the standard input is closed")
     args = ap.parse_args(argv)
@@ -682,14 +689,17 @@ def main(argv: list[str] | None, run: Callable[..., Flows], ask: Callable[..., l
             says = args.says.read_text(errors="replace") if args.says is not None else ""
             repo, base, head, model = top_of(args.repo.resolve()), args.base, args.head, args.model
             if args.question_only:
-                print("\n".join(ask(repo, base, head, model, says=says, cache=args.cache)), end="")
+                print("\n".join(ask(repo, base, head, model, says=says, cache=args.cache, rules_off=args.rules_off)), end="")
                 return
             if args.checks_only:
                 with graphs(repo, base, head, args.cache) as (report, _):  # without a context: what was open is taken back by now
                     words = parse(says, args.source) if args.source is not None else None
-                    print(json.dumps({"examined": examined(report, words) if report.context is not None else None}), flush=True)
+                    print(
+                        json.dumps({"examined": examined(report, words, args.rules_off) if report.context is not None else None}),
+                        flush=True,
+                    )
                 return
-            more = {"seconds": args.seconds, "out": args.out, "strict": args.strict, "source": args.source}
+            more = {"seconds": args.seconds, "out": args.out, "strict": args.strict, "source": args.source, "rules_off": args.rules_off}
             found = run(repo, base, head, model, says=says, cache=args.cache, **more)
     except Exception as exc:
         why = str(exc) if isinstance(exc, Unread) else f"{type(exc).__name__}: {exc}"[:600]

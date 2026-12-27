@@ -39,10 +39,13 @@ tree against A), or nothing: all that a pull request of this branch would hold, 
 (HEAD: the uncommitted work alone)."""
 
 
-#: What may be said beside ``--backend codex`` and still asks for the model's review alone.
-_ASKS_NOTHING_MORE = {
+#: What cuts, orders or prints what the graph says.
+_WORKS_ON_THE_GRAPH = {"min_severity", "max_findings", "flags_last", "rules_off", "with_context"}
+#: What may be said beside ``--backend codex`` and leaves the review to the agent that searches the graph: it names the change, the model or a file, or it cuts, orders or
+#: prints. Any other option asks for what the agent does not do.
+_KEEPS_THE_AGENT = {
     "range_spec", "target", "number", "repo", "fmt", "out_path", "verbose", "cache", "backend", "review_model", "max_issues", "draws", "checker",
-    "description", "no_description", "quick", "speed",
+    "description", "no_description", "quick", "speed", *_WORKS_ON_THE_GRAPH,
 }
 
 
@@ -51,6 +54,12 @@ ALONE: tuple[Form, int, Lines] = ("places", 1, "all")
 #: With ``--quick``. One such answer alone named slightly fewer serious problems than the longer one, two together about as many. That was
 #: measured with this list of lines outside the diff beside the question; another list is another question, to be measured first.
 QUICK: tuple[Form, int, Lines] = ("brief", 2, "python")
+
+
+def _asked_for(ctx: click.Context) -> set[str]:
+    """The options with another value than their default: one that is typed out at its default asks for nothing."""
+    typed = (p for p in ctx.command.params if p.name and ctx.get_parameter_source(p.name) is not click.core.ParameterSource.DEFAULT)
+    return {str(p.name) for p in typed if ctx.params[str(p.name)] != p.process_value(ctx, p.get_default(ctx))}
 
 
 def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -> tuple[str, ...]:
@@ -196,7 +205,8 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
                    "of code it touches (async, data-model fields, config keys, ...), and the per-class checklists no "
                    "skill replaces. What loaded and why is in the JSON report's stats.plan")
 @click.option("--rules-off", "rules_off", multiple=True, metavar="RULE",
-              help="Drop the findings of this graph rule (repeatable). The facts that the model gets are made before that")
+              help="Drop the findings of this graph rule (repeatable). Codex as an agent does not get them to check, and can still find "
+                   "the same in the graph; the facts that another review gives the model are made before that")
 @click.option("--quick", is_flag=True, default=False,
               help="A shorter review by Codex, without the code graph: it writes only the problems, and how each comes about and its fix "
                    "come after them")
@@ -253,8 +263,9 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     change, Codex reviews without the graph.
 
     These options keep the agent: --base, --pr, --repo, --format, --out, --verbose, --cache, --max-issues, --speed, --description,
-    --no-description, --draws 1, --checker none, --fail-on high, medium, low or never, --backend codex and with it --model. Any other
-    one takes it away, also a harmless one such as --min-severity, and so does --model alone, which names a Claude model.
+    --no-description, --context, --min-severity, --max-findings, --flags-last, --rules-off, --draws 1, --checker none, --fail-on high,
+    medium, low or never, --backend codex and with it --model; and so does any other option at its default. Any other one gives another
+    review. --model alone names a Claude model.
 
     Without the agent, and where an option says nothing else, a model reviews the change over code-intel's facts: what the graph says of
     each changed function (callers up to two calls away, what it calls up to three, the tests that reach it, the graph checks). That is
@@ -268,6 +279,7 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
         NoBackend,
         at_speed,
         checking,
+        codex_is_here,
         first_choice,
         gets_it,
         graph_model,
@@ -278,12 +290,14 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
 
     started = time.perf_counter()
     ctx = click.get_current_context()
-    given = {name for name in ctx.params if ctx.get_parameter_source(name) is not click.core.ParameterSource.DEFAULT}
-    if fail_on in HOW_BAD or fail_on == "never":  # every review says how severe an issue is; the other words need the graph
+    given = _asked_for(ctx)
+    if fail_on in HOW_BAD:  # every review says how severe an issue is; the other words need the graph
         given.discard("fail_on")
-    nothing_more = checker in (None, "none") and draws in (None, 1) and not given - _ASKS_NOTHING_MORE
+    more = given - _KEEPS_THE_AGENT | {name for name, asks in (("checker", checker not in (None, "none")), ("draws", draws not in (None, 1))) if asks}
+    nothing_more = not more
     # codex checks what Claude wrote, not itself; and who names a model without a backend means Claude, as ever: Claude reviews
     # it, and codex checks it where it is installed
+    by_default = backend == "auto" and not review_model
     chosen_here = backend == "auto" and checker != "codex" and not (review_model or no_model or dump_units or verify_path)
     codex_first = chosen_here and (nothing_more or checker == "claude")
     if chosen_here:
@@ -332,11 +346,11 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     # Codex asked with nothing else is one agent that searches the code graph, with the change in it (code_intel.review.around), and all it says is shown;
     # where there is no graph, it is asked one question about the pull request. Every other option works on the graph as before.
     alone = backend == "codex" and nothing_more
-    if quick and not alone:
+    if quick and (not alone or given & _WORKS_ON_THE_GRAPH):
         raise click.BadParameter("is a review by Codex alone: no other model, and no option that needs the graph or a second answer",
                                  param_hint="--quick")
     asking = (QUICK if quick else ALONE) if alone else None
-    graphs = not plain and not no_graph_context and not alone
+    graphs = not plain and not no_graph_context and (not alone or with_context)
     if run_tests_here:
         # https://docs.github.com/en/actions/reference/workflows-and-actions/variables
         if os.environ.get("GITHUB_ACTIONS") == "true":
@@ -366,10 +380,13 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     report.limits = min_severity, max_findings
     _exit_if_nothing_to_review(report, fmt, out_path)  # before any model call: never after minutes of drafts
     with_graph = False  # then nobody is asked what the author's text accepts: it takes nothing out of the answer
-    if alone and not quick:
+    if not (quick or no_model or dump_units or verify_path or os.environ.get(EXEC_ENV)):  # the reader with the graph runs no command
         from code_intel.review.around import Around
 
-        with_graph = Around.sees(report) and not os.environ.get(EXEC_ENV)  # the reader with the graph runs no command
+        with_graph = alone and Around.sees(report)
+        if more and Around.sees(report) and (codex_is_here() if by_default else backend == "codex"):
+            names = " and ".join(p.opts[0] for p in ctx.command.params if p.name in more)
+            note(f"{names}: this is not the review by Codex as an agent that searches the code graph, which goes without {'it' if len(more) == 1 else 'them'}")
     by_graph = (named or graph_model()) if with_graph else ""
     if not (no_model or dump_units or verify_path):
         if not report.files:  # a clean working tree: no model is asked about nothing
@@ -397,8 +414,8 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     theirs = pushed.pr if pushed and pushed.pr.text and not (description or no_description) else None
     said, source = (theirs.text, f"pull request #{number}") if theirs else (given, description)
     checked = None  # an agent runs the checks beside its graph
-    if alone and not (quick or with_graph) and (fmt == "json" or out_path is not None):
-        checked = _checked_beside(repo_path, report, said, source, cache, note)
+    if alone and not (quick or with_graph) and report.context is None and (fmt == "json" or out_path is not None):
+        checked = _checked_beside(repo_path, report, said, source, cache, rules_off, note)
 
     def of_the_branch() -> Callable[[], PullRequest | None] | None:
         """The open pull request of the branch, looked up beside the search, where nobody gave a text."""
@@ -457,7 +474,7 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
         if words is not None:
             says = words.text
             note(f"{by_graph} reads the text of #{words.number}, too, and lists apart what it says is meant; --no-description leaves the text alone")
-    answer, without = _with_the_graph(repo_path, report, by_graph, says, max_issues, cache, fmt, out_path, started, note, source) if with_graph else (None, "")
+    answer, without = _with_the_graph(repo_path, report, by_graph, says, max_issues, cache, rules_off, fmt, out_path, started, note, source) if with_graph else (None, "")
     if answer is not None:
         review_model = by_graph
         whose = words if words is not None or theirs is None else _of_whom(repo_path, report, lambda: theirs)
@@ -515,14 +532,16 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     _exit_on(fail_on, report, answer)
 
 
-def _checked_beside(repo: Path, report: Report, says: str, source: str | None, cache: bool, note: Callable[[str], None]) -> Callable[[], None]:
+def _checked_beside(repo: Path, report: Report, says: str, source: str | None, cache: bool, rules_off: tuple[str, ...],
+                    note: Callable[[str], None]) -> Callable[[], None]:
     """Begin the checks with the graph now, beside the model, for the JSON of a review that no agent makes, as of a change without code. What is returned waits for
     them, and the *report* has what they say. *says* and *source*: as for :func:`_with_the_graph`."""
     from code_intel.review.around import Around
     from code_intel.review.snapshot import review_cache
     from code_intel.review.start import tried
 
-    around = tried(report.not_seen, lambda: Around.of(repo, report, "", review_cache(repo) if cache else None, says, source, checks_only=True), None)
+    kept = review_cache(repo) if cache else None
+    around = tried(report.not_seen, lambda: Around.of(repo, report, "", kept, says, source, rules_off, checks_only=True), None)
     if around is None:
         return lambda: None
     click.get_current_context().call_on_close(around.end)
@@ -533,8 +552,8 @@ def _checked_beside(repo: Path, report: Report, says: str, source: str | None, c
     return wait
 
 
-def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issues: int | None, cache: bool, fmt: str, out_path: Path | None, started: float,
-                    note: Callable[[str], None], source: str | None = None) -> tuple[Answer | None, str]:
+def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issues: int | None, cache: bool, rules_off: tuple[str, ...], fmt: str,
+                    out_path: Path | None, started: float, note: Callable[[str], None], source: str | None = None) -> tuple[Answer | None, str]:
     """The answer of the agent that searches the code graph; or None and a line that says why nobody was asked. A model that was asked and gives no answer ends
     the review, as without the graph: the change is not sent a second time. What the graph is certain of is shown. *source*: whose words *says* is, where they
     are checked against the change."""
@@ -544,7 +563,7 @@ def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issue
     from code_intel.review.snapshot import review_cache
 
     try:
-        around = Around.of(repo, report, model, review_cache(repo) if cache else None, says, source)
+        around = Around.of(repo, report, model, review_cache(repo) if cache else None, says, source, rules_off)
         click.get_current_context().call_on_close(around.end)
         around.until_it_asks()
     except (OSError, Unasked) as exc:

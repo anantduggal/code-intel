@@ -169,10 +169,22 @@ def test_a_wrapper_is_ended_with_the_program_that_it_started(tmp_path, limit):
 
 
 @pytest.mark.parametrize("how", [["--backend", "claude"], ["--model", "claude-sonnet-5-6"], ["--reach"]])
-def test_a_review_that_has_no_use_for_codex_does_not_ask_for_its_login(shop, how):
+def test_a_review_that_has_no_use_for_codex_does_not_ask_for_its_login(shop, monkeypatch, how):
+    monkeypatch.setattr("code_intel.review.around.Around.sees", lambda *_: True)  # so an option that takes the agent away is named, too
     res = _run(shop, *how, "--checker", "none")
     assert (res.exit_code, set(shop.asked), shop.checks) == (0, {"claude"}, 0), res.stderr
-    assert "Codex" not in res.stderr
+    assert "login" not in res.stderr and ("Codex" in res.stderr) == ("--reach: this is not the review by Codex" in res.stderr) == (
+        how == ["--reach"]
+    )
+
+
+@pytest.mark.parametrize("how", [["--checker", "codex"], ["--draws", "2"], ["--units"]], ids=" ".join)
+def test_where_claude_reads_it_for_an_option_alone_that_option_is_named(shop, monkeypatch, how):
+    monkeypatch.setattr("code_intel.review.around.Around.sees", lambda *_: True)
+    monkeypatch.setattr(backend, "_account_is_gone", lambda *_: False)
+    res = _run(shop, *how)
+    assert res.exit_code == 0 and "claude-opus-5-5 reads this change, at " in res.stderr, res.stderr
+    assert f"Note: {how[0]}: this is not the review by Codex as an agent that searches the code graph" in res.stderr, res.stderr
 
 
 def test_what_codex_cannot_say_is_not_asked(shop, monkeypatch):

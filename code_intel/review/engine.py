@@ -294,12 +294,13 @@ def _behind_a_link(ctx: Context) -> list[str]:
     return leads_out(ctx.base.repo, sorted(ctx.diff.changed_paths())) if ctx.head.sha == WORKTREE and ctx.base.repo is not None else []
 
 
-def examined(report: Report, description: Description | None = None) -> dict[str, Any]:
-    """What the JSON of every review says of the change in the *report*'s context, for a report that has none (:func:`with_the_checks`). *description*: the author's
-    words, which are checked against it."""
+def examined(report: Report, description: Description | None = None, rules_off: Collection[str] = ()) -> dict[str, Any]:
+    """What the JSON of every review says of the change in the *report*'s context, but for the findings of *rules_off*, for a report that has none (:func:`with_the_checks`).
+    *description*: the author's words, which are checked against it."""
     own = Report(report.base, report.head, report.base_sha, report.head_sha, not_in_graph=report.not_in_graph, context=report.context)
     own.files = _files(own.context.diff)
     selected = _examine(own)
+    own.findings = [found for found in own.findings if found.rule not in rules_off]
     if description is not None:
         own.findings = _merge(own.findings + check_description(own, description, repo=report.context.base.repo))
     rows = [found.to_dict() | {"confidence": found.confidence} for found in own.ranked()]  # not rounded: they are ranked again

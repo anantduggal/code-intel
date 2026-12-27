@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import click
 import pytest
 from click.testing import CliRunner
 
@@ -23,7 +24,7 @@ from code_intel.cli import cli
 from code_intel.intent.pull_requests import PullRequest
 from code_intel.review import around, flows, snapshot
 from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL, EXEC_ENV, GRAPH_MODEL
-from code_intel.review.cli import _ASKS_NOTHING_MORE
+from code_intel.review.cli import _KEEPS_THE_AGENT, _asked_for
 from code_intel.review.engine import NOT_EXAMINED, review
 from code_intel.review.issues import OLDER
 from code_intel.review.model import EXAMINED
@@ -107,16 +108,119 @@ def test_an_account_without_the_cheaper_model_is_reviewed_by_the_one_that_it_has
     assert "gpt-6.2-sol" not in done.output and "gpt-6.1-sol via codex" in _review(shop, "--model", "gpt-6.1-sol").stdout
 
 
-def test_the_help_names_each_option_that_keeps_the_agent(shop, codex, graph):  # noqa: F811
-    """Any other one takes it away, and nothing said so."""
+def test_the_help_names_each_option_that_keeps_the_agent():
     review = cli.commands["review"]
-    beside = " ".join(str(review.help).split()).partition("These options keep the agent: ")[2].partition(". Any other one")[0]
-    keep = {param.opts[0] for param in review.params if param.name in _ASKS_NOTHING_MORE - {"range_spec", "quick"}}
-    assert {*re.findall(r"--[a-z-]+", beside)} == {*keep, "--fail-on"}, beside
+    named = (
+        " ".join(str(review.help).split())
+        .partition("These options keep the agent: ")[2]
+        .partition("; and so does any other option at its default.")[0]
+    )
+    keep = {param.opts[0] for param in review.params if param.name in _KEEPS_THE_AGENT - {"range_spec", "quick"}}
+    assert {*re.findall(r"--[a-z-]+", named)} == {*keep, "--fail-on"}, named
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        *(("--min-severity", "error"), ("--max-findings", "1"), ("--flags-last",), ("--rules-off", "broken-call"), ("--context",)),
+        *(("--fail-on", "never"), ("--draws", "1"), ("--checker", "none"), ("--backend", "codex", "--model", "gpt-6.2-sol")),
+        *(("--reach-tokens", "8000"), ("--no-peers",), ("--reach-order", "nearest"), ("--llm-draws", "1")),  # at their default
+    ],
+    ids=" ".join,
+)
+def test_an_option_that_only_cuts_or_prints_keeps_the_agent(shop, codex, graph, options):  # noqa: F811
+    """The user got the review without the agent, and nothing said so."""
     graph([OUTSIDE])
-    agent = "gpt-6.2-sol reads this change with the code graph"
-    for option, value in (("--fail-on", "never"), ("--draws", "1"), ("--checker", "none"), ("--min-severity", "info")):
-        assert (agent in _review(shop, option, value).stderr) == (option in beside), option
+    done = _review(shop, *options)
+    assert "gpt-6.2-sol reads this change with the code graph" in done.stderr and "as an agent" not in done.stderr, done.stderr
+    assert OUTSIDE["what"] in done.stdout and "gpt-6.2-sol via codex + code-intel\n" in done.stdout, done.stdout
+    assert ("CONTEXT" in done.stdout.upper().split("SUMMARY")[-1]) == ("--context" in options), done.stdout
+
+
+def test_an_option_typed_at_its_default_asks_for_nothing():
+    """Each of them, as the command itself lists them: a new one, too."""
+    review, typed = cli.commands["review"], list[list[str]]()
+    for option in review.params:
+        default = option.get_default(click.Context(review))
+        if getattr(option, "secondary_opts", []):
+            typed.append([(option.opts if default else option.secondary_opts)[0]])
+        elif isinstance(default, str | int) and not isinstance(default, bool):
+            typed.append([option.opts[0], str(default)])
+    asked_for = {words[0]: more for words in typed if (more := _asked_for(review.make_context("review", [*words])))}
+    assert len(typed) > 10 and ["--reach-sections", ""] in typed and asked_for == {}, asked_for
+
+
+def test_the_rules_that_are_off_go_to_the_program_with_the_graph(shop, codex, graph):  # noqa: F811
+    said = "{'issues': [], 'uses': [], 'seconds': 1, 'calls': 2, 'left': '', 'steps': 1, 'certain': [], 'notes': sys.argv[1:]}"
+    graph(
+        instead=[sys.executable, "-c", f"import json, sys; print('asks the model', file=sys.stderr, flush=True); print(json.dumps({said}))"]
+    )
+    data = json.loads(_review(shop, "--rules-off", "broken-call", "--rules-off", "public-api", "--format", "json").stdout)
+    assert [note for note in data["notes"] if note.startswith("--")] == ["--rules-off=broken-call", "--rules-off=public-api"], data["notes"]
+
+
+@pytest.mark.parametrize("options", [("--min-severity", "error"), ("--max-findings", "1")], ids=" ".join)
+def test_the_list_of_the_checks_is_cut_as_in_every_other_review(shop, codex, graph, tmp_path, options):  # noqa: F811
+    shop.write("shop/cart.py", (shop.path / "shop/cart.py").read_text().replace("def total(", "def total(day, "))
+    shop.commit("a total has a day")
+    rows = {"tests_selected": 0, "not_seen": [], **review(shop.path, "HEAD~1..HEAD").examined()}
+    rows["findings"] += [rows["findings"][0] | {"rule": "new-dead-code", "severity": "info"}]
+    graph([OUTSIDE], examined=rows)
+    _review(shop, *options, "--out", str(tmp_path / "review.json"))
+    for data in (json.loads(_review(shop, *options, "--format", "json").stdout), json.loads((tmp_path / "review.json").read_text())):
+        assert [found["rule"] for found in data["findings"]] == ["broken-call"] and data["summary"]["verdict"] == "changes-requested", data
+        assert [issue["what"] for issue in data["issues"]] == [OUTSIDE["what"]] and data["model"] == "gpt-6.2-sol via codex + code-intel"
+
+
+@pytest.mark.parametrize(
+    "options",
+    [("--min-severity", "error"), ("--max-findings", "1"), ("--flags-last",), ("--rules-off", "broken-call"), ("--context",)],
+    ids=" ".join,
+)
+def test_quick_has_no_graph_and_takes_no_option_that_works_on_it(shop, codex, options):  # noqa: F811
+    assert "no option that needs the graph" in _review(shop, "--quick", *options, code=2).stderr and not codex.asked
+
+
+def test_the_graph_that_is_held_to_be_printed_is_not_in_the_question(shop, codex, graph, monkeypatch, tmp_path):  # noqa: F811
+    """Where the agent does not come: the list of who depends on the change was another one, and the heading said that the model had the graph."""
+    (tmp_path / "python").touch(0o755)
+    monkeypatch.setenv(EXEC_ENV, str(tmp_path))
+    without, held = _review(shop).stdout, _review(shop, "--context").stdout
+    assert codex.asked[0] == codex.asked[1] and "gpt-6.3-astra via codex\n" in without and "gpt-6.3-astra via codex\n" in held, held
+
+
+NOT_THE_AGENT = ": this is not the review by Codex as an agent that searches the code graph, which goes without "
+
+
+@pytest.mark.parametrize(
+    ("options", "named"),
+    [
+        (["--reach"], "--reach"),
+        (["--draws", "2"], "--draws"),
+        (["--fail-on", "major"], "--fail-on"),
+        (["--plain"], "--plain"),
+        (["--rules", "--checker", "claude"], "--checker and --rules"),
+    ],
+    ids=["reach", "draws", "fail-on", "plain", "two of them"],
+)
+def test_an_option_that_takes_the_agent_away_is_named(shop, codex, graph, monkeypatch, options, named):  # noqa: F811
+    monkeypatch.setattr("code_intel.review.backend.checking", lambda *_a: None)
+    graph([OUTSIDE])
+    said = CliRunner().invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), *CODEX, *options]).stderr
+    assert f"Note: {named}{NOT_THE_AGENT}{'them' if 'and' in named else 'it'}\n" in said, said
+
+
+def test_no_option_is_named_where_the_agent_would_not_come_without_it_either(shop, codex, graph, monkeypatch, tmp_path):  # noqa: F811
+    """A change without code, and a codex that is to run commands."""
+    graph([OUTSIDE])
+    (tmp_path / "python").touch(0o755)
+    with monkeypatch.context() as patch:
+        patch.setenv(EXEC_ENV, str(tmp_path))
+        assert NOT_THE_AGENT not in _review(shop, "--reach").stderr
+    assert NOT_THE_AGENT in _review(shop, "--reach").stderr
+    shop.write("notes.txt", "An empty cart has no total.\n")
+    shop.commit("notes")
+    assert NOT_THE_AGENT not in _review(shop, "--reach").stderr
 
 
 def test_the_json_has_what_the_checks_found_and_where_nobody_looked_it_says_nothing_of_them(shop, codex, graph):  # noqa: F811
@@ -266,6 +370,19 @@ def test_a_call_that_breaks_is_named_beside_open_edits_where_the_module_file_sta
     said, want = (json.loads(_review(shop, *way, "--format", "json", change="HEAD").stdout) for way in ((), ("--no-model",)))
     assert [found["rule"] for found in want["findings"]] == ["broken-call"]
     assert {key: said[key] for key in (*EXAMINED, "summary")} == {key: want[key] for key in (*EXAMINED, "summary")}
+
+
+@pytest.mark.parametrize("options", [("--rules-off", "public-api-break"), ("--min-severity", "error"), ("--context",)], ids=" ".join)
+def test_an_option_that_cuts_or_prints_does_the_same_for_a_change_without_code(shop, codex, options):  # noqa: F811
+    for n, files in enumerate((TILL, LEAVES)):
+        for path, text in files.items():
+            shop.write(path, text)
+        shop.commit(f"step {n}")
+        if not n:
+            shop.git("tag", "v1.0.0")
+    said, want = (json.loads(_review(shop, *way, *options, "--format", "json").stdout) for way in ((), ("--no-model",)))
+    assert {key: said[key] for key in (*EXAMINED, "summary")} == {key: want[key] for key in (*EXAMINED, "summary")}
+    assert [found["rule"] for found in said["findings"]] == (["public-api-break"] if options == ("--context",) else []) and codex.asked
 
 
 def test_the_checks_of_a_change_without_code_begin_beside_the_model_and_for_the_json_alone(shop, codex, graph, tmp_path, monkeypatch):  # noqa: F811
@@ -903,7 +1020,8 @@ def test_a_gate_does_not_open_for_a_proven_break_that_the_agent_gave_no_answer_t
     ]
     ways = (("medium",), ("low",), ("high", "--context"), ("high", "--min-severity", "warning"), ("high", "--max-findings", "5"))
     for way in ways if row is None else ():
-        _review(shop, "--fail-on", *way, code=1)
+        said_so = said in _review(shop, "--fail-on", *way, code=1).stderr
+        assert said_so == (not remarks or way != ("low",)), way  # there the remark itself counts, and no line is needed
     for open_ in ((), ("--fail-on", "never")):
         assert said not in _review(shop, *open_).stderr
 
