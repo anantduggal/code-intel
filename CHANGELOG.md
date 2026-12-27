@@ -509,6 +509,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A review by Codex ends at once again where no file of the change can be read**, such as one long generated file: it had built both code graphs before it said so. It says again before the answer in how many parts a long change is read, and below
+  the issues how often the model was asked. And what the graph noticed is in the JSON where the note about it says (`stats.with_graph.leads`), also where the model gave no answer.
 - **A review by Codex gets far more of the lines that used a constant which the change takes away, in TypeScript and Rust too.** There the graph has no link from such a constant to those who use it. When the agent asked who used it, it
   was shown at most 60 lines with the name, and which files have the rest. It gets up to 20,000 characters of these lines now, as for a function that is gone, and so for a field or a key whose name nothing else has; above that lines of
   as many files as fit, and how to get the rest.
