@@ -27,7 +27,9 @@ def _broken(ctx: Context) -> list[Broken]:
     head = ctx.head
     repo = ctx.base.repo or head.repo or head.copied or head.root
     own = ctx.base.root.parent  # both sides of a review lie in it, and it is gone when the review is over
-    found = broken_lines(head.graph, repo, ctx.diff, own if ctx.base.sha != WORKTREE and own.is_dir() else None)
+    found = broken_lines(
+        ctx.hix, repo, ctx.diff, own if ctx.base.sha != WORKTREE and own.is_dir() else None, ctx.names if head.sha != WORKTREE else None
+    )
     if head.sha != WORKTREE:
         return found
     files = working_files(repo)

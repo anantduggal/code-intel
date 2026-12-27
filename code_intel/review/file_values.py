@@ -7,10 +7,12 @@ language; Go and TypeScript are read by rules of their own, since one declaratio
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
+
+from tree_sitter import Tree
 
 from code_intel.constants import NodeKind
 from code_intel.review.wording import COMMENTS, python_says, says
@@ -37,16 +39,23 @@ class Value:
 
 
 def file_values(
-    path: str, source: bytes, symbols: Mapping[str, tuple[str, int]], apart: Collection[tuple[int, int]] = ()
+    path: str,
+    source: bytes,
+    symbols: Mapping[str, tuple[str, int]],
+    apart: Collection[tuple[int, int]] = (),
+    read: Callable[[], Tree | None] | None = None,
 ) -> dict[str, Value]:
     """By qualified name. *symbols*: the constants and variables that the graph has of the file by the same, each with its name and the line
     where it begins. *apart*: the first and the last line of each function that is told by itself, and so is no part of the value that holds it
-    (``store = { limit: 5, price(n) { ... } }``). Nothing for a file that its grammar cannot read whole."""
+    (``store = { limit: 5, price(n) { ... } }``). *read*: gives the file as its grammar reads it, where the caller has that. Nothing for a file
+    that its grammar cannot read whole."""
     path = as_text_says(path, source)
     suffix = PurePosixPath(path).suffix
     if not symbols and suffix not in go.SPEC.extensions and suffix not in _TS_EXTENSIONS:
         return {}
-    tree = syntax_tree(path, source)
+    tree = read() if read is not None else syntax_tree(path, source)
+    if tree is not None and tree.root_node.has_error:
+        tree = None
     rows = source.split(b"\n")
     if tree is not None and suffix not in go.SPEC.extensions and suffix not in _TS_EXTENSIONS:
         return _of_symbols(tree.root_node, rows, symbols, apart, suffix in (".py", ".pyi"))

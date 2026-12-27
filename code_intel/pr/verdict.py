@@ -714,7 +714,7 @@ class Judge:
     def _of_post_init(self, method: Node) -> Verdict:
         """``dataclass`` calls it with the ``InitVar`` fields and nothing else, whatever ``Box(1)`` gives."""
         takes = Signature.parse(method.parameters)
-        given = given_to_post_init(self.adapter, self.repo, self.diff, f"{_type_of(method.id)}:{NodeKind.CLASS}")
+        given = given_to_post_init(self.adapter, self.repo, self.diff, f"{_type_of(method.id)}:{NodeKind.CLASS}", self.bases.head)
         if takes is None or None in given:
             return Verdict(_TIER_MAY_NOT_FIT, "its parameters changed, and what `dataclass` gives it is not known", True)
         refused = [

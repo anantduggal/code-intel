@@ -220,6 +220,54 @@ class Index:
         return self._made_on[name]
 
     @cached_property
+    def _ends(self) -> tuple[list[Edge], dict[str, list[int]], dict[str, list[int]]]:
+        """Every link of the graph, and by what it goes to and by what it comes from the places where it stands there."""
+        links, into, out_of = list(self.snap.graph.iter_edges()), defaultdict[str, list[int]](list), defaultdict[str, list[int]](list)
+        for at, e in enumerate(links):
+            into[e.target_id].append(at)
+            out_of[e.source_id].append(at)
+        return links, into, out_of
+
+    def links_into(self, *ids: str) -> list[Edge]:
+        """Every link to one of these, of any kind, in the order of the graph."""
+        links, into, _ = self._ends
+        return [links[at] for at in sorted({at for sid in ids for at in into.get(sid, ())})]
+
+    def links_out_of(self, *ids: str) -> list[Edge]:
+        """Every link from one of these, of any kind, in the order of the graph."""
+        links, _, out_of = self._ends
+        return [links[at] for at in sorted({at for sid in ids for at in out_of.get(sid, ())})]
+
+    def links_of(self, *ids: str) -> list[Edge]:
+        """Every link that one of these has, at either end, once, in the order of the graph."""
+        links, into, out_of = self._ends
+        return [links[at] for at in sorted({at for sid in ids for ends in (into, out_of) for at in ends.get(sid, ())})]
+
+    @cached_property
+    def place(self) -> dict[str, int]:
+        """The place of each symbol in the graph."""
+        return {sid: at for at, sid in enumerate(self.nodes)}
+
+    @cached_property
+    def _in_file(self) -> dict[str, list[Node]]:
+        found: defaultdict[str, list[Node]] = defaultdict(list)
+        for n in self.nodes.values():
+            found[n.file_path].append(n)
+        return found
+
+    def in_files(self, paths: Iterable[str]) -> list[Node]:
+        """Everything that these files define, their fields and constants and the files with it, in the order of the graph."""
+        return sorted((n for path in {*paths} for n in self._in_file.get(path, ())), key=lambda n: self.place[n.id])
+
+    @cached_property
+    def named(self) -> dict[str, list[Node]]:
+        """Everything by its name, fields, constants and files with it."""
+        found: defaultdict[str, list[Node]] = defaultdict(list)
+        for n in self.nodes.values():
+            found[n.name].append(n)
+        return found
+
+    @cached_property
     def defined_in(self) -> dict[str, str]:
         """A definition -> the type, or the file, that has it."""
         return {e.target_id: e.source_id for e in self.snap.graph.get_edges(EdgeType.DEFINES)}

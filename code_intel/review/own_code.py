@@ -7,15 +7,19 @@ is judged by line. Other languages are not read here: a caller takes every line 
 from __future__ import annotations
 
 import ast
+import re
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
+
+from tree_sitter import Tree
 
 from code_intel.review.wording import PlainStrings
 from pipeline.languages.grammars import syntax_tree
 from pipeline.languages.of_file import as_text_says, suffix
 from pipeline.source import parse_python
-from pipeline.ts_components import markup_lines
+from pipeline.ts_components import code_of, markup_lines
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.ts_parser import parse_file
 from pipeline.ts_recover import lines_of_modules
@@ -131,14 +135,24 @@ def module_level_lines(source: bytes) -> set[int]:
 _FOR_GO = (b"//go:", b"// +build", b"//line ", b"//export ")
 
 
-def quiet_lines(path: str, source: bytes) -> set[int]:
-    """The lines of a TS/JS file that hold no code: comments alone, or nothing. Empty for any other file."""
-    if suffix(as_text_says(path, source)) not in _TS_EXTENSIONS:
+#: ``import`` with something behind it that no import statement has there: a module can stand in a type then, and its tree is another one (:func:`parse_file`)
+_LOADS = re.compile(rb"""import(?!\s*[\w$.{*"'])""")
+
+
+def quiet_lines(path: str, source: bytes, asked: set[int] | None = None, read: Callable[[], Tree | None] | None = None) -> set[int]:
+    """The lines of a TS/JS file that hold no code: comments alone, or nothing; of the lines *asked*, where the caller names some. Empty for any
+    other file. *read*: gives the file as its grammar reads it, where the caller has that."""
+    if asked is None:
+        asked = set(range(1, source.count(b"\n") + 2))
+    if not asked or suffix(as_text_says(path, source)) not in _TS_EXTENSIONS:
         return set()
+    tree = read() if read is not None and not _LOADS.search(source) else None
+    if tree is not None and not tree.root_node.has_error and code_of(path, source) is None:
+        return asked & _without_code(tree.root_node, source, set(), asked=asked)
     parsed = parse_file(path, source)
     code = markup_lines(source, parsed.source) if parsed.code is not None else set[int]()
     code.update(lines_of_modules(parsed.tree, parsed.source))
-    return _without_code(parsed.tree.root_node, source, code)
+    return asked & _without_code(parsed.tree.root_node, source, code, asked=asked)
 
 
 def comments_of(path: str, source: bytes, lines: set[int]) -> set[int]:

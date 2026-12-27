@@ -15,7 +15,7 @@ import tempfile
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from fnmatch import fnmatchcase
-from functools import cache
+from functools import cache, lru_cache
 from itertools import groupby
 from pathlib import Path
 
@@ -44,6 +44,7 @@ def lines_with(folder: Path, head: str | None, names: Iterable[str], *paths: str
     return lines_matching(folder, head, _perl(wanted) if _knows_perl() else _extended(wanted), *paths) if wanted else []
 
 
+@lru_cache(1 << 17)
 def spelled(name: str) -> tuple[str, ...]:
     """The words of a name: ``--no-capture``, ``no_capture``, ``noCapture`` and ``NO_CAPTURE`` have the same."""
     return tuple(word.lower() for word in _WORDS.findall(name))

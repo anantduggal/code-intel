@@ -28,7 +28,7 @@ from enum import StrEnum
 from functools import cached_property
 from importlib.machinery import BuiltinImporter, FrozenImporter
 from pathlib import Path, PurePosixPath
-from typing import Any, Protocol, TypeAlias
+from typing import Any, Protocol, TypeAlias, TypeVar
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import LINKS
@@ -161,6 +161,10 @@ class _Side(Protocol):
         ...
 
 
+#: The question which files a graph in the database has.
+ALL_FILES = "SELECT file_path FROM CodeNode WHERE kind = 'File'"
+
+
 @dataclass
 class _Stored:
     """A graph in the database, and the repository it was built from."""
@@ -169,13 +173,12 @@ class _Stored:
     repo: Path
     diff: Diff
     go: ReadOfGo | None = None
-    ignored: set[str] | None = None
 
     def ignored_removed(self, diff: Diff) -> set[str]:
-        return self.ignored if self.ignored is not None else ignored_deleted(self.repo, diff)
+        return ignored_deleted(self.repo, diff)
 
     def files(self) -> set[str]:
-        return {r[0] for r in self.adapter.query("SELECT file_path FROM CodeNode WHERE kind = 'File'")}
+        return {path for (path,) in self.adapter.query(ALL_FILES)}
 
     def imports(self) -> dict[str, list[PyImport]]:
         rows = self.adapter.query(
@@ -282,50 +285,51 @@ class _InMemory:
         return made(self.base.snap, self.head.snap, self.go) if made is not None else None
 
 
+def head_in_database(adapter: Queryable, repo: Path, diff: Diff, go: ReadOfGo | None = None, read: _Head | None = None) -> _Head:
+    """The new side of a change whose graph is in the database, for all that is asked of it. *read*: the same commit as somebody has read it already."""
+    side = _Stored(adapter, repo, diff, go)
+    return read.kept_by(side) if read is not None else _Head(side, diff, set())
+
+
 def removed_uses(
-    adapter: Queryable,
-    repo: Path,
-    diff: Diff,
-    removed: list[Node],
-    go: ReadOfGo | None = None,
-    *,
-    ignored: set[str] | None = None,
+    adapter: Queryable, repo: Path, diff: Diff, removed: list[Node], go: ReadOfGo | None = None, head: _Head | None = None
 ) -> dict[str, list[Use]]:
     """Those of :func:`uses_left`, on a graph in the database, that are or can be lost or go to another definition."""
-    left = uses_left(_Head(_Stored(adapter, repo, diff, go, ignored), diff, {n.id for n in removed}), removed)
+    left = uses_left((head or head_in_database(adapter, repo, diff, go)).asked_about({n.id for n in removed}), removed)
     return {nid: [u for u in uses if u.verdict not in (Verdict.FOUND, Verdict.UNSEEN)] for nid, uses in left.items()}
 
 
 def passed_on_uses(
-    adapter: Queryable,
-    repo: Path,
-    diff: Diff,
-    removed: list[Node],
-    go: ReadOfGo | None = None,
-    *,
-    ignored: set[str] | None = None,
+    adapter: Queryable, repo: Path, diff: Diff, removed: list[Node], go: ReadOfGo | None = None, head: _Head | None = None
 ) -> list[tuple[Node, list[Use]]]:
     """:func:`passed_on`, on a graph in the database."""
-    return passed_on(_Head(_Stored(adapter, repo, diff, go, ignored), diff, {n.id for n in removed}), removed)
+    return passed_on((head or head_in_database(adapter, repo, diff, go)).asked_about({n.id for n in removed}), removed)
 
 
 def uses_left(head: _Head, removed: list[Node]) -> dict[str, list[Use]]:
     """The uses left of each *removed* definition, by its id. What the language calls by itself is used without being named: that is not looked for.
     A function defined in another is used only there, and of its uses only those are named that surely have found something else."""
-    named = [n for n in removed if not runs_unnamed(n)]
-    inner = [n for n in named if n.kind == NodeKind.FUNCTION and "." in qual_of(n.id)]
-    left = {n.id: found for n in inner if (found := _bound_again(head, n))}
-    wanted = [n for n in named if n not in inner]
+    left = {n.id: found for n in removed if not runs_unnamed(n) and _is_inner(n) and (found := _bound_again(head, n))}
+    wanted = _looked_for(removed)
     if not wanted:
         return left
     defaults = {n.id for n in wanted if head.was_the_default(n)}
-    hits = head.side.lines_with(sorted({n.name for n in wanted}))
+    hits = head.lines_with({n.name for n in wanted})
     for n in wanted:
         if asked := head.lost_by(n):
             there = (head.importers(n.file_path) if n.id in defaults else {}) | hits.get(n.name, {})
             uses = {use for one in asked for use in _uses_of(head, one, _related(there, one, head.text))}
             left[n.id] = sorted(uses, key=lambda u: (u.path, u.line))
     return left
+
+
+def _is_inner(n: Node) -> bool:
+    return n.kind == NodeKind.FUNCTION and "." in qual_of(n.id)
+
+
+def _looked_for(removed: list[Node]) -> list[Node]:
+    """Those of :func:`uses_left` whose name is searched for in the whole project."""
+    return [n for n in removed if not runs_unnamed(n) and not _is_inner(n)]
 
 
 def _bound_again(head: _Head, gone: Node) -> list[Use]:
@@ -365,7 +369,10 @@ def passed_on(head: _Head, removed: list[Node]) -> list[tuple[Node, list[Use]]]:
     gone = [n for path in paths for n in head.passed_on(path) if was_defined_there(n) or (n.name, suffix(as_written(n))) not in told]
     gone = [n for n in gone if n.name != DEFAULT or n.file_path not in defaults]
     hits = head.lines_with(
-        {n.name for n in gone if n.name != DEFAULT}.union(*(written_as(n.file_path) for n in gone if n.file_path.endswith(".py")))
+        # those of the removed ones, too, which are asked for next (:func:`uses_left`): git reads the whole project for each search
+        {n.name for n in gone if n.name != DEFAULT}.union(
+            *(written_as(n.file_path) for n in gone if n.file_path.endswith(".py")), (n.name for n in _looked_for(removed))
+        )
     )
     there = {n.id: head.importers(n.file_path) if n.name == DEFAULT else hits.get(n.name, {}) for n in gone}
     found = [(n, _uses_of(head, n, _who_can_take(head, n, _related(there[n.id], n, head.text)))) for n in gone]
@@ -454,7 +461,7 @@ def runs_unnamed(n: Node) -> bool:
 
 def named_in_code(adapter: Queryable, repo: Path, head: str, names: set[str]) -> set[str]:
     """Those of *names* that a file of the graph still has as a word (in a comment or a string too)."""
-    files = {r[0] for r in adapter.query("SELECT file_path FROM CodeNode WHERE kind = 'File'")}
+    files = {path for (path,) in adapter.query(ALL_FILES)}
     return {name for name, by_path in lines_naming(repo, head, sorted(names)).items() if files & by_path.keys()}
 
 
@@ -672,6 +679,18 @@ def _other_form(path: str) -> str:
     return f"{file.parent}.py" if file.name == "__init__.py" else f"{file.with_suffix('')}/__init__.py"
 
 
+T = TypeVar("T")
+
+
+def _of_the_project(find: Callable[[_Head], T]) -> cached_property[T]:
+    """What one side of a change says whatever is gone: the first that was made for that side finds it, for all others."""
+
+    def found(head: _Head) -> T:
+        return find(head) if head._first is None else getattr(head._first, find.__name__)
+
+    return cached_property(found)
+
+
 @dataclass
 class _Head:
     side: _Side
@@ -688,12 +707,22 @@ class _Head:
     _judges: dict[str, Judge | None] = field(default_factory=dict)  # by ending, see judge
     _had_below: dict[tuple[str, str], bool] = field(default_factory=dict)  # see one_below_has
     _making: set[tuple[str, int]] = field(default_factory=set)  # the expressions of which it is being worked out what makes them
+    _first: _Head | None = None  # see asked_about
 
-    @cached_property
+    @_of_the_project
     def ignored_removed(self) -> set[str]:
         return self.side.ignored_removed(self.diff)
 
-    @cached_property
+    def asked_about(self, gone: set[str]) -> _Head:
+        """The same side for who asks about other definitions that are gone. What the files of the project say does not depend on them, and is read once
+        for all who ask."""
+        return _Head(self.side, self.diff, gone, _modules=self._modules, _old=self._old, _lines=self._lines, _first=self._first or self)
+
+    def kept_by(self, side: _Side) -> _Head:
+        """The same commit for who asks another keeper of its graph. Its files say the same, and are not read once more."""
+        return _Head(side, self.diff, set(), _modules=self._modules, _old=self._old, _first=self._first or self)
+
+    @_of_the_project
     def files(self) -> set[str]:
         return self.side.files()
 
@@ -701,7 +730,7 @@ class _Head:
     def _decorators(self) -> Decorators:
         return Decorators(self)
 
-    @cached_property
+    @_of_the_project
     def _lazy(self) -> bool:
         """The project runs on Python 3.14 and later alone, which reads an annotation only when something asks for it."""
         try:
@@ -711,11 +740,11 @@ class _Head:
         least = re.search(r"(?:>=|~=|==)\s*3\.(\d+)", str(needs))
         return least is not None and int(least[1]) >= 14
 
-    @cached_property
+    @_of_the_project
     def ts(self) -> TsFiles:
         return TsFiles(self.files, self.text, self.side.leads)
 
-    @cached_property
+    @_of_the_project
     def _folders(self) -> set[str]:
         """Every run of folders of the repository, as an import could write it."""
         out = set()
@@ -982,11 +1011,11 @@ class _Head:
 
     # -- modules
 
-    @cached_property
+    @_of_the_project
     def _modules_now(self) -> ModuleFiles:
         return self._modules_of(self.files) if self._deleted else self._modules_by_name
 
-    @cached_property
+    @_of_the_project
     def _modules_by_name(self) -> ModuleFiles:
         """Which file an import means, by the rules and the settings that a build goes by. A file that is gone is there as long as nothing
         took its place."""
@@ -1973,11 +2002,11 @@ def _builtin_class(name: str) -> bool:
     return isinstance(found, type) and found not in (object, type)
 
 
-def unnoticed(adapter: Queryable, repo: Path, diff: Diff, dropped: dict[str, frozenset[str]]) -> set[str]:
+def unnoticed(adapter: Queryable, repo: Path, diff: Diff, dropped: dict[str, frozenset[str]], head: _Head | None = None) -> set[str]:
     """The classes of *dropped* (class -> the plain attributes it lost) that nothing can miss: no file of the graph has
     the names any more, and no base from outside the repository could read them."""
     names = {name for lost in dropped.values() for name in lost}
     if not names:
         return set()
-    named, head = named_in_code(adapter, repo, diff.head, names), _Head(_Stored(adapter, repo, diff), diff, set())
+    named, head = named_in_code(adapter, repo, diff.head, names), head or head_in_database(adapter, repo, diff)
     return {cid for cid, lost in dropped.items() if lost and not lost & named and head.closed(cid)}

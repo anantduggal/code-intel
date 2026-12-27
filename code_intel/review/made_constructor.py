@@ -80,9 +80,9 @@ class Constructors:
         )
 
 
-def changed_constructors(adapter: Queryable, repo: Path, diff: Diff, classes: list[str]) -> Constructors:
+def changed_constructors(adapter: Queryable, repo: Path, diff: Diff, classes: list[str], head: _Head | None = None) -> Constructors:
     """What became of the constructors that Python makes from the fields of *classes* (ids on the new side, in Python)."""
-    head = _Head(_Stored(adapter, repo, diff), diff, set())
+    head = head or _Head(_Stored(adapter, repo, diff), diff, set())
     before, after = _Side(head, old=True), _Side(head, old=False)
     out: dict[str, dict[str, tuple[type, type | Exception]]] = {}
     for cid in classes:
@@ -93,27 +93,27 @@ def changed_constructors(adapter: Queryable, repo: Path, diff: Diff, classes: li
     return Constructors(head, out)
 
 
-def given_to_post_init(adapter: Queryable, repo: Path, diff: Diff, cid: str) -> set[int | None]:
+def given_to_post_init(adapter: Queryable, repo: Path, diff: Diff, cid: str, head: _Head | None = None) -> set[int | None]:
     """How many values ``__post_init__`` gets from the ``__init__`` that ``dataclass`` makes for *cid*, and for each class below: the ``InitVar``
     fields, in their order (https://docs.python.org/3/library/dataclasses.html#init-only-variables). None where the text does not settle it."""
-    head = _Head(_Stored(adapter, repo, diff), diff, set())
+    head = head or _Head(_Stored(adapter, repo, diff), diff, set())
     side = _Side(head, old=False)
     fields = [getattr(side.copy_of(each), "__dataclass_fields__", None) for each in (cid, *head._below(cid))]
     return {None if of is None else sum(isinstance(field.type, InitVar) for field in of.values()) for of in fields}
 
 
-def made_for(adapter: Queryable, repo: Path, diff: Diff, cid: str) -> tuple[str | None, str | None]:
+def made_for(adapter: Queryable, repo: Path, diff: Diff, cid: str, head: _Head | None = None) -> tuple[str | None, str | None]:
     """What a constructor takes that no class of the repository writes for *cid*, before the diff and now, as the text of its parameters: the one
     that ``dataclass`` or ``NamedTuple`` makes of the fields, or that of a standard class above it; TAKES_NOTHING where there is none at all. None where
     one is written, or where the text does not settle it."""
-    head = _Head(_Stored(adapter, repo, diff), diff, set())
+    head = head or _Head(_Stored(adapter, repo, diff), diff, set())
     was, now = (_taken_by(_Side(head, old=old).copy_of(cid)) for old in (True, False))
     return was, now
 
 
-def brings_nothing(adapter: Queryable, repo: Path, diff: Diff, cid: str, base: str) -> bool:
+def brings_nothing(adapter: Queryable, repo: Path, diff: Diff, cid: str, base: str, head: _Head | None = None) -> bool:
     """Whether a base that *cid* had under this name says only what sort of class it is: ``abc.ABC``, ``typing.Generic[T]``, ``typing.Protocol``."""
-    head = _Head(_Stored(adapter, repo, diff), diff, set())
+    head = head or _Head(_Stored(adapter, repo, diff), diff, set())
     said = _Side(head, old=True)._statement(cid) if cid.endswith(":Class") else None
     if said is None:
         return False
