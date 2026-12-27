@@ -282,8 +282,9 @@ An error that code-intel's own checks prove and that the review by Codex gave no
 
   Where the graph is not ready after 120 seconds, the review is the one without a graph, and a line says that the code around the change was not checked. Where it cannot be built, the
   same model reads the pull request with its changed files whole, and the review says that too. When no changed file is in a language that the graph reads, and with `--quick`, there is no graph and
-  the change is asked about alone. Once the model is asked, it is not asked again: when it gives no answer and had handed in nothing, the review has no issues, names in its notes what the
-  graph noticed and nobody checked, says `incomplete`, and ends with exit 2. Of an answer that nobody can read, what was handed in before it stands, and the review says that there can be more.
+  the change is asked about alone. Once the model is asked, it is not asked again: when it gives no answer and had handed in nothing, the review says "This change has no review" and why, names in its notes what the
+  graph noticed and nobody checked, is `incomplete`, and ends with exit 2. The safety check of OpenAI, or of the service in your Codex config, can end a run in this way, also on an ordinary change: a second run can go through, and `--backend claude`
+  has Claude read it. `--quick`, `--plain` and the reviews by Claude say the same. Of an answer that nobody can read, what was handed in before it stands, and the review says that there can be more.
 
   Without the graph, Codex opens the files itself. It walks the
   changed functions, the riskiest first and at most eight a question. For each of these it is asked to name every kind of input,

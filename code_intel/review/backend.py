@@ -33,7 +33,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from importlib.util import find_spec
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeGuard
 from urllib.parse import quote, urlsplit
 
 from code_intel.extras import EXTRA_PACKAGES, how_to_add
@@ -61,15 +61,34 @@ ISOLATION_ENV = {
 ONE_TURN_ENV = {"DISABLE_PROMPT_CACHING": "1"}
 MORE_TURNS_ENV = {"FORCE_PROMPT_CACHING_5M": "1"}
 CLI_TIMEOUT = 900  # seconds for one answer
+_FLAGGED = "flagged for possible"  # "This content was flagged for possible cybersecurity risk": OpenAI's words, and codex's own where OpenAI gives none
 
 
 class WasEnded(RuntimeError):
     """The program that asks the model, *by*, has no answer and passes on why: a check of the service, a limit that is used up, a connection that was lost. Which of them it is, only
-    the words say. What can be tried anew it has tried anew by then, so nobody asks again."""
+    the words say. What can be tried anew it has tried anew by then, so nobody asks again.
+
+    *ended* and *why* are what a review tells of it. A safety check says "try rephrasing your request", and that is seldom the user's own: they hear
+    whose it is, and what they can do."""
 
     def __init__(self, by: str, said: object) -> None:
-        self.by, self.words = by, in_its_words(said)
-        super().__init__(f"{by} has no answer and says why: {self.words}")
+        words = in_its_words(said)
+        self.ended, self.why = "it was ended", f"{by} says why: {words}"
+        self.by_a_check = by == "codex" and _FLAGGED in words
+        if self.by_a_check:
+            whose = "the safety check of the service in your Codex config" if _own_service() else "OpenAI's safety check"
+            self.ended = f"{whose} ended the run"
+            claude = f", or have Claude read the change: --backend {name}" if (name := _claude_here()) else ""
+            self.why = (
+                f"A second run can go through{claude}. "
+                f'Codex passes on, and the request in it is code-intel\'s question (or your --prompt-file), not your change: "{words}"'
+            )
+        super().__init__(f"{by} has no answer and says why: {words}")
+
+
+def is_a_stop(exc: object) -> TypeGuard[WasEnded]:
+    """Whether a safety check ended the call."""
+    return isinstance(exc, WasEnded) and exc.by_a_check
 
 
 class UnreadAnswer(RuntimeError):
@@ -483,10 +502,10 @@ class Checking:
                 out = other[1](prompt, other[2])
             except Exception as exc:  # the same family answers instead, and the run says why
                 with self._lock:
-                    self.errors.append(f"{type(exc).__name__}: {str(exc)[:200]}")
+                    self.errors.append(why_there_is_none(exc) if is_a_stop(exc) else f"{type(exc).__name__}: {str(exc)[:200]}")
                     # code-intel's own words only: a service's error can hold a piece of a key or an inner address, and this
                     # line can go into a pull request's comment. The error itself is in ``errors``.
-                    reason = str(exc) if isinstance(exc, NoBackend) else type(exc).__name__
+                    reason = exc.ended if is_a_stop(exc) else str(exc) if isinstance(exc, NoBackend) else type(exc).__name__
                     self.why = self.why or f"the {other[0]} check failed: {reason}"
                 if self.same is None:
                     raise
@@ -1058,6 +1077,17 @@ def why_it_ended(exc: Exception) -> str:
     """The reason on one line; its kind stands before it where that is no sentence of this module."""
     text = " ".join(str(exc).split())
     return text if type(exc) in (WasEnded, UnreadAnswer, NoRun, NoBackend, RuntimeError) else f"{type(exc).__name__}: {text}"
+
+
+def why_there_is_none(exc: Exception) -> str:
+    """:func:`why_it_ended` for a review: of an end by a safety check who ended the run and what the user can do, too."""
+    return f"{exc.ended}. {exc.why}" if is_a_stop(exc) else why_it_ended(exc)
+
+
+def in_short(exc: Exception, most: int = 300) -> str:
+    """Why a call failed, for a note: its kind and what it says, at *most* characters in all. An end by a safety check is told whole: it is short already, and the
+    service's words stand at its end."""
+    return why_there_is_none(exc) if is_a_stop(exc) else f"{type(exc).__name__}: {exc}"[:most]
 
 
 def _both_ends(text: str) -> str:

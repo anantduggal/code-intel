@@ -458,9 +458,9 @@ def _how_it_ended(exc: Exception, had: bool) -> str:
     """How a run of the model ended, and why. *had*: it had handed in something by then, which is here."""
     if isinstance(exc, UnreadAnswer):
         return f"its answer could not be read{', and what it had handed in by then is here' if had else ''}: {exc}"
-    by_then = f"before it had written its answer{', and these it had by then' if had else ''}"
+    by_then = f"before it had {'written its answer, and these it had by then' if had else 'handed in anything'}"
     if isinstance(exc, WasEnded):
-        return f"it was ended {by_then}. {exc.by} says why: {exc.words}"
+        return f"{exc.ended} {by_then}. {exc.why}"
     return f"its time was over {by_then}" if isinstance(exc, subprocess.TimeoutExpired) else f"it ended {by_then}: {why_it_ended(exc)}"
 
 
@@ -650,7 +650,8 @@ class Unread(Exception):
         spent: Sequence[Use] = (),
         examined: dict[str, Any] | None = None,
     ) -> None:
-        super().__init__("; ".join(dict.fromkeys(why_it_ended(one)[:800] for one in why)))
+        # 600 characters can be the service's, behind up to 300 of ours
+        super().__init__("; ".join(dict.fromkeys(why_it_ended(one)[:1000] for one in why)))
         self.leads, self.notes, self.spent, self.examined = leads, notes, spent, examined
 
 

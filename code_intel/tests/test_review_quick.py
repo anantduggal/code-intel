@@ -20,7 +20,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.review import accepted, after, backend, llm
 from code_intel.review import cli as command
-from code_intel.tests.test_review_issues import API, CART, CART_HEAD, _no_shell
+from code_intel.tests.test_review_issues import API, CART, CART_HEAD, FLAGGED, _no_shell
 
 EMPTY = {"path": "shop/cart.py", "line": 3, "what": "An empty cart gives None.", "severity": "high", "confidence": 9, "new": True}
 EMPTY["evidence"] = ["caller shop/api.py:5 checkout"]
@@ -47,6 +47,7 @@ class Codex:
         self.asked: list[str] = []
         self.before_fixes = lambda: True
         self.lost = 0  # searches that get no answer
+        self.ends = ""  # and what codex says of that
         self.models = ["gpt-6.3-astra", "gpt-6.2-sol"]  # what it lists for this account
         self.accepts: dict[str, str] = {}  # of a problem with these words, the author's words that accept it
         self.as_it_is = ""  # what each search is answered, word for word
@@ -81,8 +82,11 @@ def codex(monkeypatch) -> Codex:
             return _no_shell(argv)
         if argv[1:] == ["debug", "models"]:
             return subprocess.CompletedProcess(argv, 0, json.dumps({"models": [{"slug": name} for name in it.models]}), "")
-        Path(argv[argv.index("-o") + 1]).write_text(it.answer(kw["input"]))
-        return subprocess.CompletedProcess(argv, 0, "", "")
+        Path(argv[argv.index("-o") + 1]).write_text(said := it.answer(kw["input"]))
+        ended = "" if said else it.ends
+        return subprocess.CompletedProcess(
+            argv, bool(ended), json.dumps({"type": "turn.failed", "error": {"message": ended}}) if ended else "", ""
+        )
 
     monkeypatch.setattr(backend.subprocess, "run", fake_run)
     monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}" if name == "codex" else None)
@@ -396,11 +400,13 @@ def test_nothing_is_asked_about_no_problems(shop, codex):
     assert "No issues found" in _run(shop, *QUICK) and len(codex.asked) == 2
 
 
-def test_a_reader_is_told_when_only_one_of_the_two_answers_came(shop, codex):
-    """It was left out without a word: half of the review was missing, and it looked whole."""
-    codex.lost = 1
+@pytest.mark.parametrize("ends", ["", FLAGGED], ids=["no word", "a safety check"])
+def test_a_reader_is_told_when_only_one_of_the_two_answers_came(shop, codex, ends):
+    """It was left out without a word: half of the review was missing, and it looked whole. And of why, only the first words were told."""
+    codex.lost, codex.ends = 1, ends
     text = _run(shop, *QUICK)
     assert "1  HIGH       shop/cart.py:3" in text and "1 of 2 answers did not come, so some problems may be missing here" in text
+    assert ends in text and len(codex.asked) == 3, text
 
 
 GUARDED = (

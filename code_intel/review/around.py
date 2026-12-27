@@ -53,11 +53,12 @@ class Unasked(Exception):
 
 
 class Unanswered(Exception):
-    """The model was asked and gave no answer: why, and a note for each thing that the program noticed, which nobody checked. *examined*: as in :class:`Found`."""
+    """The model was asked and gave no answer: why, and a note for each thing that the program noticed, which nobody checked. *examined*: as in :class:`Found`.
+    *told*: what the report says in place of *why*, where that is for the error output alone."""
 
-    def __init__(self, why: object, noticed: list[str], examined: dict[str, Any] | None = None) -> None:
+    def __init__(self, why: object, noticed: list[str], examined: dict[str, Any] | None = None, *, told: str = "") -> None:
         super().__init__(str(why))
-        self.noticed, self.examined = noticed, examined
+        self.noticed, self.examined, self.told = noticed, examined, told or str(why)
 
 
 class Found(NamedTuple):
