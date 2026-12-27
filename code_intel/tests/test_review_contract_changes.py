@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import pytest
+
+from code_intel.review import flows
+from code_intel.review.contract_changes import check_contracts
 from code_intel.review.engine import review
 from code_intel.review.model import Finding
+from code_intel.review.start import altered, front
 
 CATALOG = """class CardDeclined(LookupError):
     pass
@@ -116,11 +121,33 @@ def test_a_new_none_return_flags_the_caller_in_another_file_that_uses_the_result
     assert f.title.startswith("`lookup_price` now returns None on a path where it returned a value before; `line_total`")
 
 
-def test_a_swapped_exception_flags_a_handler_that_no_longer_matches_but_not_a_broad_or_a_base_class_one(git_repo):
+def test_a_swapped_exception_reports_the_added_raise(git_repo):
     head = CATALOG.replace('raise KeyError("card")', 'raise CardDeclined("card")')
     f = _contracts(git_repo, head)["raises"]
-    assert "now raises CardDeclined and no longer raises KeyError" in f.title
-    assert _at_risk(f) == ["shop/cart.py:17 `pay` catches KeyError around the call, which it no longer raises"]
+    assert f.title.startswith("`charge` now raises CardDeclined;")
+    assert "no longer raises" not in f.title
+    assert f.severity == "info" and f.facts["at_risk"] == 0
+
+
+@pytest.mark.parametrize("move_to_helper", [True, False], ids=["moved", "dropped"])
+def test_a_disappearing_raise_has_no_claim_in_the_report_or_model_text(git_repo, move_to_helper):
+    repo = git_repo("shop")
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/catalog.py", CATALOG)
+    repo.write("shop/cart.py", CART)
+    repo.commit("base")
+    if move_to_helper:
+        head = CATALOG.replace('raise KeyError("card")', "return _missing_card()")
+        head += '\n\ndef _missing_card():\n    raise KeyError("card")\n'
+    else:
+        head = CATALOG.replace('raise KeyError("card")', "return False")
+    repo.write("shop/catalog.py", head)
+    repo.commit("change")
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, _):
+        assert report.context is not None
+        assert not [f for f in check_contracts(report.context) if f.facts["contract"] == "raises"]
+        text = altered(report.context, front(report.context))
+        assert "no longer raises" not in text and "catches KeyError around the call" not in text
 
 
 def test_a_function_that_became_a_generator_flags_indexing_its_result_but_not_iterating_it(git_repo):
