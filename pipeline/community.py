@@ -48,12 +48,9 @@ def detect_communities(
 ) -> KnowledgeGraph:
     """Cluster the call graph into functional communities.
 
-    Membership-aware: compares Leiden output against existing Community nodes
-    and MEMBER_OF edges. Only creates/removes communities that genuinely changed.
-    Unchanged communities are preserved as-is — no duplicates, no phantom delta.
-
     Args:
-        graph: KnowledgeGraph with nodes + symbol-level edges from Phases 1-6.
+        graph: KnowledgeGraph with nodes + symbol-level edges from Phases 1-6, and no communities yet: an update takes
+            the stored ones out first (``clear_layer2``).
         repo_path: Absolute path to the repository root.
         resolution: Leiden resolution parameter. Higher values produce more,
             smaller communities. Default 0.3 balances granularity and cohesion
@@ -86,130 +83,32 @@ def detect_communities(
     network_symbol_ids: set[str] = set(vertex_ids) & all_symbol_ids
     isolated_symbol_ids: set[str] = all_symbol_ids - network_symbol_ids
 
-    # Read existing community state from graph (membership-aware)
-    existing_by_members: dict[frozenset[str], str] = {}  # member_set → community_id
-    existing_members = graph.get_members_by_community()
-    for existing_id, members in existing_members.items():
-        existing_by_members[members] = existing_id
-    # Track which existing communities are still valid (matched by new partitions)
-    matched_existing: set[str] = set()
-
     # Load AGENTS.md intents
     intents = folder_purposes(repo_path)
 
-    # Process Leiden partitions — match against existing or create new. In a content order (by smallest member), not
-    # Leiden's output order: labels are disambiguated first come, first served, so a new community must not reorder
-    # the others.
-    leiden_count = 0
-    reused_count = 0
-    created_count = 0
+    def add_community(member_ids: list[str], network: CallGraph | None) -> None:
+        members = [symbol_by_id[mid] for mid in member_ids]
+        label = _label_community(members)
+        about = _build_community_metadata(members, network, intents, label)
+        community = Node(id=community_id(member_ids), name=label, kind=NodeKind.COMMUNITY, file_path="", metadata=about)
+        graph.add_node(community)
+        for mid in member_ids:
+            graph.add_edge(Edge(source_id=mid, target_id=community.id, type=EdgeType.MEMBER_OF, confidence=1.0, metadata={}))
 
+    # In a content order (by smallest member), not Leiden's output order: labels are disambiguated first come, first
+    # served, so a new community must not reorder the others.
     memberships = [
         sorted(vertex_ids[vi] for vi in partition_indices if vertex_ids[vi] in symbol_by_id)
         for partition_indices in partitions
     ]
-    for member_ids in sorted((m for m in memberships if m), key=lambda m: m[0]):
-        member_set = frozenset(member_ids)
-
-        # Check if an existing community has this exact membership
-        existing_id = existing_by_members.get(member_set)
-        if existing_id is not None:
-            matched_existing.add(existing_id)
-            # Register its label so disambiguation works correctly
-            existing_node = graph.get_node(existing_id)
-            if existing_node:
-                _used_labels.add(existing_node.name)
-            reused_count += 1
-        else:
-            # New community — create node + edges
-            members = [symbol_by_id[mid] for mid in member_ids]
-            label = _label_community(members)
-            metadata = _build_community_metadata(members, call_graph, intents, label)
-
-            community_node = Node(
-                id=community_id(member_ids),
-                name=label,
-                kind=NodeKind.COMMUNITY,
-                file_path="",
-                metadata=metadata,
-            )
-            graph.add_node(community_node)
-
-            for mid in member_ids:
-                graph.add_edge(
-                    Edge(
-                        source_id=mid,
-                        target_id=community_node.id,
-                        type=EdgeType.MEMBER_OF,
-                        confidence=1.0,
-                        metadata={},
-                    )
-                )
-
-            created_count += 1
-
-        leiden_count += 1
-
-    # Process isolated symbols — same membership-aware pattern
-    isolated_count = 0
+    clusters = sorted((m for m in memberships if m), key=lambda m: m[0])
+    for member_ids in clusters:
+        add_community(member_ids, call_graph)
     for symbol_id in sorted(isolated_symbol_ids):
-        member_set = frozenset({symbol_id})
+        add_community([symbol_id], None)
 
-        existing_id = existing_by_members.get(member_set)
-        if existing_id is not None:
-            matched_existing.add(existing_id)
-            existing_node = graph.get_node(existing_id)
-            if existing_node:
-                _used_labels.add(existing_node.name)
-            reused_count += 1
-        else:
-            node = symbol_by_id[symbol_id]
-            label = _label_community([node])
-            metadata = _build_community_metadata([node], None, intents, label)
-
-            community_node = Node(
-                id=community_id([symbol_id]),
-                name=label,
-                kind=NodeKind.COMMUNITY,
-                file_path="",
-                metadata=metadata,
-            )
-            graph.add_node(community_node)
-
-            graph.add_edge(
-                Edge(
-                    source_id=symbol_id,
-                    target_id=community_node.id,
-                    type=EdgeType.MEMBER_OF,
-                    confidence=1.0,
-                    metadata={},
-                )
-            )
-
-        isolated_count += 1
-
-    # Remove dissolved communities (existing but not matched by any new partition)
-    dissolved_count = 0
-    for existing_id in existing_members:
-        if existing_id not in matched_existing:
-            graph.remove_community(existing_id)
-            dissolved_count += 1
-    # Communities whose MEMBER_OF edges were all removed are not in existing_members.
-    orphaned, _ = graph.remove_orphan_layer2_nodes()
-    dissolved_count += orphaned
-
-    total = leiden_count + isolated_count
-    logger.info(
-        "Community detection: %d total (%d Leiden, %d isolated) — "
-        "%d reused, %d created, %d dissolved",
-        total,
-        leiden_count,
-        isolated_count,
-        reused_count,
-        created_count,
-        dissolved_count,
-    )
-
+    logger.info("Community detection: %d total (%d Leiden, %d isolated)",
+                len(clusters) + len(isolated_symbol_ids), len(clusters), len(isolated_symbol_ids))
     return graph
 
 
@@ -304,15 +203,14 @@ _used_labels: set[str] = set()
 
 
 def community_id(member_ids: Iterable[str]) -> str:
-    """The id of the community with exactly these members: a hash of the sorted member ids.
+    """The id of the community of these members: a hash of the first of them, by id.
 
-    Ids were positional ("community:7857:Community"), so adding one community renumbered every later one. On Django 5.1.4
-    a one-function edit left the partition unchanged (9557 of 9557 member sets) yet moved 6026 ids, and the storage
-    delta of that edit held 5669 Community rows and 6026 MEMBER_OF edges: the database was rewritten, not patched. The
-    member set is what identifies a community, so the id comes from it, and full and incremental builds of one graph
-    get the same ids (decision 0041). 64 bits: ten thousand communities collide with odds of about 1 in 10^11.
+    A symbol is in one community only, so its first member is no other's, and full and incremental builds of one graph
+    get the same ids (decision 0041). A number would move with each community before it, and a hash of all members with
+    each function more: every link to the community would be written again (decision 0156). 64 bits: ten thousand
+    communities collide with odds of about 1 in 10^11.
     """
-    digest = hashlib.blake2b("\n".join(sorted(member_ids)).encode(), digest_size=8).hexdigest()
+    digest = hashlib.blake2b(min(member_ids).encode(), digest_size=8).hexdigest()
     return f"community:{digest}:Community"
 
 

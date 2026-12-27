@@ -162,6 +162,9 @@ list is under [Unreleased](#unreleased).
   build again.
 
 ### Added
+- **A review by Codex answers at the speed that you chose in Codex.** With `/fast` or `/ultrafast` all else in Codex was quick, and `code-intel review` waited at the standard speed. It costs what that speed
+  costs: with `gpt-6.2-sol` 2 times the standard price for fast and 3 times for ultrafast (6 times from 1 March 2027). The first line of the review says the speed and its price, and the last line has the dollars.
+  `code-intel review --speed standard` is the way back to the standard price, and `--speed fast` or `--speed ultrafast` asks for one quick review. If you chose no speed, nothing changes.
 - **This page begins with a short version.** What you can do now with the changes of a day, in a few lines and with the command.
   The full list stays below.
 - **Python: a function that a function gives back is followed.** `make()()`, `make = outer()` and then `make()`, a fixture that gives a function back, `self.make = outer()` and
@@ -506,6 +509,10 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A review by Codex costs what it says.** Codex 0.180 offers the model tools to start agents of its own, and the review left them on. Codex tells what the first agent used and nothing of the others, so the price under
+  a review could be too low, and the limit of what a review may cost did not see them. They are off now in every call of Codex that a review makes.
+- **A review by Codex no longer waits 15 minutes for nothing.** When Codex took more than two seconds to read its question, as on a busy machine, it got only the beginning of it and waited for the rest, which never came. That
+  step of the review ended after 900 seconds without an answer; where it was the first one, there was no review at all. Now the whole question lies ready before Codex starts.
 - **A review with the graph tells of as many questions as it kept.** One that was still being answered when the model had ended could be counted besides, so now and then a review said that a question was
   left open where none was.
 - **`code-intel pr` and the other commands that hand something on work again where the temp folder lies behind a link, as on a Mac.** With an edit
@@ -2075,6 +2082,11 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`code-intel build --incremental` leaves a group alone when one of its members comes or goes.** The id of a group was made of all its members, and
+  the text that `query` searches for each of them held the name of the group. So one function more wrote the links and the texts of the whole group
+  again. Now the first member gives the id, no text names the group, and a text is made again when something that it reads has changed: the symbol,
+  its file, its calls. In 24 commits of four open projects updates made 1,970 texts again in place of 45,777, and the graph and each text were those
+  of a whole build. A group is still found by its name. The first update after this version is a whole build, and local vectors are made once anew.
 - **For contributors: the type check knows that a TypeScript function may be unknown.** The lists of functions in
   `pipeline/languages/ts_calls.py` say in their type that a function may be None, so code that reads one without asking for None is an error.
   Where it is handed on as `Any`, the check does not see it. A build ended at a place that did not ask.

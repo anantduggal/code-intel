@@ -38,7 +38,7 @@ from urllib.parse import quote, urlsplit
 
 from code_intel.extras import EXTRA_PACKAGES, how_to_add
 from code_intel.review import folder_tools
-from code_intel.review.price import Reply, Use, counted
+from code_intel.review.price import Reply, Use, counted, today, what_a_speed_costs
 from code_intel.review.scratch import ScratchDir, stop_waits
 
 if TYPE_CHECKING:
@@ -147,20 +147,39 @@ def who_reads(backend: str, model: str, checker: str, also: str = "", *, codex_f
             who.append(reader)
             said.append(f"{one[2]} {does}, at {reader[1]}")
     said += [f"{also} reads it too, at {_company('api')}"] if also else []
+    at_codex = [with_graph or model] if backend == "codex" else [other[2]] if other is not None and other[0] == "codex" else []
     to_codex = backend == "codex" or (other is not None and other[0] == "codex")
     claude = _claude_here() if backend in ("auto", "codex") else backend
     out = login_out() if backend != "codex" and (codex_first or checker != "none") and shutil.which("codex") else ""
     return (
         "; ".join(said)
         + "."
+        + _at_what_speed(at_codex)
         + (f" With --backend {claude} --checker none only Claude gets it." if to_codex and claude else "")
         + (f" It does not go to Codex: {out}." if out else "")
     )
 
 
+def _at_what_speed(models: list[str]) -> str:
+    """A sentence for each of these *models*, which codex asks: at which speed it answers, where the user chose another than the standard one, and what that costs. codex knows
+    which speeds a model has with this login."""
+    if not models or not (speed := speed_chosen()):
+        return ""
+    listed, whose = _listed(), "" if os.environ.get(SPEED_ENV) else " that your Codex config names"
+
+    def said(model: str) -> str:
+        if listed and SPEEDS[speed] not in listed.get(model, ()):
+            return f" {model} has no {speed} speed here, so it answers at the standard one."
+        times = what_a_speed_costs(model, speed, today())
+        price = f"for {times:g} times the standard price" if times else "and what that costs is not in code-intel's price list"
+        return f" {model} answers at the {speed} speed{whose}, {price}; --speed standard takes the standard one."
+
+    return "".join(map(said, models))
+
+
 def gets_it(backend: str, model: str, does: str = "reads this change") -> str:
     """One model that gets the change outside a review by :func:`who_reads`, and at which company."""
-    return f"{model} {does}, at {_company(backend)}."
+    return f"{model} {does}, at {_company(backend)}.{_at_what_speed([model] if backend == 'codex' else [])}"
 
 
 def _company(backend: str) -> str:
@@ -502,13 +521,14 @@ def _without_a_shell(
 ) -> str:
     """One answer from ``codex exec`` in an empty folder, by a model that runs no command and opens no file. *head*: what it
     reads through :mod:`code_intel.review.folder_tools`."""
-    with tempfile.TemporaryDirectory(prefix="code-intel-review-check-") as work, codex_env(shell=False, head=head) as env:
+    speed = _speed()
+    with tempfile.TemporaryDirectory(prefix="code-intel-review-check-") as work, codex_env(shell=False, head=head, speed=speed) as env:
         if left := _hands_left(env, work, timeout) if callable(timeout) else _hands_left(env, work):
             raise NoBackend(
                 f"this codex cannot switch off its {' and '.join(left)}, so it could read your files and was not asked: "
                 "update codex to 0.147 or newer"
             )
-        return _codex_exec(model, prompt, cwd=work, out=work, env=env, timeout=timeout, mcp=mcp, events=events)
+        return _codex_exec(model, prompt, cwd=work, out=work, env=env, timeout=timeout, mcp=mcp, events=events, speed=speed)
 
 
 ENDS_WITHIN = 2  # seconds that codex gets to end by itself
@@ -518,25 +538,25 @@ def _run_while(
     argv: list[str], prompt: str, cwd: str | Path, env: dict[str, str], left: Callable[[], float], events: Path
 ) -> subprocess.CompletedProcess[str]:
     """``subprocess.run`` for a program that gets more time while it works: *left* says how many seconds it has from now on. What it says goes
-    into *events* as it comes: so it is there however the program ends."""
-    given: str | None = prompt
-    pipe = subprocess.PIPE
-    with events.open("w") as said, subprocess.Popen(argv, stdin=pipe, stdout=said, stderr=pipe, cwd=cwd, env=env, text=True) as proc:
-        try:
-            while (seconds := left()) > 0:
-                try:
-                    _, err = proc.communicate(given, timeout=min(seconds, 2.0))
-                    return subprocess.CompletedProcess(argv, proc.returncode, events.read_text(errors="replace"), err)
-                except subprocess.TimeoutExpired:
-                    given = None  # it has its input
-            raise subprocess.TimeoutExpired(argv[:2], 0)
-        except BaseException:
-            with stop_waits():
-                proc.terminate()  # the codex of npm can be a program that runs another one, and hands this on to it
-                with suppress(subprocess.TimeoutExpired):
-                    proc.wait(ENDS_WITHIN)
-                proc.kill()
-            raise
+    into *events* as it comes: so it is there however the program ends. *prompt* is a file to it, whole before it starts: into a pipe goes only what fits,
+    and ``communicate`` of a Python before 3.13.10 sends nothing more after its first timeout, so a program that began to read late waited for the rest for ever."""
+    with events.open("w") as said, tempfile.TemporaryFile() as given:
+        given.write(prompt.encode())
+        given.seek(0)
+        with subprocess.Popen(argv, stdin=given, stdout=said, stderr=subprocess.PIPE, cwd=cwd, env=env, text=True) as proc:
+            try:
+                while (seconds := left()) > 0:
+                    with suppress(subprocess.TimeoutExpired):
+                        _, err = proc.communicate(timeout=min(seconds, 2.0))
+                        return subprocess.CompletedProcess(argv, proc.returncode, events.read_text(errors="replace"), err)
+                raise subprocess.TimeoutExpired(argv[:2], 0)
+            except BaseException:
+                with stop_waits():
+                    proc.terminate()  # the codex of npm can be a program that runs another one, and hands this on to it
+                    with suppress(subprocess.TimeoutExpired):
+                        proc.wait(ENDS_WITHIN)
+                    proc.kill()
+                raise
 
 
 def _codex_exec(
@@ -550,9 +570,11 @@ def _codex_exec(
     mcp: list[str] | None = None,
     events: Path | None = None,
     execute: bool = False,
+    speed: str = "",
 ) -> str:
     """Run :func:`codex_review_argv` and return the answer, which codex writes under *out*. *events*: the file that keeps
-    its event stream, also of a run that was ended. *timeout*: seconds, or what says how many are left while it runs."""
+    its event stream, also of a run that was ended. *timeout*: seconds, or what says how many are left while it runs. *speed*: the one
+    that *env* asks for."""
     answer = os.path.join(out, "answer.txt")
     argv = codex_review_argv(model, answer, mcp, execute=execute)
 
@@ -570,7 +592,7 @@ def _codex_exec(
         text = last_agent_message(proc.stdout)
     if not text:
         raise _no_answer(proc)
-    return Reply(text, _codex_use(proc.stdout, model))
+    return Reply(text, _codex_use(proc.stdout, model, speed))
 
 
 # -- the codex reviewer (``--backend codex``) -------------------------------------------------------------------------
@@ -595,13 +617,15 @@ CODEX_REVIEW_OFF = (
 #: codex's own; it can switch both off since 0.147.
 CODEX_HANDS = ("shell_tool", "view_image")
 #: The settings of every codex call: no project docs, nothing from the folders above its own, no analytics, no web search,
-#: no list of skills, and none of the skills that codex brings along.
+#: no list of skills, none of the skills that codex brings along, and no agents that the model starts by itself: what those
+#: read and write is in no count that codex gives, so neither the price of a review nor its limit would know of it.
 CODEX_REVIEW_CONFIG: dict[str, object] = {
     "project_doc_max_bytes": 0,
     "project_root_markers": [],
     "analytics": {"enabled": False},
     "web_search": "disabled",
     "skills": {"include_instructions": False, "bundled": {"enabled": False}},
+    "agents": {"enabled": False},
 }
 #: How many tokens of one answer of a tool codex hands to the model. Of more than 10,000 it cuts the middle out by itself: of 1,600 lines that code-intel gave, 585
 #: arrived. Where all the tools are ours, they say how much comes. A script of the model that asks for several has the same limit once more, and only the model can
@@ -636,6 +660,14 @@ CODEX_SERVICE = (
     "forced_login_method",
     "forced_chatgpt_workspace_id",
 )
+#: The speeds that a user can choose in codex besides the standard one (``/fast``, ``/ultrafast``): the name in codex's config, and the one that codex's list of
+#: models and its requests have for it (https://learn.chatgpt.com/docs/agent-configuration/speed). "flex" is none: it is slower, and codex sends it also
+#: to a model that has none.
+SPEEDS = {"fast": "priority", "ultrafast": "ultrafast"}
+STANDARD = "standard"
+#: When set, one of these names, or ``standard``: the speed of each codex call, whatever the user's config names (:func:`at_speed`, ``--speed``). The program that asks
+#: with the code graph has it with its environment.
+SPEED_ENV = "CODE_INTEL_CODEX_SPEED"
 #: When set, a folder: each ``codex exec`` call of the codex reviewer also writes its JSON event stream there (``--json``),
 #: one file per call, ``<draw>-<attempt>.jsonl`` (attempt 2 is a re-prompt), so a run can be read call by call. Off by
 #: default; the files stay where the caller points.
@@ -685,7 +717,41 @@ def codex_review_argv(model: str, answer: str, mcp: list[str] | None = None, *, 
 
 
 @contextmanager
-def codex_env(*, shell: bool = True, head: folder_tools.Head | None = None) -> Iterator[dict[str, str]]:
+def at_speed(speed: str) -> Iterator[None]:
+    """Until its end each codex call is made at this *speed*: one of :data:`SPEEDS`, or :data:`STANDARD`."""
+    was = os.environ.get(SPEED_ENV)
+    os.environ[SPEED_ENV] = speed
+    try:
+        yield
+    finally:
+        if was is None:
+            del os.environ[SPEED_ENV]
+        else:
+            os.environ[SPEED_ENV] = was
+
+
+def _speed() -> str:
+    """The speed at which codex is asked, one of :data:`SPEEDS`; "" for the standard one. :data:`SPEED_ENV` says it, else the user's Codex config, as for all else that they
+    ask codex. One that they switched off there (``features.fast_mode``) they do not have."""
+    if said := os.environ.get(SPEED_ENV):
+        if said not in (STANDARD, *SPEEDS):
+            raise NoBackend(f"{SPEED_ENV}={said}: there are {', '.join((STANDARD, *SPEEDS))}")
+        return "" if said == STANDARD else said
+    config = _codex_config()
+    chosen = next((name for name, tier in SPEEDS.items() if config.get("service_tier") in (name, tier)), "")
+    return chosen if _table(config.get("features")).get(f"{chosen}_mode", True) else ""
+
+
+def speed_chosen() -> str:
+    """:func:`_speed`, for a line to the user: "" also where the config cannot be read, which the call itself says."""
+    try:
+        return _speed()
+    except NoBackend:
+        return ""
+
+
+@contextmanager
+def codex_env(*, shell: bool = True, head: folder_tools.Head | None = None, speed: str = "") -> Iterator[dict[str, str]]:
     """The environment of one codex call: a new home folder, with a ``.codex`` that is its ``CODEX_HOME``. They hold what a
     login needs and nothing else: links to :data:`CODEX_LOGIN` and :data:`CODEX_CLOUD_LOGIN`, and a config file with the
     settings of the call and :data:`CODEX_SERVICE` of the user's. Of codex's own variables it keeps
@@ -694,10 +760,11 @@ def codex_env(*, shell: bool = True, head: folder_tools.Head | None = None) -> I
     sign, and no setting turns either off as a whole. A renewed login lands in the user's own file: codex follows the link.
 
     In a config file codex passes over a feature that it does not know, on the command line it refuses to start. Without
-    *shell* the model runs no command and opens no picture. *head*: what it reads with code-intel's own tools."""
+    *shell* the model runs no command and opens no picture. *head*: what it reads with code-intel's own tools. *speed*: at which it answers, "" for the standard one."""
     off = (*CODEX_REVIEW_OFF, *(() if shell else CODEX_HANDS))
     service = _codex_service()
-    config = CODEX_REVIEW_CONFIG | {"features": dict.fromkeys(off, False)} | service
+    features = dict.fromkeys(off, False) | ({f"{speed}_mode": True} if speed else {})
+    config = CODEX_REVIEW_CONFIG | {"features": features} | ({"service_tier": speed} if speed else {}) | service
     if not shell:
         config["tool_output_token_limit"] = MOST_OF_AN_ANSWER
     if head is not None:
@@ -744,32 +811,47 @@ def _hands_left(env: dict[str, str], cwd: str, left: Callable[[], float] | None 
 def graph_model() -> str:
     """The model of a review with the code graph where the user names none: the cheaper one if codex lists it for this account, else the one that a review
     without the graph has. Of a service of the user's own codex has no list."""
-    if _own_service():
-        return CODEX_MODEL
+    return GRAPH_MODEL if not _own_service() and GRAPH_MODEL in _listed() else CODEX_MODEL
+
+
+def _listed() -> dict[str, set[str]]:
+    """The models that codex lists for this account, each with the speeds that it has besides the standard one, as requests name them; empty where codex does not say it."""
     try:  # it asks no model, and takes a tenth of a second; a codex that does not know the question knows no such model
         said = subprocess.run(
             ["codex", "debug", "models"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20, check=True
         )
-        listed = {row.get("slug") for row in json.loads(said.stdout)["models"]}
+        return {str(row.get("slug")): _speeds_of(row) for row in json.loads(said.stdout)["models"]}
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
-        return CODEX_MODEL
-    return GRAPH_MODEL if GRAPH_MODEL in listed else CODEX_MODEL
+        return {}
+
+
+def _speeds_of(row: dict[str, object]) -> set[str]:
+    """The speeds in one *row* of that list. What is in no form that codex has for them is passed over: the choice of the model does not hang on it."""
+    tiers = row.get("service_tiers")
+    names = [_table(tier).get("id", tier) for tier in tiers] if isinstance(tiers, list) else []
+    return {name for name in names if isinstance(name, str)}
 
 
 def _codex_home() -> Path:
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 
 
-def _codex_service() -> dict[str, object]:
-    """Where the user's own Codex config sends its calls. Without this the code would go to the default service, although
-    the user chose another one."""
+def _codex_config() -> dict[str, object]:
+    """The user's own Codex config, with what the profile that it names has in place of it."""
     path = _codex_home() / "config.toml"
     try:
         config = tomllib.loads(path.read_text()) if path.exists() else {}
     except (OSError, ValueError) as exc:  # it may name another service, so nothing is sent
         reason = exc.strerror if isinstance(exc, OSError) else exc  # the whole text of an OSError names the user's folder
         raise NoBackend(f"your Codex config cannot be read: {reason}") from exc
-    config |= _table(_table(config.get("profiles")).get(str(config.get("profile"))))
+    profile = _table(_table(config.get("profiles")).get(str(config.get("profile"))))
+    return config | profile | {"features": _table(config.get("features")) | _table(profile.get("features"))}
+
+
+def _codex_service() -> dict[str, object]:
+    """Where the user's own Codex config sends its calls. Without this the code would go to the default service, although
+    the user chose another one."""
+    config = _codex_config()
     if "authorization_url" in _table(
         _chosen_provider(config).get("gateway_oauth")
     ):  # that login is codex's own, in the keychain or its folder
@@ -963,10 +1045,13 @@ def codex_review_complete(files: folder_tools.Head | Path, *, note: bool = True,
         events = Path(kept, f"{tag}.jsonl") if kept else None
         if not isinstance(files, Path):
             return _without_a_shell(prompt, model, timeout=AGENT_TIMEOUT, head=files, mcp=mcp, events=events)
-        with tempfile.TemporaryDirectory(prefix="code-intel-review-codex-") as out, codex_env() as env:
+        speed = _speed()
+        with tempfile.TemporaryDirectory(prefix="code-intel-review-codex-") as out, codex_env(speed=speed) as env:
             os.mkdir(zdotdir := os.path.join(out, "zdotdir"))  # empty: zsh reads no profile that could put another python first
             env |= {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", "ZDOTDIR": zdotdir}
-            return _codex_exec(model, prompt, cwd=files, out=out, env=env, timeout=AGENT_TIMEOUT, mcp=mcp, events=events, execute=True)
+            return _codex_exec(
+                model, prompt, cwd=files, out=out, env=env, timeout=AGENT_TIMEOUT, mcp=mcp, events=events, execute=True, speed=speed
+            )
 
     def complete(prompt: str, model: str) -> str:
         if bin_dir:  # the model is always told where the interpreter is, also with a prompt of the user's own
@@ -1007,11 +1092,16 @@ def _events(stdout: str) -> list[dict[str, object]]:
     return [e for e in events if isinstance(e, dict)]
 
 
-def _codex_use(stdout: str, model: str) -> Use:
+def _codex_use(stdout: str, model: str, speed: str = "") -> Use:
     """:class:`Use` of one ``codex exec --json``: its input count holds the cached tokens too, its output the thinking.
     It reports no cache writes on a ChatGPT login, also when it read from a cache: none is taken for "not said". A turn
-    without its counts leaves the whole call without them."""
-    turns = [_table(e.get("usage")) for e in _events(stdout) if e.get("type") == "turn.completed"]
+    without its counts leaves the whole call without them. *speed*: the one that was asked for. Where the model has it not, codex asks without it and says so in
+    an event. If it ever said that in other words, the price would be that of the speed, so too high and never too low."""
+    events = _events(stdout)
+    turns = [_table(e.get("usage")) for e in events if e.get("type") == "turn.completed"]
+    notes = [str(item.get("message")) for e in events if (item := _table(e.get("item"))).get("type") == "error"]
+    lacks = speed if any("service tier" in note and "omitted" in note for note in notes) else ""
+    speed = "" if lacks else speed
 
     def total(key: str) -> int | None:
         said = [count for turn in turns if (count := _tokens(turn, key)) is not None]
@@ -1019,8 +1109,8 @@ def _codex_use(stdout: str, model: str) -> Use:
 
     read, cached, output = total("input_tokens"), total("cached_input_tokens"), total("output_tokens")
     if read is None or cached is None or output is None:
-        return Use(model)
-    return Use(model, read, cached, total("cache_write_input_tokens") or None, output)
+        return Use(model, speed=speed, lacks=lacks)
+    return Use(model, read, cached, total("cache_write_input_tokens") or None, output, speed=speed, lacks=lacks)
 
 
 def last_agent_message(stdout: str) -> str:

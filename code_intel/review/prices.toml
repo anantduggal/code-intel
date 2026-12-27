@@ -5,6 +5,8 @@
 #   shortest time that the maker sells.  output: written, the model's thinking included.
 #   context: the tokens that one conversation with the model holds, for the parts a long change is read in (whole.py): a gpt
 #   model by the list of models of the codex program (0.179), a Claude model by the maker's list of models.
+#   speeds: how many times all these prices an answer at that speed costs (https://developers.openai.com/api/docs/pricing, read on 2026-12-26), and until
+#   when, in Pacific time. A speed that is not there has no price.
 # Not in here: gpt-6 models cost more for a single request above 272,000 input tokens (input twice, output 1.5 times).
 
 [models."gpt-6.3-astra"]
@@ -15,6 +17,7 @@ output = 40.00
 context = 272_000
 source = "https://developers.openai.com/api/docs/models/gpt-6.3-astra"
 as_of = "2026-12-22"
+speeds.fast = [{ times = 2 }]
 
 [models."gpt-6.2-sol"]
 input = 2.00
@@ -24,6 +27,8 @@ output = 10.00
 context = 500_000
 source = "https://developers.openai.com/api/docs/models/gpt-6.2-sol"
 as_of = "2026-12-22"
+speeds.fast = [{ times = 2 }]
+speeds.ultrafast = [{ times = 3, until = "2027-02-28" }, { times = 6 }]
 
 [models."gpt-6-luna"]
 input = 0.10
@@ -33,6 +38,7 @@ output = 0.50
 context = 272_000
 source = "https://developers.openai.com/api/docs/models/gpt-6-luna"
 as_of = "2026-12-16"
+speeds.fast = [{ times = 2 }]
 
 [models."claude-opus-5-6"]
 input = 4.00

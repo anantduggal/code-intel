@@ -1,0 +1,2 @@
+The id of a community comes from its first member, by id, and no longer from all of them: one function more in a group leaves the id, and with it the links of the
+others, as they are. The text of a symbol that the search reads does not name its group any more.

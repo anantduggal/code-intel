@@ -296,9 +296,9 @@ def generate_body_representations(
 ) -> dict[str, str]:
     """Searchable records that add context and source to each symbol, for a second BM25 index.
 
-    A record is a header built from the graph (file, enclosing class, signature, top callers and callees,
-    community), then the symbol's metadata representation, then its source lines (``BODY_MAX_CHARS`` at most).
-    Nodes without a body keep their metadata representation.
+    A record is a header built from the graph (file, enclosing class, signature, top callers and callees), then the
+    symbol's metadata representation, then its source lines (``BODY_MAX_CHARS`` at most). Nodes without a body keep
+    their metadata representation. What a record reads of other symbols, ``freshness/delta.py`` has to know.
 
     These are kept apart from the metadata records on purpose: folding bodies into the record that carries a
     symbol's name makes every caller that mentions the name look like a match for it, and exact-name ranking gets
@@ -309,15 +309,12 @@ def generate_body_representations(
     meta = generate_text_representations(graph) if metadata is None else metadata
     callers: dict[str, list[tuple[float, str]]] = {}
     callees: dict[str, list[tuple[float, str]]] = {}
-    community: dict[str, str] = {}
     for edge in graph.iter_edges():
         if only is not None and edge.source_id not in only and edge.target_id not in only:
             continue
         if edge.type == EdgeType.CALLS and edge.confidence >= _HEADER_MIN_CONFIDENCE:
             callees.setdefault(edge.source_id, []).append((edge.confidence, edge.target_id))
             callers.setdefault(edge.target_id, []).append((edge.confidence, edge.source_id))
-        elif edge.type == EdgeType.MEMBER_OF:
-            community[edge.source_id] = edge.target_id
 
     def name_of(node_id: str) -> str:
         node = graph.get_node(node_id)
@@ -376,8 +373,6 @@ def generate_body_representations(
             header.append("called by " + ", ".join(top_callers))
         if top_callees:
             header.append("calls " + ", ".join(top_callees))
-        if node_id in community:
-            header.append("community " + name_of(community[node_id]))
         result[node_id] = "\n".join(part for part in (" | ".join(header), text, body_of(node)) if part)
 
     logger.info("Generated %d body representations", len(result))

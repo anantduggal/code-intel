@@ -73,6 +73,7 @@ VALUES = {
     "--docs-root": ["{repo}/docs", "{repo}", "{outside}/docs"],
     "--time-budget": ["900"],
     "--rules-off": ["broken-call"],
+    "--speed": ["fast"],
     "--site-packages": ["{repo}/vendor", "{outside}"],
     "--out": ["{outside}/report.txt"],
 }
@@ -140,7 +141,11 @@ def _said(projects: dict[str, Path], which: str, monkeypatch: pytest.MonkeyPatch
 def test_no_option_sends_what_the_user_hides(projects, monkeypatch, option):
     name = option.opts[0]
     assert option.is_flag or name in VALUES, f"say in VALUES what {name} takes: a path once inside the project and once outside"
-    reader = [] if name in ("--backend", "--no-model") else ["--backend", "codex" if name in ("--graph-tools", "--quick") else "claude"]
+    reader = (
+        []
+        if name in ("--backend", "--no-model")
+        else ["--backend", "codex" if name in ("--graph-tools", "--quick", "--speed") else "claude"]
+    )
     alone = (
         []
         if name in ("--checker", "--no-model", "--backend", "--graph-tools")

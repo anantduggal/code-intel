@@ -6,6 +6,7 @@ seen. Without codex on PATH these tests are skipped."""
 
 from __future__ import annotations
 
+import base64
 import http.server
 import json
 import os
@@ -15,14 +16,20 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 from collections.abc import Callable, Iterator, Mapping
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner, Result
 
+from code_intel.cli import cli
 from code_intel.review import backend, flows, folder_tools, graph_tools
+from code_intel.review.around import Around
 from code_intel.review.engine import review
+from code_intel.review.price import Use
 from code_intel.review.scratch import LOCK
 
 needs_codex = pytest.mark.program("codex")
@@ -93,22 +100,32 @@ class Catcher:
         self.bodies: list[str] = []
         self.logins: list[str | None] = []
         self.replies: list[bytes] = []
+        self.models = b""  # the list of models, for a codex that asks for it
         catcher = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:
+                body = self.rfile.read(int(self.headers.get("content-length") or 0)).decode(errors="replace")
+                if self.path == "/renewed":  # the login (:func:`speeds`): it stays as it is
+                    return self.send_error(404)
                 catcher.logins.append(self.headers.get("authorization"))
-                catcher.bodies.append(self.rfile.read(int(self.headers.get("content-length") or 0)).decode(errors="replace"))
+                catcher.bodies.append(body)
                 reply = catcher.replies.pop(0) if catcher.replies else b""
-                body = reply or b'{"type":"error","error":{"type":"invalid_request_error","message":"no model here"}}'
+                said = reply or b'{"type":"error","error":{"type":"invalid_request_error","message":"no model here"}}'
                 self.send_response(200 if reply else 400)
                 self.send_header("content-type", "text/event-stream" if reply else "application/json")
-                self.send_header("content-length", str(len(body)))
+                self.send_header("content-length", str(len(said)))
                 self.end_headers()
-                self.wfile.write(body)
+                self.wfile.write(said)
 
             def do_GET(self) -> None:
-                self.send_error(404)
+                if not catcher.models or not self.path.partition("?")[0].endswith("/models"):
+                    return self.send_error(404)
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(catcher.models)))
+                self.end_headers()
+                self.wfile.write(catcher.models)
 
             def log_message(self, *_args: object) -> None:
                 pass
@@ -178,6 +195,7 @@ def test_of_the_users_codex_setup_a_call_has_the_service_they_chose_and_nothing_
     rules = {"MARK-OVERRIDE", "MARK-PROJECT-RULES", "MARK-PARENT-RULES", "MARK-CONFIG"}
     skills = {"MARK-CODEX-SKILL", "MARK-HOME-SKILL", "MARK-NAMED-SKILL", "MARK-PARENT-SKILL"}
     assert rules | skills <= catcher.marks() and (tmp_path / "mcp-started").exists()  # seen when there
+    assert any("spawn_agent" in body for body in catcher.bodies)
     (tmp_path / "mcp-started").unlink()
     _start_files(tmp_path / "again", monkeypatch)  # a shell of the codex above can still be starting, and writes to its own
     calls: list[Callable[[], str]] = [
@@ -190,6 +208,7 @@ def test_of_the_users_codex_setup_a_call_has_the_service_they_chose_and_nothing_
             call()
         assert catcher.marks() == set() and not (tmp_path / "mcp-started").exists()
         assert not any("<skill>" in body for body in catcher.bodies)
+        assert not any("spawn_agent" in body for body in catcher.bodies)  # what such an agent uses is in no count of ours
         assert os.listdir(tmp_path / "again") == [".zshenv"]  # no shell started, and codex left no file of its own
 
 
@@ -338,6 +357,20 @@ def test_a_codex_that_would_keep_a_tool_is_not_asked_and_the_review_says_so(catc
     assert "cannot switch off its a_tool_this_codex_cannot_switch_off" in check.model and "0.147 or newer" in check.model
 
 
+def test_a_codex_that_begins_late_gets_the_whole_question(tmp_path):
+    """What of it the pipe did not take at once was never sent when codex began to read after two seconds: the review waited 900 seconds for nothing."""
+    codex = "import pathlib, sys, time\nwhile not pathlib.Path('begin').exists(): time.sleep(0.01)\nprint(len(sys.stdin.read()))"
+    until, looks = time.monotonic() + 20, iter(range(10_000))
+
+    def left() -> float:
+        if next(looks) == 2:  # twice it was waited for, and it has read nothing
+            (tmp_path / "begin").touch()
+        return 0.05 if time.monotonic() < until else 0
+
+    said = backend._run_while([sys.executable, "-c", codex], "x" * 387_000, tmp_path, dict(os.environ), left, tmp_path / "events")
+    assert said.stdout == "387000\n"
+
+
 def test_a_codex_that_cannot_say_which_tools_it_has_is_not_asked_and_the_review_says_so(tmp_path, monkeypatch):
     """A stand-in, so that this is shown without the CLI too: it answers as codex does when it does not take the settings
     of a provider."""
@@ -414,6 +447,138 @@ args = "no list, so codex refuses it"
         "auth_refresh": {"command": "aws", "args": ["sso", "login"]},
     }
     assert got["c"]["http_headers"] == {"command": "a header"} and got["d"]["auth"]["command"] == "print-token"
+
+
+@pytest.fixture
+def speeds(catcher, tmp_path, monkeypatch) -> tuple[str, str, Callable[[str], None]]:
+    """A made-up login, for which the service lists two models in the form that this codex has for its own: one with both quick speeds, one with none. Their names, and what
+    puts a line at the head of the user's Codex config."""
+    said = subprocess.run(["codex", "debug", "models"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=True)
+    quick, slow = json.loads(said.stdout)["models"][:2]
+    quick["service_tiers"] = [{"id": tier, "name": tier, "description": tier} for tier in backend.SPEEDS.values()]
+    slow["service_tiers"] = []
+    catcher.models = json.dumps({"models": [quick, slow]}).encode()
+    claims = {"exp": int(time.time()) + 864_000, "https://api.openai.com/auth": {"chatgpt_plan_type": "pro", "chatgpt_account_id": "a"}}
+    token = ".".join(
+        base64.urlsafe_b64encode(part).rstrip(b"=").decode() for part in (b'{"alg":"none"}', json.dumps(claims).encode(), b"-")
+    )
+    tokens = {"id_token": token, "access_token": token, "refresh_token": "made-up", "account_id": "a"}
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    home = tmp_path / "home/.codex"
+    _put(home / "auth.json", json.dumps({"OPENAI_API_KEY": None, "tokens": tokens, "last_refresh": now}))
+    monkeypatch.setenv("CODEX_REFRESH_TOKEN_URL_OVERRIDE", f"{catcher.url}/renewed")
+    config = (home / "config.toml").read_text().replace('env_key = "OUR_KEY"', "requires_openai_auth = true")
+
+    def chosen(line: str) -> None:
+        _put(home / "config.toml", f"{line}\n{config}")
+
+    chosen("")
+    return quick["slug"], slow["slug"], chosen
+
+
+NOTHING_FOUND = {"type": "message", "id": "m", "role": "assistant", "content": [{"type": "output_text", "text": '{"issues": []}'}]}
+
+
+@needs_codex
+def test_codex_is_asked_at_the_speed_that_the_user_chose_there(catcher, speeds):
+    quick, slow, chosen = speeds
+
+    def asked(model: str) -> tuple[str | None, Use]:
+        catcher.bodies.clear()
+        catcher.replies = [_stream(NOTHING_FOUND)]
+        use = getattr(backend.codex_complete(QUESTION, model), "use")  # noqa: B009 -- a Reply, which its type does not say
+        [body] = catcher.bodies
+        return json.loads(body).get("service_tier"), use
+
+    took = Use(quick, 1, 0, None, 1)
+    assert asked(quick) == (None, took)
+    chosen('service_tier = "fast"')
+    assert asked(quick) == ("priority", replace(took, speed="fast"))
+    chosen('service_tier = "ultrafast"')
+    assert asked(quick) == ("ultrafast", replace(took, speed="ultrafast"))
+    assert asked(slow) == (
+        None,
+        replace(took, model=slow, lacks="ultrafast"),
+    )  # codex says so itself, and it costs what the standard speed costs
+
+
+@needs_codex
+def test_a_review_with_the_graph_is_asked_at_the_speed_of_its_flag_and_says_so_first(catcher, speeds, git_repo, monkeypatch):
+    monkeypatch.setattr(Around, "sees", lambda *_: True)  # conftest.py turns the half with the graph off
+    quick, slow, chosen = speeds
+    chosen('service_tier = "fast"')
+    repo = git_repo("shop")
+    repo.write("shop.py", "def total(items):\n    return sum(items)\n\n\ndef pay(items):\n    return total(items)\n")
+    repo.commit("a shop")
+    repo.write("shop.py", "def total(items):\n    return sum(items) or None\n\n\ndef pay(items):\n    return total(items)\n")
+    repo.commit("an empty cart has no total")
+
+    def review(model: str, *more: str) -> tuple[set[str | None], Result]:
+        catcher.bodies.clear()
+        catcher.replies = [_stream(NOTHING_FOUND) for _ in range(6)]
+        said = CliRunner().invoke(cli, ["review", "HEAD~1...HEAD", "--repo", str(repo.path), "--backend", "codex", "--model", model, *more])
+        assert said.exit_code == 0, said.output
+        assert len(catcher.bodies) > 1, said.output  # of the pull request alone, and with the graph
+        return {json.loads(body).get("service_tier") for body in catcher.bodies}, said
+
+    sent, said = review(quick, "--speed", "ultrafast")
+    assert sent == {"ultrafast"} and backend.SPEED_ENV not in os.environ
+    assert (
+        said.stderr.startswith(f"Note: {quick} reads this change with the code graph, at ")
+        and " at the ultrafast speed, " in said.stderr.splitlines()[0]
+    )
+    assert f"{quick} at the ultrafast speed" in said.stdout.splitlines()[-1]
+    sent, said = review(quick, "--speed", "standard")
+    assert sent == {None} and "speed" not in said.stderr.splitlines()[0] + said.stdout.splitlines()[-1]
+    sent, said = review(slow)
+    assert sent == {None} and f"{slow} has no fast speed here, so it answers at the standard one." in said.stderr.splitlines()[0]
+    assert f"{slow} at the standard speed, for it has no fast one here" in said.stdout.splitlines()[-1]
+
+
+@pytest.mark.parametrize(
+    ("tiers", "speeds"),
+    [
+        ([{"id": "priority", "name": "Fast"}, {"id": "ultrafast"}], {"priority", "ultrafast"}),
+        (["priority", {"name": "no id"}, 1, None], {"priority"}),
+        ("priority", set()),
+        (1, set()),
+        (None, set()),
+    ],
+)
+def test_the_model_is_chosen_by_its_name_in_whatever_form_codex_lists_the_speeds(tmp_path, monkeypatch, tiers, speeds):
+    rows = [{"slug": "another", "service_tiers": tiers}, {"slug": backend.GRAPH_MODEL}, {}]
+    said = subprocess.CompletedProcess([], 0, json.dumps({"models": rows}), "")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setattr(backend.subprocess, "run", lambda *_a, **_k: said)
+    assert backend.graph_model() == backend.GRAPH_MODEL
+    assert backend._listed()["another"] == speeds and backend._listed()[backend.GRAPH_MODEL] == set()
+
+
+@pytest.mark.parametrize(
+    ("config", "speed"),
+    [
+        ("", ""),
+        ('service_tier = "fast"', "fast"),
+        ('service_tier = "priority"', "fast"),  # as codex's requests name it
+        ('service_tier = "default"', ""),
+        ('service_tier = "flex"', ""),
+        ("service_tier = 1", ""),
+        ('service_tier = "fast"\n[features]\nfast_mode = false\nhooks = true', ""),
+        ('service_tier = "ultrafast"\n[features]\nfast_mode = false\nhooks = true', "ultrafast"),
+        ('profile = "work"\n[features]\nhooks = true\n[profiles.work]\nservice_tier = "fast"', "fast"),
+        ('profile = "work"\nservice_tier = "fast"\n[features]\nmemories = true\n[profiles.work.features]\nfast_mode = false', ""),
+    ],
+)
+def test_of_the_users_switches_a_call_gets_that_of_the_speed_alone(tmp_path, monkeypatch, config, speed):
+    _put(tmp_path / "config.toml", config)
+    monkeypatch.setenv("HOME", str(tmp_path / "none"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.delenv(backend.SPEED_ENV, raising=False)
+    assert backend.speed_chosen() == speed
+    with backend.codex_env(shell=False, speed=speed) as env:
+        got = tomllib.loads((Path(env["CODEX_HOME"]) / "config.toml").read_text())
+    off = dict.fromkeys((*backend.CODEX_REVIEW_OFF, *backend.CODEX_HANDS), False)
+    assert got["features"] == off | ({f"{speed}_mode": True} if speed else {}) and got.get("service_tier", "") == speed
 
 
 def test_a_codex_call_has_the_users_login_and_nothing_else_of_theirs(tmp_path, monkeypatch):
