@@ -939,8 +939,11 @@ def _args(s: str) -> list[str]:
 def _macros_named(attributes) -> Iterator[tuple[str, int, int]]:
     """The path of each macro that `#[path(..)]` or `#[derive(path, ..)]` names, `cfg_attr` or not, with its line and its first byte."""
     for attribute in attributes:
+        path = next((child for child in attribute.named_children if not child.is_extra), None)
+        if path is None:
+            continue
         given = attribute.child_by_field_name("arguments")
-        yield from _macros_in([*_leaves(attribute.named_children[0]), *([given] if given is not None else [])])
+        yield from _macros_in([*_leaves(path), *([given] if given is not None else [])])
 
 
 def _macros_in(tokens: list) -> Iterator[tuple[str, int, int]]:
@@ -963,6 +966,8 @@ def _macros_in(tokens: list) -> Iterator[tuple[str, int, int]]:
 
 
 def _leaves(node) -> list:
+    if node.is_extra:
+        return []
     return [leaf for child in node.children for leaf in _leaves(child)] if node.children else [node]
 
 
@@ -1839,7 +1844,8 @@ class _Emitter:
         before = decl.prev_named_sibling
         while before is not None and before.type in ("attribute_item", "line_comment", "block_comment"):
             if before.type == "attribute_item":
-                self.st.macro_attributes[self.rf.path] += [MacroAttribute(on, module, *named) for named in _macros_named(before.named_children)]
+                attributes = (child for child in before.named_children if child.type == "attribute")
+                self.st.macro_attributes[self.rf.path] += [MacroAttribute(on, module, *named) for named in _macros_named(attributes)]
             before = before.prev_named_sibling
 
     def _fn_flags(self, decl) -> tuple[bool, dict]:
