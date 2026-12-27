@@ -509,6 +509,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A question to the code graph that takes long no longer ends all tools of a `code-intel review` with Codex.** Codex gives a call 60 seconds. One that took longer held up those beside it, and could leave the rest of the review without
+  the graph. Now each waits for itself, and after 50 seconds the model hears that there is no answer yet and goes on.
 - **A review with the graph gets the lines that it asks for by number.** One long answer could take all the room, and the next question, for the very lines that decide, was refused. Now they come whole, up to
   200 of a place and 1,000 characters of a line, also as they were before the change (`shop/cart.py:b12-40`), and they count in what a review may read: when that is used up, one more round of questions gets answers, the lines whole and all else as far as
   there is room, and then it writes. Codex also cut the middle out of a long answer: where a script of the model asked for sixteen places at once, code-intel gave 1,408 lines and 578 reached the model. Now it hands on the
