@@ -509,6 +509,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **The JSON of a review by Codex with the code graph has what code-intel's own checks found.** `findings`, `changed_symbols`, `tests_to_run`, `units` and `facts` were empty and `summary.verdict` said `no-blocking-findings`, also where the graph was certain of an error.
+  Where there is no graph, as with `--quick`, they are absent now, and a note says so, for it is not known what the checks would find.
 - **Who builds a dataclass or a named tuple is no longer said to break when the same change corrects the call.** A field goes, or stands in another order, and `Clock(5, None, 7)` becomes `Clock(5, 7)`: `pr` and `diff-impact` counted that
   caller under "will break" all the same. That a value goes to another field is now said only of a call that the change did not write, and the reason says so ("what it gives for `b` goes to `c` now") in place of "refused". A call that Python
   took before and refuses now is told as before, whoever wrote it.
