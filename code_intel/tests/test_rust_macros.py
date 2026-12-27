@@ -42,6 +42,40 @@ def _facts(graph: KnowledgeGraph, node_id: str) -> dict:
     return node.metadata or {}
 
 
+@pytest.mark.parametrize("comment", ["// why\n", "/* why */"])
+@pytest.mark.parametrize("before", [True, False])
+def test_comments_inside_rust_attributes_keep_the_graph(tmp_path: Path, comment: str, before: bool) -> None:
+    source = """\
+#![LEADallow(dead_code)TAIL]
+#[LEADinlineTAIL]
+pub fn amount(r: Row) -> u32 { r.count }
+
+#[LEADderive(Clone)TAIL]
+pub struct Row {
+    #[LEADallow(dead_code)TAIL]
+    pub count: u32,
+}
+
+#[LEADallow(unused_macros)TAIL]
+macro_rules! rows { () => { Row { count: 1 } }; }
+pub fn first() -> u32 { amount(rows!()) }
+"""
+    written = source.replace("LEAD", comment if before else "").replace("TAIL", comment if not before else "")
+    clean = source.replace("LEAD", "\n" if before and "\n" in comment else "").replace(
+        "TAIL", "\n" if not before and "\n" in comment else ""
+    )
+    manifest = '[package]\nname = "attributes"\nversion = "0.1.0"\nedition = "2021"\n'
+    expected = build_graph(tmp_path / "plain", {"Cargo.toml": manifest, "src/lib.rs": clean})
+    actual = build_graph(tmp_path / "comment", {"Cargo.toml": manifest, "src/lib.rs": written})
+
+    def rows(graph: KnowledgeGraph) -> tuple:
+        nodes = {(node.id, node.kind, node.is_test, tuple((node.metadata or {}).get("cfg") or ())) for node in graph.iter_nodes()}
+        edges = {(edge.type, edge.source_id, edge.target_id, edge.confidence) for edge in graph.iter_edges()}
+        return nodes, edges
+
+    assert rows(actual) == rows(expected)
+
+
 @pytest.mark.parametrize(
     "part",
     [
