@@ -16,6 +16,7 @@ OWN = "\nexport function own(x: number) {\n  return x * LIMIT;\n}\n"
 RUST_OWN = "\npub fn own(x: i64) -> i64 {\n    x * LIMIT\n}\n"
 BUILT = 'import { wrap } from "./wrap";\nimport { LIMIT } from "./core";\n\nconst check = wrap(LIMIT);\nexport { check };\n'
 PAIR = 'export type LIMIT = "a" | "b";\nexport const LIMIT = { a: "a", b: "b" } as const;\n'
+STAYS = "\nexport function stays() {\n  return 'what stands here stays as it was, whatever goes';\n}\n"
 RUST_TWO = "use crate::core::LIMIT as CAP;\nuse OTHER_FROM;\n\npub fn pay() -> i64 {\n    CAP + OTHER\n}\n"
 
 
@@ -160,8 +161,26 @@ def _left(repo, before: dict[str, str], after: dict[str, str | None]):
     ],
 )
 def test_each_place_that_still_uses_a_constant_that_is_gone_is_told(git_repo, before, after, left):
-    told = _left(git_repo("shop"), before, after).context.told
-    assert {f"{path}:{line}" for places in told["LIMIT"].values() for path, line in places} == left
+    report = _left(git_repo("shop"), before, after)
+    assert {f"{path}:{line}" for places in report.context.told["LIMIT"].values() for path, line in places} == left
+    found = [(f.rule, f.severity, {f"{place.path}:{place.line}" for place in f.places}) for f in report.findings]
+    in_rust = any(path.endswith(".rs") for path in before)  # there no name is looked up, so nobody says that a use fails
+    assert found == ([] if in_rust else [("removed-still-referenced", "error", left)])
+
+
+@pytest.mark.parametrize(
+    ("after", "raised"),
+    [
+        ({"core.ts": None, ".gitignore": "/core.ts\n"}, False),
+        ({"core.ts": None, "limits.ts": LEFT + STAYS, "pay.ts": PAY.replace("./core", "./limits")}, True),
+    ],
+    ids=["an install step makes it now", "it has another name now and no such constant"],
+)
+def test_an_error_is_only_raised_where_the_file_of_the_constant_is_still_there(git_repo, after, raised):
+    """A generated file left git, and the import that found it as before was told to be broken."""
+    report = _left(git_repo("shop"), {"core.ts": CORE + STAYS, "pay.ts": PAY}, after)
+    assert {place for places in report.context.told["LIMIT"].values() for place in places} == {("pay.ts", 1), ("pay.ts", 4)}
+    assert [f.rule for f in report.findings] == ["removed-still-referenced"] * raised
 
 
 @pytest.mark.parametrize(
