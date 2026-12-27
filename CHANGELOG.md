@@ -509,6 +509,9 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A review by Codex with the code graph gets the places that used a constant which the change takes away, also in TypeScript, JavaScript and Rust and beside others of its name.** The graph of before the change has a link from nearly each of them, and the review looked for such uses in Python and Go alone.
+  The agent got the lines that have the name in their place, and where two or more other things have it only where those are. The answer says "still use" only where the names in the code show it: elsewhere
+  an object, a declaration file, a crate or a macro can give the name now.
 - Rust projects with comments inside an attribute can build their graph and run reviews.
 - **`--min-severity`, `--max-findings`, `--flags-last`, `--rules-off` and `--context` no longer take the agent away from a review by Codex**, and neither does any other option but `--model` that is typed at its default (for `--draws` that is 1 here, for `--checker` none). Each of them gave the review without the agent, and nothing said so.
   An option that asks for another review, such as `--reach`, `--draws 2` or `--fail-on major`, still gives it, and with a codex login a line on stderr names the option. With `--rules-off` the agent does not get that rule's findings to check, and can still find the same in the graph.
@@ -522,7 +525,7 @@ list is under [Unreleased](#unreleased).
   searches it; its issues are shown as it says them, and it is asked for no fix. The help names the options that keep the agent; any other one takes it away, also a harmless one such as `--min-severity`. What `--checker`, `--min-severity`, `--max-findings`, `--max-issues`, `--draws`, `--fail-on`, `--units` and others do is said as it is, too.
 - **A review by Codex ends at once again where no file of the change can be read**, such as one long generated file: it had built both code graphs before it said so. It says again before the answer in how many parts a long change is read, and below
   the issues how often the model was asked. And what the graph noticed is in the JSON where the note about it says (`stats.with_graph.leads`), also where the model gave no answer.
-- **A review by Codex gets far more of the lines that used a constant which the change takes away, in TypeScript and Rust too.** There the graph has no link from such a constant to those who use it. When the agent asked who used it, it
+- **A review by Codex gets far more of the lines that used a constant which the change takes away, in TypeScript and Rust too.** The graph of before the change has a link from each of these users; the review did not ask for them in TypeScript and Rust. When the agent asked who used it, it
   was shown at most 60 lines with the name, and which files have the rest. It gets up to 20,000 characters of these lines now, as for a function that is gone, and so for a field or a key whose name nothing else has; above that lines of
   as many files as fit, and how to get the rest.
 - **A bug that `code-intel review` with Codex finds in code that only moved is an issue again.** Where its line had the number of a line that your change deletes, it was taken for a question about the deleted line and stood in a note. Now a number is of
