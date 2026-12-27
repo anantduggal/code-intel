@@ -38,16 +38,18 @@ import tempfile
 import threading
 import time
 from collections import Counter, defaultdict
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from concurrent.futures import Future, wait
 from contextlib import contextmanager, nullcontext, suppress
-from dataclasses import dataclass
+from contextvars import copy_context
+from dataclasses import dataclass, field
 from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.constants import RUNS
-from code_intel.review.children import current, run_git
+from code_intel.review.children import current, on_its_own, run_git
 from code_intel.review.scratch import stop_waits
 
 if TYPE_CHECKING:
@@ -110,10 +112,13 @@ APPROVAL = "approve"
 #: Python takes to import the MCP library.
 STARTUP_TIMEOUT_S = 30
 TOOL_TIMEOUT_S = 60
-#: So long the relay waits for an answer: it says that there is none yet before codex gives the call up. The answer that came just when codex did so ended the
-#: server, and with it every tool of the run.
-ANSWER_WITHIN = TOOL_TIMEOUT_S - 10
-LATE = f"No answer within {ANSWER_WITHIN} seconds. Ask again, or for less at once; the other tools answer meanwhile."
+#: So long an answer can take: the review says that there is none yet before codex gives the call up. The answer that came just when codex did so ended the
+#: server, and with it every tool of the run. The review alone decides that, for it has to know what the agent heard; the relay waits a little longer, for the
+#: case that the review says nothing at all.
+ANSWER_WITHIN, RELAY_WAITS_MORE = TOOL_TIMEOUT_S - 10, 5
+LATE = (
+    f"No answer within {ANSWER_WITHIN} seconds. It comes with your next answer, as soon as it is ready; the other tools answer meanwhile."
+)
 #: Each tool says WHEN to call it, not only what it returns: how a tool is described decides whether a model uses it.
 _THE_REST = "your answer names only those that you have not handed in."
 DESCRIPTIONS = {
@@ -427,6 +432,7 @@ class _ReplyPart(NamedTuple):
     text: str
     wide: bool = True
     omitted: str = ""
+    names: Collection[str] = ()  # those of several that it answers, each below its name
 
 
 def _of_before_alone(ctx: Context, name: str) -> str:
@@ -500,7 +506,7 @@ def _with_places(
             parts.extend(extra)
         elif has_room:
             text = answer(tools.report, tools.repo, tool, {**args, "symbol": name}, len(names))
-            parts.append(_ReplyPart(f"=== {name}\n{text}"))
+            parts.append(_ReplyPart(f"=== {name}\n{text}", names=[name]))
         else:
             no_room.append(name)
     if no_room:
@@ -529,46 +535,142 @@ def sites(text: str) -> set[str]:
     return {f"{m.group(1)}:{m.group(2)}" + (f"-{m.group(3)}" if m.group(3) else "") for m in _SITE.finditer(text)}
 
 
+def asked_as(call: Mapping[str, Any]) -> str:
+    """A call as the agent wrote it: ``impact(symbol="total")``."""
+    return f"{call['tool']}({', '.join(f'{name}={json.dumps(value, ensure_ascii=False)}' for name, value in call['args'].items())})"
+
+
+def shortly(text: str) -> str:
+    return text if len(text) <= 150 else f"{text[:150]}..)"
+
+
+def unheard(calls: Collection[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Those of the *calls* of one agent whose answer it never got. Who asked twice and heard it once has it."""
+    heard = {asked_as(call) for call in calls if call["in_time"]}
+    return [call for call in calls if call.get("late") and asked_as(call) not in heard]
+
+
+class _Reply(NamedTuple):
+    """An answer as it was worked out: nothing of it is booked before it goes out."""
+
+    parts: list[_ReplyPart]
+    gone: str = ""  # what there was no more of
+    not_shown: Collection[str] = ()
+
+
+class _Went(NamedTuple):
+    """What went out of an answer."""
+
+    text: str
+    gone: str = ""  # ROOM where there was none for a part of it
+    not_shown: Collection[str] = ()
+
+
+@dataclass(eq=False)
+class _Question:
+    """One question of an agent, until it has heard the answer."""
+
+    tool: str
+    args: dict[str, Any]
+    reply: Future[_Reply]
+    noted: list[dict[str, Any]] = field(default_factory=list)  # what the review keeps of it: one for each time that it was asked
+
+    def as_noted(self, went: _Went, chars: int) -> dict[str, Any]:
+        reply = self.reply.result()
+        gone = reply.gone or went.gone
+        said = {"chars": chars, "first": went.text.split("\n", 1)[0][:200], "in_time": not gone} | ({"used_up": gone} if gone else {})
+        not_shown = [*went.not_shown, *reply.not_shown]
+        return said | ({"not_shown": not_shown} if not_shown else {})
+
+    def note(self, said: dict[str, Any]) -> None:
+        """Its length counts once, however often it was asked."""
+        for n, call in enumerate(self.noted):
+            for key in ("late", "used_up", "not_shown"):
+                call.pop(key, None)
+            call.update(said | ({"chars": 0} if n else {}))
+
+
+#: What the review keeps of a call whose answer nobody has heard.
+LATE_CALL = {"chars": 0, "first": LATE, "in_time": False, "late": True}
+
+
 def serve_one(tools: GraphTools, rfile: Any, wfile: Any) -> None:
     """Read one forwarded call (a JSON line) from *rfile*, write its answer (a JSON line) to *wfile*, and keep the
-    sites it showed under the call's draw."""
+    sites it showed under the call's draw. What nobody takes is not given: it comes with the next answer."""
     request = json.loads(rfile.readline())
     draw, args = int(request.get("draw") or 0), request.get("args") or {}
     # an issue that is handed in asks nothing: alone it is no round of questions
     with nullcontext() if request["tool"] == FOUND else tools.a_call(draw):
-        text = "\n\n".join(filter(None, (_served(tools, draw, request["tool"], args), tools.board.new(tools._place))))
-    wfile.write((json.dumps({"text": text}) + "\n").encode())
+        text, take_back = _served(tools, draw, request["tool"], args)
+        text = "\n\n".join(filter(None, (text, tools.board.new(tools._place))))
+    try:
+        wfile.write((json.dumps({"text": text}) + "\n").encode())
+    except OSError:  # the agent has ended, or its relay has given up
+        take_back()
 
 
-def _served(tools: GraphTools, draw: int, tool: str, args: dict[str, Any]) -> str:
-    begun = time.monotonic()
+def _worked_out(tools: GraphTools, draw: int, tool: str, args: dict[str, Any]) -> _Reply:
+    places = _requested_places(tools.report, tool, args) if tool in ("context", "callers") else {}
+    if gone := tools.used_up(draw, wide=not places):
+        return _Reply([], gone)
+    if not places:
+        symbol = args.get("symbol")
+        names = _names(symbol)[0] if isinstance(symbol, list) and all(isinstance(one, str) for one in symbol) else ()
+        return _Reply([_ReplyPart(answer(tools.report, tools.repo, tool, args, altered=tools.altered), names=names)])
+    wide_gone = tools.used_up(draw)
+    parts, no_room, later = _with_places(tools, tool, args, places, not wide_gone)
+    return _Reply(parts, wide_gone if no_room else "", [*no_room, *later])
+
+
+def _served(tools: GraphTools, draw: int, tool: str, args: dict[str, Any]) -> tuple[str, Callable[[], None]]:
+    """What the agent hears to one call, and how to take it back. Each is worked out on a thread of its own, which ends with the review: what is not ready in
+    time comes with the next answer."""
+    begun, asked = time.monotonic(), {"tool": tool, "args": args}
     if tool == FOUND:
         text = tools.hand_in(draw, args)
-        tools.keep(draw, begun, {"tool": FOUND, "args": args, "chars": len(text), "first": text, "in_time": False})
-        return text
-    not_shown: list[str] = []
-    places = _requested_places(tools.report, tool, args) if tool in ("context", "callers") else {}
-    if not (gone := tools.used_up(draw, wide=not places)):
-        if places:
-            wide_gone = tools.used_up(draw)
-            parts, no_room, later = _with_places(tools, tool, args, places, not wide_gone)
-            not_shown = [*no_room, *later]
-            if no_room:
-                gone = wide_gone
-        else:
-            parts = [_ReplyPart(answer(tools.report, tools.repo, tool, args, altered=tools.altered))]
-        text = tools.gave(draw, parts)
+        tools.keep(draw, begun, asked | {"chars": len(text), "first": text, "in_time": False})
+        text, _went, take_back = _goes_out(tools, draw, text)
+        return text, take_back
+    before = tools.asked_before(draw, tool, args)
+    one = before or _Question(tool, args, on_its_own(partial(copy_context().run, partial(_worked_out, tools, draw, tool, args))))
+    if one.reply not in wait([one.reply], begun + ANSWER_WITHIN - time.monotonic()).done:
+        text, _went, take_back = _goes_out(tools, draw, LATE)
+        one.noted.append(tools.keep(draw, begun, asked | LATE_CALL))
+        tools.wait_for(draw, one)
+        return text, take_back
+    refused = _WIDE_USED if (one.reply.result().gone or tools.used_up(draw)) in ("", ROOM) else tools.no_more
+    text, went, take_back = _goes_out(tools, draw, refused, None if before else one, [one] if before else [])
+    of_others = sum(len(each.text) for other, each in went.items() if before or other is not one)
+    heard = went.get(one, _Went("", ROOM))._replace(text=text)
+    one.noted.append(tools.keep(draw, begun, asked | one.as_noted(heard, len(text) - of_others)))
+    return text, take_back
+
+
+def _goes_out(
+    tools: GraphTools, draw: int, said: str, own: _Question | None = None, again: Sequence[_Question] = ()
+) -> tuple[str, dict[_Question, _Went], Callable[[], None]]:
+    """The answer to its *own* question, or to one that it asks *again*, else *said*; behind it what the agent has asked for before and what is ready by now. What
+    went out of each is booked here, and how to take it back comes with it."""
+    late = [*again, *tools.ready(draw)]
+    text, went, paid = tools.gave(draw, own, late)
+    for one in late:
+        if one not in went:
+            tools.wait_for(draw, one)
+    if own in went or any(one in went for one in again):
+        said = ""
         if (left := tools.left(draw)) is not None and left < SOON_OVER:
             text += f"\n\n[About {max(left, 0):.0f} seconds are left for questions. Ask for the last that you need in one call, then {tools.first}write your answer.]"
-    else:
-        text = _WIDE_USED if gone == ROOM else tools.no_more
-    tools.saw(draw, sites(text))
-    said = {"tool": tool, "args": args, "chars": len(text), "first": text.split("\n", 1)[0][:200], "in_time": not gone}
-    said |= {"used_up": gone} if gone else {}
-    if not_shown:
-        said["not_shown"] = not_shown
-    tools.keep(draw, begun, said)
-    return text
+    text, shown = "\n\n".join(filter(None, (said, text))), tools.saw(draw, sites(text))
+    for one, each in went.items():
+        one.note(one.as_noted(each, len(each.text)))
+
+    def take_back() -> None:
+        tools.take_back(draw, paid, shown)
+        for one in went:
+            one.note(LATE_CALL)
+            tools.wait_for(draw, one)
+
+    return text, went, take_back
 
 
 @dataclass
@@ -605,6 +707,15 @@ class Scripts:
 
 class _Server(socketserver.ThreadingUnixStreamServer):
     request_queue_size = 128  # calls that come at one moment: a relay makes up to 40, and beyond 5 the system refused them
+
+
+@dataclass
+class _Paid:
+    """What one answer took of what an agent may read, in tokens, and whether its last round follows from that."""
+
+    wide: int = 0
+    exact: int = 0
+    ends: bool = False
 
 
 class Board:
@@ -679,6 +790,7 @@ class GraphTools:
         self._again: dict[int, float] = {}  # draw -> what its turns took by sending all once more, in tokens
         self.records: list[dict[str, Any]] = []
         self.asked: dict[int, list[dict[str, Any]]] = {}  # draw -> its calls, in order
+        self._late: defaultdict[int, list[_Question]] = defaultdict(list)  # draw -> what it asked and has heard no answer to
         self.issues: dict[int, list[dict[str, Any]]] = {}  # draw -> what it handed in
         self.answers: dict[int, list[str]] = {}  # draw -> what it was told
         self.first = f"{HAND_IN_FIRST}, and " if FILES in offered else ""
@@ -806,30 +918,74 @@ class GraphTools:
             self.board.add(self._place, issue)
             return f"Noted, {len(self.issues[draw])} in all."
 
-    def gave(self, draw: int, parts: list[_ReplyPart]) -> str:
-        """Explicit file ranges go out in full, and a wide answer as far as there is room. All of it was paid for: when what the draw may read is used up, one more
-        turn gets answers like the others, and nothing that names its lines was refused by then."""
+    def wait_for(self, draw: int, one: _Question) -> None:
+        """Its answer goes out with a later one, and once: the same question can have been asked twice at one moment."""
         with self._lock:
-            most, said = self.clock, ""
-            body = [part.text for part in parts]
+            same = next((other for other in self._late[draw] if (other.tool, other.args) == (one.tool, one.args)), None)
+            if same is None:
+                self._late[draw].append(one)
+            else:
+                same.noted += one.noted
+
+    def asked_before(self, draw: int, tool: str, args: dict[str, Any]) -> _Question | None:
+        """The same question of *draw*, where it has heard no answer to it yet: it is not worked out twice."""
+        with self._lock:
+            before = next((one for one in self._late[draw] if (one.tool, one.args) == (tool, args)), None)
+            if before is not None:
+                self._late[draw].remove(before)
+            return before
+
+    def ready(self, draw: int) -> list[_Question]:
+        """What *draw* has asked for before, and can hear now: each was let in when it was asked."""
+        with self._lock:
+            ready = [one for one in self._late[draw] if one.reply.done() and one.reply.exception() is None and one.reply.result().parts]
+            self._late[draw] = [one for one in self._late[draw] if one not in ready]
+            return ready
+
+    def gave(self, draw: int, own: _Question | None, late: list[_Question]) -> tuple[str, dict[_Question, _Went], _Paid]:
+        """The answer to its *own* question with the *late* ones behind it, what went out of each, and what all of it took. Explicit file ranges go out in full, and a
+        wide answer as far as there is room, what was asked for first before the others; a late one of which nothing has room waits on. All of it was paid for: when what
+        the draw may read is used up, one more turn gets answers like the others, and nothing that names its lines was refused by then."""
+        with self._lock:
+            most, said, paid, went = self.clock, "", _Paid(), dict[_Question, _Went]()
+            asked = [*late, own] if own is not None else late
+            parts = [(one, part) for one in asked for part in one.reply.result().parts]
+            body = [part.text for _one, part in parts]
             if most.tokens is not None:
                 # it can be gone since this one was let in: others of the same turn were answered first
                 share = max(self._room(draw, most.tokens), 0)
-                wide = sum(part.wide for part in parts)
-                for n, part in enumerate(parts):
+                wide = sum(part.wide for _one, part in parts)
+                for n, (_one, part) in enumerate(parts):
                     if part.wide:
                         text = _within(part.text, share // wide)
                         if part.omitted and text == _CUT:
                             body[n] = part.omitted
                             wide -= 1
                             continue
-                        spent = estimate_tokens(text)
-                        self._given[draw] += spent
-                        share, wide = share - spent, wide - 1
+                        share, wide = share - estimate_tokens(text), wide - 1
                         body[n] = text
-                self._exact[draw] += sum(estimate_tokens(part.text) for part in parts if not part.wide)
-                if (room := self._left(draw, most.tokens)) < _TOO_LITTLE:
-                    self._ends.setdefault(draw, self._turns[draw] + 1)
+            for one in asked:
+                of_it = [(part, text) for (each, part), text in zip(parts, body, strict=True) if each is one]
+                if any(text != _CUT for _part, text in of_it) or (of_it and one is own):
+                    cut = [(part, text) for part, text in of_it if text != part.text]
+                    not_shown = [name for part, text in cut for name in part.names if text.partition(f"=== {name}\n")[2] in ("", _CUT)]
+                    gone = ROOM if not_shown or any(text == _CUT for _part, text in of_it) else ""
+                    went[one] = _Went("\n\n".join(text for _part, text in of_it if text), gone, not_shown)
+                    paid.wide += sum(estimate_tokens(text) for part, text in of_it if part.wide and text != part.omitted)
+                    paid.exact += sum(estimate_tokens(text) for part, text in of_it if not part.wide)
+            if not went:
+                return "", went, paid
+            texts = [went[own].text] if own in went else []
+            for one in late:
+                if one in went:
+                    name = f"=== {shortly(asked_as(vars(one)))}, which you asked for before"
+                    texts.append(f"{name}\n{went[one].text}")
+                    paid.wide += estimate_tokens(name)
+            self._given[draw] += paid.wide
+            self._exact[draw] += paid.exact
+            if most.tokens is not None:
+                if (room := self._left(draw, most.tokens)) < _TOO_LITTLE and draw not in self._ends:
+                    self._ends[draw], paid.ends = self._turns[draw] + 1, True
                 more = self._ends[draw] - self._turns[draw] if draw in self._ends else None
                 is_last = more is not None and more <= 0
                 said = f"This was the last round: {self.first}write your answer now." if is_last else f"Tokens of answers left: {room:,}."
@@ -837,20 +993,36 @@ class GraphTools:
                     said += (
                         f" The next round of questions is the last one: ask all that is still open, and then {self.first}write your answer."
                     )
-            text = "\n\n".join(filter(None, body))
+            text = "\n\n".join(filter(None, texts))
             self.answers.setdefault(draw, []).append(text)
-            return f"{text}\n\n[{said}]" if said else text
+            return f"{text}\n\n[{said}]" if said else text, went, paid
 
-    def saw(self, draw: int, found: set[str]) -> None:
+    def take_back(self, draw: int, paid: _Paid, shown: set[str]) -> None:
+        """Nobody has heard an answer: what was *paid* for it and the places that it alone has *shown*."""
         with self._lock:
-            self._sites.setdefault(draw, set()).update(found)
+            self._given[draw] -= paid.wide
+            self._exact[draw] -= paid.exact
+            self._sites[draw] -= shown
+            if paid.ends:
+                self._ends.pop(draw, None)
 
-    def keep(self, draw: int, begun: float, said: dict[str, Any]) -> None:
+    def saw(self, draw: int, found: set[str]) -> set[str]:
+        """Those of them that no answer has shown before."""
+        with self._lock:
+            seen = self._sites.setdefault(draw, set())
+            new = found - seen
+            seen |= found
+            return new
+
+    def keep(self, draw: int, begun: float, said: dict[str, Any]) -> dict[str, Any]:
         """Note one call: when it came, in seconds from the first one of its draw, how long its answer took, and what was asked."""
         with self._lock:
             since = begun - self._since.get(draw, begun)
-            self.asked.setdefault(draw, []).append({"at": round(since, 2), "took": round(time.monotonic() - begun, 3), **said})
-        self.on_call()
+            call = {"at": round(since, 2), "took": round(time.monotonic() - begun, 3), **said}
+            self.asked.setdefault(draw, []).append(call)
+        if not call.get("late"):
+            self.on_call()
+        return call
 
     def overrides(self, draw: int) -> list[str]:
         """The ``codex exec -c`` values that give one run the relay as its only MCP server, with the allowed tools."""
@@ -923,7 +1095,7 @@ class GraphTools:
 def _ask(sock: str, draw: int, tool: str, args: dict[str, Any]) -> str:
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(ANSWER_WITHIN)
+            s.settimeout(ANSWER_WITHIN + RELAY_WAITS_MORE)
             s.connect(sock)
             s.sendall((json.dumps({"tool": tool, "args": args, "draw": draw}) + "\n").encode())
             return json.loads(s.makefile().readline())["text"]

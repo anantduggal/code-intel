@@ -13,7 +13,7 @@ import subprocess
 import sys
 import threading
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
@@ -39,7 +39,7 @@ from code_intel.review.code_of import lines_given, named_place
 from code_intel.review.coverage import coverage
 from code_intel.review.describe import parse
 from code_intel.review.engine import examined
-from code_intel.review.graph_tools import COST, ROOM
+from code_intel.review.graph_tools import COST, ROOM, asked_as, shortly, unheard
 from code_intel.review.issues import SAME_PLACE, Issue, as_said
 from code_intel.review.linemap import git_diff, parse_unified
 from code_intel.review.llm import _answer_object, _exact_answer_object, as_json, diff_text
@@ -451,13 +451,16 @@ def _keep(out: Path | None, name: str, text: str) -> None:
 CUT = "its answer is cut off or broken, and what is finished of it is here"
 
 
-def _late_questions(calls: Iterable[dict[str, Any]]) -> str:
-    late = [call["used_up"] for call in calls if not call["in_time"]]
-    if not late:
-        return ""
-    gone = " and ".join(dict.fromkeys(late))
-    count = len(late)
-    return f"{gone} {'was' if gone in (ROOM, COST) else 'were'} used up, with {count} question{'s' if count > 1 else ''} still open"
+def _late_questions(calls: Collection[dict[str, Any]]) -> str:
+    """Why an agent does not have all that it asked for; "" where it has."""
+    late = [call["used_up"] for call in calls if "used_up" in call]
+    names = dict.fromkeys(shortly(asked_as(call)) for call in unheard(calls))
+    said = [f"it never got the answer to {name}, which was not ready in time" for name in names]
+    if late:
+        gone, count = " and ".join(dict.fromkeys(late)), len(late)
+        was = "was" if gone in (ROOM, COST) else "were"
+        said.insert(0, f"{gone} {was} used up, with {count} question{'s' if count > 1 else ''} still open")
+    return "; ".join(said)
 
 
 def _how_it_ended(exc: Exception, had: bool) -> str:
