@@ -46,7 +46,7 @@ def _graph(seed: int) -> KnowledgeGraph:
         graph.add_edge(Edge(source, target, kind, draw.choice([1.0, 0.95, 0.5]), dict(draw.choice(values))))
     graph.set_import_sources("f1.py", ["f2.py", "f3.py"])
     graph.set_type_sources("f2.py", ["f1.py"])
-    graph.set_import_digest("f1.py", "abc")
+    graph.set_import_digest("f1.py", {"x": "abc"})
     graph.canonicalize_order()
     return graph
 
@@ -119,7 +119,7 @@ def test_an_update_leaves_what_a_full_write_would(tmp_path: Path, seed: int) -> 
                 graph.add_edge(replace(edge))  # the same once more: stored once
             graph.add_edge(Edge(ids[0], "nobody", EdgeType.CALLS))  # leads nowhere: not stored
             graph.add_edge(Edge(ids[1], ids[2], EdgeType.CALLS, 0.75, {"line": 1}))
-            graph.set_import_digest("f1.py", str(draw.random()))
+            graph.set_import_digest("f1.py", {"x": str(draw.random())})
             store.update(graph)
             with GraphStore(tmp_path / f"full{seed}.db") as full:
                 full.init_db()

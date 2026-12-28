@@ -328,3 +328,96 @@ def test_a_long_chain_of_modules_that_import_in_functions_is_followed(tmp_path: 
     lazy = "def go():\n    from pkg.m{0} import x\n    return x.run()\n"
     base = {"pkg/__init__.py": "", "pkg/m400.py": HANDED_ON["pkg/b.py"], **{f"pkg/m{n}.py": lazy.format(n + 1) for n in range(400)}}
     _replay(tmp_path, base, {"pkg/m0.py": base["pkg/m0.py"] + "\n\ndef more():\n    return 5\n"})
+
+
+#: ``pkg.f`` takes ``x`` from ``pkg.a``, and others take it from ``pkg.f``, each in another way.
+TWO_AT_ONCE = {
+    "pkg/__init__.py": "",
+    "pkg/b.py": HANDED_ON["pkg/b.py"],
+    "pkg/c.py": "def run():\n    return 1\n\n\nclass K:\n    def run(self):\n        return 1\n",
+    "pkg/d.py": "def run():\n    return 2\n\n\nclass K:\n    def run(self):\n        return 2\n",
+    "pkg/f.py": "from pkg.a import x\n\n\ndef make():\n    return x.K()\n\n\ndef lazy():\n    from pkg.a import x as y\n\n    return y\n\n\ndef alone():\n    return 0\n",
+    "pkg/g.py": "from pkg.f import x\n",
+    "by_name.py": "from pkg.f import x\n\n\ndef go():\n    return x.run()\n",
+    "by_a_call.py": "from pkg.f import make\n\n\ndef go():\n    return make().run()\n",
+    "by_a_lazy_call.py": "from pkg.f import lazy\n\n\ndef go():\n    return lazy().run()\n",
+    "by_a_star.py": "from pkg.f import *\n\n\ndef go():\n    return x.run()\n",
+    "by_its_module.py": "import pkg.f\n\n\ndef go():\n    return pkg.f.x.run()\n",
+    "by_another.py": "from pkg.g import x\n\n\ndef go():\n    return x.run()\n",
+    "of_another_name.py": "from pkg.f import alone\n\n\ndef go():\n    return alone()\n",
+}
+
+
+@pytest.mark.parametrize(
+    ("take", "hand_on", "made", "leads_to"),
+    [
+        (
+            "import pkg.c as x",
+            "try:\n    from pkg.a import x\nexcept ImportError:\n    from pkg.b import x\n",
+            "x.K()",
+            "pkg/d.py:run:Function",
+        ),
+        ("from pkg.c import K as x", "from pkg.a import x\n", "x()", "pkg/d.py:K.run:Method"),
+    ],
+    ids=["a module, in a try", "a class"],
+)
+def test_files_edited_at_once_are_followed_through_each_other(
+    tmp_path: Path, traced: list[set[str]], take: str, hand_on: str, made: str, leads_to: str
+) -> None:
+    """``pkg.a`` gives another ``x``, and ``pkg.f``, which hands it on, gets a function more in the same update."""
+    f = TWO_AT_ONCE["pkg/f.py"].replace("from pkg.a import x\n", hand_on).replace("x.K()", made)
+    base = {**TWO_AT_ONCE, "pkg/a.py": take + "\n", "pkg/f.py": f}
+    edited = {
+        "pkg/a.py": take.replace("pkg.c", "pkg.d") + "\n",
+        **{path: base[path] + ONE_FUNCTION_MORE for path in ("pkg/f.py", "pkg/g.py")},
+    }
+    *_, last = _replay(tmp_path, base, edited)
+    for reader in ("by_name.py", "by_a_star.py", "by_its_module.py", "by_another.py"):
+        assert leads_to in _calls(last.incremental, f"{reader}:go:Function"), reader
+    assert "pkg/d.py:K.run:Method" in _calls(last.incremental, "by_a_call.py:go:Function")
+    assert "by_a_lazy_call.py" in traced[-1]
+    assert "of_another_name.py" not in traced[-1]
+
+
+def test_files_edited_at_once_are_followed_through_a_name_that_nobody_lists(tmp_path: Path, traced: list[set[str]]) -> None:
+    """Who takes a name that ``pkg.f`` only has by its ``__getattr__`` cannot be found by that name: all who read ``pkg.f`` are read again."""
+    any_name = "\n\ndef __getattr__(name):\n    return x\n"
+    base = {**TWO_AT_ONCE, "pkg/a.py": "from pkg.c import K as x\n", "pkg/f.py": TWO_AT_ONCE["pkg/f.py"] + any_name}
+    base["by_any_name.py"] = "from pkg.f import some\n\n\ndef go():\n    return some().run()\n"
+    _replay(tmp_path, base, {"pkg/a.py": "from pkg.d import K as x\n", "pkg/f.py": base["pkg/f.py"] + ONE_FUNCTION_MORE})
+    assert "by_any_name.py" in traced[-1]
+
+
+@pytest.mark.parametrize("lazy", IN_A_FUNCTION.values(), ids=IN_A_FUNCTION)
+def test_an_edit_inside_a_function_is_followed_to_who_takes_what_it_imports(tmp_path: Path, lazy: str) -> None:
+    """The text of ``pkg.lazy`` says that ``init`` is another thing now, and not that ``x`` is."""
+    taker = "try:\n    from pkg.lazy import x\nexcept ImportError:\n    from pkg.b import x\n\n\ndef go():\n    return x.run()\n"
+    base = {
+        **HANDED_ON,
+        "pkg/a.py": "import pkg.c as x\n",
+        "pkg/lazy.py": lazy.format("    from pkg.either import x\n"),
+        "pkg/taker.py": taker,
+    }
+    base["pkg/other.py"] = HANDED_ON["pkg/either.py"].replace("pkg.a", "pkg.e")
+    base["pkg/e.py"] = "import pkg.d as x\n"
+    *_, last = _replay(tmp_path, base, {"pkg/lazy.py": base["pkg/lazy.py"].replace("pkg.either", "pkg.other")})
+    assert "pkg/d.py:run:Function" in _calls(last.incremental, "pkg/taker.py:go:Function")
+
+
+def test_files_edited_at_once_that_give_each_other_nothing_are_read_alone(tmp_path: Path, traced: list[set[str]]) -> None:
+    base = {**TWO_AT_ONCE, "pkg/a.py": "import pkg.c as x\n"}
+    _replay(tmp_path, base, {f: base[f] + ONE_FUNCTION_MORE for f in ("pkg/a.py", "pkg/f.py", "pkg/g.py")})
+    assert traced[-1] == {"pkg/a.py", "pkg/f.py", "pkg/g.py"}
+
+
+@pytest.mark.parametrize("beside", ["a file comes", "a file goes"])
+def test_files_edited_at_once_with_one_that_comes_or_goes(tmp_path: Path, beside: str) -> None:
+    base = {**TWO_AT_ONCE, "pkg/a.py": "import pkg.c as x\n", "pkg/old.py": "def old():\n    return 1\n"}
+
+    def edit(repo: Repo) -> None:
+        repo.write("pkg/a.py", "import pkg.d as x\n")
+        repo.write("pkg/f.py", base["pkg/f.py"] + ONE_FUNCTION_MORE)
+        repo.write("pkg/new.py", "def new():\n    return 1\n") if beside == "a file comes" else (repo.path / "pkg/old.py").unlink()
+
+    _, last = run_replay(tmp_path, [("base", _writer(base)), ("edit", edit)])
+    assert last.incremental_path_taken and last.diff.empty and last.strict == [] and last.db_diff == ""

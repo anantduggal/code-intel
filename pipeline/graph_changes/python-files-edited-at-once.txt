@@ -1,0 +1,2 @@
+What the imports of a Python file resolved to is kept for each name (import_digests). An update of several files says by it which names of an
+edited file another edited file moved, and reads those again who take them. Before, their calls could lead where they led before the edit.

@@ -214,8 +214,8 @@ class KnowledgeGraph:
     # - whose declarations or imports typed its calls (an attribute's or a return's annotation, a base class).
     _import_sources: dict[str, frozenset[str]] = field(default_factory=dict)
     _type_sources: dict[str, frozenset[str]] = field(default_factory=dict)
-    # File -> a digest of what its imports resolved to. Its edges cannot tell: storage keeps one per (file, target).
-    _import_digests: dict[str, str] = field(default_factory=dict)
+    # File -> each name that its imports bind, with a digest of what it resolved to. Its edges cannot tell: storage keeps one per (file, target).
+    _import_digests: dict[str, dict[str, str]] = field(default_factory=dict)
     # File -> what a type checker said of it, as two digests: what it declares, and where its names lead (pipeline.checker).
     _checked: dict[str, tuple[str, str]] = field(default_factory=dict)
     # Whether a type of Python can be a value, by what the code uses on it (pipeline.used_values), and for which modules that is.
@@ -335,12 +335,12 @@ class KnowledgeGraph:
         none (replacing what was recorded)."""
         _record(self._import_sources, file_path, sources)
 
-    def set_import_digest(self, file_path: str, digest: str) -> None:
+    def set_import_digest(self, file_path: str, digest: dict[str, str]) -> None:
         """Record what ``file_path``'s imports resolved to."""
         self._import_digests[file_path] = digest
 
-    def import_digests(self, file_paths: Iterable[str]) -> dict[str, str | None]:
-        """What the imports of each file resolved to; None: not known."""
+    def import_digests(self, file_paths: Iterable[str]) -> dict[str, dict[str, str] | None]:
+        """What each name that the imports of a file bind resolved to; None: not known."""
         return {f: self._import_digests.get(f) for f in file_paths}
 
     def set_checked(self, file_path: str, digests: tuple[str, str] | None) -> None:

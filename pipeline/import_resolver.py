@@ -36,6 +36,9 @@ from pipeline.symbol_table import SymbolTable
 
 logger = logging.getLogger(__name__)
 
+#: In a file's digest by name (``KnowledgeGraph.import_digests``): its star imports, which bind names that nobody lists.
+STAR = "*"
+
 PY_LANGUAGE = Language(tree_sitter_python.language())
 _MODULE_PARSER = Parser(PY_LANGUAGE)
 
@@ -205,13 +208,14 @@ def resolve_imports(
         return found
 
     choices = _ImportChoices(graph, sources, of_another, by_stars)
-    bound: dict[str, list[str]] = {path: [] for path in sources}  # file -> all that a reader of its imports can see
+    # file -> all that a reader of its imports can see, by the name that he sees it by
+    bound: dict[str, dict[str, list[str]]] = {path: defaultdict(list) for path in sources}
     ways: dict[tuple[str, str], list[dict[str, object]]] = {}  # (file, target) -> how the file imports it
     in_order = _with_star_names(sorted(all_imports, key=lambda i: i.deferred), modules, repo_path, by_stars)
     for imp in (single for each in in_order for single in modules.name_by_name(each)):
         if imp.is_star:
             found_in = modules.find(imp.source_file, imp.dot_count, imp.module_path)
-            bound[imp.source_file].append(repr(("*", imp.dot_count, imp.module_path, found_in)))  # what a reader's lookup follows
+            bound[imp.source_file][STAR].append(repr((imp.dot_count, imp.module_path, found_in)))  # what a reader's lookup follows
         if imp.is_star and not imp.imported_names:
             continue
         edges = []
@@ -238,26 +242,31 @@ def resolve_imports(
             graph.add_edge(edge)
             leads = {key: value for key, value in edge.metadata.items() if key not in ("call_at", "places")}  # where it leads, not where it stands
             named = edge.metadata.get("name_without_node")
+            told = [repr((edge.target_id, edge.confidence, sorted(leads.items())))]
             if named and graph.get_node(variable_id(edge.target_id.rsplit(":", 2)[0], named)) is not None:
-                bound[imp.source_file].append(named)  # no link leads to a variable, but who reads this import finds it
-            bound[imp.source_file].append(repr((edge.target_id, edge.confidence, sorted(leads.items()))))
+                told.append(named)  # no link leads to a variable, but who reads this import finds it
+            names = {name.partition(".")[0] for name, _ in import_bindings(edge, choices.files)}
+            for name in names or {edge.metadata.get("alias") or named or imp.module_path.partition(".")[0]}:
+                bound[imp.source_file][name] += told
             way = {key: value for key, value in leads.items() if key != "name_without_node"}
             if "name_without_node" not in edge.metadata and way not in (known := ways.setdefault(pair[:2], [])):
                 known.append(way)
-    for path, names in choices.record().items():
-        bound[path].append(repr(sorted(names.items())))
+    for path, several in choices.record().items():
+        for name, found in several.items():
+            bound[path][name].append(repr(found))
     for (file_id, target), known in ways.items():
         file_node = graph.get_node(file_id)
         if len(known) > 1 and file_node is not None:  # storage keeps one edge per (file, target)
             file_node.metadata = file_node.metadata or {}
             file_node.metadata.setdefault("imported_twice", []).extend([target, way] for way in known)
     for path, own in choices.record_own().items():  # without their lines: a line more above them changes nothing for a reader
-        bound[path].append(repr([rest for _, *rest in own]))
+        for _, name, *rest in own:
+            bound[path][name.partition(".")[0]].append(repr((name, rest)))
     for path, read in sources.items():
         read.update(*by_stars.get(path, {}).values())
     _keep_import_sources(graph, sources)
     for path, seen in bound.items():
-        graph.set_import_digest(path, hashlib.sha256("\n".join(sorted(seen)).encode()).hexdigest()[:16])
+        graph.set_import_digest(path, {name: hashlib.sha256("\n".join(sorted(told)).encode()).hexdigest()[:16] for name, told in sorted(seen.items())})
 
     return graph
 
@@ -377,7 +386,7 @@ class _ImportChoices:
     ) -> None:
         self._graph, self._here, self._read, self._of_another, self._by_stars = graph, read.keys(), read, of_another, by_stars
         self._looked_into = set(read)
-        self._files = {n.file_path: n.id for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
+        self.files = {n.file_path: n.id for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
         # (file, name) -> each import at module scope that may bind it, with the (file, name) it takes when that is in the repository
         self._bound: dict[tuple[str, str], list[_Taken]] = {}
         self._unsure: set[tuple[str, str]] = set()
@@ -391,7 +400,7 @@ class _ImportChoices:
     def add(self, lead: _Lead) -> None:
         """Take in one import of a file, in source order."""
         imp, edges, module_file, certain = lead
-        targets = {name: target for edge in edges for name, target in import_bindings(edge, self._files)}
+        targets = {name: target for edge in edges for name, target in import_bindings(edge, self.files)}
         if imp.deferred and imp.import_style == "import":  # ``import shop.a`` binds ``shop``, and ``shop.a`` is known by it
             for name in {imp.module_path.split(".", 1)[0]: None, **targets} if not imp.imported_names else ():
                 choice = ImportChoice(target=targets.get(name), module=imp.module_path)
@@ -428,7 +437,7 @@ class _ImportChoices:
             if len(distinct) > 1 or unsure or any(maybe for _, maybe in followed):
                 several.setdefault(path, {})[name] = list(reversed(distinct.values()))
         for path, names in several.items():
-            node = self._graph.get_node(self._files.get(path, ""))
+            node = self._graph.get_node(self.files.get(path, ""))
             if node is not None:
                 node.metadata = {**(node.metadata or {}), "import_choices": names}
         return several
@@ -442,7 +451,7 @@ class _ImportChoices:
                 found, unsure = self._followed(choice, taken, self._read[path])
                 is_open = unsure or len(found) > 1
                 own.setdefault(path, []).append([line, name, found if is_open else [choice], certain and not is_open])
-            node = self._graph.get_node(self._files.get(path, ""))
+            node = self._graph.get_node(self.files.get(path, ""))
             if node is not None:
                 node.metadata = {**(node.metadata or {}), OWN_IMPORTS: own[path]}
         return own
@@ -492,7 +501,7 @@ class _ImportChoices:
             path, name = one
             if path not in self._looked_into:
                 self._looked_into.add(path)
-                if (node := self._graph.get_node(self._files.get(path, ""))) is not None:
+                if (node := self._graph.get_node(self.files.get(path, ""))) is not None:
                     for lead in self._of_another(node):
                         self.add(lead)
             self._handed_on[one] = self._bound.get(one, []), one in self._unsure
