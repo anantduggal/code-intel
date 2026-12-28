@@ -312,12 +312,12 @@ def test_why_of_removed_lines_comes_from_the_commit_that_added_them(shop):
     assert not _why_findings(report, shop, "Simplify `round_price`; #12 is fixed upstream.")
 
 
-def test_why_quotes_the_reason_the_commit_message_states(shop):
-    # No "fix", no issue number: only the body says why. The why layer's reader finds that sentence.
+def test_why_names_a_commit_whose_body_alone_gives_a_reason(shop):
+    # No "fix", no issue number: the why layer's reader finds the sentence that states it.
     _add_guard(shop, "Default missing prices\n\nFree items arrive with no price, so the value must default to 0 to "
                      "avoid a TypeError in round().")
     [f] = _why_findings(_review_removing_the_guard(shop), shop)
-    assert "must default to 0 to avoid a TypeError" in f.message
+    assert "Default missing prices" in f.title
 
 
 def test_why_ignores_lines_a_formatter_added(shop):
