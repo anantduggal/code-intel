@@ -20,6 +20,7 @@ and the exported functions of ``"use server"`` modules (server actions, which fo
 from __future__ import annotations
 
 import json
+from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from pathlib import PurePosixPath
 
@@ -28,6 +29,7 @@ from pipeline.frameworks import routes, tsast
 from pipeline.frameworks.base import BaseFrameworkPlugin, EndpointHit
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.tsindex import LANG, ts_index
+from pipeline.globs import Paths
 
 _PAGE_EXT = (".tsx", ".ts", ".jsx", ".js")
 _CONFIGS = ("next.config.js", "next.config.mjs", "next.config.ts", "next.config.cjs", "next.config.mts")
@@ -85,7 +87,7 @@ class NextPlugin(BaseFrameworkPlugin):
         if cached is not None:
             return cached
         candidates: dict[str, set[str]] = {}
-        for fp in ctx.files(LANG):
+        for fp in _files(ctx).beginning_with(""):
             parts = PurePosixPath(fp).parts
             if PurePosixPath(fp).stem in _TOP_FILES:  # an app whose pages are all MDX has no source file in its folders
                 candidates.setdefault("/".join(parts[:-2] if parts[-2:-1] == ("src",) else parts[:-1]), set())
@@ -121,11 +123,12 @@ class NextPlugin(BaseFrameworkPlugin):
 
     def _route_files(self, ctx: FrameworkCtx) -> Iterable[tuple[str, str, str, str]]:
         """(file, router kind, URL path as declared, file stem) for every routed file of every app."""
+        paths = _files(ctx)
         for routers in self._apps(ctx).values():
             for kind, rdir in routers.items():
                 prefix = rdir + "/"
-                for fp in ctx.files(LANG):
-                    if not fp.startswith(prefix) or not fp.endswith(_PAGE_EXT):
+                for fp in paths.beginning_with(prefix):
+                    if not fp.endswith(_PAGE_EXT):
                         continue
                     rel = PurePosixPath(fp[len(prefix) :])
                     stem = rel.name.rsplit(".", 1)[0]
@@ -218,10 +221,23 @@ class NextPlugin(BaseFrameworkPlugin):
             for mount, root in ctx.roots
             for file, places in copied_places(root).items()
         }
+        paths = _files(ctx)
+        copied_to: dict[str, list[str]] = defaultdict(list)
+        if copied:
+            known = set(paths.beginning_with(""))
+            for file in copied.keys() & known:
+                for place in copied[file]:
+                    copied_to[place].append(file)
+        destinations = Paths(copied_to)
         for base, routers in self._apps(ctx).items():
-            for fp in ctx.files(LANG):
+            prefix = _join(base, "")
+            here = paths.beginning_with(prefix)
+            placed = destinations.beginning_with(prefix)
+            if placed:
+                here = sorted(set(here).union(file for place in placed for file in copied_to[place]))
+            for fp in here:
                 stem = next((s for place in (fp, *sorted(copied.get(fp, ()))) if (s := self._called_by_place(place, base, routers))), None)
-                actions = fp.startswith(_join(base, "")) and self._use_server(ctx, fp)
+                actions = fp.startswith(prefix) and self._use_server(ctx, fp)
                 if stem is None and not actions:
                     continue  # nearly every file: its exports are not read
                 info = idx.module(fp)
@@ -266,6 +282,13 @@ class NextPlugin(BaseFrameworkPlugin):
         if first is None or first.type != "expression_statement" or not first.named_children:
             return False
         return tsast.string_value(first.named_children[0]) == "use server"
+
+
+def _files(ctx: FrameworkCtx) -> Paths:
+    paths = ctx.__dict__.get("_next_file_paths")
+    if paths is None:
+        paths = ctx.__dict__["_next_file_paths"] = Paths(ctx.files(LANG))
+    return paths
 
 
 def _join(base: str, rest: str) -> str:

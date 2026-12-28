@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import subprocess
 import textwrap
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -19,10 +20,12 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
+from code_intel.graph import KnowledgeGraph
 from code_intel.graph_diff import load_graph
-from pipeline.frameworks import routes, tsast
+from pipeline.frameworks import routes, ts_next, tsast
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.ts_express import ExpressPlugin
+from pipeline.frameworks.ts_next import NextPlugin
 from pipeline.frameworks.tsindex import TsIndex
 
 _GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
@@ -584,3 +587,50 @@ def test_colon_forms(raw: str, want: list[str]) -> None:
 )
 def test_colon_style_paths(raw: str, want: str) -> None:
     assert routes.canonical(raw, "colon") == want
+
+
+@pytest.mark.parametrize("method", ["alive", "endpoints"])
+@pytest.mark.parametrize("count", [2, 4])
+def test_next_looks_at_the_file_list_once_for_all_apps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, count: int) -> None:
+    class Files(list[str]):
+        visited = 0
+
+        def __iter__(self) -> Iterator[str]:
+            for file in super().__iter__():
+                self.visited += 1
+                yield file
+
+    ctx = FrameworkCtx(KnowledgeGraph(), [("", tmp_path)])
+    files = Files(sorted(f"app{i}/pages/index.tsx" for i in range(12)))
+    monkeypatch.setattr(ctx, "files", lambda _language: files)
+    apps = {f"app{i}": {"pages": f"app{i}/pages"} for i in range(count)}
+    plugin = NextPlugin()
+    monkeypatch.setattr(plugin, "_apps", lambda _ctx: apps)
+    if method == "alive":
+        plugin.alive(ctx)
+    else:
+        assert [hit.file_path for hit in plugin.endpoints(ctx)] == [f"app{i}/pages/index.tsx" for i in range(count)]
+    assert files.visited == len(files)
+
+
+def test_next_keeps_the_first_app_reason_for_a_file_copied_into_nested_apps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    package = '{"dependencies": {"next": "*"}}'
+    monkeypatch.setattr(
+        ts_next,
+        "copied_places",
+        lambda _root: {"shared/view.tsx": {"web/app/item/layout.tsx", "web/nested/app/page.tsx"}},
+    )
+    graph = _build(
+        tmp_path,
+        {
+            "web/package.json": package,
+            "web/app/index/page.tsx": "export default function Home() { return <main />; }",
+            "web/nested/package.json": package,
+            "web/nested/app/start/page.tsx": "export default function Start() { return <main />; }",
+            "shared/view.tsx": "export default function Shared() { return <main />; }",
+        },
+    )
+    status, reason = _status(graph, f"{F}shared/view.tsx:Shared:Component")
+    assert status == "alive"
+    assert reason == "alive_framework: nextjs: default export of layout"
+    assert set(_routes(graph)) == {("GET", "/index"), ("GET", "/start")}

@@ -1,6 +1,8 @@
 """A definition whose path stands in a settings file is in use by whatever reads the settings; no code of the project names it."""
 
 import itertools
+import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -201,3 +203,42 @@ def test_a_text_is_left_out_only_if_it_has_no_path(before: str) -> None:
         assert [m.span() for m in settings_paths._found(text)] == all_of_them, text
         found += bool(all_of_them)
     assert found > 500
+
+
+def test_folder_questions_search_the_settings_text_once() -> None:
+    searches = []
+
+    def count(frame, event, arg):
+        if event != "c_call" or not isinstance(getattr(arg, "__self__", None), re.Pattern):
+            return
+        if arg.__name__ == "search" and frame.f_locals.get("string") is text:
+            searches.append(arg.__name__)
+        if arg.__name__ == "finditer" and frame.f_code.co_name == "_folder_positions":
+            searches.append(arg.__name__)
+
+    before = sys.getprofile()
+    for number in (12, 24):
+        text = "\n".join(f"root: services/app{i}/src" for i in range(number))
+        searches.clear()
+        sys.setprofile(count)
+        try:
+            assert all(settings_paths._has_folder(text, f"services/app{i}/src") for i in range(number))
+            assert not settings_paths._has_folder(text, "services/other/src")
+        finally:
+            sys.setprofile(before)
+        assert len(searches) == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "folder", "found"),
+    [
+        ("paths: (./services/café-web/src)", "services/café-web/src", True),
+        ("paths: (/sub-services/café-web/src)", "services/café-web/src", False),
+        ("paths: (./services/café-web/src_)", "services/café-web/src", False),
+        ("paths: (__/)", "_/", False),
+        ("paths: (`/_/`)", "/_/", True),
+        ("paths: ./services/api-12/", "./services/api-12/", True),
+    ],
+)
+def test_folder_index_uses_the_existing_word_boundaries(text: str, folder: str, found: bool) -> None:
+    assert settings_paths._has_folder(text, folder) is found
