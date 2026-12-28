@@ -34,7 +34,7 @@ from code_intel.graph import KnowledgeGraph
 # A step that adds a new tier registers it here, or `code-intel check` fails every graph that has one.
 CALL_RESOLUTION_TIERS = frozenset(
     {"same_file", "import_resolved", "receiver_method", "override_dispatch", "global_fuzzy", "scip", "test_client",
-     "request", "unwrap", "constructor_init", "checker", "fixture", "used_on_value", "text_protocol"}
+     "request", "unwrap", "constructor_init", "checker", "fixture", "used_on_value", "text_protocol", "click_parameter_conversion"}
 )
 
 # Node kinds that are not tied to a source file.
