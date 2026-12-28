@@ -617,3 +617,158 @@ def test_required_member_is_checked_against_the_full_class_type(
         assert "`sum`" in error.title
     else:
         assert errors == []
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "heritage", "expected"),
+    [
+        (
+            "export interface Order { total(): number }",
+            "interface Need { sum(): number }\nexport interface Order extends Need {}",
+            "implements Order",
+            True,
+        ),
+        (
+            "interface Need {}\nexport interface Order extends Need { total(): number }",
+            "interface Need { sum(): number }\nexport interface Order extends Need {}",
+            "implements Order",
+            True,
+        ),
+        (
+            "interface Need { sum(): number; other: number }\nexport interface Order { total(): number }",
+            "interface Need { sum(): number; other: number }\nexport interface Order extends Pick<Need, 'sum'> {}",
+            "implements Order",
+            True,
+        ),
+        (
+            "export type Order = { id?: number } & { total(): number }",
+            "export type Order = { id?: number; sum(): number }",
+            "implements Order",
+            True,
+        ),
+        (
+            "abstract class Need {}\nexport abstract class Order extends Need { abstract total(): number }",
+            "abstract class Need { abstract sum(): number }\nexport abstract class Order extends Need {}",
+            "extends Order",
+            True,
+        ),
+        (
+            "interface Need { total(): number }\nexport interface Order extends Need {}",
+            "interface Need {}\nexport interface Order extends Need { sum(): number }",
+            "implements Order",
+            True,
+        ),
+        (
+            "abstract class Need {}\nexport abstract class Order extends Need { abstract total(): number }",
+            "abstract class Need { abstract sum(): number }\nexport abstract class Order extends Need { sum() { return 2; } }",
+            "extends Order",
+            False,
+        ),
+        (
+            "interface Need { sum?: number }\nexport interface Order extends Need { total(): number }",
+            "interface Need { sum: number }\nexport interface Order extends Need {}",
+            "implements Order",
+            True,
+        ),
+        (
+            "interface Need { sum(): number }\nexport interface Order extends Need { total(): number }",
+            "interface Need { sum(): number }\nexport interface Order extends Need {}",
+            "implements Order",
+            False,
+        ),
+        (
+            "export interface Order { total(): number }",
+            "interface Need { sum?(): number }\nexport interface Order extends Need {}",
+            "implements Order",
+            False,
+        ),
+        (
+            "export interface Order { total(): number }",
+            "interface Need { sum(): number }\nexport interface Order extends Partial<Need> {}",
+            "implements Order",
+            False,
+        ),
+    ],
+    ids=(
+        "new-parent",
+        "existing-parent",
+        "picked-parent-member",
+        "old-member-declared-in-an-intersection",
+        "abstract-parent",
+        "new-requirement-on-implemented-type",
+        "inherited-abstract-member-already-implemented",
+        "option-became-required",
+        "already-required",
+        "still-optional",
+        "made-optional-by-parent",
+    ),
+)
+def test_inherited_requirements_are_compared_on_both_sides(
+    tmp_path: Path,
+    before: str,
+    after: str,
+    heritage: str,
+    expected: bool,
+) -> None:
+    paid = f'import {{ Order }} from "./order";\nexport class Paid {heritage} {{ total() {{ return 2; }} }}\n'
+    root = write_repo(tmp_path / "repo", {"order.ts": before + "\n", "paid.ts": paid})
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text(after + "\n", encoding="utf-8")
+    git(root, "commit", "-qam", "change inherited requirements")
+
+    report = review(root, "HEAD~1..HEAD")
+    errors = [f for f in report.findings if f.severity == "error" and f.rule == "removed-still-referenced"]
+    if expected:
+        [error] = errors
+        assert error.path == "paid.ts"
+        assert "`sum`" in error.title
+    else:
+        assert errors == []
+
+
+def test_a_new_parent_outside_the_snapshot_keeps_the_old_declaration_check(tmp_path: Path) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": "export interface Order { total(): number }\n",
+            "paid.ts": ('import { Order } from "./order";\nexport class Paid implements Order {\n  total() { return 2; }\n}\n'),
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text(
+        'import { Need } from "external";\nexport interface Order extends Need {}\n',
+        encoding="utf-8",
+    )
+    git(root, "commit", "-qam", "change the contract to an external parent")
+    report = review(root, "HEAD~1..HEAD")
+
+    [error] = [f for f in report.findings if f.severity == "error" and f.rule == "removed-still-referenced"]
+    assert [(site.path, site.line) for site in error.places] == [("paid.ts", 3)]
+
+
+@pytest.mark.parametrize("through_alias", [False, True], ids=("stable-unread-parent", "intersection-alias"))
+def test_only_a_new_requirement_reaches_the_implementing_class(tmp_path: Path, through_alias: bool) -> None:
+    if through_alias:
+        base = "interface Order { total(): number }\nexport type Contract = Order & { extra?: number };\n"
+        head = base.replace("total", "sum")
+    else:
+        base = 'import { Need } from "external";\nexport interface Contract extends Need { total(): number }\n'
+        head = base.replace("total(): number", "extra?: number")
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": base,
+            "paid.ts": 'import { Contract } from "./order";\nexport class Paid implements Contract { total() { return 2; } }\n',
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text(head, encoding="utf-8")
+    git(root, "commit", "-qam", "change what the contract requires")
+
+    errors = [f for f in review(root, "HEAD~1..HEAD").findings if f.severity == "error" and f.rule == "removed-still-referenced"]
+    if through_alias:
+        [error] = errors
+        assert error.path == "paid.ts"
+        assert "`sum`" in error.title
+    else:
+        assert errors == []
