@@ -2,6 +2,7 @@
 
     python tools/docs_gen.py                 # docs/reference/{cli,mcp-tools,languages}.md
     python tools/docs_gen.py --code-map      # also docs/code-map/: `code-intel docs` run on this repository
+    python tools/docs_gen.py --code-map-db /path/to/graph.db  # keep the code map's graph for the fact checker
 
 The CLI page comes from the click command tree (every command, argument and option, with its help text), the MCP
 page from the tools the server registers (with a real call to each core tool on the terminal page's example
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+from contextlib import ExitStack
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -296,9 +298,10 @@ def languages_reference() -> str:
 # ── code map ─────────────────────────────────────────────────────────────────────────────────────
 
 
-def code_map(out_dir: Path) -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        db = Path(tmp) / "graph.db"
+def code_map(out_dir: Path, db: Path | None = None) -> None:
+    with ExitStack() as cleanup:
+        if db is None:
+            db = Path(cleanup.enter_context(tempfile.TemporaryDirectory())) / "graph.db"
         base = [sys.executable, "-m", "code_intel.cli"]
         subprocess.run([*base, "build", "--repo", str(ROOT), "--db", str(db)], check=True, capture_output=True)
         subprocess.run([*base, "docs", "--repo", str(ROOT), "--db", str(db), "--out", str(out_dir)], check=True)
@@ -308,6 +311,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--out", default=str(ROOT / "docs"), help="docs folder (default: docs/)")
     ap.add_argument("--code-map", action="store_true", help="also run `code-intel docs` on this repo into docs/code-map/")
+    ap.add_argument("--code-map-db", type=Path, help="also generate the code map and keep its graph at this path")
     args = ap.parse_args()
     out = Path(args.out)
     ref = out / "reference"
@@ -315,8 +319,8 @@ def main() -> None:
     for name, text in (("cli.md", cli_reference()), ("mcp-tools.md", mcp_reference()), ("languages.md", languages_reference())):
         (ref / name).write_text(text, encoding="utf-8")
         print(f"wrote {ref / name}")
-    if args.code_map:
-        code_map(out / "code-map")
+    if args.code_map or args.code_map_db is not None:
+        code_map(out / "code-map", db=args.code_map_db)
 
 
 if __name__ == "__main__":
