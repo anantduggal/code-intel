@@ -172,3 +172,52 @@ def shadowed(READERS, kind):
         for caller in ("bare", "qualified")
         for target in ("Text", "Binary")
     }
+
+
+def test_declared_tables_on_the_current_receiver_keep_their_constructor_links(tmp_path: Path) -> None:
+    files = {
+        "users.py": """\
+class User:
+    def __init__(self, env): pass
+""",
+        "runners.py": """\
+from users import User
+
+class Runner:
+    by_attr: dict[str, type[User]]
+
+    def __init__(self, classes: dict[str, type[User]]):
+        self.classes = classes
+
+    @property
+    def by_name(self) -> dict[str, type[User]]:
+        return self.classes
+
+    def by_property(self, name):
+        return self.by_name[name](self)
+
+    def by_attribute(self, name):
+        return self.by_attr[name](self)
+
+    def by_init(self, name):
+        return self.classes[name](self)
+
+    def by_nested(self, name):
+        def spawn():
+            return self.by_name[name](self)
+        return spawn
+
+    @classmethod
+    def by_class(cls, name):
+        return cls.by_attr[name](None)
+""",
+    }
+    graph = build_python_graph(tmp_path, files)
+    edges = graph.get_edges(edge_type=EdgeType.CALLS)
+    assert {edge.source_id for edge in edges if edge.target_id == "users.py:User:Class"} == {
+        "runners.py:Runner.by_property:Method",
+        "runners.py:Runner.by_attribute:Method",
+        "runners.py:Runner.by_init:Method",
+        "runners.py:Runner.by_nested.spawn:Function",
+        "runners.py:Runner.by_class:Method",
+    }

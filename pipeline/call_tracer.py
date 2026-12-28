@@ -8449,7 +8449,12 @@ def _value_called(call: RawCall, classes: _ClassResolver, *, by_type: bool) -> _
     hint = call.receiver_hint or (call.scope_hints or {}).get(call.call_name)
     if hint is not None:
         head = _named_first(hint)
-        if hint[0] == "item_of" and head in call.local_names - call.local_imports and head not in (call.scope_hints or {}):
+        if (
+            hint[0] == "item_of"
+            and head in call.local_names - call.local_imports
+            and head not in (call.scope_hints or {})
+            and head not in ("self", "cls")
+        ):
             return None
         return classes.called_value(hint, call.caller_file, call.enclosing_class_id, call.scope_hints, by_type=by_type)
     if call.call_name in call.local_names or call.call_name in (call.local_defs or {}):

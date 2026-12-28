@@ -3,3 +3,4 @@ Keep literal keys on imported registry calls.
 Refresh calls through direct registry subscriptions using the value at the call site.
 Refresh literal registry links after in-place dictionary writes.
 Refresh direct registry calls with a runtime key.
+Restore direct calls through declared tables on self and cls.
