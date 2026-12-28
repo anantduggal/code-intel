@@ -1175,6 +1175,7 @@ def _flatten_use(node, src: bytes, prefix: tuple[str, ...]) -> list[tuple[str, t
 # Each step asks what a module binds, as seen from the module that wrote the path.
 _Lookup = tuple[Module, str, Module, str, str]
 _Gated = TypeVar("_Gated", Item, Use)
+_T = TypeVar("_T")
 _Steps = Generator[_Lookup, tuple | None, tuple | None]
 _Name = tuple[int, str]  # a name of one module, or of one block of `use`s in a function
 _Answer = tuple[tuple | None, dict[_Name, set[int]]]  # what a lookup gave, and the names with several meanings that it met
@@ -1364,6 +1365,19 @@ class Resolver:
         else:
             self._always[key] = answer
 
+    def kept(self, answers: dict[tuple, tuple[_T, dict[_Name, set[int]]]], key: tuple, ask: Callable[[], _T]) -> _T:
+        """An answer that is worked out once under each choice, and the names with several meanings that were met for it are met each time: who asks later is
+        read again under each choice, too."""
+        if self.choice:
+            key = *key, frozenset(self.choice.items())  # one declaration can be what two names mean
+        if key not in answers:
+            outer, self.met = self.met, {}
+            answers[key] = ask(), self.met
+            self.met = outer
+        answer, met = answers[key]
+        self._meet(met)
+        return answer
+
     def _meet(self, names: dict[_Name, set[int]]) -> None:
         for name, meanings in names.items():
             self.met.setdefault(name, set()).update(meanings)
@@ -1544,14 +1558,19 @@ class Resolver:
         if self.only_built and not self.fits(self.asked_by[1], (module.crate.package, (*module.cfg, *module.gates))):
             return None
         pick = next(iter(module.items.get(name + macro) or ()), None) if macro else self._pick(self._built(module.items.get(name) or [], module.crate), ns)
+        brought_in = self._uses_of(module)
+        uses = [use for use in brought_in.named.get(name, ()) if self._counts(use, module.crate) and use.visible_from(requester)]
         if pick is not None:
             found.append((("item", pick), pick))
             if pick.kind in ("const", "static"):  # `static LOG: File` beside `static LOG: Pipe`, each under a `cfg`
                 found += [(("item", item), item) for item in module.items[name] if item is not pick and item.kind in ("const", "static") and item.gates]
+            elif pick.kind in _TYPE_KINDS and pick.gates:
+                # `type Job = ..;` or `use other::Job;` beside `struct Job`, each under a `cfg`, are other types. Structs alone are twins: one stands for all
+                types = [item for item in self._built(module.items[name], module.crate) if item is not pick and item.kind in _TYPE_KINDS and item.gates]
+                if uses or any(item.kind == "alias" for item in (pick, *types)):
+                    found += [(("item", item), item) for item in types]
         if not macro and ns != "value":
             found += [(("module", child), child) for child in module.named(name)]
-        brought_in = self._uses_of(module)
-        uses = [use for use in brought_in.named.get(name, ()) if self._counts(use, module.crate) and use.visible_from(requester)]
         several = len(found) + len(uses) > 1 and any(by.gates for by in (*(by for _target, by in found), *uses))
         for use in uses:
             if found and not several:

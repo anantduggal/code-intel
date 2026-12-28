@@ -1,0 +1,1 @@
+A Rust name that is an alias, a `use` or a type of its own under one `cfg` and another type under the next leads to each, for whichever file asks first.

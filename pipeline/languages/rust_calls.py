@@ -681,7 +681,8 @@ class CallTracer:
         self.function_impls = self._function_impls()
         self.blankets = Blankets(st, self._trait_named, self.trait_member)
         self.in_scope_of: dict[tuple, set[int]] = {}  # a module, a function with items of its own, the `use`s in force -> the traits in scope
-        self.written: dict[tuple, Ty | None] = {}  # a method, a type as it or its impl writes it, and who asks (its crate, its `cfg`s) -> that type
+        # a method, a type as it or its impl writes it, and who asks (its crate, its `cfg`s) -> that type, with the names that it met (`Resolver.kept`)
+        self.written: dict[tuple, tuple[Ty | None, dict]] = {}
         self.own_methods = OwnMethods(ctx.root, self._has_the_trait)
         self.came_from: dict[tuple, list[_Home]] = {}  # a path and where it stands -> `_where_from`
         self.all_deps = {name: package for crate in st.crates for name, package in crate.deps.items()}
@@ -779,7 +780,7 @@ class CallTracer:
                 self._begin(node, spans)
                 self.walk(node, src, 0, spans, None)
                 self.res.with_other_choices(met, lambda node=node: self.walk(node, src, 0, spans, None))
-                for (caller_id, line, _start), targets in self.places.items():
+                for (caller_id, line, _at), targets in self.places.items():
                     for target in targets if len(targets) > 1 else ():
                         edge = self.seen[caller_id, target, line]
                         edge.metadata = {**(edge.metadata or {}), "cfg_twin": True}
@@ -1057,7 +1058,8 @@ class CallTracer:
             return
         callee, tier, extra = self.resolve_call(node, src, frame, cache)
         if callee is not None and callee.kind in _CALLABLE and callee.node_id:
-            self.edge(frame.caller, callee, tier, line0 + _callee_line(node) + 1, extra, node.start_byte)
+            at = self._byte_in_the_file(node.end_byte - 1, src) if self.places is not None else 0  # the words of each macro are a text of their own
+            self.edge(frame.caller, callee, tier, line0 + _callee_line(node) + 1, extra, at)
         elif callee is None or callee.kind in CONSTANTS:
             fn = _callee_of(node)
             last = fn if fn is None or fn.type == "identifier" else fn.child_by_field_name("name")
@@ -2155,9 +2157,7 @@ class CallTracer:
         """The type that a method or the head of its impl writes: n impls of one trait are asked again by each of n calls."""
         crate, *under = self.asker
         key = id(method), text, self_ty is None, id(crate), *under
-        if key not in self.written:
-            self.written[key] = self.ty_text(text, Scope(method.module, method.generics, self_ty() if self_ty is not None else None))
-        return self.written[key]
+        return self.res.kept(self.written, key, lambda: self.ty_text(text, Scope(method.module, method.generics, self_ty() if self_ty is not None else None)))
 
     def _is_the_trait_s(self, method: Item, i: int, given: int) -> bool:
         """Whether a method takes there what its impl gives the trait as an argument: the `X` of `impl From<X>`."""
@@ -2195,10 +2195,11 @@ class CallTracer:
     def tier(self, frame: Frame, item) -> str:
         return "same_file" if self.file_of.get(id(item)) == self.path else "import_resolved"
 
-    def edge(self, caller: str, callee, tier: str, line: int, extra: dict, start: int) -> None:
+    def edge(self, caller: str, callee, tier: str, line: int, extra: dict, at: int) -> None:
+        """``at``: where the call ends, asked while a function is read under each `cfg`. All calls of a chain, `a().b()`, begin at one place."""
         if beside := extra.get("beside", ()):  # which of them it is, the code does not say
             for one in (callee, *beside):
-                self.edge(caller, one, tier, line, {**{k: v for k, v in extra.items() if k != "beside"}, "one_of": len(beside) + 1}, start)
+                self.edge(caller, one, tier, line, {**{k: v for k, v in extra.items() if k != "beside"}, "one_of": len(beside) + 1}, at)
             return
         if self.ref_only:
             self.ref(caller, callee)
@@ -2212,7 +2213,7 @@ class CallTracer:
         for target in alike:
             key = (caller, target.node_id, line)
             if target.node_id and self.places is not None:
-                self.places[caller, line, start].add(target.node_id)
+                self.places[caller, line, at].add(target.node_id)
             if target.node_id:
                 self._by_a_test(caller, target.node_id)
             known = self.seen.get(key)
