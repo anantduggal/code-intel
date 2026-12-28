@@ -3,7 +3,8 @@
 `code-intel review` reviews a change with the code graph. It builds the graph of both sides of the diff in memory
 (cached by git tree) and compares them, so every finding is a fact about the code with `path:line` evidence,
 including the call sites in files the change never touched. It needs no graph database: it reads both commits from
-git. An exact cache hit reuses that tree. For a missing base, review starts from the graph that the fewest files differ
+git. An exact cache hit reuses that tree. A review by Codex in the terminal shows nothing of what code is unused, so it leaves that
+out of the graphs that it keeps, and the next review that needs it adds it once. For a missing base, review starts from the graph that the fewest files differ
 from, of all that are kept for the repository: those of earlier reviews, and those of `code-intel build` and of the
 questions since, on any branch and with uncommitted edits, too. Only the files that differ are read again.
 For a missing head, it applies the diff to a private copy of the base, even with `--no-cache`.

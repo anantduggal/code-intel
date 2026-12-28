@@ -1902,12 +1902,12 @@ def _subclass_index(graph: KnowledgeGraph) -> dict[str, set[str]]:
     return subclasses
 
 
-@repo_files.whole_graph_stage
 def detect_dead_code(
     graph: KnowledgeGraph,
     repo_path: Path,
     classifiers: list[Classifier] | None = None,
     frontend_root: Path | None = None,
+    judged: bool = True,
 ) -> KnowledgeGraph:
     """Detect dead, suspected, and deprecated symbols.
 
@@ -1917,10 +1917,44 @@ def detect_dead_code(
         classifiers: Optional list of alive classifiers. Defaults to
             DEFAULT_CLASSIFIERS if not provided.
         frontend_root: The ``--frontend`` repository, whose files the graph holds under ``frontend/``.
+        judged: False where nobody asks who is dead: then only the symbols with a way in are marked, with their ``alive_reason``.
 
     Returns:
         The same KnowledgeGraph with dead_status metadata on every symbol node.
     """
+    ways = ways_in(graph, repo_path, classifiers, frontend_root)
+    if judged:
+        return who_is_dead(ways)
+    for nid in ways.alive.keys() - ways.deprecated.keys():  # it keeps this reason in the second half, which judges only what nothing in use leads to
+        node = ways.symbols[nid]
+        node.metadata = {**(node.metadata or {}), "alive_reason": ways.alive[nid]}
+    return graph
+
+
+@dataclass(frozen=True)
+class Ways:
+    """What the first half of the search has found, for the second one (:func:`who_is_dead`)."""
+
+    graph: KnowledgeGraph
+    repo_path: Path
+    roots: list[tuple[str, Path]]
+    files: list[Node]
+    symbols: dict[str, Node]
+    alive: dict[str, str]  # symbol -> the way in
+    not_imported: dict[str, str]
+    offered: dict[str, str]
+    deprecated: dict[str, str]
+
+
+@repo_files.whole_graph_stage
+def ways_in(
+    graph: KnowledgeGraph,
+    repo_path: Path,
+    classifiers: list[Classifier] | None = None,
+    frontend_root: Path | None = None,
+) -> Ways:
+    """The first half of :func:`detect_dead_code`: where somebody from outside comes in, as an entry that is declared, a handler of a framework
+    or an export, and what is deprecated."""
     active_classifiers = classifiers if classifiers is not None else DEFAULT_CLASSIFIERS
     roots = [("", repo_path)] + ([("frontend/", frontend_root)] if frontend_root is not None else [])
 
@@ -1942,66 +1976,6 @@ def detect_dead_code(
             symbol_ids.add(node.id)
 
     logger.info("Dead code detection: %d symbols", len(symbol_ids))
-
-    # 2. Build inverted CALLS index (DEAD-001)
-    callers_of: dict[str, set[str]] = defaultdict(set)
-    caller_confidence: dict[tuple[str, str], float] = {}
-    for edge in _direct_calls(graph):
-        callers_of[edge.target_id].add(edge.source_id)
-        caller_confidence[(edge.source_id, edge.target_id)] = edge.confidence
-    for user, used, confidence in _implied_uses(graph):
-        callers_of[used].add(user)
-        caller_confidence.setdefault((user, used), confidence)
-    file_ids = {node.file_path: node.id for node in files}
-    idle = {(n.file_path, name): set(lines) for n in files for name, lines in (n.metadata or {}).get(IDLE_LINES, {}).items()}
-    # A symbol passed on, a constant read, or a class named as a type, is used by whoever does so.
-    for edge in chain(graph.get_edges(edge_type=EdgeType.REFERENCES), graph.get_edges(edge_type=EdgeType.USES_TYPE)):
-        if edge.metadata.get("call_type") == "path":  # a path in a string: the name-read rule judges it, and says where it stands
-            continue
-        target = symbol_by_id.get(edge.target_id)
-        if target is not None and (lines := idle.get((target.file_path, target.name))) and edge.source_id.startswith(f"{target.file_path}:"):
-            if set() < {place[0] for place in places_of(edge.metadata)} <= lines:
-                continue  # ``export default Card``, ``Card.displayName = "Card"``
-        used = target if edge.type == EdgeType.REFERENCES else None
-        if used is not None and used.kind == NodeKind.CONSTANT and is_python(used):
-            continue  # the name-read rule judges it, by every read of its name, also where no link can say whose it is
-        user, source = symbol_by_id.get(edge.source_id) if edge.type == EdgeType.REFERENCES else None, edge.source_id
-        if user is not None and user.kind == NodeKind.CONSTANT and is_python(user):
-            source = file_ids[user.file_path]  # ``TABLE = {"a": table}``: the file runs that line, whoever asks for TABLE, a framework too
-        callers_of[edge.target_id].add(source)
-        pair = (source, edge.target_id)
-        caller_confidence[pair] = max(caller_confidence.get(pair, 0.0), edge.confidence)
-    # 2a. Uses a language plug-in sees that are not calls (a Rust function passed as a value, a call written in a
-    # macro body): metadata["dead_code_refs"] lists the symbols a node keeps alive while it is alive itself
-    # (docs/decisions/0060-plugin-dead-code-roots.md)
-    for node in graph.iter_nodes():
-        for target in (node.metadata or {}).get("dead_code_refs") or ():
-            callers_of[target].add(node.id)
-            caller_confidence[(node.id, target)] = 1.0  # also where a possible call names the same two
-    for user, target in import_liveness(graph, files, (mount for mount, _ in roots)):
-        callers_of[target].add(user)
-        caller_confidence[(user, target)] = 1.0
-    # A macro call outside of any function has its file as the user, and the file is no test: what only its test modules use has a user of its own.
-    tests_of_a_file = set[str]()
-    for file in files:
-        for target in (file.metadata or {}).get("used_by_tests") or ():
-            tests = f"{file.id}#tests"
-            tests_of_a_file.add(tests)
-            callers_of[target].discard(file.id)
-            callers_of[target].add(tests)
-            caller_confidence[(tests, target)] = 1.0
-    loaded, perhaps_loaded = loaded_exports(graph)
-    sources = [node.file_path for node in graph.iter_nodes() if node.kind == NodeKind.FILE and is_module(node)]
-    given, perhaps_given = handed_over(graph, [*given_paths(graph), *config_paths(roots, sources)])
-    perhaps_loaded = perhaps_given | perhaps_loaded
-    for loader, targets in loaded.items():
-        for target in targets:
-            callers_of[target].add(loader)
-            caller_confidence[(loader, target)] = 1.0
-    # A symbol's use of itself keeps nothing alive: a function only it calls (recursion) is as dead as one nothing
-    # calls. The Python tracer records no such edge; the C, C++ and Rust plug-ins do, as their compilers' indexes do.
-    for nid, users in callers_of.items():
-        users.discard(nid)
 
     # 2b. Pre-compute indices for expensive classifiers (Phase 19 perf fix)
     # Pydantic: set of method IDs defined by Pydantic classes
@@ -2100,6 +2074,77 @@ def detect_dead_code(
     for nid, reason in overrides.items():
         alive_reasons.setdefault(nid, reason)
 
+    logger.info("Alive classifications: %d", len(alive_reasons))
+    deprecated = _detect_deprecated(symbol_ids, symbol_by_id, repo_path, graph)
+    return Ways(graph, repo_path, roots, files, symbol_by_id, alive_reasons, not_imported, offered, deprecated)
+
+
+@repo_files.whole_graph_stage
+def who_is_dead(ways: Ways) -> KnowledgeGraph:
+    """The second half of :func:`detect_dead_code`: what nothing in use leads to."""
+    graph, repo_path, roots, files, symbol_by_id = ways.graph, ways.repo_path, ways.roots, ways.files, ways.symbols
+    symbol_ids, alive_reasons, deprecated = set(symbol_by_id), dict(ways.alive), ways.deprecated
+
+    # 2. Build inverted CALLS index (DEAD-001)
+    callers_of: dict[str, set[str]] = defaultdict(set)
+    caller_confidence: dict[tuple[str, str], float] = {}
+    for edge in _direct_calls(graph):
+        callers_of[edge.target_id].add(edge.source_id)
+        caller_confidence[(edge.source_id, edge.target_id)] = edge.confidence
+    for user, used, confidence in _implied_uses(graph):
+        callers_of[used].add(user)
+        caller_confidence.setdefault((user, used), confidence)
+    file_ids = {node.file_path: node.id for node in files}
+    idle = {(n.file_path, name): set(lines) for n in files for name, lines in (n.metadata or {}).get(IDLE_LINES, {}).items()}
+    # A symbol passed on, a constant read, or a class named as a type, is used by whoever does so.
+    for edge in chain(graph.get_edges(edge_type=EdgeType.REFERENCES), graph.get_edges(edge_type=EdgeType.USES_TYPE)):
+        if edge.metadata.get("call_type") == "path":  # a path in a string: the name-read rule judges it, and says where it stands
+            continue
+        target = symbol_by_id.get(edge.target_id)
+        if target is not None and (lines := idle.get((target.file_path, target.name))) and edge.source_id.startswith(f"{target.file_path}:"):
+            if set() < {place[0] for place in places_of(edge.metadata)} <= lines:
+                continue  # ``export default Card``, ``Card.displayName = "Card"``
+        used = target if edge.type == EdgeType.REFERENCES else None
+        if used is not None and used.kind == NodeKind.CONSTANT and is_python(used):
+            continue  # the name-read rule judges it, by every read of its name, also where no link can say whose it is
+        user, source = symbol_by_id.get(edge.source_id) if edge.type == EdgeType.REFERENCES else None, edge.source_id
+        if user is not None and user.kind == NodeKind.CONSTANT and is_python(user):
+            source = file_ids[user.file_path]  # ``TABLE = {"a": table}``: the file runs that line, whoever asks for TABLE, a framework too
+        callers_of[edge.target_id].add(source)
+        pair = (source, edge.target_id)
+        caller_confidence[pair] = max(caller_confidence.get(pair, 0.0), edge.confidence)
+    # 2a. Uses a language plug-in sees that are not calls (a Rust function passed as a value, a call written in a
+    # macro body): metadata["dead_code_refs"] lists the symbols a node keeps alive while it is alive itself
+    # (docs/decisions/0060-plugin-dead-code-roots.md)
+    for node in graph.iter_nodes():
+        for target in (node.metadata or {}).get("dead_code_refs") or ():
+            callers_of[target].add(node.id)
+            caller_confidence[(node.id, target)] = 1.0  # also where a possible call names the same two
+    for user, target in import_liveness(graph, files, (mount for mount, _ in roots)):
+        callers_of[target].add(user)
+        caller_confidence[(user, target)] = 1.0
+    # A macro call outside of any function has its file as the user, and the file is no test: what only its test modules use has a user of its own.
+    tests_of_a_file = set[str]()
+    for file in files:
+        for target in (file.metadata or {}).get("used_by_tests") or ():
+            tests = f"{file.id}#tests"
+            tests_of_a_file.add(tests)
+            callers_of[target].discard(file.id)
+            callers_of[target].add(tests)
+            caller_confidence[(tests, target)] = 1.0
+    loaded, perhaps_loaded = loaded_exports(graph)
+    sources = [node.file_path for node in graph.iter_nodes() if node.kind == NodeKind.FILE and is_module(node)]
+    given, perhaps_given = handed_over(graph, [*given_paths(graph), *config_paths(roots, sources)])
+    perhaps_loaded = perhaps_given | perhaps_loaded
+    for loader, targets in loaded.items():
+        for target in targets:
+            callers_of[target].add(loader)
+            caller_confidence[(loader, target)] = 1.0
+    # A symbol's use of itself keeps nothing alive: a function only it calls (recursion) is as dead as one nothing
+    # calls. The Python tracer records no such edge; the C, C++ and Rust plug-ins do, as their compilers' indexes do.
+    for nid, users in callers_of.items():
+        users.discard(nid)
+
     # Nor does a special method keep its own class alive (``isinstance(other, Pair)`` in ``Pair.__eq__``): Python calls it on an
     # object of the class, so somebody else must have made one.
     for method, cls in _method_classes(graph).items():
@@ -2113,8 +2158,6 @@ def detect_dead_code(
         for nid, node in symbol_by_id.items()
         if nid not in alive_reasons and isinstance(reason := (node.metadata or {}).get("dead_code_unsure"), str)
     }
-
-    logger.info("Alive classifications: %d", len(alive_reasons))
 
     for nid, reason in given.items():  # a package has them, and calls what it wants
         if nid in symbol_by_id:
@@ -2153,7 +2196,7 @@ def detect_dead_code(
     # it: at most suspected
     in_pages = named_in_pages((n for nid in found.candidates if is_ts(n := symbol_by_id[nid])), roots)
     # dead_detail -> symbol -> reason; the first that has a symbol knows most of it
-    perhaps = {"perhaps_loaded": perhaps_loaded, "named_in_page": in_pages, "file_not_imported": not_imported, "offered": offered}
+    perhaps = {"perhaps_loaded": perhaps_loaded, "named_in_page": in_pages, "file_not_imported": ways.not_imported, "offered": ways.offered}
     detail_of = {nid: detail for detail, those in reversed(perhaps.items()) for nid in those if nid in found.candidates}
     perhaps_loaded = {nid: perhaps[detail][nid] for nid, detail in detail_of.items()}
     others = {nid: symbol_by_id[nid] for nid in found.candidates - perhaps_loaded.keys()}
@@ -2185,10 +2228,7 @@ def detect_dead_code(
         if not callers_of.get(nid, set()) - dead_candidates:
             suspected[nid] = reason
 
-    # 7. Deprecated detection
-    deprecated = _detect_deprecated(symbol_ids, symbol_by_id, repo_path, graph)
-
-    # 7b. Compare forward vs bottom-up classifications
+    # 7. Compare forward vs bottom-up classifications
     _compare_classifications(
         symbol_ids, forward_alive, dead_candidates, alive_reasons, callers_of, symbol_by_id
     )
