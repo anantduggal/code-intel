@@ -1,0 +1,1 @@
+TypeScript File symbols keep NestJS framework_notes so a service edit can reuse the declarations and route inputs of unchanged files.

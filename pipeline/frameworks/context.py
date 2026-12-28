@@ -84,6 +84,10 @@ class FileCache:
     scans: dict[str, Mapping[str, object]] = field(default_factory=dict)  # plug-in id -> file -> what it found in the text
 
 
+def _reader_name(read: Callable[[PyFile], object]) -> str:
+    return f"{read.__module__}.{read.__qualname__}"
+
+
 class FrameworkCtx:
     """One build's view for framework plug-ins.
 
@@ -448,7 +452,7 @@ class FrameworkCtx:
         """What a reader of ``pynotes.py`` finds in a Python file: taken from the File node, where the last build has noted it and
         the file is as it was (a changed file has a new node), else read now. It is kept under the reader's module and name, as a plug-in from
         outside may have a reader of the same name."""
-        asked, reader = self._asked[graph_path], f"{read.__module__}.{read.__qualname__}"
+        asked, reader = self._asked[graph_path], _reader_name(read)
         if reader not in asked:
             kept = self.noted(graph_path).get(FRAMEWORK_NOTES, {})
             if reader in kept:
@@ -457,6 +461,16 @@ class FrameworkCtx:
                 tree = partial(self.tree, graph_path, "python")
                 asked[reader] = read(PyFile(graph_path, self.source(graph_path) or b"", lambda: t.root_node if (t := tree()) else None))
         return asked[reader]
+
+    def discard_unread_notes(self, read: Callable[[PyFile], object]) -> bool:
+        """Drop this reader's notes for failed reads, including failures while resolving a previously noted file."""
+        reader = _reader_name(read)
+        dropped = False
+        for path, source in self._sources.items():
+            if source is None and reader in self._asked.get(path, {}):
+                del self._asked[path][reader]
+                dropped = True
+        return dropped
 
     def keep_notes(self) -> None:
         """Note what was asked with each File node, and nothing else: so an update leaves what a build from nothing does."""

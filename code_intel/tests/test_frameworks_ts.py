@@ -6,8 +6,10 @@ so the frontend root reaches the framework stage the way a user's build passes i
 
 from __future__ import annotations
 
+import gc
 import subprocess
 import textwrap
+import weakref
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -18,11 +20,15 @@ pytest.importorskip("tree_sitter_typescript")
 
 from click.testing import CliRunner
 
+import pipeline
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.graph_diff import load_graph
-from pipeline.frameworks import routes, ts_next, tsast
+from code_intel.tests.differential import Repo, build, load, stored_db_diff
+from pipeline import file_state
+from pipeline.frameworks import context, routes, ts_nest_apps, ts_next, tsast
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.ts_express import ExpressPlugin
 from pipeline.frameworks.ts_next import NextPlugin
@@ -179,6 +185,224 @@ NEST = {
         }
     """,
 }
+
+
+def test_nest_releases_its_route_reader_after_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    readers: list[weakref.ref[FrameworkCtx]] = []
+    fronts = ts_nest_apps.NestApps.fronts
+
+    def watched(apps: ts_nest_apps.NestApps, controller: ts_nest_apps.ClassAt):
+        readers.append(weakref.ref(apps.ctx))
+        return fronts(apps, controller)
+
+    monkeypatch.setattr(ts_nest_apps.NestApps, "fronts", watched)
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        files = dict(NEST)
+        files["src/main.ts"] = files["src/main.ts"].replace(
+            'setGlobalPrefix("api")', 'setGlobalPrefix("api", { exclude: ["//orders".slice(1).substring(1)] })'
+        )
+        assert _routes(_build(tmp_path, files))["GET", "/orders"]
+        assert readers and all(reader() is None for reader in readers)
+    finally:
+        if enabled:
+            gc.enable()
+
+
+def _same_store(db: Path, fresh: Path) -> None:
+    assert stored_db_diff(db, fresh) == ""
+    stores = [GraphStore(path) for path in (db, fresh)]
+    try:
+        for store in stores:
+            store.init_db(read_only=True)
+        for sql in ("SELECT * FROM FileWords ORDER BY path", "SELECT * FROM Kept ORDER BY name"):
+            assert stores[0].query(sql) == stores[1].query(sql)
+    finally:
+        for store in stores:
+            store.close()
+
+
+def _nest_with_setup() -> dict[str, str]:
+    files = dict(NEST)
+    files[".code-intel.toml"] = '[frameworks]\nenabled = ["nestjs"]\n'
+    files["src/setup.ts"] = 'export function setup(app) { app.setGlobalPrefix("api"); }\n'
+    files["src/main.ts"] = 'import { setup } from "./setup";\n' + files["src/main.ts"].replace('app.setGlobalPrefix("api")', "setup(app)")
+    files.update({f"src/item{n}.ts": f"export const item{n} = {n};\n" for n in range(8)})
+    return files
+
+
+@pytest.mark.parametrize("during_update", [False, True])
+def test_nest_rechecks_unreadable_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_update: bool) -> None:
+    monkeypatch.setattr(file_state, "CLOCK_TICK_NS", 0)
+    repo = Repo(tmp_path / "repo")
+    files = _nest_with_setup()
+    files["src/empty.ts"] = ""
+    for path, text in files.items():
+        repo.write(path, text)
+    repo.commit("before")
+    db, fresh = tmp_path / "db" / "graph.db", tmp_path / "fresh" / "graph.db"
+    if during_update:
+        build(repo.path, db, incremental=False)
+        assert _routes(load(db))["GET", "/api/orders"]
+        repo.write("src/new.ts", "export const added = true;\n")
+        repo.commit("force route resolution")
+
+    read = context.read_source
+    failed = False
+
+    def fail_once(path: Path) -> bytes:
+        nonlocal failed
+        if path.name == "setup.ts" and not failed:
+            failed = True
+            raise OSError("transient read failure")
+        return read(path)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(context, "read_source", fail_once)
+        output = build(repo.path, db, incremental=during_update)
+    if during_update:
+        assert "Incremental build complete" in output
+    incomplete = load(db)
+    assert failed and _routes(incomplete)["GET", "/orders"]
+    service = "src/orders.service.ts"
+    repo.write(service, files[service].replace("return []", "return [1]"))
+    repo.commit("edit service")
+    assert "Incremental build complete" in build(repo.path, db, incremental=True)
+    build(repo.path, fresh, incremental=False)
+    assert _routes(load(fresh))["GET", "/api/orders"]
+    assert _routes(load(db)) == _routes(load(fresh))
+    _same_store(db, fresh)
+
+    def notes(name: str) -> dict:
+        return _meta(incomplete, f"src/{name}:{name}:File").get(context.FRAMEWORK_NOTES, {})
+
+    assert not notes("setup.ts")
+    assert next(iter(notes("empty.ts").values())) == {"nest": False, "app_words": []}
+    assert "inputs" not in next(iter(notes("orders.controller.ts").values()))
+
+
+@pytest.mark.parametrize("edit", ["body", "prefix", "missing", "shadow", "rename", "delete", "writer", "upgrade", "middleware", "start"])
+def test_nest_update_reuses_unchanged_controller_declarations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edit: str) -> None:
+    monkeypatch.setattr(file_state, "CLOCK_TICK_NS", 0)  # FileWords trusts the same stamps in both builds
+    repo = Repo(tmp_path / "repo")
+    controller = "src/orders.controller.ts"
+    helper, service = "src/setup.ts", "src/orders.service.ts"
+    files = _nest_with_setup()
+    if edit == "middleware":
+        files["src/app.module.ts"] = files["src/app.module.ts"].replace(
+            "AppModule {}", "AppModule { init() {} initialize() {} configure(res) { this.init(); this.initialize(); res.status(201); } }"
+        )
+    if edit == "start":
+        files["src/extra.ts"] = (
+            'import { NestFactory as Make } from "@nestjs/core";\nimport { AppModule } from "./app.module";\n'
+            'import { start } from "./start";\nasync function more() { const app = await Make.create(AppModule); start(app); }\nmore();\n'
+        )
+        files["src/start.ts"] = "export function start(app) { const alias = app; }\n"
+        files["src/router.ts"] = 'import { RouterModule as Routes } from "@nestjs/core";\nexport const routing = Routes.register([]);\n'
+    if edit == "writer":
+        files[controller] = 'import { API } from "./paths";\n' + files[controller].replace('@Get(":id")', "@Get(API.order)")
+        files["src/paths.ts"] = 'export const API = { order: ":id" };\n'
+    if edit in {"missing", "shadow", "rename", "delete"}:
+        files[controller] = 'import { ORDER_ID } from "./paths";\n' + files[controller].replace('@Get(":id")', "@Get(ORDER_ID)")
+        if edit != "missing":
+            files["src/paths/index.ts"] = 'export const ORDER_ID = "older";\n'
+    for path, text in files.items():
+        repo.write(path, text)
+    repo.commit("before")
+    db, fresh = tmp_path / "db" / "graph.db", tmp_path / "fresh" / "graph.db"
+    reads: list[str] = []
+    walks: list[str] = []
+    trees: set[str] = set()
+    find = TsIndex.find
+    source = FrameworkCtx.source
+    tree = FrameworkCtx.tree
+    places = ts_nest_apps._Origins.places
+    probes: dict[str, list[set[str]]] = {}
+
+    def searched(origins: ts_nest_apps._Origins, file: str, names: set[str]):
+        if file in {"src/extra.ts", "src/start.ts", "src/router.ts"}:
+            probes.setdefault(file, []).append(names)
+        return places(origins, file, names)
+
+    def opened(ctx: FrameworkCtx, graph_path: str, language: str = "python"):
+        if language == "typescript":
+            trees.add(graph_path)
+        return tree(ctx, graph_path, language)
+
+    def cold(ctx: FrameworkCtx, graph_path: str) -> bytes | None:
+        if graph_path not in ctx.file_cache.sources and graph_path.endswith(".ts"):
+            reads.append(graph_path)
+        return source(ctx, graph_path)
+
+    def count(index: TsIndex, file_path: str, types: set[str] | frozenset[str]) -> list[object]:
+        if "class_declaration" in types:
+            walks.append(file_path)
+        return find(index, file_path, types)
+
+    monkeypatch.setattr(TsIndex, "find", count)
+    monkeypatch.setattr(FrameworkCtx, "source", cold)
+    monkeypatch.setattr(FrameworkCtx, "tree", opened)
+    monkeypatch.setattr(ts_nest_apps._Origins, "places", searched)
+    if edit == "upgrade":
+        with monkeypatch.context() as old:
+            old.setattr(pipeline, "GRAPH_FORMAT", pipeline.GRAPH_FORMAT - 1)
+            old.setattr(FrameworkCtx, "keep_notes", lambda ctx: None)
+            build(repo.path, db, incremental=False)
+        assert "different format" in build(repo.path, db, incremental=True)
+    else:
+        build(repo.path, db, incremental=False)
+    before = _routes(load(db))
+    assert controller in walks and controller in reads and before["GET", "/api/orders"]
+    assert helper in reads
+    if edit == "missing":
+        assert ("GET", "/api/orders/{id}") not in before
+    if edit == "writer":
+        assert before["GET", "/api/orders/{id}"]
+    if edit in {"shadow", "rename", "delete"}:
+        assert before["GET", "/api/orders/older"]
+    walks.clear()
+    reads.clear()
+    trees.clear()
+    probes.clear()
+    if edit in {"body", "upgrade"}:
+        repo.write(service, files[service].replace("return []", "return [1]"))
+    elif edit == "middleware":
+        repo.write("src/app.module.ts", files["src/app.module.ts"].replace("status(201)", "status(202)"))
+    elif edit == "start":
+        assert ("GET", "/orders") not in before
+        repo.write("src/start.ts", files["src/start.ts"].replace(" = app;", " = app; alias.init();"))
+    elif edit == "writer":
+        repo.write("src/item0.ts", 'import { API } from "./paths";\nAPI.order = "new";\n')
+    elif edit == "prefix":
+        repo.write(helper, files[helper].replace('"api"', '"shop"'))
+    elif edit == "rename":
+        repo.git("mv", "src/paths/index.ts", "src/moved.ts")
+    elif edit == "delete":
+        repo.git("rm", "src/paths/index.ts")
+    else:
+        repo.write("src/paths.ts", 'export const ORDER_ID = ":id";\n')
+    repo.commit("after")
+    assert "Incremental build complete" in build(repo.path, db, incremental=True)
+    updated = {"source": reads.copy(), "classes": walks.copy(), "trees": sorted(trees)}
+    looked_for = {file: set.union(*groups) for file, groups in probes.items()}
+    build(repo.path, fresh, incremental=False)
+    after = _routes(load(db))
+    prefix = "shop" if edit == "prefix" else "api"
+    assert after == _routes(load(fresh))
+    assert after["GET", f"/{prefix}/orders"] == before["GET", "/api/orders"]
+    assert ("GET", "/api/orders/older") not in after
+    assert (("GET", f"/{prefix}/orders/{{id}}") in after) == (edit not in {"rename", "delete", "writer"})
+    assert (("GET", "/api/orders") in after) == (prefix == "api")
+    _same_store(db, fresh)
+    if edit == "start":
+        assert after["GET", "/orders"] == before["GET", "/api/orders"]
+        assert looked_for["src/router.ts"] == {"RouterModule"}
+        assert "init" in looked_for["src/start.ts"] and "NestFactory" not in looked_for["src/start.ts"]
+        assert "NestFactory" in looked_for["src/extra.ts"] and "setGlobalPrefix" not in looked_for["src/extra.ts"]
+    if edit in {"body", "upgrade", "middleware"}:
+        changed = "src/app.module.ts" if edit == "middleware" else service
+        assert all(set(paths) <= {changed} and len(paths) <= 1 for paths in updated.values()), updated
 
 
 def test_nest_controllers_global_prefix_and_container_roots(tmp_path: Path) -> None:
