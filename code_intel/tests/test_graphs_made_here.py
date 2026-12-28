@@ -28,7 +28,7 @@ from code_intel.freshness.revisions import resolve_graph
 from code_intel.graph import GraphReader
 from code_intel.review.snapshot import WORKTREE, SnapshotBuilder, review_cache
 from code_intel.skills import words
-from code_intel.tests.differential import load_search, stored_db_diff
+from code_intel.tests.differential import as_before_the_sums, build, load_search, stored_db_diff
 from pipeline import file_state
 
 QUESTION, UPDATE = ("--incremental", "--for-a-question"), ("--incremental",)
@@ -65,9 +65,18 @@ def _whole_builds(said: list[str]) -> int:
 
 def _hide_the_call_in_a_build(path: Path) -> None:
     _build(path)
-    with sqlite3.connect(resolve_graph(path / ".code-intel/graph.db")) as graph:
+    _take_the_calls_out(path)
+    (_published(path) / "sums.json").write_text(json.dumps(made_here.digests_of(_published(path))))  # nothing beside it says so
+
+
+def _take_the_calls_out(path: Path) -> None:
+    with sqlite3.connect(_published(path) / "graph.db") as graph:
         graph.execute("DELETE FROM Link WHERE type IN ('CALLS', 'IMPORTS')")
     graph.close()
+
+
+def _published(path: Path) -> Path:
+    return resolve_graph(path / ".code-intel/graph.db").parent
 
 
 def _hide_the_call_in_reviews(path: Path) -> None:
@@ -180,10 +189,6 @@ def test_nor_does_what_is_made_of_it(shop, theirs: Path, how: tuple[str, ...]) -
     assert callers == [1, 1], said
 
 
-def _published(path: Path) -> Path:
-    return resolve_graph(path / ".code-intel/graph.db").parent
-
-
 @pytest.mark.parametrize("with_a_graph", [True, False], ids=["beside its graph", "without a graph"])
 @pytest.mark.parametrize("how", [QUESTION, UPDATE], ids=["a question", "an update"])
 def test_nothing_of_a_brought_manifest_goes_into_an_own_graph(shop, tmp_path: Path, how: tuple[str, ...], with_a_graph: bool) -> None:
@@ -286,6 +291,57 @@ def test_where_nothing_can_be_noted_a_review_builds_and_is_right(shop) -> None:
     finally:
         shop.path.joinpath(".git").chmod(0o700)
     assert callers == [1, 1] and _whole_builds(said) == 1, said
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="a folder that nobody can write in")
+@pytest.mark.parametrize("by", ["a question", "an update"])
+def test_where_nothing_can_be_noted_a_damaged_graph_is_mended(shop, tmp_path: Path, by: str) -> None:
+    db = shop.path / ".code-intel/graph.db"
+    shop.path.joinpath(".git").chmod(0o500)
+    try:
+        _build(shop.path)
+        assert _build(shop.path, *UPDATE) == "current"
+        _take_the_calls_out(shop.path)
+        if by == "a question":
+            up_to_date(db)
+        else:
+            _build(shop.path, *UPDATE)
+    finally:
+        shop.path.joinpath(".git").chmod(0o700)
+    build(shop.path, tmp_path / "fresh/graph.db", incremental=False)
+    assert not stored_db_diff(db, tmp_path / "fresh/graph.db")
+
+
+def test_a_graph_from_before_the_sums_is_current_until_its_next_build(shop) -> None:
+    """Nothing says that it is damaged, but for a database that cannot be read."""
+    _build(shop.path)
+    before = _published(shop.path)
+    as_before_the_sums(before)
+    shutil.rmtree(shop.path / ".git/code-intel")
+    assert up_to_date(shop.path / ".code-intel/graph.db").parent == before
+    assert _build(shop.path, *UPDATE) == "current"
+    os.truncate(before / "graph.db", 5000)
+    assert _build(shop.path, *UPDATE) == "full"
+
+
+@pytest.mark.parametrize("cut", [False, True], ids=["gone", "cut short"])
+def test_a_graph_that_lost_its_sums_is_damaged(shop, tmp_path: Path, cut: bool) -> None:
+    """Its build kept some and no note, so it is none from before them."""
+    _build(shop.path)
+    shutil.rmtree(shop.path / ".git/code-intel")
+    _take_the_calls_out(shop.path)
+    sums = _published(shop.path) / "sums.json"
+    os.truncate(sums, 99) if cut else sums.unlink()
+    db = shop.path / ".code-intel/graph.db"
+    up_to_date(db)
+    build(shop.path, tmp_path / "fresh/graph.db", incremental=False)
+    assert not stored_db_diff(db, tmp_path / "fresh/graph.db")
+
+
+def test_the_note_in_the_git_folder_shows_a_graph_to_be_whole(shop) -> None:
+    _build(shop.path)
+    (_published(shop.path) / "sums.json").unlink()
+    assert _build(shop.path, *UPDATE) == "current"
 
 
 @pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="a folder that nobody can write in")
@@ -398,6 +454,51 @@ def test_what_a_service_was_paid_for_is_not_thrown_away(shop, how: tuple[str, ..
     now = _published(shop.path)
     assert now != before and {name: (now / name).read_bytes() for name in paid} == paid
     assert not [file for file in now.iterdir() if "wal" in file.name.lower()]
+
+
+@pytest.mark.parametrize("sums", [b"[" * 200_000, None], ids=["nested without an end", "a pipe"])
+def test_sums_that_a_branch_brings_stop_no_question(shop, sums: bytes | None) -> None:
+    _build(shop.path)
+    before, brought = _published(shop.path), _published(shop.path) / "sums.json"
+    shutil.rmtree(shop.path / ".git/code-intel")
+    brought.unlink()
+    if sums is None:
+        os.mkfifo(brought)
+    else:
+        brought.write_bytes(sums)
+    up_to_date(shop.path / ".code-intel/graph.db")
+    assert _published(shop.path) != before
+
+
+@pytest.mark.parametrize("beside_a_link", [False, True], ids=["in the project", "where nothing may be written"])
+@pytest.mark.parametrize("gone", ["the calls", "graph.db", "manifest.json"])
+def test_of_a_damaged_graph_what_was_paid_for_is_handed_on(
+    shop, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gone: str, beside_a_link: bool
+) -> None:
+    """But for a file that cannot be read, and then the build says so."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    _build(shop.path)
+    graph = _published(shop.path)
+    for name in ("embedding_cache_ids.json", "embedding_local_cache.npz"):
+        (graph / name).write_bytes(b"paid for")
+    if gone == "the calls":
+        _take_the_calls_out(shop.path)
+    else:
+        (graph / gone).unlink()
+    (graph / "embedding_local_cache.npz").chmod(0)
+    if beside_a_link:
+        (shop.path / ".code-intel").rename(tmp_path / "elsewhere")
+        (shop.path / ".code-intel").symlink_to(tmp_path / "elsewhere")
+    asked = CliRunner().invoke(cli, ["callers", "rate", "--repo", str(shop.path), "--json"])
+    assert [row["name"] for row in json.loads(asked.stdout)["callers"]] == ["total"]
+    said = "cannot be read and is not taken over. A build that needs what it holds makes it again; what a service made is paid for again."
+    assert f"{graph.name}/embedding_local_cache.npz {said}\n" in asked.stderr
+    now = (
+        resolve_graph(next((tmp_path / "cache/code-intel/graphs").iterdir()) / "graph.db").parent
+        if beside_a_link
+        else _published(shop.path)
+    )
+    assert (now / "embedding_cache_ids.json").read_bytes() == b"paid for" and not (now / "embedding_local_cache.npz").exists()
 
 
 def test_a_graph_of_another_project_in_the_repository_is_not_taken(git_repo) -> None:
@@ -530,6 +631,49 @@ def test_a_second_checkout_needs_its_own_proof(shop, tmp_path, monkeypatch, reas
     assert [row["name"] for row in json.loads(result.stdout)["callers"]] == ["total"]
 
 
+def test_a_checkout_that_took_a_graph_can_show_that_it_is_whole(shop, tmp_path, monkeypatch):
+    """Also without a note: its own build has kept the sums of the files beside them."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    _build(shop.path)
+    dest = tmp_path / "second"
+    shop.git("worktree", "add", "-q", "--detach", str(dest), "HEAD")
+    assert _build(dest, *QUESTION) == "incremental"
+    shutil.rmtree(shop.path / ".git/code-intel")
+    assert [_build(dest, *how) for how in (QUESTION, UPDATE)] == ["current", "current"]
+
+
+def _two_checkouts_and_the_calls_out_of_one(shop, tmp_path: Path, monkeypatch) -> Path:
+    """The damaged graph is the newer one."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    whole = tmp_path / "whole"
+    shop.git("worktree", "add", "-q", "--detach", str(whole), "HEAD")
+    for path in (whole, shop.path):
+        _build(path)
+    _take_the_calls_out(shop.path)
+    return whole
+
+
+def test_a_new_checkout_passes_over_a_damaged_graph_of_another(shop, tmp_path, monkeypatch):
+    _two_checkouts_and_the_calls_out_of_one(shop, tmp_path, monkeypatch)
+    dest = tmp_path / "third"
+    shop.git("worktree", "add", "-q", "--detach", str(dest), "HEAD")
+    first = CliRunner().invoke(cli, ["callers", "rate", "--repo", str(dest), "--json"])
+    assert [row["name"] for row in json.loads(first.stdout)["callers"]] == ["total"] and "is damaged: mending" not in first.stderr
+    assert _build(dest, *QUESTION) == "incremental"  # neither from its own one in the cache nor from the damaged one
+
+
+def test_a_damaged_graph_is_mended_from_that_of_another_checkout(shop, tmp_path, monkeypatch):
+    whole = _two_checkouts_and_the_calls_out_of_one(shop, tmp_path, monkeypatch)
+    shop.write("cart.py", FILES["cart.py"].replace("total", "checkout"))  # what the other one does not have
+    before = made_here.digests_of(_published(whole))
+    assert _build(shop.path, *QUESTION) == "incremental"
+    actual, fresh = _published(shop.path) / "graph.db", tmp_path / "fresh/graph.db"
+    build(shop.path, fresh, incremental=False)
+    assert not stored_db_diff(actual, fresh)
+    assert not any(load_search(actual).diff(load_search(fresh)).values())
+    assert made_here.digests_of(_published(whole)) == before
+
+
 def test_the_first_answer_in_a_copy_includes_a_rust_edit(shop, tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     shop.write("Cargo.toml", '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n')
@@ -607,16 +751,37 @@ def test_a_copy_leaves_older_build_answers_in_the_original_checkout(shop, tmp_pa
 
     def older_build(staging):
         (staging / "hot_graph.json").write_text("{}")
-        return made_here.digests_of(staging)
+        return made_here.keep_sums(staging)
 
     with monkeypatch.context() as old:
-        old.setattr(commands, "digests_of", older_build)
+        old.setattr(commands, "keep_sums", older_build)
         _build(shop.path)
     dest = tmp_path / "second"
     shop.git("clone", "-q", str(shop.path), str(dest))
     assert _build(dest, *QUESTION) == "incremental"
     assert (_published(shop.path) / "hot_graph.json").read_text() == "{}"
     assert not (_published(dest) / "hot_graph.json").exists()
+
+
+@pytest.mark.parametrize("sums", ["beside it", "in the note alone"])
+def test_a_file_that_this_version_leaves_out_makes_no_private_copy_a_damaged_one(shop, tmp_path, monkeypatch, sums):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    _build(shop.path)
+    graph = _published(shop.path)
+    (graph / "hot_graph.json").write_text("{}")
+    MadeHere(shop.path).note_build(graph.name, made_here.keep_sums(graph))
+    if sums != "beside it":
+        as_before_the_sums(graph)
+        MadeHere(shop.path).note_build(graph.name, made_here.digests_of(graph))
+    (shop.path / ".code-intel").rename(tmp_path / "elsewhere")
+    (shop.path / ".code-intel").symlink_to(tmp_path / "elsewhere")
+    shop.write("cart.py", FILES["cart.py"].replace("total", "checkout"))
+    asked = CliRunner().invoke(cli, ["callers", "rate", "--repo", str(shop.path), "--json"])
+    assert [row["name"] for row in json.loads(asked.stdout)["callers"]] == ["checkout"]
+    assert asked.stderr == "The code changed since the graph was built: updating it...\n"
+    [state] = (tmp_path / "cache/code-intel/graphs").iterdir()
+    assert [json.loads(line)["incremental"] for line in (state / "freshness.jsonl").read_text().splitlines()] == [True]
+    assert not list(state.rglob("hot_graph.json"))
 
 
 def test_only_words_of_changed_files_are_read_again(shop, tmp_path, monkeypatch):

@@ -52,11 +52,19 @@ def _emit_json(data: Any) -> None:
     click.echo(json.dumps(data, indent=2, default=str))
 
 
+def _say_once(note: str) -> None:
+    """On stderr. A question that met a damaged graph is asked again, and would say it again."""
+    said = click.get_current_context().meta.setdefault(f"{__name__}.said", set())
+    if note not in said:
+        said.add(note)
+        click.echo(note, err=True)
+
+
 def _resolve_or_exit(adapter: Any, symbol: str, pick: int | None, as_json: bool) -> str:
     """The one symbol that a command is about."""
     res = _resolved_or_exit(adapter, symbol, pick, as_json)
     if res.message:
-        click.echo(res.message.rstrip(), err=True)
+        _say_once(res.message.rstrip())
     return res.node_id
 
 
@@ -72,7 +80,7 @@ def _with_its_field(adapter: Any, symbol: str, pick: int | None, as_json: bool) 
         assert are_versions(versions)
         return versions, fields
     if res.message and not res.beside:
-        click.echo(res.message.rstrip(), err=True)
+        _say_once(res.message.rstrip())
     return [res.node_id], res.beside
 
 

@@ -9,7 +9,7 @@ code-intel keeps the graph current as the code changes, without blocking the age
 ```
 .code-intel/
   CURRENT                    # {"rev", "sha", "published_at"}, replaced atomically
-  graphs/<rev>/              # graph.db, manifest.json, search indexes
+  graphs/<rev>/              # graph.db, manifest.json, search indexes, and sums.json: the digests of all these
   graphs/.staging-*/         # a build in progress (never read)
   build.lock                 # one build at a time
   freshness.jsonl            # one record per publish (see "Freshness SLO")
@@ -41,6 +41,16 @@ noted, a question starts no git and opens no file for this, the first one after 
 of git, too, such as `code-intel build --incremental` in `post-commit` or `post-merge`. The note costs a build 0.05 to 0.2 s. A file that
 changes while the build runs leaves no note, and the next question compares.
 
+**A damaged graph is mended.** A file of the graph was cut off, written over or removed since its build: the first question after it, and
+`build --incremental`, find that it is not the one that the build wrote (`graphs/<rev>/sums.json`) and take an older graph that fits and
+whose files are whole, or build again. A question reads the files again for this only where their size or time is another one than the
+note has, or where the database cannot be read. A search file that has its size and time still and cannot be read is not always noticed;
+`build --incremental` mends that too. `docs`, `synthesize` and `check` end with an error on a database that cannot be read while its size
+and time are the same; `explore` opens, and its page gets that error in place of an answer. Any other question that has to read what was
+lost mends it, except where the folder of the graph may not be written. A graph from before `sums.json` counts as current until its next
+build; one kept from an earlier commit is built once more when you go back to it, unless a note in the git folder names it. Where a graph
+is damaged and no folder may be written, neither its own nor one of the user's, the question fails and says so.
+
 **It waits for edits in Go, Python, TypeScript and JavaScript.** In Rust, Java, Kotlin, C and C++ an update still takes long, so after
 an edit there it answers from the last build as before, and names the changed file on stderr. `code-intel build --incremental` brings
 it in. In a project that has such files, it also leaves everything else that needs a build of the whole graph to the next build: a
@@ -58,7 +68,7 @@ change of `go.mod` or `pyproject.toml`, a commit in which no Go, Python, TypeScr
 - A project that was moved or copied with its `.code-intel/` is asked for its own files.
 - A graph whose project is not on this machine has nothing to compare with, and answers as it was built; `--repo` says where the
   project is now. The same holds where git gives no answer, and for a revision that `--db` names by its own path
-  (`graphs/<rev>/graph.db`).
+  (`graphs/<rev>/graph.db`), which nobody mends either.
 
 ## Incremental builds
 

@@ -3,11 +3,15 @@
 Everything in ``.code-intel/`` can come with somebody else's branch, and a graph without one link hides what a change breaks. So each graph
 that was built whole here, or updated from such a one, is noted in the git folder of the repository, where nothing that is checked out can
 write. A review starts from noted graphs alone, and so does a build that updates one. What is not noted is built once more: never a wrong
-answer. Where nothing can be noted, builds still update what is there, and only reviews do without."""
+answer. Where nothing can be noted, builds still update what is there, and only reviews do without.
+
+Whether a graph is still whole is another question: the digests that say so lie beside it too (:func:`keep_sums`), and whoever brings a graph
+can bring fitting ones. They say what was damaged, never who made it."""
 
 from __future__ import annotations
 
 import contextlib
+import errno
 import functools
 import hashlib
 import io
@@ -18,7 +22,10 @@ import tempfile
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
-from code_intel.freshness.revisions import DATABASE
+import click
+
+from code_intel.db import GraphStore
+from code_intel.freshness.revisions import DATABASE, SUMS, clone_or_copy
 from code_intel.repo_top import git_env
 
 MANIFEST = "manifest.json"
@@ -38,7 +45,47 @@ def digest_of(file: Path | io.BufferedReader) -> str:
 
 def digests_of(folder: Path) -> dict[str, str]:
     """Of all files in the folder of a build that is not published yet, by their names there: nobody else has written in it."""
-    return {file.relative_to(folder).as_posix(): digest_of(file) for file in sorted(folder.rglob("*")) if file.is_file()}
+    return {
+        file.relative_to(folder).as_posix(): digest_of(file) for file in sorted(folder.rglob("*")) if file.is_file() and file.name != SUMS
+    }
+
+
+def keep_sums(staging: Path) -> dict[str, str]:
+    """:func:`digests_of` the folder of a build, kept beside its files: the last one that is written before it is published."""
+    sums = digests_of(staging)
+    (staging / SUMS).write_text(json.dumps(sums), encoding="utf-8")
+    return sums
+
+
+def _read_sums(file: Path) -> Mapping[str, str]:
+    """Nothing where there are none, or where this file is damaged itself. A branch can bring anything in its place."""
+    try:
+        sums = json.loads(file.read_text(encoding="utf-8")) if file.is_file() else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return sums if isinstance(sums, dict) else {}
+
+
+def hand_on_what_costs(graph: Path, staging: Path) -> None:
+    """The vectors and the answers of services that a build kept, by the names that it gives them: a service is paid for each again. A search
+    can rank otherwise by them; no link of the code comes from them. One that cannot be read stops no build, and is said."""
+    from code_intel.intent.models import ENRICHMENT_STATE_FILE  # all only where they are needed: a question waits for each import
+    from search.embeddings import CACHE_FILES
+    from search.local_embed import CACHE_FILE
+
+    for name in (*CACHE_FILES, CACHE_FILE, ENRICHMENT_STATE_FILE):
+        if (graph / name).is_file() and not (graph / name).is_symlink() and not (staging / name).exists():
+            try:
+                clone_or_copy(graph / name, staging / name)
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EPERM, errno.EIO):  # no room, for example
+                    raise
+                (staging / name).unlink(missing_ok=True)
+                click.echo(
+                    f"{graph / name} cannot be read and is not taken over. A build that needs what it holds makes it again; "
+                    "what a service made is paid for again.",
+                    err=True,
+                )
 
 
 class MadeHere:
@@ -101,24 +148,39 @@ class MadeHere:
             _end_old(note.parent)
 
     def _digests_of(self, revision: str) -> Mapping[str, str]:
-        try:
-            note = self._note_of(revision, "a build")
-            digests = json.loads(note.read_text(encoding="utf-8")) if note is not None else {}
-        except (OSError, ValueError):
+        if (note := self._note_of(revision, "a build")) is None:
             return {}
-        if note is not None:
-            _is_used(note)
+        digests = _read_sums(note)
+        _is_used(note)
         return digests
 
     def files_of(self, folder: Path) -> list[str] | None:
-        """The files in the *folder* of a build that are as it wrote them: what a build may take over. Not what else lies there, under any
+        """The files that the build in *folder* wrote: what a build may take over. Not what else lies there, under any
         name: SQLite applies a journal beside a database, and a disk can take ``Graph.db-wal`` for one. None for a build that is not noted, or
-        of which the graph or the manifest is another one."""
+        of which a file is another one: an update takes the others for all that there was."""
         digests = self._digests_of(folder.name)
-        if not {MANIFEST, DATABASE} <= digests.keys():
-            return None
-        same = [name for name, digest in digests.items() if _is(folder / name, digest)]
-        return same if {MANIFEST, DATABASE} <= {*same} else None
+        return [*digests] if _fit(folder, digests) else None
+
+    def sums_of(self, folder: Path) -> Mapping[str, str]:
+        """The digests of the files that the build in *folder* wrote, whoever made it: those beside them, else those of its note."""
+        return _read_sums(folder / SUMS) or self._digests_of(folder.name)
+
+    def is_whole(self, folder: Path) -> bool:
+        """Whether every file is known to be as the build in *folder* wrote it."""
+        return _fit(folder, self.sums_of(folder))
+
+    def is_damaged(self, folder: Path) -> bool:
+        """Whether a file is known to be another one. Of a graph from before the sums only a database that cannot be read is; that of another
+        format is none that this version could."""
+        from pipeline import GRAPH_FORMAT  # read at call time, as `inputs_digest` does
+        from pipeline.fingerprint import BuildManifest  # here: a question whose graph is untouched does without
+
+        if sums := self.sums_of(folder):
+            return not _fit(folder, sums)
+        manifest = BuildManifest.load(folder)
+        if manifest is None or manifest.keeps_sums:
+            return True
+        return manifest.graph_format == GRAPH_FORMAT and not GraphStore(folder / DATABASE).is_readable()
 
     def holds_file(self, file: Path) -> bool:
         """Whether *file* in the folder of a build is as that build wrote it."""
@@ -126,8 +188,12 @@ class MadeHere:
         return digest is not None and _is(file, digest)
 
     def newest_of(self, folders: Iterable[Path]) -> Path | None:
-        """The first of these builds that is noted."""
-        return next((folder for folder in folders if self.holds_file(folder / MANIFEST) and self.holds_file(folder / DATABASE)), None)
+        """The first of these builds that is noted and whole."""
+        return next((folder for folder in folders if self.files_of(folder) is not None), None)
+
+
+def _fit(folder: Path, digests: Mapping[str, str]) -> bool:
+    return {MANIFEST, DATABASE} <= digests.keys() and all(_is(folder / name, digest) for name, digest in digests.items())
 
 
 def _is_used(note: Path) -> None:
@@ -138,7 +204,7 @@ def _is_used(note: Path) -> None:
 
 def _is(file: Path, digest: str) -> bool:
     try:
-        return digest_of(file) == digest
+        return file.is_file() and digest_of(file) == digest  # a branch can name a device here
     except OSError:  # gone
         return False
 

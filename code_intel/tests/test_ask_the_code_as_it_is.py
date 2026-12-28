@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import errno
 import json
 import os
 import pickle
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -16,10 +19,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import CallToolResult, TextContent
 
@@ -28,14 +33,14 @@ from code_intel.cli import cli
 from code_intel.db import UnreadableDatabase
 from code_intel.explorer import app
 from code_intel.explorer.app import create_mcp_server, create_serve_app
-from code_intel.freshness import ask
+from code_intel.freshness import ask, made_here
 from code_intel.freshness.ask import ASKS, up_to_date
-from code_intel.freshness.revisions import DEFAULT_KEEP, RevisionStore, graph_dir, resolve_graph
+from code_intel.freshness.revisions import DEFAULT_KEEP, Revision, RevisionStore, graph_dir, resolve_graph
 from code_intel.freshness.seen import NOTE
 from code_intel.mcp.graph_state import FollowingFastMCP, GraphState
 from code_intel.mcp.stdio_server import cli as stdio
 from code_intel.tests.conftest import GitRepo as Repo
-from code_intel.tests.differential import as_it_was, build, load, load_search, stored_db_diff
+from code_intel.tests.differential import as_before_the_sums, as_it_was, build, load, load_search, stored_db_diff
 from pipeline.checker import native_program
 from pipeline.fingerprint import resolve_repo_root
 from pipeline.languages import load_plugins
@@ -500,6 +505,31 @@ def test_two_projects_have_their_graphs_in_one_folder(tmp_path: Path) -> None:
             assert _callers("lib.py:base", "--db", str(folder / f"{each}.db")) == callers[each]
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="needs a folder that this user may not write")
+@pytest.mark.parametrize("shared", [False, True], ids=["with its own state", "from when all names shared one"])
+def test_the_graph_of_an_older_version_is_not_called_damaged(repo: Repo, tmp_path: Path, shared: bool) -> None:
+    """This version cannot read its database, and it kept no sums. In a folder that may not be written it is copied, to be built again."""
+    db = tmp_path / "graphs" / "one.db"
+    build(repo.path, db, incremental=False)
+    [graph] = as_it_was(db.parent, "one.db") if shared else [graph_dir(db)]
+    if not shared:
+        (graph / "graph.db").write_bytes(b"KUZU and more")
+    as_before_the_sums(graph)
+    manifest = json.loads((graph / "manifest.json").read_text())
+    (graph / "manifest.json").write_text(json.dumps({**manifest, "graph_format": -1, "inputs_digest": "older"}))
+    shutil.rmtree(repo.path / ".git/code-intel")
+    folders = [db.parent, *(path for path in db.parent.rglob("*") if path.is_dir())]
+    for folder in folders:
+        folder.chmod(0o555)
+    try:
+        asked = CliRunner().invoke(cli, ["callers", "shop/cart.py:total:Function", "--db", str(db), "--repo", str(repo.path)])
+    finally:
+        for folder in folders:
+            folder.chmod(0o755)
+    assert asked.exit_code == 0 and "order" in asked.stdout, asked.output
+    assert "is from another version of code-intel" in asked.stderr and "is damaged:" not in asked.stderr
+
+
 def test_two_projects_with_graphs_in_one_folder_are_asked_at_once(tmp_path: Path) -> None:
     projects, folder = _two(tmp_path), tmp_path / "graphs"
     for name, project in projects.items():
@@ -769,6 +799,481 @@ def test_a_published_graph_without_its_database_is_built_again(repo: Repo, tmp_p
     assert (sorted(p.name for p in (state / "graphs").iterdir()) == before) is beside_a_link
 
 
+def _cut(graph: Path) -> None:
+    os.truncate(graph / "graph.db", (graph / "graph.db").stat().st_size // 2)
+
+
+def _without_a_call(graph: Path) -> None:
+    """SQLite finds nothing wrong with it."""
+    with contextlib.closing(sqlite3.connect(graph / "graph.db")) as file, file:
+        assert file.execute("DELETE FROM Link WHERE type = 'CALLS'").rowcount
+
+
+def _without_a_search_file(graph: Path) -> None:
+    (graph / "bm25_body.json").unlink()
+
+
+def _with_a_part_of_the_search_written_over(graph: Path) -> None:
+    """It says that no word stands anywhere, and can be read."""
+    [part] = (graph / "bm25_body.parts").glob("*.npy")
+    counts = np.load(part)
+    np.save(part, np.zeros_like(counts))
+
+
+def _by_the_disk(name: str, keep: int = 0) -> Callable[[Path], None]:
+    """No program wrote there, so the file has its size and its time still."""
+
+    def damage(graph: Path) -> None:
+        file, there = graph / name, (graph / name).stat()
+        with file.open("r+b") as f:
+            f.seek(keep)
+            f.write(bytes(there.st_size - keep))
+        os.utime(file, ns=(there.st_atime_ns, there.st_mtime_ns))
+
+    return damage
+
+
+def _answers() -> tuple[set[str], int, str]:
+    asked = CliRunner().invoke(cli, ["explain", "the", "rate", "of", "the", "tax"])
+    return _callers("shop/cart.py:total"), asked.exit_code, asked.stdout
+
+
+DAMAGE = {
+    "cut short": _cut,
+    "without a call": _without_a_call,
+    "without a search file": _without_a_search_file,
+    "with a part of the search written over": _with_a_part_of_the_search_written_over,
+    "pages that the disk lost": _by_the_disk("graph.db", 4096),
+    "a search file that the disk lost": _by_the_disk("bm25_index.json"),
+}
+
+
+@pytest.mark.parametrize("damage", DAMAGE)
+def test_the_first_question_mends_a_damaged_graph(repo: Repo, damage: str) -> None:
+    build(repo.path, _db(repo), incremental=False)
+    before = _answers()
+    assert before[:2] == ({"order"}, 0)
+    DAMAGE[damage](graph_dir(_db(repo)))
+    first = CliRunner().invoke(cli, ["explain", "the", "rate", "of", "the", "tax"])
+    assert (first.exit_code, first.stdout) == before[1:], first.output
+    assert "is damaged" in first.stderr and "code changed" not in first.stderr
+    assert _answers() == before
+
+
+@pytest.mark.parametrize("damage", ["cut short", "without a call", "without a search file"])
+def test_an_update_mends_a_damaged_graph(repo: Repo, damage: str) -> None:
+    """Also where the times of the files say nothing."""
+    build(repo.path, _db(repo), incremental=False)
+    before, graph = _answers(), graph_dir(_db(repo))
+    _timeless(DAMAGE[damage], graph)
+    build(repo.path, _db(repo), incremental=True)
+    assert graph_dir(_db(repo)) != graph and _answers() == before
+
+
+@pytest.mark.parametrize(
+    "config", [None, "", '[exclude]\npatterns = ["shop/tax.py"]\n'], ids=["no config", "an empty one", "one with patterns"]
+)
+@pytest.mark.parametrize("by", ["a question", "an update"])
+@pytest.mark.parametrize("lost", ["manifest.json", "half of manifest.json", "build_options.json"])
+def test_a_damaged_graph_is_built_again_with_its_own_options(repo: Repo, lost: str, by: str, config: str | None) -> None:
+    """Not with those of an older one that is kept, and not with none."""
+    if config is not None:
+        repo.write(".code-intel.toml", config)
+    build(repo.path, _db(repo), incremental=False)
+    options = ["--exclude", "shop/order.py", "--no-language", "typescript"]
+    assert CliRunner().invoke(cli, ["build", *options]).exit_code == 0
+    before, graph = {node.id for node in load(_db(repo)).iter_nodes()}, graph_dir(_db(repo))
+    assert not any("order" in each or each.startswith("web/") for each in before)
+    file = graph / lost.rpartition(" ")[2]
+    if lost.startswith("half"):
+        os.truncate(file, file.stat().st_size // 2)
+    else:
+        file.unlink()
+    if by == "a question":
+        assert _callers("shop/cart.py:total") == set()
+    else:
+        assert CliRunner().invoke(cli, ["build", "--incremental", *options]).exit_code == 0
+    assert graph_dir(_db(repo)) != graph and {node.id for node in load(_db(repo)).iter_nodes()} == before
+
+
+def test_each_graph_says_its_own_options_twice(repo: Repo) -> None:
+    """After an update that a question began, and after one that somebody gave no options."""
+    repo.write(".code-intel.toml", "")
+    assert CliRunner().invoke(cli, ["build", "--exclude", "shop/order.py"]).exit_code == 0
+    _new_caller(repo)
+    assert _callers("shop/cart.py:total") == {"gift"}
+    (graph_dir(_db(repo)) / "build_options.json").unlink()
+    assert _callers("shop/cart.py:total") == {"gift"}
+    assert CliRunner().invoke(cli, ["build", "--incremental"]).exit_code == 0
+    (graph_dir(_db(repo)) / "build_options.json").unlink()
+    assert _callers("shop/cart.py:total") == {"gift", "order"}
+
+
+@pytest.mark.parametrize(
+    ("alone", "odd"),
+    [
+        (False, {"frontend": 5}),
+        (False, {"exclude": "shop"}),
+        (False, {"exclude": [5]}),
+        (False, {"built_in": ["shop"]}),
+        (True, {"exclude_file": 5}),
+        (True, {"config": None}),
+    ],
+    ids=str,
+)
+def test_options_of_an_odd_shape_are_not_taken(repo: Repo, alone: bool, odd: dict[str, object]) -> None:
+    """Those in the manifest are. Where that is ``alone`` and has the odd ones, it still says which files were left out, as in a graph from
+    before the options were kept."""
+    repo.write("patterns", '[exclude]\npatterns = ["shop/order.py"]\n')
+    assert CliRunner().invoke(cli, ["build", "--config", "patterns"]).exit_code == 0
+    file, manifest = (graph_dir(_db(repo)) / name for name in ("build_options.json", "manifest.json"))
+    right = json.loads(file.read_text())
+    if alone:
+        file.unlink()
+        manifest.write_text(json.dumps({**json.loads(manifest.read_text()), "options": {**right, **odd}}))
+        right |= {"config": "", "exclude": ["shop/order.py"]}
+    else:
+        file.write_text(json.dumps({**right, **odd}))
+    assert _callers("shop/cart.py:total") == set()
+    assert json.loads((graph_dir(_db(repo)) / file.name).read_text()) == right
+
+
+@pytest.mark.parametrize("option", ["--exclude-file", "--config"])
+@pytest.mark.parametrize("lost", ["manifest.json", "build_options.json"])
+def test_a_project_that_moved_keeps_the_options_of_a_damaged_graph(
+    repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lost: str, option: str
+) -> None:
+    """The file with the patterns moved with it."""
+    repo.write("patterns", "shop/order.py\n" if option == "--exclude-file" else '[exclude]\npatterns = ["shop/order.py"]\n')
+    assert CliRunner().invoke(cli, ["build", option, "patterns"]).exit_code == 0
+    assert _callers("shop/cart.py:total") == set()
+    there = tmp_path / "there"
+    monkeypatch.chdir(tmp_path)
+    shutil.move(repo.path, there)
+    monkeypatch.chdir(there)
+    (graph_dir(there / ".code-intel/graph.db") / lost).unlink()
+    assert _callers("shop/cart.py:total") == set()
+
+
+def _timeless(damage: Callable[[Path], None], graph: Path) -> None:
+    """The damage, and each file has its time still."""
+    times = {file: file.stat().st_mtime_ns for file in graph.iterdir()}
+    damage(graph)
+    for file in graph.iterdir():
+        os.utime(file, ns=(times[file], times[file]))
+
+
+@pytest.mark.parametrize("older", ["without a call", "pages that the disk lost", "without a call, from before the sums", "whole"])
+def test_an_older_graph_takes_the_place_of_a_damaged_one_only_where_it_is_whole(repo: Repo, older: str) -> None:
+    """Two builds of the same code. No question looks at the older one any more, so nobody has seen what became of it."""
+    build(repo.path, _db(repo), incremental=False)
+    before, first = _answers(), graph_dir(_db(repo))
+    build(repo.path, _db(repo), incremental=False)
+    assert _answers() == before and graph_dir(_db(repo)) != first
+    if older != "whole":
+        _timeless(DAMAGE[older.partition(",")[0]], first)
+    if older.endswith("the sums"):
+        as_before_the_sums(first)
+        shutil.rmtree(repo.path / ".git/code-intel")
+    _cut(graph_dir(_db(repo)))
+    assert _callers("shop/cart.py:total") == before[0]
+    assert (graph_dir(_db(repo)) == first) is (older == "whole")
+    assert _answers() == before
+
+
+def test_a_kept_graph_whose_digest_is_no_text_stops_no_question(repo: Repo) -> None:
+    build(repo.path, _db(repo), incremental=False)
+    first = graph_dir(_db(repo))
+    build(repo.path, _db(repo), incremental=False)
+    (first / "sources.sha256").write_bytes(b"\xa5\xff")
+    _saved(repo)
+    assert _callers("shop/cart.py:total") == {"quote"}
+
+
+def test_a_damaged_graph_of_several_repositories_is_mended(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Their folder is in no repository, so no note of git's says what the build wrote. The older graph of the same code is damaged, too."""
+    _two(tmp_path)
+    (tmp_path / ".code-intel.toml").write_text("".join(f'[[repos]]\nname = "{name}"\npath = "{name}"\n' for name in ("one", "two")))
+    monkeypatch.chdir(tmp_path)
+    db = tmp_path / ".code-intel" / "graph.db"
+    build(tmp_path, db, incremental=False)
+    assert _callers("one/lib.py:base") == {"one_a"}
+    older = graph_dir(db)
+    build(tmp_path, db, incremental=False)
+    _timeless(_without_a_call, older)
+    _without_a_call(graph_dir(db))
+    assert _callers("one/lib.py:base") == {"one_a"}
+
+
+@pytest.mark.parametrize("sums", ["beside it", "in the note alone"])
+def test_a_damaged_graph_beside_which_nothing_may_be_written(repo: Repo, tmp_path: Path, sums: str) -> None:
+    """What is made of it in the user's cache has nothing of it. The note is of a build from before the sums."""
+    build(repo.path, _db(repo), incremental=False)
+    before, state, graph = _answers(), _db(repo).parent, graph_dir(_db(repo))
+    if sums != "beside it":
+        as_before_the_sums(graph)
+        (graph / NOTE).unlink()
+        made_here.MadeHere(repo.path).note_build(graph.name, made_here.digests_of(graph))
+    state.rename(tmp_path / "elsewhere")
+    state.symlink_to(tmp_path / "elsewhere")
+    _without_a_call(graph_dir(_db(repo)))
+    assert _answers() == before
+
+
+def test_a_damaged_copy_of_a_graph_is_mended(repo: Repo, tmp_path: Path) -> None:
+    """The note that came along says that nobody has written in the files of the first one."""
+    build(repo.path, _db(repo), incremental=False)
+    copy = tmp_path / "copy" / "graph.db"
+    shutil.copytree(_db(repo).parent, copy.parent)
+    _without_a_call(graph_dir(copy))
+    assert _callers("shop/cart.py:total", "--db", str(copy), "--repo", str(repo.path)) == {"order"}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="needs a file that this user may not read")
+@pytest.mark.parametrize("beside_a_link", [False, True], ids=["in the project", "where nothing may be written"])
+@pytest.mark.parametrize("name", ["graph.db", "names.json", "bm25_index.parts"])
+def test_a_graph_of_which_a_file_may_not_be_read_is_mended(repo: Repo, tmp_path: Path, name: str, beside_a_link: bool) -> None:
+    """Nothing of it is copied, so nothing stops at that file."""
+    build(repo.path, _db(repo), incremental=False)
+    before, state, graph = _answers(), _db(repo).parent, graph_dir(_db(repo))
+    _cut(graph)
+    (graph / name).chmod(0)
+    if beside_a_link:
+        state.rename(tmp_path / "elsewhere")
+        state.symlink_to(tmp_path / "elsewhere")
+    try:
+        assert _answers() == before
+    finally:
+        for folder in [graph, *(tmp_path / "elsewhere/graphs").glob("*")]:
+            if (folder / name).exists():
+                (folder / name).chmod(0o755)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="needs a folder that this user may not write")
+def test_a_damaged_graph_that_nothing_can_build_again(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No folder may be written, not the cache and not the temporary one."""
+    build(repo.path, _db(repo), incremental=False)
+    _without_a_call(graph_dir(_db(repo)))
+    locked = [_db(repo).parent, tmp_path / "home", tmp_path / "temporary"]
+    monkeypatch.setenv("XDG_CACHE_HOME", str(locked[1]))
+    monkeypatch.setattr("tempfile.tempdir", str(locked[2]))
+    for folder in locked:
+        folder.mkdir(exist_ok=True)
+        folder.chmod(0o555)
+    try:
+        asked, updated = (
+            CliRunner().invoke(cli, command) for command in (["callers", "shop/cart.py:total:Function"], ["build", "--incremental"])
+        )
+    finally:
+        for folder in locked:
+            folder.chmod(0o755)
+    for ended, says in ((asked, "may write neither"), (updated, "the right to write")):
+        assert ended.exit_code == 1 and isinstance(ended.exception, SystemExit), ended.output
+        assert says in ended.stderr and "`code-intel build`" in ended.stderr
+    assert not asked.stdout
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="needs a file that this user may not write")
+def test_a_question_where_another_user_made_the_lock(repo: Repo) -> None:
+    """No build can run there, so the graph of the answer is one in the user's own folder."""
+    build(repo.path, _db(repo), incremental=False)
+    lock = _db(repo).parent / "build.lock"
+    lock.chmod(0o444)
+    _without_a_call(graph_dir(_db(repo)))
+    assert _callers("shop/cart.py:total") == {"order"}
+    _saved(repo)
+    assert _callers("shop/cart.py:total") == {"quote"}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="needs a folder that this user may not write")
+@pytest.mark.parametrize("which", ["a sound graph", "a damaged one", "one that nothing vouches for"])
+def test_a_question_in_a_sandbox_that_may_write_nowhere(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, which: str) -> None:
+    """There the system has no temporary folder either. The note beside the graph is one of the version before, without times."""
+    build(repo.path, _db(repo), incremental=False)
+    graph = graph_dir(_db(repo))
+    note = json.loads((graph / NOTE).read_text())
+    own = {path: found.rpartition(" ")[0] for path, found in note["files"].items() if str(found).startswith("same ")}
+    (graph / NOTE).write_text(json.dumps({**note, "files": {**note["files"], **own}}))
+    if which == "a damaged one":
+        _without_a_call(graph)
+    elif which == "one that nothing vouches for":
+        as_before_the_sums(graph)
+        shutil.rmtree(repo.path / ".git/code-intel")
+
+    def none() -> str:
+        raise FileNotFoundError("No usable temporary directory found")
+
+    monkeypatch.setattr("tempfile.gettempdir", none)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "home"))
+    locked = [tmp_path / "home", *(path for path in (_db(repo).parent, *_db(repo).parent.rglob("*")) if path.is_dir())]
+    locked[0].mkdir()
+    for folder in locked:
+        folder.chmod(0o555)
+    try:
+        asked = CliRunner().invoke(cli, ["callers", "shop/cart.py:total:Function"])
+    finally:
+        for folder in locked:
+            folder.chmod(0o755)
+    if which == "a damaged one":
+        assert asked.exit_code == 1 and isinstance(asked.exception, SystemExit) and not asked.stdout, asked.output
+        assert asked.stderr.startswith("Error: ") and "may write neither" in asked.stderr and "`code-intel build`" in asked.stderr
+    else:
+        assert asked.exit_code == 0 and "order" in asked.stdout and not asked.stderr, asked.output
+
+
+def _refused(*more: str) -> str:
+    """What a build says that ends with one sentence."""
+    ended = CliRunner().invoke(cli, ["build", *more])
+    assert ended.exit_code == 1 and isinstance(ended.exception, SystemExit), ended.output
+    return " ".join(ended.stderr.splitlines()[-2:])
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="needs a folder that this user may not write")
+@pytest.mark.parametrize("folder", [".code-intel", ".code-intel/graphs"])  # CURRENT lies in the first, each graph in the second
+def test_an_update_that_cannot_be_published_leaves_nothing_behind(repo: Repo, folder: str) -> None:
+    build(repo.path, _db(repo), incremental=False)
+    _without_a_call(graph_dir(_db(repo)))
+    graphs = _db(repo).parent / "graphs"
+    kept = sorted(graphs.iterdir())
+    (repo.path / folder).chmod(0o555)
+    try:
+        for _ in range(2):
+            assert f"Next: give this user the right to write in {Path.cwd() / folder}, then run" in _refused("--incremental")
+            assert sorted(graphs.iterdir()) == kept
+    finally:
+        (repo.path / folder).chmod(0o755)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="needs a folder that this user may not write")
+@pytest.mark.parametrize("db", [[], ["--db", "new/one.db"]], ids=" ".join)
+def test_a_first_build_in_a_project_that_may_only_be_read(repo: Repo, db: list[str]) -> None:
+    repo.path.chmod(0o555)
+    try:
+        assert f"Next: give this user the right to write in {Path.cwd()}, then run" in _refused(*db)
+    finally:
+        repo.path.chmod(0o755)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="needs a file that this user may not read")
+@pytest.mark.parametrize(
+    ("what", "left", "asked", "right"),
+    [
+        ("a setting", 0, "to it", 0o600),
+        ("a folder of the sources", 0, "to open {}", 0o500),
+        ("git itself", 0, "to it", 0o700),
+        ("a part of the graph", 0, "to it", 0o700),
+        ("the lock", 0, "to it", 0o600),
+        ("the graph", 0, "to open {} and write in it", 0o700),
+        ("the graph", 0o444, "to open {} and write in it", 0o700),  # it may be listed and not entered
+        ("all graphs", 0, "to open {} and write in it", 0o700),
+    ],
+)
+def test_a_build_asks_for_the_right_to_what_the_system_refused(
+    repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, what: str, left: int, asked: str, right: int
+) -> None:
+    """The system names it, and it can be another thing than a file of the project, or lie behind a folder that is closed. The right that the
+    sentence asks for is enough."""
+    repo.write(".code-intel.toml", '[exclude]\npatterns = ["omit/"]\n')
+    repo.write("srv/go.mod", GO["go.mod"])
+    repo.write("srv/cart.go", GO["cart.go"])
+    build(repo.path, _db(repo), incremental=False)
+    _saved(repo)
+    refused = {
+        "a setting": repo.path / "srv/go.mod",
+        "a folder of the sources": repo.path / "srv",
+        "git itself": tmp_path / "bin/git",
+        "a part of the graph": graph_dir(_db(repo)) / "bm25_index.parts",
+        "the lock": _db(repo).parent / "build.lock",
+        "the graph": graph_dir(_db(repo)),
+        "all graphs": _db(repo).parent / "graphs",
+    }[what]
+    if what == "git itself":
+        refused.parent.mkdir()
+        refused.write_text(f'#!/bin/sh\nexec {shutil.which("git")} "$@"\n')
+        monkeypatch.setenv("PATH", str(refused.parent))
+    refused.chmod(left)
+    try:
+        said = _refused("--incremental")
+        refused.chmod(right)
+        after = CliRunner().invoke(cli, ["build", "--incremental"])
+    finally:
+        refused.chmod(0o755)
+    place = Path.cwd() / refused.relative_to(repo.path) if refused.is_relative_to(repo.path) else refused
+    assert "Permission denied" in said and f"Next: give this user the right {asked.format(place)}, then run" in said
+    assert after.exit_code == 0, after.output
+
+
+def _by_sqlite(code: int) -> sqlite3.Error:
+    exc = sqlite3.OperationalError("not stored")
+    exc.sqlite_errorcode = code
+    return exc
+
+
+@pytest.mark.parametrize(
+    ("error", "cure"),
+    [
+        (OSError("100000 requested and 4096 written"), "make room on the disk of .code-intel"),  # numpy, without a number of the system
+        (OSError(errno.ENOSPC, "No space left on device"), "make room on the disk of .code-intel"),
+        (OSError(errno.EDQUOT, "Disc quota exceeded"), "make room on the disk of .code-intel"),
+        (_by_sqlite(sqlite3.SQLITE_FULL), "make room on the disk of .code-intel"),
+        (
+            OSError(errno.EROFS, "Read-only file system", ".code-intel/graphs/new/a"),
+            "give the graph another place with `--db`, or make the disk of .code-intel/graphs/new/a writable",
+        ),
+        (_by_sqlite(sqlite3.SQLITE_READONLY), "give the graph another place with `--db`, or make .code-intel writable"),
+        (_by_sqlite(sqlite3.SQLITE_READONLY_DIRECTORY), "give the graph another place with `--db`, or make .code-intel writable"),
+    ],
+    ids=[
+        "numpy",
+        "a full disk",
+        "a full share",
+        "SQLite, full",
+        "a disk that may only be read",
+        "SQLite, only read",
+        "SQLite, a folder only read",
+    ],
+)
+def test_a_build_that_the_disk_does_not_take(repo: Repo, monkeypatch: pytest.MonkeyPatch, error: Exception, cure: str) -> None:
+    def refuse(*_args: object, **_more: object) -> None:
+        raise error
+
+    monkeypatch.setattr("search.segments.np.save", refuse)
+    said = _refused()
+    assert f"{error}. " in said and f"Next: {cure}, then run `code-intel build`" in said
+
+
+def test_a_disk_that_spoils_each_graph_is_given_one_for_a_question(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    build(repo.path, _db(repo), incremental=False)
+    really, published = RevisionStore.publish, []
+
+    def spoil(store: RevisionStore, staging: Path, sha: str = "") -> Revision:
+        published.append(really(store, staging, sha))
+        _cut(published[-1].path)
+        return published[-1]
+
+    monkeypatch.setattr(RevisionStore, "publish", spoil)
+    _cut(graph_dir(_db(repo)))
+    asked = CliRunner().invoke(cli, ["callers", "shop/cart.py:total:Function"])
+    assert asked.exit_code == 1 and "Run `code-intel build`" in asked.output
+    assert len(published) == 1
+
+
+def test_no_question_reads_a_sound_graph_to_see_that_it_is_one(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Also where it looks at the code again, for something moved there, and where it ends without an answer because it was asked wrong."""
+    build(repo.path, _db(repo), incremental=False)
+    assert _callers("shop/cart.py:total") == {"order"}
+    repo.write("letter.txt", "nothing that a graph is made of\n")
+    monkeypatch.setattr(made_here, "digest_of", lambda file: pytest.fail(f"{file} was read"))
+    assert _callers("shop/cart.py:total") == {"order"}
+    for wrong in (["pack", "nobody"], ["callers", "nobody"], ["dead", "--language", "klingon"]):
+        asked = CliRunner().invoke(cli, wrong)
+        assert asked.exit_code in (1, 2) and isinstance(asked.exception, SystemExit), asked.output
+    server = create_mcp_server(_db(repo))
+    for tool, arguments in (("callers", {}), ("no such tool", {})):
+        with pytest.raises(ToolError):
+            asyncio.run(server.call_tool(tool, arguments))
+
+
 QUESTIONS = {
     "callers": [["shop/tax.py:rate"]],
     "changes": [["shop/tax.py:rate"], ["shop/tax.py"], []],
@@ -1035,20 +1540,18 @@ def test_a_database_of_an_older_version_alone_is_named(repo: Repo, tmp_path: Pat
 
 @pytest.mark.parametrize("pages", [0, 1], ids=["from its start", "behind its first page"])
 def test_a_server_starts_with_a_damaged_graph(repo: Repo, pages: int) -> None:
-    """Only a build by hand puts it right, and nobody takes it for a graph without symbols."""
+    """The first question mends it, and nobody takes it for a graph without symbols."""
     build(repo.path, _db(repo), incremental=False)
-    file = graph_dir(_db(repo)) / "graph.db"
-    whole = file.read_bytes()
-    keep = pages * int.from_bytes(whole[16:18], "big")
-    file.write_bytes(whole[:keep] + bytes(len(whole) - keep))
+    before, file = _ask(create_mcp_server(_db(repo)), "shop/cart.py:total"), graph_dir(_db(repo)) / "graph.db"
+    assert "order" in before
+    _by_the_disk("graph.db", pages * int.from_bytes(file.read_bytes()[16:18], "big"))(file.parent)
     server = create_mcp_server(_db(repo))
-    with pytest.raises(RuntimeError, match="Run `code-intel build`"):
-        _ask(server, "shop/cart.py:total")
+    assert "callers" in {tool.name for tool in asyncio.run(server.list_tools())}
+    assert _ask(server, "shop/cart.py:total") == before
+    _cut(graph_dir(_db(repo)))
     with TestClient(create_serve_app(_db(repo)), base_url="http://localhost") as page:
         said = page.post("/api/mcp", json={"method": "tools/call", "params": {"name": "query", "arguments": {"query": "total"}}}).json()
-    assert "Run `code-intel build`" in said["error"]["message"]
-    build(repo.path, _db(repo), incremental=False)
-    assert "order" in _ask(server, "shop/cart.py:total")
+    assert "shop/cart.py:total" in said["result"]["content"][0]["text"]
 
 
 @pytest.mark.parametrize("older", [True, False], ids=["over an older one", "the first one"])

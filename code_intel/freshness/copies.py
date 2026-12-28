@@ -21,8 +21,8 @@ from pipeline.fingerprint import BuildManifest
 
 
 def _private(repo: Path) -> Path | None:
-    cache = _caches()[0]
-    if not cache.is_absolute() or cache.resolve().is_relative_to(repo):
+    cache = next(iter(_caches()), None)
+    if cache is None or not cache.is_absolute() or cache.resolve().is_relative_to(repo):
         return None
     notes = cache / "builds"
     notes.mkdir(mode=0o700, parents=True, exist_ok=True)

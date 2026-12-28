@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
+import json
 import os
 import shutil
 import stat
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, ParamSpec, TypeVar
@@ -22,10 +24,12 @@ import click
 from click.core import ParameterSource
 
 from code_intel.db import GraphStore, UnreadableDatabase
-from code_intel.freshness.made_here import MadeHere, digests_of
+from code_intel.freshness.made_here import MadeHere, hand_on_what_costs, keep_sums
 from code_intel.freshness.revisions import (
     CURRENT_FILE,
     DATABASE,
+    GRAPHS_DIR,
+    LOCK_FILE,
     STATE_DIR,
     LinkedState,
     RevisionStore,
@@ -37,7 +41,7 @@ from code_intel.freshness.revisions import (
     state_dir_of,
     state_of,
 )
-from code_intel.freshness.seen import Look, Seen, as_noted, of_the_same
+from code_intel.freshness.seen import NOTE, Look, Seen, as_noted, is_untouched, of_the_same
 from code_intel.git_settings import NO_NET, with_variables
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
 from code_intel.repo_top import CONFIG_FILENAME, as_outside_a_hook
@@ -57,7 +61,7 @@ Saw = Callable[[Seen], None]
 #: Marks a command that answers from a graph (:func:`from_the_code_as_it_is`).
 ASKS = "asks_the_code_as_it_is"
 #: What a build writes beside the database, by name: the graph's content, its search indexes (a folder each for their parts) and
-#: what it was built from.
+#: what it was built from. Not its sums, which are of that very database.
 _BESIDE = (
     "graph.pickle", "manifest.json", "build_options.json", "symbols.json", "names.json", "neighbours.npz",
     "text_representations.json", "search_manifest.json", "bm25_index.json", "bm25_index.parts", "bm25_body.json", "bm25_body.parts",
@@ -72,7 +76,7 @@ _PROJECT_FILE = "PROJECT"
 OVERTAKEN = 75
 
 
-class UpdateFailed(RuntimeError):
+class UpdateFailed(click.ClickException, RuntimeError):
     """The graph that a question needs cannot be built, for the reason that this holds."""
 
 
@@ -88,12 +92,44 @@ def from_the_code_as_it_is(command: Callable[P, R]) -> Callable[P, R]:
     def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
         db = kwargs.get("db") or Path(str(kwargs["repo"]), STATE_DIR, DATABASE)
         given = click.get_current_context().get_parameter_source("repo") not in (None, ParameterSource.DEFAULT)
-        found = up_to_date(str(db), str(kwargs["repo"]) if given else None)
+        repo, began = str(kwargs["repo"]) if given else None, datetime.now(UTC)
+        found = up_to_date(str(db), repo)
         kwargs["db"] = str(found if found.exists() else db)  # of a graph that is not there the command speaks as it was typed
-        return command(*args, **kwargs)
+        try:
+            return command(*args, **kwargs)
+        except Exception as error:
+            if not can_be_mended(error, str(db), repo, found, began):
+                raise
+            kwargs["db"] = str(up_to_date(str(db), repo))
+            return command(*args, **kwargs)
 
     setattr(wrapper, ASKS, True)
     return wrapper
+
+
+def _is_meant(error: Exception) -> bool:
+    """Whether a command ended on purpose, such as for a symbol that is not there: with an error of click's own, and not because a file of the
+    graph cannot be read."""
+    unread = any(isinstance(each, UnreadableDatabase | json.JSONDecodeError) for each in (error, error.__cause__))
+    return isinstance(error, click.ClickException | click.exceptions.Exit | click.Abort) and not unread
+
+
+def can_be_mended(error: Exception, db: str | Path, repo: str | Path | None, found: Path, began: datetime) -> bool:
+    """After an answer from the graph ``found`` failed: whether that graph is damaged, and another look can build it again. The note that it
+    was up to date goes then, for the disk itself can spoil a file and leave its time. Not a revision that ``db`` names by its own path, which
+    nobody builds again, nor one that was published since the question ``began``: the next would be no better."""
+    if _is_meant(error):
+        return False
+    db = Path(db).absolute()
+    current = RevisionStore(state_dir_of(found)).current()
+    if state_dir_of(db) != state_of(db) or (current is not None and current.published_at > began.isoformat()):
+        return False
+    root, _ = _origin(db, repo)
+    if root is None or not MadeHere(root).is_damaged(found.parent):
+        return False
+    with contextlib.suppress(OSError):
+        (found.parent / NOTE).unlink(missing_ok=True)
+    return True
 
 
 def _on_stderr(text: str) -> None:
@@ -282,11 +318,10 @@ def leaving_a_note(db: Path, root: Path, options: BuildOptions) -> Iterator[None
 def _origin(db: Path, repo: str | Path | None, first: bool = True) -> tuple[Path | None, BuildOptions]:
     """The project on this machine that the graph is of, or would be of, and what it is built with. ``repo`` and ``first`` as above."""
     from code_intel.freshness.options import BuildOptions, project_of
-    from pipeline.fingerprint import BuildManifest
 
     for graph in RevisionStore(state_of(db)).reuse_order() or [graph_dir(db)]:  # a kept one says it for one that is torn
-        if BuildManifest.load(graph) is not None:
-            return project_of(graph / DATABASE, repo), BuildOptions.of(graph)
+        if (options := BuildOptions.said_of(graph)) is not None:
+            return project_of(graph / DATABASE, repo), options
     if not first:
         raise is_gone(db)
     return project_of(db, repo), BuildOptions()
@@ -297,14 +332,18 @@ def _private(db: Path, root: Path) -> Path:
     before = RevisionStore(state_of(db))
 
     def start(own: RevisionStore) -> None:
-        published, database = before.input_dir(), before.database()
-        if published is not None and database is not None and database.exists():
-            of_our_own = MadeHere(root).files_of(published)
+        published, database, made_here = before.input_dir(), before.database(), MadeHere(root)
+        if published is not None and made_here.is_damaged(published):  # a graph is built then, and nothing else of this one goes into it
+            staging = own.stage()
+            hand_on_what_costs(published, staging)
+            own.publish(staging)
+        elif published is not None and database is not None and database.exists():
+            of_our_own = made_here.files_of(published)
             staging = own.stage(seed_from=published, only=of_our_own)
             clone_or_copy(database, staging / DATABASE)
-            written = digests_of(staging) if of_our_own is not None else {}
+            sums = keep_sums(staging) if made_here.sums_of(published) else {}  # nothing says of one without any that it is whole
             made = own.publish(staging, current.sha if (current := before.current()) else "")
-            MadeHere(root).note_build(made.rev, written)
+            made_here.note_build(made.rev, sums if of_our_own is not None else {})
 
     return _kept(root, _name_of(db), start)
 
@@ -333,6 +372,7 @@ def _in_this_version(database: Path) -> Path:
             with GraphStore(staging / DATABASE) as store:
                 store.init_db()
                 store.bulk_load(graph)
+            keep_sums(staging)
             own.publish(staging, state)
 
     kept = RevisionStore(state_of(_kept(folder, database.name.encode(), start, state))).current()
@@ -384,26 +424,34 @@ def _is_the_users(folder: Path) -> bool:
 
 
 def _caches() -> list[Path]:
-    """The user's cache folder, and one of the user's among the temporary files."""
-    temporary = Path(tempfile.gettempdir()) / f"code-intel-{os.getuid()}"
+    """The user's cache folder, and one of the user's among the temporary files, as far as there are any."""
+    temporary = [folder] if (folder := _temporary()) is not None else []
     try:
-        return [Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "code-intel", temporary]
+        return [Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "code-intel", *temporary]
     except RuntimeError:  # a user without a home
-        return [temporary]
+        return temporary
+
+
+def _temporary() -> Path | None:
+    """None where nothing may be written anywhere, as in the sandbox of an agent: Python looks for a folder by writing in it."""
+    try:
+        return Path(tempfile.gettempdir()) / f"code-intel-{os.getuid()}"
+    except FileNotFoundError:
+        return None
 
 
 def _cache() -> Path:
     """The first of them that may be written, made where it is not there. The user's own may not in many containers."""
-    *own, temporary = _caches()
-    for cache in own:
+    caches, temporary = _caches(), _temporary()
+    for cache in caches:
         with contextlib.suppress(OSError):
-            (cache / "graphs").mkdir(parents=True, exist_ok=True)
-            if os.access(cache / "graphs", os.W_OK | os.X_OK):
+            (cache / "graphs").mkdir(mode=0o700 if cache == temporary else 0o777, parents=True, exist_ok=True)
+            if os.access(cache / "graphs", os.W_OK | os.X_OK) and not (cache == temporary and cache.is_symlink()):
                 return cache
-    (temporary / "graphs").mkdir(mode=0o700, parents=True, exist_ok=True)
-    if temporary.is_symlink() or not os.access(temporary / "graphs", os.W_OK | os.X_OK):
-        raise UpdateFailed(f"{temporary} is not a folder that this user may write")
-    return temporary
+    raise UpdateFailed(
+        f"The graph has to be built, and this user may write neither beside it nor in {' or '.join(map(str, caches)) or 'any other folder'}. "
+        "Run `code-intel build` as one who may, or allow one of these folders."
+    )
 
 
 def _forget_projects_that_are_gone(graphs: Path) -> None:
@@ -417,9 +465,11 @@ def _forget_projects_that_are_gone(graphs: Path) -> None:
 def _may_write(state_dir: Path) -> bool:
     try:
         refuse_links(state_dir)
-    except LinkedState:
+    except (LinkedState, PermissionError):  # there is a link, or a folder that may not be looked into
         return False
-    return os.access(state_dir if state_dir.exists() else state_dir.parent, os.W_OK | os.X_OK)
+    lock, graphs = state_dir / LOCK_FILE, state_dir / GRAPHS_DIR
+    folders = [state_dir if state_dir.exists() else state_dir.parent, *([graphs] if graphs.exists() else [])]
+    return all(os.access(folder, os.W_OK | os.X_OK) for folder in folders) and (not lock.exists() or os.access(lock, os.W_OK))
 
 
 def _given(options: BuildOptions) -> tuple[str, tuple[str, ...], Path | None, Path | None, tuple[str, ...]]:
@@ -496,10 +546,15 @@ def _update(home: Path, root: Path, options: BuildOptions, last: Path | None, fi
     the graph that is there. ``files``: as the question has just seen them, so that the build need not look again. False, and nothing is
     built, where another build has published one since."""
     from code_intel.freshness.current import has_same_inputs
+    from pipeline.fingerprint import BuildManifest
 
     whole = last is None or not has_same_inputs(last, root, *_given(options))
+    of_other_inputs = whole and last is not None and BuildManifest.load(last) is not None
+    damaged = last is not None and not of_other_inputs and not is_untouched(last) and MadeHere(root).is_damaged(last)
     if last is None:
         why = f"Building the graph of {root}, once..."
+    elif damaged:
+        why, whole = f"The graph of {root} is damaged: mending it, once...", True
     elif whole:
         why = f"The graph of {root} is from another version of code-intel, or of other settings: building it again, once..."
     else:
@@ -519,7 +574,6 @@ def _update(home: Path, root: Path, options: BuildOptions, last: Path | None, fi
     from code_intel.cli import build  # the build's libraries: a question that finds its graph up to date does without
     from code_intel.commands import ends_with
     from pipeline.build_memory import set_aside_to_the_end
-    from pipeline.fingerprint import BuildManifest
 
     said = sys.stderr if whole else io.StringIO()
     # build.main starts a new Click context. Only the outer question knows whether this process ends with it.

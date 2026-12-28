@@ -12,8 +12,9 @@ from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from pathlib import Path
 
+from code_intel.freshness.made_here import MadeHere
 from code_intel.freshness.revisions import DATABASE
-from code_intel.freshness.seen import SAYS_THE_SAME
+from code_intel.freshness.seen import SAYS_THE_SAME, is_untouched
 from code_intel.freshness.unreadable import asked_by_a_slow_one, place, without_what_cannot_be_read
 from code_intel.profiling import stage
 from code_intel.repo_config import ConfigError
@@ -334,12 +335,20 @@ def _matching_workspace(root: Path, scan: ScanContext, candidates: Sequence[Path
         folders = manifest.looked_for.changed_folders(None)
         if waits is not None and left is not None:
             without_what_is_left(manifest, now, frozenset(), left, folders)
-            return path
-        if folders:
+        elif folders or not (changed_sources(manifest.read_files, now).is_empty and changed_beside(manifest.read_files, now).is_empty):
             continue
-        if changed_sources(manifest.read_files, now).is_empty and changed_beside(manifest.read_files, now).is_empty:
+        if _serves(path, root, published=path == candidates[0], for_a_question=left is not None):
             return path
     return None
+
+
+def _serves(graph: Path, root: Path, *, published: bool, for_a_question: bool) -> bool:
+    """Whether the files of a graph that fits are as its build wrote them. The ``published`` one serves unless it is known to be damaged, and
+    ``for_a_question`` its files are not read again where one has found it up to date and nobody has written in it since. No question reads an
+    older one, so nobody would have met what a disk did to it: it has to be known to be whole."""
+    if published:
+        return (for_a_question and is_untouched(graph)) or not MadeHere(root).is_damaged(graph)
+    return MadeHere(root).is_whole(graph)
 
 
 def _lists_several(scan: ScanContext) -> bool:
@@ -453,7 +462,7 @@ def matching_revision(
     names: list[str] | None = None,
     scanner: Scanner | None = None,
 ) -> Path | None:
-    """The first of ``candidates`` (stored graph directories) that already is what this build would produce, if any.
+    """The first of ``candidates`` (stored graph directories) that already is what this build would produce, if any, and is whole.
     ``left``: see :func:`compare`; for the first of them, the published one. An older one has to fit as a whole.
     ``names`` gets what git listed for the comparison (:func:`~pipeline.fingerprint.listed`), when one of them fits.
     ``scanner`` lists the files and looks at each, once however many ask it: a question hands it on to the build that it starts.
@@ -501,7 +510,7 @@ def matching_revision(
             own_typescript=own_typescript,
             left=for_a_question,
         )
-        if seen.current:
+        if seen.current and _serves(path, repo_path, published=path == candidates[0], for_a_question=left is not None):
             if names is not None:
                 names.append(listed(scan.scanner, mounts(scan, repo_path, frontend).values()))
             return path
