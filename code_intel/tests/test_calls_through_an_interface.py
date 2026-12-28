@@ -23,7 +23,6 @@ from code_intel.constants import MAY_RUN, EdgeType, NodeKind
 from code_intel.db import GraphStore
 from code_intel.dispatch import HeldFits, StoredFits, called_through, may_run
 from code_intel.graph import KnowledgeGraph
-from code_intel.mcp.hubs import load_hubs, save_hubs
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools import impact
 from code_intel.mcp.tools.callers import format_callers
@@ -259,13 +258,6 @@ def test_test_selection_reads_the_same_links_from_a_graph_in_memory(db):
     }
 
 
-def test_a_stored_answer_is_the_live_one(db, tmp_path):
-    save_hubs(_graph(), tmp_path)
-    hubs, _ = load_hubs(tmp_path)
-    assert DISK not in hubs or hubs[DISK] == _batch_bfs(db, DISK)
-    assert hubs[LOAD] == _batch_bfs(db, LOAD)
-
-
 def test_an_implements_link_without_the_mark_is_only_what_it_says(tmp_path):
     with GraphStore(tmp_path / "graph.db") as adapter:
         adapter.init_db()
@@ -316,16 +308,14 @@ def generated_db(generated, tmp_path_factory) -> Iterator[GraphStore]:
         yield adapter
 
 
-def test_impact_makes_no_row_for_each_caller_of_each_method(generated, generated_db, tmp_path, monkeypatch):
+def test_impact_makes_no_row_for_each_caller_of_each_method(generated_db, monkeypatch):
     rows = []
     monkeypatch.setattr(impact, "_edge_order", lambda row, order=impact._edge_order: rows.append(row) or order(row))
     monkeypatch.setattr(impact, "callee_rows", lambda *a, ask=impact.callee_rows: rows.extend(found := ask(*a)) or found)
-    save_hubs(generated, tmp_path)
     for adapter in (generated_db, ServingGraph(generated_db)):
         assert sum(map(len, _batch_bfs(adapter, _fits(0), 3).values())) == MANY - 1
         assert len(impact.callees_by_depth(adapter, _fits(0), 3)) == 2 * MANY - 1  # the places, and what fits but itself
-    walks = 2 + len(load_hubs(tmp_path)[0])
-    assert len(rows) < 3 * walks * 4 * MANY  # three steps, each link a few times: not MANY * MANY
+    assert len(rows) < 3 * 2 * 4 * MANY  # two readers, three steps, each link a few times: not MANY * MANY
 
 
 def test_searches_make_no_step_for_each_caller_of_each_method(generated, generated_db, monkeypatch):

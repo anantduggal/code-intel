@@ -931,6 +931,9 @@ def test_a_graph_of_an_older_version_that_nothing_can_build_again(
     """A server in a container has the graph of its project and not the project. After an upgrade it answers from that graph."""
     kept = tmp_path / "kept" / "graph.db"
     _from_an_older_version(repo.path, kept, monkeypatch)
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    (graph_dir(kept) / "hot_graph.json").write_text("{}")
     asked = graph_dir(kept) / "graph.db" if "revision" in why else kept
     if "here" in why:
         shutil.move(repo.path, tmp_path / "gone")
@@ -947,6 +950,7 @@ def test_a_graph_of_an_older_version_that_nothing_can_build_again(
     with TestClient(create_serve_app(asked), base_url="http://localhost") as page:
         said = page.post("/api/mcp", json={"method": "tools/call", "params": {"name": "drawing", "arguments": {}}}).json()
     assert json.loads(said["result"]["content"][0]["text"])["kinds"]["function"] > 2
+    assert not list(cache.rglob("hot_graph.json"))
     assert {file: file.read_bytes() for file in kept.parent.rglob("*") if file.is_file()} == before
 
 

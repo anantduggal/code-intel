@@ -72,7 +72,7 @@ _METHOD_OWNERS = ("Class", "Interface", "Enum")
 
 
 def is_dependent_edge(edge_type: str, source_kind: str, target_kind: str) -> bool:
-    """Whether an edge's source depends on its target. The one rule for cold queries and the hot hubs."""
+    """Whether an edge's source depends on its target. The one rule for all readers of a graph."""
     return edge_type in DEPENDENT_EDGE_WEIGHTS or (
         edge_type == "DEFINES" and source_kind in ("Function", "Method") and target_kind in NESTED_KINDS)
 
@@ -868,10 +868,8 @@ def batch_bfs_each(
     them: one query a level, however many symbols there are. ``alone``: the symbols whose members did not change with them, and
     of which no direct use surely breaks: a class of which one field changed, which who uses the class may never read.
     ``no_use``: which of these links of files are no use by the code of the file, see ``_traverse``."""
-    hubs = getattr(adapter, "impact_hubs", None)
-    ready = {s: hubs[s] for s in symbol_ids if s in hubs and s not in alone} if max_depth is None and isinstance(hubs, dict) else {}
-    members = _members_of(adapter, [s for s in symbol_ids if s not in ready and s not in alone])
-    seeds = {s: {s, *members.get(s, ())} for s in symbol_ids if s not in ready}
+    members = _members_of(adapter, [s for s in symbol_ids if s not in alone])
+    seeds = {s: {s, *members.get(s, ())} for s in symbol_ids}
     known = Dependents()
     of_files: list[Dependent] = []
     level = {s for found in seeds.values() for s in found}
@@ -891,7 +889,7 @@ def batch_bfs_each(
         unsure = {s for s in own if s in alone or _interface_of(s) in own}
         return _traverse(own, max_depth, partial(known.into, once=True), unsure, last=last)
 
-    return {s: ready[s] if s in ready else walk(seeds[s]) for s in symbol_ids}
+    return {s: walk(seeds[s]) for s in symbol_ids}
 
 
 def _interface_of(symbol_id: str) -> str:
@@ -907,7 +905,7 @@ def _steps(max_depth: int | None) -> Iterable[int]:
 def _traverse(
     seeds, max_depth: int | None, callers_for, declared: Collection[str] = (), steps: Steps | None = None, last: Mapping[Link, bool] | None = None
 ):
-    """Share path confidence, depth and tier rules between hot and cold searches. Each step goes on from the symbols that the
+    """Apply the same path confidence, depth and tier rules to every graph reader. Each step goes on from the symbols that the
     last one found, or found a surer path to, so a row has its fewest hops and the confidence of its best path. Without
     ``max_depth`` it ends when a step finds neither. ``declared``: the seeds that an interface only declares. Who calls one
     never names the interface, and breaks only when that method changes: a use that is one step further away. Who calls a class that runs

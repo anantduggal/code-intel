@@ -3,7 +3,6 @@ likely affected; every row stays."""
 
 from __future__ import annotations
 
-import json
 import subprocess
 
 import pytest
@@ -14,7 +13,6 @@ from code_intel.cli_graph.queries import impact_data
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
-from code_intel.mcp.hubs import load_hubs, save_hubs
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools.impact import _batch_bfs, format_impact
 from code_intel.mcp.tools.impact_answer import format_impact_answer
@@ -179,7 +177,7 @@ def test_code_that_builds_the_object_uses_its_init_directly(tmp_path):
 @pytest.mark.parametrize("tier", ["constructor_init", "same_file"])
 def test_a_constructor_is_known_by_its_edge_whatever_its_name(tmp_path, tier):
     """``new Box(1)`` runs ``Box.constructor``; a method that a class body merely calls is no constructor of the class. The
-    database, the served graph and the saved shortcuts answer alike."""
+    database and the served graph answer alike."""
     graph = KnowledgeGraph()
     names = [("Box.constructor", NodeKind.METHOD), ("Box", NodeKind.CLASS), ("make", NodeKind.FUNCTION), ("fill", NodeKind.FUNCTION)]
     ids = {name: f"box.ts:{name}:{kind}" for name, kind in names}
@@ -192,11 +190,9 @@ def test_a_constructor_is_known_by_its_edge_whatever_its_name(tmp_path, tier):
     adapter = GraphStore(tmp_path / "g.db")
     adapter.init_db()
     adapter.bulk_load(graph)
-    save_hubs(graph, tmp_path)
     answers = [_batch_bfs(reader, ids["Box.constructor"], 3) for reader in (adapter, ServingGraph(adapter))]
-    answers.append(load_hubs(tmp_path)[0][ids["Box.constructor"]])
     direct = {"Box", "fill", "make"} if tier == "constructor_init" else {"Box", "fill"}
-    assert [_names(tiers, "USE IT DIRECTLY") for tiers in answers] == [direct] * 3
+    assert [_names(tiers, "USE IT DIRECTLY") for tiers in answers] == [direct] * 2
 
 
 def test_the_answer_still_says_that_the_search_stopped(tmp_path):
@@ -223,15 +219,6 @@ def test_a_sure_path_through_others_does_not_make_an_unsure_direct_call_break(tm
     assert _names(tiers, "USE IT DIRECTLY") == {"sure"}
     (guess,) = tiers["LIKELY AFFECTED"]
     assert (guess["name"], guess["depth"], guess["path_confidence"]) == ("guess", 1, 1.0)
-
-
-def test_shortcuts_saved_under_the_old_rule_are_not_used(tmp_path):
-    _, graph = _graph(tmp_path, [("one", "seed", 1.0), ("two", "seed", 1.0), ("far", "one", 1.0)])
-    save_hubs(graph, tmp_path)
-    assert "a.py:seed:Function" in load_hubs(tmp_path)[0]
-    saved = tmp_path / "hot_graph.json"
-    saved.write_text(json.dumps({**json.loads(saved.read_text()), "version": 1}))
-    assert load_hubs(tmp_path) == ({}, None)
 
 
 @pytest.fixture

@@ -39,7 +39,7 @@ How common, by an `ast` count:
   - In the def, `Foo()` calls the class (`same_file`, 1.0). An instance (`x = Foo()`, `x = Foo.make()`) types its
     receiver, through the scope hint `local_class`. A module-level name never binds to the class.
 - **Consumers.** 0016's rules for nested defs now cover nested classes too.
-  - Impact, its hubs and `trace` follow `DEFINES` from a Function or Method to a Class, as to a Function (0.9).
+  - Impact and `trace` follow `DEFINES` from a Function or Method to a Class, as to a Function (0.9).
   - Dead code counts the owner as a user of its nested classes.
   - Every bare-name resolver ranks a class inside a def or class after module-level definitions and methods.
 - **Rebuild trigger.** `pipeline.GRAPH_FORMAT` goes to 4.
