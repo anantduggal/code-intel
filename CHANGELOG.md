@@ -512,6 +512,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Python callers and impact show the Click options and arguments that register a custom parameter converter.
 - Python graph tests now catch unregistered call-resolution tiers before they can break `code-intel check`.
 - Python callers and impact explain when the language or standard library may invoke a documented data-model hook, including hooks installed through a class namespace.
 - In a partial clone, `why` and `changes SYMBOL` fetch missing versions of a file together using your Git connection settings.
