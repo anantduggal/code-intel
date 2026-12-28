@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING
 
 from code_intel.constants import DEFINITION_KINDS, RUNS, EdgeType, NodeKind
 from code_intel.dispatch import may_run
-from code_intel.mcp.code import cut
+from code_intel.mcp.code import Syntax, cut
 from code_intel.mcp.surface import in_json
 from code_intel.mcp.tools.context import _query_outgoing_edges
 from code_intel.mcp.tools.impact import fits_of, places_between
@@ -137,6 +137,7 @@ class _Files:
     hidden: frozenset[str]
     untold: frozenset[str]  # the folders, by the prefix of their paths, of which git does not say it
     read: dict[str, Code | None] = field(default_factory=dict)  # symbol -> its code: one that had no room is asked for again
+    syntax: Syntax = field(default_factory=Syntax)
 
     @classmethod
     def of(cls, source: Source, symbols: SymbolIndex) -> _Files:
@@ -180,9 +181,15 @@ class _Files:
         if row is None:
             return None
         if row[0] not in self.read:
-            now = self.source.now(row) if self.may_show(row[3]) else None
-            self.read[row[0]] = self.source.code_of(now) if now is not None else None
+            now = self.source.now(row, syntax=self.syntax) if self.may_show(row[3]) else None
+            self.read[row[0]] = self.source.code_of(now, syntax=self.syntax) if now is not None else None
         return self.read[row[0]]
+
+    def prepare(self, ids: Iterable[str], graph: ServingGraph | GraphStore) -> None:
+        """Read just this batch in file order. Which functions fit is decided later, in rank order."""
+        rows = (graph.find_node(i) for i in dict.fromkeys(ids) if i not in self.read)
+        for row in sorted((row for row in rows if row is not None), key=lambda row: row[3]):
+            self.code_of(row)
 
 
 class _Links:
@@ -390,12 +397,13 @@ def _nearest(words: Iterable[str], symbols: SymbolIndex) -> str:
 def _defined(words: list[str], symbols: SymbolIndex, graph: ServingGraph | GraphStore, files: _Files, sizes: Sizes) -> list[str]:
     """What is no function and has the topic for its name: a constant, a class of fields, an interface; with its code and who uses it."""
     ids = dict.fromkeys(node_id for word in words for form in _forms(word) for node_id in symbols.exact(form))
+    needed = [i for i in ids if (e := symbols.entries[i]).start_line is not None and not e.is_test and e.kind != NodeKind.FILE.value]
+    files.prepare(needed, graph)
     out: list[str] = []
     left, named = sizes.code, sizes.names
-    for node_id in ids:
+    for node_id in needed:
         entry = symbols.entries[node_id]
-        row = graph.find_node(node_id) if entry.start_line is not None and not entry.is_test and entry.kind != NodeKind.FILE.value else None
-        code = files.code_of(row)
+        code = files.read.get(node_id)
         if code is not None:
             users = sorted({user for user, _, via in places_between(graph, {node_id}) if via != EdgeType.DEFINES.value and user != node_id})
             used = [f"used by {', '.join(symbols.entries[user].key for user in users[:12] if user in symbols.entries)}"] if users else []
@@ -495,18 +503,19 @@ def _core(
 
     middle = dict.fromkeys(each for node_id in around[:_NEAREST] for each in (node_id, *called(node_id)))
     begins = [i for i in around if i not in middle and i not in links.run_by_others and not middle.keys().isdisjoint(links.runs.get(i, ()))]
+    files.prepare([*middle, *begins], graph)
     core: dict[str, Code] = {}
     left = sizes.code
     for ids, most in ((around[:_NEAREST], sizes.code // 2), (begins, sizes.begins), (middle, left)):
         for node_id in ids:
-            size = _add(core, node_id, min(left, most), graph, files, sizes)
+            size = _add(core, node_id, min(left, most), files, sizes)
             left, most = left - size, most - size
     return core, [node_id for node_id in (*middle, *begins) if node_id not in core]
 
 
-def _add(core: dict[str, Code], node_id: str, left: int, graph: ServingGraph | GraphStore, files: _Files, sizes: Sizes) -> int:
+def _add(core: dict[str, Code], node_id: str, left: int, files: _Files, sizes: Sizes) -> int:
     """Take a function into the core when there is room for it. How much it takes."""
-    code = files.code_of(graph.find_node(node_id)) if node_id not in core else None
+    code = files.read.get(node_id) if node_id not in core else None
     if code is None or (size := _size(code, sizes)) > left:
         return 0
     core[node_id] = code
@@ -539,8 +548,10 @@ def _fill(
                 users.setdefault(each, users.get(method, method))
         at = sorted((i for i in users if i not in core and i not in found), key=lambda i: (-near.get(i, 0.0), i))
         found |= dict.fromkeys(at)
-        for node_id in at:
-            left -= _add(core, node_id, left, graph, files, sizes) if users[node_id] in core else 0
+        needed = [i for i in at if users[i] in core]
+        files.prepare(needed, graph)
+        for node_id in needed:
+            left -= _add(core, node_id, left, files, sizes)
     lines = {(code.path, code.first + n) for code in core.values() for n in range(len(code.lines)) if n}
     for node_id in [i for i, code in core.items() if (code.path, code.first) in lines]:  # a function in another is there with it
         del core[node_id]
@@ -569,16 +580,19 @@ def _heads(nearest: list[str], symbols: SymbolIndex, graph: ServingGraph | Graph
         if entry.kind == NodeKind.METHOD.value and entry.start_line is not None:
             owner, at = _owner(entry.id), (entry.start_line, entry.id)
             methods[owner] = min(at, methods.get(owner, at))
-    heads: dict[str, Code] = {}
-    left = sizes.heads
-    for owner in dict.fromkeys(filter(None, map(_owner, nearest))):
-        code = files.code_of(graph.find_node(owner) if owner in symbols.entries else None)
+    owners = dict.fromkeys(owner for owner in map(_owner, nearest) if owner and owner in symbols.entries)
+    candidates: dict[str, Code] = {}
+    for owner in sorted(owners, key=lambda i: symbols.entries[i].file_path):
+        code = files.code_of(graph.find_node(owner))
         first = files.code_of(graph.find_node(methods[owner][1])) if code is not None else None
         if code is not None and first is not None and first.first - code.first > 1:
-            head = code._replace(lines=code.lines[: first.first - code.first])
-            if left >= (size := sizes.weigh(_numbered(head, sizes.head, sizes.weigh)) + 60):
-                heads[owner] = head
-                left -= size
+            candidates[owner] = code._replace(lines=code.lines[: first.first - code.first])
+    heads: dict[str, Code] = {}
+    left = sizes.heads
+    for owner in owners:
+        if (head := candidates.get(owner)) is not None and left >= (size := sizes.weigh(_numbered(head, sizes.head, sizes.weigh)) + 60):
+            heads[owner] = head
+            left -= size
     return heads
 
 

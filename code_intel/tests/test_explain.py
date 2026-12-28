@@ -10,12 +10,14 @@ from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
+from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session as connected
 from mcp.types import CallToolResult, Implementation
 
 from code_intel.agent.setup import SERVER_NAME, apply_codex
 from code_intel.cli import cli
 from code_intel.explorer.app import create_mcp_server
+from code_intel.mcp import code
 from code_intel.mcp.surface import LONG_ANSWERS
 from code_intel.mcp.tools import explain
 from code_intel.tests.graph_fixture import build_graph, write_repo
@@ -89,6 +91,10 @@ function knock(name: string) {
 
 def ask(root: Path, topic: str) -> str:
     server = create_mcp_server(root / "out" / "graph.db", repo_path=root / "repo")
+    return _answer(server, topic)
+
+
+def _answer(server: FastMCP, topic: str) -> str:
     out = asyncio.run(server.call_tool("explain", {"topic": topic}))
     blocks = out.content if isinstance(out, CallToolResult) else out[0] if isinstance(out, tuple) else out
     return "".join(getattr(block, "text", "") for block in blocks)
@@ -103,6 +109,49 @@ def bells(many: int) -> str:
 
 def steps(answer: str) -> list[str]:
     return re.findall(r"^## ([\w.]+)$", answer, re.M)
+
+
+def test_explain_reads_only_the_requested_functions_together_by_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first and last hits are in the same file, with enough others between them to displace the parse."""
+    files = {f"{name}.py": f"def bell_{name}(): return {i}\n" for i, name in enumerate("abcde")}
+    files["a.py"] += "def bell_z(): return 5\n" + "".join(f"def spare{i}(): return {i}\n" for i in range(2700))
+    build_graph(tmp_path, files)
+    parsed: list[bytes] = []
+    checked: list[bytes] = []
+    heads: list[int] = []
+    reader, check, head = code._reader, code._out_of_line, code._head
+    parse = reader(".py")
+    assert parse is not None
+    monkeypatch.setattr(code, "_reader", lambda ext: (lambda data: parsed.append(data) or parse(data)) if ext == ".py" else reader(ext))
+    monkeypatch.setattr(code, "_out_of_line", lambda data: checked.append(data) or check(data))
+    monkeypatch.setattr(code, "_head", lambda tree, data, start, end: heads.append(start) or head(tree, data, start, end))
+    monkeypatch.setattr(explain, "_size", lambda _code, sizes: sizes.code // 2)
+    for names in ("abcdez", "a", "abz"):
+        ids = [f"{'a' if n == 'z' else n}.py:bell_{n}:Function" for n in names]
+        monkeypatch.setattr(explain, "_ranked", lambda *_args, wanted=ids: dict.fromkeys(wanted, 1.0))
+        parsed.clear()
+        checked.clear()
+        heads.clear()
+        out = ask(tmp_path, "bell")
+        assert set(steps(out)) == {f"bell_{name}" for name in names[:2]}, out[:500]
+        assert len(heads) == len(names)
+        assert len(parsed) == len(checked) == len(set(names.replace("z", "a")))
+
+
+def test_a_later_pass_reuses_the_syntax_check_only_within_this_question(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only after the callers fit does explain ask for their callees in the same five files."""
+    files = {f"{n}.py": f"def bell_{n}(): return ring_{n}()\n\ndef ring_{n}(): return {n!r}\n" for n in "abcde"}
+    build_graph(tmp_path, files)
+    server = create_mcp_server(tmp_path / "out" / "graph.db", repo_path=tmp_path / "repo")
+    callers = {f"{n}.py:bell_{n}:Function": 1.0 for n in "abcde"}
+    monkeypatch.setattr(explain, "_ranked", lambda *_args: callers)
+    checked: list[bytes] = []
+    check = code._out_of_line
+    monkeypatch.setattr(code, "_out_of_line", lambda data: checked.append(data) or check(data))
+    for _ in range(2):
+        checked.clear()
+        assert len(steps(_answer(server, "bell"))) == 10
+        assert sorted(checked) == sorted(text.encode() for text in files.values())
 
 
 @pytest.mark.parametrize(

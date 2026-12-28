@@ -95,7 +95,7 @@ class Source:
     def _manifest(self) -> BuildManifest | None:
         return BuildManifest.load(self.index)
 
-    def now(self, row: Row) -> Row | None:
+    def now(self, row: Row, *, syntax: Syntax | None = None) -> Row | None:
         """What the graph says of a symbol, with its lines, its signature and its docstring as they are now: in a file that was
         edited since the build, its parser finds the symbol again. None when the file does not have it any more, or has an error
         that leaves its lines uncertain."""
@@ -117,9 +117,11 @@ class Source:
                 node.parameters,
             )
             row = again
-        return (
-            row if path is None or not there or _is_certain(source := read_source(path, fresh=True), _ending(path, source), row) else None
-        )
+        if path is not None and there:
+            source = read_source(path, fresh=True)
+            if not _is_certain(source, _ending(path, source), row, syntax or _shared):
+                return None
+        return row
 
     def why_gone(self, row: Row) -> str:
         """Why :meth:`now` finds no symbol, and where it was."""
@@ -128,19 +130,19 @@ class Source:
         if path is None or not path.is_file():
             return f"{row[_PATH]} is not there as a file of the project now. {was}"
         source = read_source(path, fresh=True)
-        fault = _fault(source, _ending(path, source))
+        fault = _shared.fault(source, _ending(path, source))
         if fault is not None:
             return f"{row[_PATH]}: its parser cannot read line {fault}, so which lines are the code of this is not certain. {was}"
         return f"{row[_PATH]} does not have it as the file is now. {was}"
 
-    def code_of(self, row: Row) -> Code | None:
+    def code_of(self, row: Row, *, syntax: Syntax | None = None) -> Code | None:
         """The code of a symbol at the lines of its row (:meth:`now`); None when it has none, or its file cannot be shown."""
         path = resolve_source_path(row[_PATH], self.roots)
         if row[_LINE] is None or path is None or not path.is_file():
             return None
         first, last = row[_LINE], row[_END] or row[_LINE]
         source = read_source(path, fresh=True)
-        first = _with_head(source, _ending(path, source), first, last)
+        first = _with_head(source, _ending(path, source), first, last, syntax or _shared)
         return Code(row[_PATH], first, _lines(source)[first - 1 : last])
 
     def lines_of(self, file_paths: Collection[str]) -> dict[str, list[str]]:
@@ -175,12 +177,12 @@ def _parsed_again(node_id: str, root: Path, name: str) -> Symbol | None:
     return node
 
 
-def _is_certain(source: bytes, extension: str, row: Row) -> bool:
+def _is_certain(source: bytes, extension: str, row: Row, syntax: Syntax) -> bool:
     """Whether the lines of a symbol are all of it, and it is the one that was asked for. In a file without an error, always. In one
     with an error it holds none, and none has parted it from its comment or its end. And nothing else in the file is defined with its
     name: after a brace that is missing a function stands in the class before it."""
-    tree = _tree(source, extension)
-    if tree is None or _fault(source, extension) is None:
+    tree = syntax.tree(source, extension)
+    if tree is None or syntax.fault(source, extension) is None:
         return True
     found = [node for node in _nodes(tree) if _text(_name(node)) == row[_NAME].encode()]
     first, last = row[_LINE], row[_END] or row[_LINE]
@@ -282,11 +284,10 @@ def _first_leaf(node: Node) -> Node:
     return node
 
 
-@functools.lru_cache(maxsize=4)
-def _fault(source: bytes, extension: str) -> int | None:
+def _fault(parse: Callable[[bytes, str], Node | None], source: bytes, extension: str) -> int | None:
     """The line of the first syntax error, also of one that the grammar takes: a line of Python that stands out of its block, a ``{`` of
     Go on a line of its own below its function."""
-    tree = _tree(source, extension)
+    tree = parse(source, extension)
     line = _out_of_line(source) if extension == ".py" else None
     if line is None and tree is not None and tree.has_error:
         try:
@@ -316,11 +317,22 @@ def _out_of_line(source: bytes) -> int | None:
     return None
 
 
-@functools.lru_cache(maxsize=4)  # one question reads the tree of a file several times
-def _tree(source: bytes, extension: str) -> Node | None:
+def _parse(source: bytes, extension: str) -> Node | None:
     """The syntax tree that the build has of a file."""
     read = _reader(extension)
     return read(source).root_node if read is not None else None
+
+
+class Syntax:
+    """While reading one file at a time, keep only its tree. A later pass over the same bytes can reuse the syntax check."""
+
+    def __init__(self, *, trees: int = 1, faults: int | None = None) -> None:
+        self.tree = functools.lru_cache(maxsize=trees)(_parse)
+        self.fault = functools.lru_cache(maxsize=faults)(functools.partial(_fault, self.tree))
+
+
+_shared = Syntax(trees=4, faults=4)
+_tree = _shared.tree
 
 
 def _lines(source: bytes) -> list[str]:
@@ -352,10 +364,10 @@ def _reader(extension: str) -> Callable[[bytes], Tree] | None:
     return (lambda source: Grammar(spec).parse(source)) if spec is not None else None
 
 
-def _with_head(source: bytes, extension: str, first: int, last: int) -> int:
+def _with_head(source: bytes, extension: str, first: int, last: int, syntax: Syntax) -> int:
     """The line where the decorators or attributes of the definition at these lines begin, or the comment on it: a symbol of the
     graph begins at its own name's statement."""
-    tree = _tree(source, extension)
+    tree = syntax.tree(source, extension)
     head = _head(tree, source, first, last) if tree is not None else None
     return min(first, head.start_point.row + 1) if head is not None else first
 
