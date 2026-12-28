@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import tempfile
@@ -309,6 +310,17 @@ def test_what_the_program_is_certain_of_is_a_lead_and_counts_where_the_reader_co
     ask, _ = _model('{"issues": []}')  # no word on it: nobody is asked once more, and it is told
     said = _run(repo, monkeypatch, capsys, ask)
     assert any("noticed by the graph, not checked" in note for note in said["notes"])
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["it answers", "it fails"])
+def test_a_review_whose_checks_nobody_reads_ends_without_them(change, monkeypatch, capsys, fails):  # noqa: F811
+    """In a terminal, which shows nothing of them, it waited for them to their end, on a large change for longer than the model took."""
+    never, begun = threading.Event(), list[object]()
+    monkeypatch.setattr(one_reader, "examined", lambda *of: (begun.append(of), never.wait(20)))
+    ask, seen = _model(TimeoutError("too long") if fails else json.dumps({"issues": [ISSUE]}))
+    with pytest.raises(SystemExit) if fails else contextlib.nullcontext():
+        assert [issue["what"] for issue in _run(change[0], monkeypatch, capsys, ask, "--no-checks")["issues"]] == [ISSUE["what"]]
+    assert seen["prompts"] and begun == []
 
 
 def test_the_command_gets_what_the_checks_say_of_the_change_as_every_review_with_a_graph_has_it(unfit, monkeypatch, capsys):  # noqa: F811

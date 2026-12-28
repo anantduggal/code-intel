@@ -424,7 +424,7 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     given = click.open_file(description).read() if description else ""
     theirs = pushed.pr if pushed and pushed.pr.text and not (description or no_description) else None
     said, source = (theirs.text, f"pull request #{number}") if theirs else (given, description)
-    checked = None  # an agent runs the checks beside its graph
+    checked = None  # an agent runs the checks beside its graph, where the JSON is asked for
     if alone and not (quick or with_graph) and report.context is None and (fmt == "json" or out_path is not None):
         checked = _checked_beside(repo_path, report, said, source, cache, rules_off, note)
 
@@ -638,8 +638,9 @@ def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issue
     from code_intel.review.severity import worst_first
     from code_intel.review.snapshot import review_cache
 
+    has_json = fmt == "json" or out_path is not None  # the text and the markdown show nothing of what the checks say, so nobody waits for them there
     try:
-        around = Around.of(repo, report, model, review_cache(repo) if cache else None, says, source, rules_off, refresh=refresh)
+        around = Around.of(repo, report, model, review_cache(repo) if cache else None, says, source, rules_off, refresh=refresh, with_checks=has_json)
         click.get_current_context().call_on_close(around.end)
         if not around.reused:
             announce()
@@ -656,7 +657,7 @@ def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issue
         _no_review(report, exc, fmt, out_path, started)
     report.stats["with_graph"] = around.stats
     if around.reused:
-        if fmt == "json" or out_path is not None:
+        if has_json:
             _checked_beside(repo, report, says, source, cache, rules_off, note)()
     else:
         report.beside = found.examined

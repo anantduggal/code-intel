@@ -164,6 +164,20 @@ def test_the_rules_that_are_off_go_to_the_program_with_the_graph(shop, codex, gr
     assert [note for note in data["notes"] if note.startswith("--")] == ["--rules-off=broken-call", "--rules-off=public-api"], data["notes"]
 
 
+def test_the_checks_run_where_the_json_is_asked_for_and_nowhere_else(shop, codex, graph, tmp_path):  # noqa: F811
+    said = "{'issues': [], 'uses': [], 'seconds': 1, 'calls': 2, 'left': '', 'steps': 1, 'certain': [], 'notes': sys.argv[1:]}"
+    graph(
+        instead=[sys.executable, "-c", f"import json, sys; print('asks the model', file=sys.stderr, flush=True); print(json.dumps({said}))"]
+    )
+    for options, run in (
+        ((), False),
+        (("--format", "markdown"), False),
+        (("--format", "json"), True),
+        (("--out", str(tmp_path / "it")), True),
+    ):
+        assert ("--no-checks" in _review(shop, *options).stdout) != run, options
+
+
 @pytest.mark.parametrize("options", [("--min-severity", "error"), ("--max-findings", "1")], ids=" ".join)
 def test_the_list_of_the_checks_is_cut_as_in_every_other_review(shop, codex, graph, tmp_path, options):  # noqa: F811
     shop.write("shop/cart.py", (shop.path / "shop/cart.py").read_text().replace("def total(", "def total(day, "))
@@ -514,13 +528,13 @@ def test_what_the_graph_is_certain_of_stands_there_whatever_the_model_says(shop,
     [
         ([sys.executable, "-c", "raise SystemExit('no room on the disk')"], "no room on the disk"),
         (["/no/such/program"], "No such file"),
-        (["sleep", str(LONG)], "the code graph was not ready after 0.2 seconds"),
+        ([sys.executable, "-c", f"import time; time.sleep({LONG})"], "the code graph was not ready after 0.2 seconds"),
     ],
     ids=["it fails", "it cannot start", "it takes too long"],
 )
 def test_without_the_graph_the_pull_request_alone_is_asked_and_that_is_said(shop, codex, graph, monkeypatch, instead, why):  # noqa: F811
     graph(instead=instead)
-    monkeypatch.setattr(around, "GRAPH_SECONDS", 0.2 if "sleep" in instead else LONG)
+    monkeypatch.setattr(around, "GRAPH_SECONDS", 0.2 if "not ready" in why else LONG)
     monkeypatch.setattr(around, "GRACE", 0.1)
     said = _review(shop).stdout
     assert EMPTY["what"] in said and "gpt-6.3-astra via codex" in said and len(codex.asked) == 1, said
