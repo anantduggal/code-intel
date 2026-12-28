@@ -161,18 +161,10 @@ def test_go_test_files_hold_test_defs(go_graph):
     assert {d["qual"] for d in go_graph.defs if d["test"]} == {"TestGet"}
 
 
-def test_go_calls_in_a_closure_belong_to_the_enclosing_declaration(go_graph):
-    assert ("T.Get", "Helper", 14) in rows(go_graph)
-
-
-def test_go_user_init_function_is_a_caller(go_graph):
-    assert {("init", "Map", 21), ("init", "Helper", 22)} <= rows(go_graph)
-
-
 def test_go_every_first_party_call_site_has_one_row(go_graph):
     assert rows(go_graph) == {
         ("New", "Helper", 10),
-        ("T.Get", "Helper", 14),
+        ("T.Get", "Helper", 14),  # the call in the closure belongs to its enclosing declaration
         ("T.Get", "T.inc", 15),
         ("init", "Map", 21),
         ("init", "Helper", 22),
@@ -523,17 +515,10 @@ def test_rust_items_of_a_cfg_test_module_are_test_code(rust_graph):
     assert {d["qual"] for d in rust_graph.defs if d["test"]} == {"t"}
 
 
-def test_rust_calls_in_nested_fns_and_closures_fold_into_the_function(rust_graph):
-    assert {
-        ("Searcher.search_path", "helper", 10),
-        ("Searcher.search_path", "helper", 11),
-    } <= rows(rust_graph)
-
-
 def test_rust_every_first_party_call_site_has_one_row(rust_graph):
     assert rows(rust_graph) == {
         ("Searcher.new", "helper", 5),
-        ("Searcher.search_path", "helper", 10),
+        ("Searcher.search_path", "helper", 10),  # nested functions and closures fold into search_path
         ("Searcher.search_path", "helper", 11),
         ("Sink.matched", "helper", 17),
         ("Searcher.matched", "Searcher.search_path", 21),

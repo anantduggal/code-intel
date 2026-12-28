@@ -460,12 +460,8 @@ def test_java_calls_in_a_constants_initializer_belong_to_the_constant(java_check
     assert (J_EMPTY, J_CART_EMPTY) in java_checkout.after and (J_RUN, J_EMPTY_METHOD) in java_checkout.after
 
 
-def test_java_type_arguments_are_not_calls(java_checkout: _Overlaid) -> None:
-    """In `new ArrayList<Box<Cart>>()`, `Box` followed by `<Cart>>(` is a type argument."""
-    assert not any(t == J_BOX for _s, t in java_checkout.after)
-
-
 def test_java_overlay_adds_these_four_edges_and_nothing_else(java_checkout: _Overlaid) -> None:
+    # Box in new ArrayList<Box<Cart>>() is a type argument, never a call.
     expected = {(J_CART_EMPTY, J_CART_SIZED), (J_EMPTY, J_CART_EMPTY), (J_RUN, J_CART_SIZED), (J_RUN, J_EMPTY_METHOD)}
     assert set(java_checkout.after) == expected and java_checkout.stats.added == 4
 

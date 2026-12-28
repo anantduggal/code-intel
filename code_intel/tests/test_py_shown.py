@@ -126,8 +126,8 @@ def test_who_never_says_the_edited_name_has_the_links_of_a_fresh_build(tmp_path:
         repo.write(file, text)
     repo.commit("before")
     build(repo.path, kept, incremental=False)
-    before, text = tmp_path / "before" / "graph.db", files[path]
-    build(repo.path, before, incremental=False)
+    before = _links_of(kept, "app/use.py", "tests/")
+    text = files[path]
     assert text.count(old) == 1
     # there and back; with a comment, for a text that was there before has its graph taken out again
     for number, now in enumerate((text.replace(old, new), f"{text}# back\n")):
@@ -137,7 +137,7 @@ def test_who_never_says_the_edited_name_has_the_links_of_a_fresh_build(tmp_path:
         fresh = tmp_path / f"fresh{number}" / "graph.db"
         build(repo.path, fresh, incremental=False)
         assert stored_db_diff(kept, fresh) == ""
-        moves = _links_of(fresh, "app/use.py", "tests/") != _links_of(before, "app/use.py", "tests/")
+        moves = _links_of(fresh, "app/use.py", "tests/") != before
         assert number or moves or name in NOT_YET, "the edit moves nothing"
 
 

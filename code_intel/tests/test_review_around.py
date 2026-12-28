@@ -29,7 +29,7 @@ from code_intel.review.engine import NOT_EXAMINED, review
 from code_intel.review.issues import OLDER
 from code_intel.review.model import EXAMINED
 from code_intel.review.pull_request import PushedChange
-from code_intel.tests.test_review_quick import EMPTY, Codex, codex, shop  # noqa: F401 -- fixtures
+from code_intel.tests.test_review_quick import EMPTY, Codex, codex, shop, shop_template  # noqa: F401 -- fixtures
 
 LONG = 60  # seconds after which a test gives up; none waits so long when it is green
 _ELAPSED = re.compile(r"(?<= · )\d+(?:\.\d+)? ?s(?=\n|$)")
@@ -125,7 +125,7 @@ def test_the_help_names_each_option_that_keeps_the_agent():
     [
         *(("--min-severity", "error"), ("--max-findings", "1"), ("--flags-last",), ("--rules-off", "broken-call"), ("--context",)),
         *(("--fail-on", "never"), ("--draws", "1"), ("--checker", "none"), ("--backend", "codex", "--model", "gpt-6.2-sol")),
-        *(("--reach-tokens", "8000"), ("--no-peers",), ("--reach-order", "nearest"), ("--llm-draws", "1")),  # at their default
+        ("--reach-tokens", "8000", "--no-peers", "--reach-order", "nearest", "--llm-draws", "1"),  # also checked separately below
     ],
     ids=" ".join,
 )

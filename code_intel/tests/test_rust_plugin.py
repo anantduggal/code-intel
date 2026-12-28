@@ -1592,6 +1592,7 @@ def test_rust_dead_code_roots(roots_built) -> None:
     rust = {n.id: n for n in g.iter_nodes() if (n.metadata or {}).get("language") == "rust"
             and n.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and "dead_status" in n.metadata}
     dead = {nid for nid, n in rust.items() if n.metadata["dead_status"] == "dead"}
+    # Neither other::Handle nor the type parameter Handle exposes internal::Hidden.
     assert dead == {
         f"{lib}:Catalog.unused_private:Method", f"{lib}:orphan_a:Function", f"{lib}:orphan_b:Function",
         f"{lib}:dead_user:Function", f"{lib}:only_by_dead:Function", f"{lib}:crate_only:Function",
@@ -1632,12 +1633,6 @@ def test_signature_import_alias_uses_the_impl_module(roots_built) -> None:
     internal = "crates/catalog/src/internal.rs"
     assert _node(graph, f"{internal}:Receipt.print:Method").metadata["alive_reason"].startswith("alive_public_api")
     assert _node(graph, f"{internal}:Voucher.redeem:Method").metadata["alive_reason"].startswith("alive_public_api")
-
-
-def test_qualified_and_generic_types_do_not_use_a_same_named_import(roots_built) -> None:
-    """Neither other::Handle nor the type parameter Handle exposes internal::Hidden."""
-    _repo, _db, graph = roots_built
-    assert _node(graph, "crates/catalog/src/internal.rs:Hidden.never:Method").metadata["dead_status"] == "dead"
 
 
 def test_an_integration_test_can_import_a_file_already_in_the_library(roots_built) -> None:

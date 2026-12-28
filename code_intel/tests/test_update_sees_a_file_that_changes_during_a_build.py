@@ -138,17 +138,21 @@ IN_TIME = {
 }
 
 
-def _builds(repo: Repo, folder: Path, frontend: bool) -> Callable[..., tuple[bool, list[str], list[str]]]:
+_Result = tuple[bool, tuple[str, ...], tuple[str, ...]]
+
+
+def _builds(repo: Repo, folder: Path, frontend: bool) -> Callable[..., _Result]:
     """Builds the repository into a folder of the given name, and tells whether it was a full build in place of an update,
     and what the graph holds."""
 
-    def build(name: str, *options: str) -> tuple[bool, list[str], list[str]]:
+    def build(name: str, *options: str) -> _Result:
         db = folder / name / "graph.db"
         sides = ["--repo", str(repo.path), *(["--frontend", str(repo.path)] if frontend else [])]
         result = CliRunner().invoke(cli, ["build", *sides, "--db", str(db), "--verbose", *options])
         assert result.exit_code == 0, result.output
         graph = load_graph(graph_dir(db))
-        return "falling back" in result.output, sorted(map(repr, graph.iter_nodes())), sorted(map(repr, graph.iter_edges()))
+        full = "falling back" in result.output or ("--incremental" in options and "Incremental build complete" not in result.output)
+        return full, tuple(sorted(map(repr, graph.iter_nodes()))), tuple(sorted(map(repr, graph.iter_edges())))
 
     return build
 
@@ -184,10 +188,16 @@ def _put_back(repo: Repo, saved: Path) -> None:
     shutil.copytree(saved, repo.path, symlinks=True, dirs_exist_ok=True)
 
 
+@pytest.fixture(scope="module")
+def starting_graphs() -> dict[tuple[tuple[tuple[str, str], ...], bool], _Result]:
+    """Only the reference rows from before the change. Each update and its fresh build have their own databases."""
+    return {}
+
+
 @pytest.mark.parametrize("name", WHILE_IT_RUNS)
 @pytest.mark.parametrize("run", [AN_UPDATE, AN_UPDATE + BACK, A_FULL_BUILD, A_FULL_BUILD + BACK])
 def test_what_happens_to_a_project_file_while_the_stages_run_is_seen_by_the_next_update(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, run: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, run: str, starting_graphs
 ) -> None:
     files, stage, change = WHILE_IT_RUNS[name]
     update, back = run.startswith(AN_UPDATE), run.endswith(BACK)
@@ -198,8 +208,12 @@ def test_what_happens_to_a_project_file_while_the_stages_run_is_seen_by_the_next
         build("kept")
         _edit(repo, files, 1)
     _prepared(repo)
-    before, saved = build("before"), tmp_path / "saved"
-    shutil.copytree(repo.path, saved, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+    key = tuple(files.items()), update  # the update cases also have the edit of one newline
+    if key not in starting_graphs:
+        starting_graphs[key] = build("before")
+    before, saved = starting_graphs[key], tmp_path / "saved"
+    if back:
+        shutil.copytree(repo.path, saved, symlinks=True, ignore=shutil.ignore_patterns(".git"))
     module, _, function = stage.rpartition(".")
     asked, done = getattr(importlib.import_module(module), function), []
 

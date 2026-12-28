@@ -212,17 +212,12 @@ def test_a_receiver_of_unknown_type_with_a_name_no_class_has_gets_no_edge(calls)
 
 def test_a_construction_calls_the_constructor_and_a_copy_constructor_comes_last(calls) -> None:
     """`T x(..)`, `T(..)` and `new T(..)` call T's constructor; of two taking one argument, `Slice("tmp")` converts a
-    string rather than copying a Slice."""
+    string rather than copying a Slice. The std::string call to clear() must not link to Slice::clear."""
     assert callees(calls, "kv::Open(int* mu)") == {
         "kv::MutexLock::MutexLock(int* mu)",
         "kv::Slice::Slice(const char* d)",
         "kv::Maker::Maker(int n)",
     }
-
-
-def test_a_receiver_declared_with_a_type_from_outside_the_repository_gets_no_edge(calls) -> None:
-    """`s.clear()` on a std::string is not `Slice::clear`, though Slice is the one repository class with a clear."""
-    assert not any("clear" in callee for callee in callees(calls, "kv::Open(int* mu)"))
 
 
 def test_a_constructor_s_initializers_call_the_base_constructor_and_what_their_arguments_call(calls) -> None:

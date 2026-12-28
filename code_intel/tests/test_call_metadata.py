@@ -59,18 +59,6 @@ def _parse_first_call(source: str):
 class TestCountCallArgs:
     """Test arg_count extraction from tree-sitter call nodes."""
 
-    def test_no_args(self):
-        call_node = _parse_first_call("bar()")
-        assert _count_call_args(call_node) == 0
-
-    def test_two_positional_args(self):
-        call_node = _parse_first_call("foo(a, b)")
-        assert _count_call_args(call_node) == 2
-
-    def test_three_args(self):
-        call_node = _parse_first_call("obj.method(a, b, c)")
-        assert _count_call_args(call_node) == 3
-
     def test_keyword_arg_counted(self):
         call_node = _parse_first_call("foo(a, key=value)")
         assert _count_call_args(call_node) == 2
@@ -111,14 +99,14 @@ class TestBuildEdgeMetadata:
         )
 
     def test_simple_call_metadata(self):
-        call = self._make_raw_call(call_type="simple", arg_count=2, call_line=42)
-        meta = _build_edge_metadata(call, "same_file")
-        assert meta["call_type"] == "simple"
-        assert meta["arg_count"] == 2
-        assert meta["is_method"] is False
-        assert meta["source_line"] == 42
-        assert meta["call_line"] == 42
-        assert meta["resolution_tier"] == "same_file"
+        for args, line in ((2, 42), (0, 55)):
+            call = self._make_raw_call(call_type="simple", arg_count=args, call_line=line)
+            meta = _build_edge_metadata(call, "same_file")
+            assert meta["call_type"] == "simple"
+            assert meta["arg_count"] == args
+            assert meta["is_method"] is False
+            assert meta["source_line"] == meta["call_line"] == line
+            assert meta["resolution_tier"] == "same_file"
 
     def test_self_method_metadata(self):
         call = self._make_raw_call(call_type="self_method", arg_count=1)
@@ -145,11 +133,6 @@ class TestBuildEdgeMetadata:
         meta = _build_edge_metadata(call, "global_fuzzy")
         assert meta["call_line"] == 99
         assert meta["resolution_tier"] == "global_fuzzy"
-
-    def test_source_line_equals_call_line(self):
-        call = self._make_raw_call(call_line=55)
-        meta = _build_edge_metadata(call, "same_file")
-        assert meta["source_line"] == meta["call_line"]
 
     def test_all_six_keys_present(self):
         """Every metadata dict must have exactly these 6 keys."""

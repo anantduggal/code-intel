@@ -38,24 +38,16 @@ OTHER_HELPER = "def helper():\n    return 2\n"
 
 
 @pytest.fixture
-def change(git_repo):
+def change(committed_repo):
     """A shop whose history pairs cart.py with api.py; the change (HEAD) edits cart.py, adds fresh() and sibling.py."""
-    repo = git_repo("shop")
-    repo.write("shop/__init__.py", "")
-    repo.write("shop/cart.py", BASE_CART)
-    repo.write("shop/api.py", API)
-    repo.commit("cart and api")
-    repo.write("shop/cart.py", BASE_CART + "\n")
-    repo.write("shop/api.py", API + "\n")
-    repo.commit("cart and api again")
-    repo.write("shop/report.py", REPORT)
-    repo.write("shop/web.py", WEB)
-    repo.write("shop/other.py", OTHER_HELPER)
-    repo.write("tests/test_api.py", TEST)
-    repo.commit("report, web, other and a test")
-    repo.write("shop/cart.py", HEAD_CART)
-    repo.write("shop/sibling.py", "X = 1\n")
-    repo.commit("an empty cart raises")
+    additions = {"shop/report.py": REPORT, "shop/web.py": WEB, "shop/other.py": OTHER_HELPER, "tests/test_api.py": TEST}
+    repo = committed_repo(
+        "shop",
+        ("cart and api", {"shop/__init__.py": "", "shop/cart.py": BASE_CART, "shop/api.py": API}),
+        ("cart and api again", {"shop/cart.py": BASE_CART + "\n", "shop/api.py": API + "\n"}),
+        ("report, web, other and a test", additions),
+        ("an empty cart raises", {"shop/cart.py": HEAD_CART, "shop/sibling.py": "X = 1\n"}),
+    )
     report = review(repo.path, "HEAD~1..HEAD")
     assert report.context is not None
     return repo, report
@@ -282,15 +274,17 @@ def test_as_many_calls_as_the_relay_makes_at_once_all_get_their_answer(change):
         assert "return total([1])" in alone and set(pool.map(ask, range(120))) == {alone}
 
 
-def test_who_waits_too_long_hears_so_before_codex_gives_the_call_up(tmp_path, monkeypatch):
+def test_who_waits_too_long_hears_so_before_codex_gives_the_call_up(monkeypatch):
     """Both waited 60 seconds. The answer and the word that nobody waits for it met, and one time in nine that ended all tools of the run."""
-    assert gt.ANSWER_WITHIN < gt.TOOL_TIMEOUT_S
+    assert gt.ANSWER_WITHIN < gt.ANSWER_WITHIN + gt.RELAY_WAITS_MORE < gt.TOOL_TIMEOUT_S
     monkeypatch.setattr(gt, "ANSWER_WITHIN", 0.1)
+    monkeypatch.setattr(gt, "RELAY_WAITS_MORE", 0.1)
     with tempfile.TemporaryDirectory(prefix="ci-gt-", dir="/tmp") as folder, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as silent:
         silent.bind(f"{folder}/s")
         silent.listen()
         begun = time.monotonic()
-        assert gt._ask(f"{folder}/s", 1, "callers", {"symbol": "total"}) == gt.LATE and time.monotonic() - begun < 10
+        assert gt._ask(f"{folder}/s", 1, "callers", {"symbol": "total"}) == gt.LATE
+        assert gt.ANSWER_WITHIN + gt.RELAY_WAITS_MORE <= time.monotonic() - begun < 10
 
 
 def test_a_call_that_takes_long_holds_up_no_other_and_one_that_is_given_up_ends_nothing(tmp_path):

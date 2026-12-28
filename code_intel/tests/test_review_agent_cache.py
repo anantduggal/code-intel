@@ -16,7 +16,7 @@ from code_intel.tests.test_review_around import (
     _review,
 )
 from code_intel.tests.test_review_issues import FLAGGED
-from code_intel.tests.test_review_quick import shop  # noqa: F401 -- fixtures
+from code_intel.tests.test_review_quick import shop, shop_template  # noqa: F401 -- fixtures
 
 
 def test_reusing_a_finished_review_asks_the_played_model_once(shop, monkeypatch, tmp_path):  # noqa: F811

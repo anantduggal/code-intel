@@ -179,10 +179,6 @@ def test_the_one_function_another_file_offers_is_linked_a_static_inline_header_h
     assert ("src/util.c:scale", "src/util.h:clamp") in calls
 
 
-def test_a_function_like_macro_call_is_a_call_of_the_macro(calls) -> None:
-    assert ("src/main.c:run", "src/util.h:TWICE!") in calls
-
-
 def test_of_two_programs_definitions_the_one_beside_the_caller_wins_and_elsewhere_none(calls) -> None:
     """Two folders each define `start`: a caller beside one of them gets that one; a caller in a third folder gets
     neither, since a guess would link the wrong program's function."""

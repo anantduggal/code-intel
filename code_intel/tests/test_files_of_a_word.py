@@ -7,12 +7,14 @@ import shutil
 import sqlite3
 import subprocess
 from collections.abc import Callable, Iterable
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from code_intel.db import GraphStore
 from code_intel.freshness import refresh
+from code_intel.freshness.made_here import MadeHere, digests_of
 from code_intel.freshness.revisions import resolve_graph
 from code_intel.skills import source, words
 from code_intel.skills.sites import NO_MOUNTS, find_sites_of_each
@@ -72,8 +74,11 @@ def _rows(change: str) -> Edit:
     """Something in the directory itself."""
 
     def edit(repo: Repo) -> None:
-        with sqlite3.connect(resolve_graph(_db(repo))) as graph:
+        db = resolve_graph(_db(repo))
+        with closing(sqlite3.connect(db)) as graph, graph:
             assert graph.execute(change).rowcount
+        # An update must read these rows. Otherwise it rejects the edited database and uses an older graph or rebuilds.
+        MadeHere(repo.path).note_build(db.parent.name, digests_of(db.parent))
 
     return edit
 
@@ -133,7 +138,6 @@ def repo(tmp_path: Path) -> Repo:
     for path, text in FILES.items():
         made.write(path, text)
     made.commit("shop")
-    build(made.path, _db(made), incremental=False)
     return made
 
 
@@ -152,6 +156,7 @@ def test_the_same_places_as_in_all_files(repo: Repo, monkeypatch: pytest.MonkeyP
 def test_a_file_that_could_not_be_read_once_is_looked_at(repo: Repo, monkeypatch: pytest.MonkeyPatch, update: bool) -> None:
     """Too many files were open, or a network disk was away: the file is as it was, and nobody will edit it to have it read again."""
     monkeypatch.setattr(file_state, "CLOCK_TICK_NS", 0)
+    build(repo.path, _db(repo), incremental=False)
     with monkeypatch.context() as away:
         read = source._read
         away.setattr(source, "_read", lambda path: None if path.endswith("/use.py") else read(path))
@@ -209,15 +214,19 @@ def test_an_update_reads_only_the_files_that_can_say_a_name_that_changed(
     monkeypatch.setattr(name_cascade, "read_source_text", reads)
     monkeypatch.setattr(refresh, "read_source_text", reads)
     repo.write("lib.py", FILES["lib.py"] + "\n\ndef alone7():\n    return 7\n\n\nclass Shelf:\n    height: int = 1\n")
-    build(repo.path, _db(repo), incremental=True)
+    assert "Incremental build complete" in build(repo.path, _db(repo), incremental=True)
     alone = {path for path in FILES if path.startswith("other/")}
-    assert opened == {"other/f7.py", "says.py"} if known else opened >= alone
+    if known:
+        assert opened == {"other/f7.py", "says.py"}
+    else:
+        assert opened >= alone
     build(repo.path, tmp_path / "fresh/graph.db", incremental=False)
     assert not stored_db_diff(resolve_graph(_db(repo)), tmp_path / "fresh/graph.db")
 
 
 def test_the_files_of_a_commit_need_no_folder(repo: Repo) -> None:
     """A review asks the graph of a commit whose files are on no disk any more."""
+    build(repo.path, _db(repo), incremental=False)
     names = {name: {path for path, _, _ in _in_all_files(repo.path, name)} for name in NAMES}
     asked, files = Directory(resolve_graph(_db(repo))), {*FILES}
     shutil.rmtree(repo.path / "other")
@@ -242,6 +251,7 @@ def test_the_uses_of_a_symbol_are_the_same_with_and_without(repo: Repo) -> None:
             store.init_db(read_only=True)
             return [sites.as_dict() for sites in find_sites_of_each(store, asked, repo.path)]
 
+    build(repo.path, _db(repo), incremental=False)
     known = uses()
     _rows("DELETE FROM FileWords")(repo)
     assert uses() == known and all(sites["hits"] for sites in known)
