@@ -6,11 +6,73 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.commands import cli
-from code_intel.constants import MAY_RUN, MEMBER_DEPENDENCY, EdgeType
+from code_intel.constants import MAY_RUN, MEMBER_DEPENDENCY, MEMBER_INSTALLATIONS, EdgeType
 from code_intel.graph import places_of, sure_places
 from code_intel.graph_diff import diff_graphs, load_graph
 from code_intel.tests.differential import Repo, build
 from code_intel.tests.graph_fixture import build_graph
+from pipeline import ts_parser
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_member_installations_use_the_binding_at_the_assignment(tmp_path, monkeypatch, reverse):
+    if reverse:
+        original = ts_parser.found_in
+
+        def reversed_captures(*args, **kwargs):
+            return {kind: items[::-1] for kind, items in original(*args, **kwargs).items()}
+
+        monkeypatch.setattr(ts_parser, "found_in", reversed_captures)
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"members"}',
+            "lib.js": """function install(obj, key, fn) { return false; }
+function install(obj, key, fn) { Object.defineProperty(obj, key, { value: fn }); }
+install(exports, "first", () => 1);
+function hidden(install) { install(exports, "shadow", () => 2); }
+var install = function () {};
+install(exports, "second", () => 3);
+function assignable(obj, key, fn) { Object.defineProperty(obj, key, { value: fn }); }
+assignable(exports, "before", () => 4);
+assignable = () => {};
+assignable(exports, "after", () => 5);
+function chosen() { return 6; }
+function chosen() { return 7; }
+exports.direct = chosen;
+""",
+        },
+    )
+    installed = {write[2]: node for node in graph.iter_nodes() for write in (node.metadata or {}).get(MEMBER_INSTALLATIONS, ()) if write[2]}
+    assert set(installed) == {"first", "before", "direct"}, installed
+    body_id = (installed["direct"].metadata or {})[ts_parser.MEMBER_BODY]
+    body = graph.get_node(body_id.removeprefix("frontend/"))
+    assert body is not None and body.start_line == 12
+
+
+def test_repeated_util_inherits_keeps_both_parents_possible(tmp_path):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"members"}',
+            "lib.js": """const util = require('node:util');
+function Base() {}
+function Other() {}
+function Child() {}
+Base.prototype.open = () => 1;
+Other.prototype.open = () => 2;
+util.inherits(Child, Base);
+util.inherits(Child, Other);
+export function use() { return new Child().open(); }
+""",
+        },
+    )
+    calls = {
+        (edge.target_id, edge.confidence)
+        for edge in graph.get_edges(edge_type=EdgeType.CALLS)
+        if edge.source_id == "lib.js:use:Function" and edge.target_id.endswith(".open:Function")
+    }
+    assert calls == {("lib.js:Base.prototype.open:Function", MAY_RUN), ("lib.js:Other.prototype.open:Function", MAY_RUN)}
 
 
 def test_javascript_assignments_keep_types_from_an_imported_typescript_module(tmp_path):

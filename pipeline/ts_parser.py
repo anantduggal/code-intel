@@ -32,6 +32,7 @@ from pipeline.ts_components import COMPONENT_EXTENSIONS, Code, code_of
 from pipeline.ts_fields import fields_of
 from pipeline.ts_file_walker import TS_ONLY_EXTENSIONS, is_ts, is_ts_test_path
 from pipeline.ts_files import frontend_files
+from pipeline.ts_flow import Flow, Marks
 from pipeline.ts_recover import modules_in_types, parse_ts
 from pipeline.ts_scopes import (
     FUNCTIONS,
@@ -876,7 +877,6 @@ def _add_nested_symbols(
         member_assignments,
         member_calls,
         definitions,
-        assigned,
         around,
         bound_names,
         source,
@@ -1056,7 +1056,6 @@ def _add_member_assignments(
     assignments: Sequence[SyntaxNode],
     calls: Sequence[SyntaxNode],
     definitions: Iterable[SyntaxNode],
-    assigned: Mapping[SyntaxNode, list[SyntaxNode]],
     around: _Surroundings,
     bound_names: Callable[[SyntaxNode], set[str]],
     source: bytes,
@@ -1071,17 +1070,50 @@ def _add_member_assignments(
 ) -> set[SyntaxNode]:
     if not assignments and not calls:
         return set()
-    declared = {
-        (binder(name, _node_text(name), bound_names), _node_text(name)): node
-        for node in definitions
-        if node.type in ("function_declaration", "generator_function_declaration", "variable_declarator")
-        and (name := node.child_by_field_name("name")) is not None
-        and name.type == "identifier"
-        and (
-            node.type != "variable_declarator"
-            or (node not in assigned and function_or_class_value(node.child_by_field_name("value")) is not None)
-        )
-    }
+    hoisted: dict[tuple[SyntaxNode | None, str], SyntaxNode | None] = {}
+    for node in definitions:
+        if node.type not in ("function_declaration", "generator_function_declaration", "variable_declarator"):
+            continue
+        name = node.child_by_field_name("name")
+        if name is None or name.type != "identifier":
+            continue
+        text = _node_text(name)
+        key = binder(name, text, bound_names), text
+        previous = hoisted.setdefault(key, None)
+        if node.child_by_field_name("body") is not None and (previous is None or node.start_byte > previous.start_byte):
+            hoisted[key] = node
+    marks: Marks | None = None
+    flows: dict[tuple[SyntaxNode | None, str], Flow] = {}
+
+    def function_at(ref: SyntaxNode) -> SyntaxNode | None:
+        """A duplicate declaration is hoisted in source order, and a later write takes effect at its use."""
+        nonlocal marks
+        text = _node_text(ref)
+        scope = binder(ref, text, bound_names)
+        key = scope, text
+        if key not in hoisted:
+            return None
+        if marks is None:
+            root = ref
+            while root.parent is not None:
+                root = root.parent
+            marks = Marks(root)
+        if key not in flows:
+            flows[key] = Flow(marks, scope or marks.root, text, bound_names)
+        flow = flows[key]
+        if not flow.values:
+            return hoisted[key]
+        held = flow.at(ref)
+        if held is None or len(held) != 1:
+            return None
+        how, node = next(iter(held))
+        if how == "own":
+            return hoisted[key]
+        if how == "declared" and node is not None:
+            node = node.child_by_field_name("value")
+        if how in ("declared", "set") and (made := function_or_class_value(node)) is not None:
+            return made.definition
+        return None
     writers: list[_Installation] = []
     uncertain_export = False
     for installation in assignments:
@@ -1133,8 +1165,7 @@ def _add_member_assignments(
                 if value is not None:
                     writers.append(_Installation(call, root, [*keys, key], value, "" if mode == "value" else mode))
         elif called.type == "identifier" and len(given) == 3 and given[1].type == "string":
-            name = _node_text(called)
-            helper = declared.get((binder(called, name, bound_names), name))
+            helper = function_at(called)
             if helper is not None:
                 if helper not in helpers:
                     helpers[helper] = _property_helper(helper, bound_names)
@@ -1162,10 +1193,7 @@ def _add_member_assignments(
         binding = None
         if not written and value.type == "identifier":
             binding = _node_text(value)
-            declaration = declared.get((binder(value, binding, bound_names), binding))
-            if declaration is not None:
-                fn = function_or_class_value(declaration.child_by_field_name("value")) if declaration.type == "variable_declarator" else None
-                function = fn.definition if fn is not None else declaration
+            function = function_at(value)
         if function is None or function.type not in _FUNCTION_NODES:
             continue
         own_name = _own_name(function)

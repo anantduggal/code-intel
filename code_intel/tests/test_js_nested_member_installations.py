@@ -272,3 +272,39 @@ export function use() {
     build(repo.path, fresh, incremental=False)
     assert calls(db) == calls(fresh)
     assert {target.rsplit(".", 1)[-1] for _, target, _ in calls(db) if ".hooks." in target} == {"write:Function"}
+
+
+@pytest.mark.parametrize(("before", "after"), [("api", None), ("api", "{}"), (None, "api")])
+def test_updating_only_the_factory_body_refreshes_its_callers(tmp_path, before, after):
+    repo = Repo(tmp_path / "repo")
+    repo.write("package.json", '{"name":"members"}')
+    repo.write("init.js", "export const persist = () => api => { api.store = { clear: () => 1 }; };\n")
+    repo.write(
+        "use.js",
+        "import { make } from './factory';\nimport { persist } from './init';\n"
+        "const store = make(persist());\nexport function use() { return store.store.clear(); }\n",
+    )
+
+    def write_factory(arg):
+        setup = f"init({arg}); " if arg is not None else ""
+        repo.write("factory.js", f"export function make(init) {{ const api = {{}}; {setup}return api; }}\n")
+
+    def calls(db):
+        return {
+            (edge.target_id, edge.confidence)
+            for edge in load_graph(db).get_edges(edge_type=EdgeType.CALLS)
+            if edge.source_id == "use.js:use:Function"
+        }
+
+    installed = ("init.js:persist.api.store.clear:Function", 0.8)
+    updated, fresh = tmp_path / "updated.db", tmp_path / "fresh.db"
+    write_factory(before)
+    repo.commit("first factory body")
+    build(repo.path, updated, incremental=False)
+    assert (installed in calls(updated)) == (before == "api")
+    write_factory(after)
+    repo.commit("change only the factory body")
+    build(repo.path, updated, incremental=True)
+    build(repo.path, fresh, incremental=False)
+    assert (installed in calls(fresh)) == (after == "api")
+    assert calls(updated) == calls(fresh)

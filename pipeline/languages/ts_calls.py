@@ -1242,7 +1242,7 @@ class TsCallTracer:
             return None
         return "obj", (fn.file_path, fn.id), {}
 
-    def installed(self, ty: Any, name: str) -> list[str]:
+    def installed(self, ty: Any, name: str, *, possible_bases: bool = False) -> list[str]:
         on_instances = []
         if sites := _instance_sites(ty):
             for site in sites:
@@ -1254,20 +1254,27 @@ class TsCallTracer:
         identity = self.member_identity(ty)
         if identity is None:
             return on_instances
-        origin = identity[1] if identity[0] == "object" else str(identity[1]).rsplit(":", 2)[0]
+        pending = [identity]
+        inherited = []
         seen = set()
-        while identity is not None and identity not in seen:
+        while pending:
+            identity = pending.pop()
+            if identity in seen:
+                continue
             seen.add(identity)
+            origin = identity[1] if identity[0] == "object" else str(identity[1]).rsplit(":", 2)[0]
             at = self.module(origin)
             if at is None:
-                return on_instances
+                continue
             if found := self.member_writes(at).get((*identity, name)):
-                return [*on_instances, *(symbol for symbol in found if symbol not in on_instances)] if on_instances else found
+                inherited.extend(found)
+                continue
             base = at.installed_bases.get(identity)
-            identity = self.member_identity(base)
-            if identity is not None:
-                origin = identity[1] if identity[0] == "object" else str(identity[1]).rsplit(":", 2)[0]
-        return on_instances
+            options = _options(base) if possible_bases else (base,)
+            pending.extend(key for option in reversed(options) if (key := self.member_identity(option)) is not None)
+        if possible_bases and not (on_instances or inherited) and ty[0] == "obj" and len(ty) > 3:
+            return self.installed(ty[3], name, possible_bases=True)
+        return list(dict.fromkeys((*on_instances, *inherited)))
 
     def callable_value(self, module: Module, value: Node | None) -> tuple[Module, Node] | None:
         """Follow the written body that a value holds, past aliases and a returned closure."""
@@ -1654,7 +1661,8 @@ class TsCallTracer:
                 continue
             child, parent = (self.prototype_value(walker.standing_at(arg, lambda arg=arg: walker.infer(arg))) for arg in args)
             if (identity := self.member_identity(child)) is not None and parent is not None:
-                module.installed_bases.setdefault(identity, parent)
+                previous = module.installed_bases.get(identity)
+                module.installed_bases[identity] = _agreed([previous, parent]) if previous is not None else parent
 
     def outside_name(self, m: Module, ref: Any, is_local: bool) -> dict[str, str]:
         """What a type or value that is none of the project's is called: its ``name``, with the ``package`` that exports it under this name,
@@ -6632,9 +6640,9 @@ class _Walker:
             kind = EdgeType.USES_HOOK if hook else EdgeType.CALLS
             self.edge(node, called, target, tier, "call", kind)
             if (side := self.class_receiver(ot)) is not None and self.declared_method(side, prop)[0] == target:
-                writes = self.tr.installed(side, prop)
+                writes = self.tr.installed(side, prop, possible_bases=True)
                 if ot is not side:
-                    writes = [*writes, *self.tr.installed(ot, prop)]
+                    writes = [*writes, *self.tr.installed(ot, prop, possible_bases=True)]
                 method = self.tr.method_of(side[1].side(side[0]), prop)
                 if side[0] == "class" and method is not None and not self._is_body_method(method[0], prop, method[1]):
                     writes = [
@@ -6673,7 +6681,7 @@ class _Walker:
         self.tr.given.outside(self, node, arguments)
         found: list[str | None] = [early] if early is not None else []
         if taken is not None:
-            found.extend(self.tr.installed(ot, prop))
+            found.extend(self.tr.installed(ot, prop, possible_bases=True))
             if ot and ot[0] == "ns":
                 found.extend(ot[1].named_installations.get(prop, ()))
         if taken is not None and called == fn and self.imported_member_writes(ot, prop):
@@ -6684,7 +6692,7 @@ class _Walker:
             found = [option[1] if option[0] == "held" else None for option in options]
         elif ot and ot[0] == "one of":
             found = [self.member(option, prop)[0] for option in ot[1]]
-            found += [write for option in ot[1] for write in self.tr.installed(option, prop)]
+            found += [write for option in ot[1] for write in self.tr.installed(option, prop, possible_bases=True)]
             found += [way for option in ot[1] if option[0] == "class" for way in self.tr.choices(option[1], prop)]
         elif ot and ot[0] == "class":
             found += self.tr.choices(ot[1], prop)
