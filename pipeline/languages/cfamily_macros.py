@@ -36,6 +36,8 @@ Definitions = dict[bytes, set[bytes]]  # macro name -> every body the repository
 
 _DEFINE = re.compile(rb"(?m)^[ \t]*#[ \t]*define[ \t]+(\w+)(?![\w(])((?:[^\n\\]|\\\n|\\.)*)")
 _DEFINE_FN = re.compile(rb"(?m)^[ \t]*#[ \t]*define[ \t]+(\w+)\([^)\n]*\)((?:[^\n\\]|\\\n|\\.)*)")
+_CALL = re.compile(rb"\b(\w+)\s*\(")
+_WORD_BYTES = re.sub(rb"\W", b" ", bytes(range(256)))  # split on exactly the non-word bytes of _CALL
 _COMMENT = re.compile(rb"/\*.*?\*/|//.*")
 _NS_OPEN = re.compile(rb"(?:(inline[ \t]+)?namespace[ \t]+(\w+)[ \t]*\{[ \t]*)+")
 _NS_ONE = re.compile(rb"(inline[ \t]+)?namespace[ \t]+(\w+)")
@@ -205,13 +207,20 @@ def _strip_calls(body: bytes, names: set[bytes]) -> bytes | None:
     """``body`` with every invocation of a macro in ``names`` taken out; None when one is not closed."""
     if not names:
         return body
-    call = re.compile(rb"\b(?:" + b"|".join(re.escape(n) for n in names) + rb")\s*\(")
-    while (m := call.search(body)) is not None:
+    # A body of ordinary calls needs no Python loop over the matches.
+    if b"(" not in body or names.isdisjoint(body.translate(_WORD_BYTES).split()):
+        return body
+    # The set grows as annotations are found. Start over after each removal: A B(1) (2) can expose A (2).
+    while True:
+        for m in _CALL.finditer(body):
+            if m[1] in names:
+                break
+        else:
+            return body
         end = _close_paren(body, m.end() - 1)
         if end is None:
             return None
         body = body[: m.start()] + b" " + body[end:]
-    return body
 
 
 def _close_paren(src: bytes, i: int) -> int | None:
