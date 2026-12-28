@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 
     from code_intel.models import Edge
     from code_intel.review.checks import Context
-    from code_intel.review.judges import SideFiles
+    from code_intel.review.judges import SideFiles, ValueName
     from code_intel.review.sources import Snapshot
     from pipeline.languages.go_surface import Package, Surface
 
@@ -90,7 +90,6 @@ class GoJudge:
 
     def __init__(self, base: SideFiles | Snapshot, head: SideFiles | Snapshot, read: ReadOfGo | None = None) -> None:
         self._base, self._head, self._read = base, head, read
-        self._told: set[tuple[str, str, str]] = set()  # folder, package and name of the values that are gone
 
     @cached_property
     def _change(self) -> TwoSides:
@@ -101,9 +100,9 @@ class GoJudge:
         used in it alone."""
         return not {".", "#"} & set(_name(gone))
 
-    def values_gone(self, path: str, home: str) -> Iterator[Node]:
-        """Another file of the package can have the name now, for all builds or for some. One that is another value there is no less there. Each name of
-        a package once, of the file that gives it no more. Only for such a name is the package read: that takes long where it is large."""
+    def values_gone(self, path: str, home: str) -> Iterator[tuple[ValueName, Node]]:
+        """The values lost from this file, with the package key used to identify them across build variants.
+        A value another file still supplies in all the same builds is still present."""
         given_no_more = self._given_no_more(path, home)
         if not given_no_more:
             return
@@ -115,9 +114,9 @@ class GoJudge:
             builds = before.builds.get(name, {})
             here = [place.line for place in builds.values() if place.path == path]
             stays = name in now.values and builds.keys() <= now.builds[name].keys()
-            if here and not stays and name not in now.unreadable and (_folder(path), before.name, name) not in self._told:
-                self._told.add((_folder(path), before.name, name))
-                yield Node(f"{path}:{name}:{NodeKind.VARIABLE}", name, NodeKind.VARIABLE, path, min(here))
+            if here and not stays and name not in now.unreadable:
+                key = (_folder(path), before.name, name)
+                yield key, Node(f"{path}:{name}:{NodeKind.VARIABLE}", name, NodeKind.VARIABLE, path, min(here))
 
     def _given_no_more(self, path: str, home: str) -> list[str]:
         """The constants and variables that the file alone gave its package and, by its own words, does not give it now in the same builds."""

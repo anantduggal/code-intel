@@ -7,7 +7,8 @@ import pytest
 from code_intel.review import certain as certainty
 from code_intel.review.certain import certain
 from code_intel.review.checks import ALL_CHECKS, Context, Index, run_checks
-from code_intel.review.engine import review
+from code_intel.review.engine import examined, review
+from code_intel.review.flows import graphs
 from code_intel.review.issues import Issue
 
 
@@ -65,6 +66,54 @@ def test_a_call_that_no_longer_fits_and_a_name_that_is_gone_are_certain(git_repo
     issues = certain(review(repo.path, "HEAD~1..HEAD", checks=()).context)
     assert {(i.symbol, i.severity, i.source) for i in issues} == {("pay", "high", "graph"), ("tax", "high", "graph")}
     assert all(("web/api.py", 6) in {(c.path, c.line) for c in i.evidence} for i in issues), issues
+
+
+def test_a_removed_value_is_told_once_in_agent_leads_and_once_in_findings(git_repo, tmp_path):
+    repo = git_repo("shop")
+    before = {
+        "go.mod": "module shop\n\ngo 1.22\n",
+        "limit_linux.go": "package shop\n\nconst Limit = 40\n",
+        "limit_other.go": "//go:build !linux\n\npackage shop\n\nconst Limit = 40\n",
+        "py_rate.py": "RATE = 40\n",
+        "ts_rate.ts": "export const Rate = 40;\n",
+    }
+    references = {
+        "Limit": ["cart.go", "payment.go"],
+        "RATE": ["py_cart.py", "py_payment.py"],
+        "Rate": ["ts_cart.ts", "ts_payment.ts"],
+    }
+    for path, text in before.items():
+        repo.write(path, text)
+    for path in references["Limit"]:
+        repo.write(path, f"package shop\n\nfunc {path[:-3].title()}() int {{ return Limit }}\n")
+    for path in references["RATE"]:
+        repo.write(path, "from py_rate import RATE\n\ndef total():\n    return RATE\n")
+    for path in references["Rate"]:
+        repo.write(path, 'import { Rate } from "./ts_rate";\nexport const total = () => Rate;\n')
+    base = repo.commit("three values with two readers each")
+    for path, remaining in {
+        "limit_linux.go": "package shop\n",
+        "limit_other.go": "//go:build !linux\n\npackage shop\n",
+        "py_rate.py": "OTHER = 1\n",
+        "ts_rate.ts": "export const other = 1;\n",
+    }.items():
+        repo.write(path, remaining)
+    head = repo.commit("remove all three values")
+
+    def findings(report):
+        return [row for row in examined(report)["findings"] if row["rule"] == "removed-still-referenced"]
+
+    cache = tmp_path / "cache"
+    with graphs(repo.path, base, head, cache) as (report, _):
+        alone = findings(report)
+    with graphs(repo.path, base, head, cache) as (report, _):
+        leads = certain(report.context)
+        after = findings(report)
+
+    assert sorted(issue.symbol for issue in leads) == sorted(references)
+    assert len(alone) == len(references)
+    assert {row["symbol"].split(":")[1]: sorted({place["path"] for place in row["evidence"]}) for row in alone} == references
+    assert after == alone
 
 
 GO = {"go.mod": "module shop\n\ngo 1.22\n"}

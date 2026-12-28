@@ -39,7 +39,7 @@ from code_intel.review.checks import Index, class_id_of, code_uses, qual_of
 from code_intel.review.decorated import Decorators, Home, Stands
 from code_intel.review.go_uses import GoJudge, ReadOfGo
 from code_intel.review.ignored_paths import ignored_deleted
-from code_intel.review.judges import Judge, SideFiles
+from code_intel.review.judges import Judge, SideFiles, ValueName
 from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.listed import DEFS
 from code_intel.review.py_names import Bindings, Else, Import, Module, Own, Place, Ref, bound_before, own_nodes, params, qualified
@@ -366,7 +366,13 @@ def passed_on(head: _Head, removed: list[Node]) -> list[tuple[Node, list[Use]]]:
     told = {(n.name, ending) for n in removed if class_id_of(n) is None for ending in code_that_can_use(as_written(n))}
     paths = sorted(f.old_path for f in head.diff.files if f.old_path and (_may_lose_an_import(f) or asks_who_uses(f.old_path)))
     defaults = {n.file_path for n in removed if head.was_the_default(n)}  # told with that definition
-    gone = [n for path in paths for n in head.passed_on(path) if was_defined_there(n) or (n.name, suffix(as_written(n))) not in told]
+    told_values: set[ValueName] = set()
+    gone = [
+        n
+        for path in paths
+        for n in head.passed_on(path, told_values)
+        if was_defined_there(n) or (n.name, suffix(as_written(n))) not in told
+    ]
     gone = [n for n in gone if n.name != DEFAULT or n.file_path not in defaults]
     hits = head.lines_with(
         # those of the removed ones, too, which are asked for next (:func:`uses_left`): git reads the whole project for each search
@@ -941,10 +947,14 @@ class _Head:
         """Or JavaScript: the file with this old path, a program without an ending, too."""
         return suffix(path if suffix(path) else as_text_says(path, self.side.before(path) or "")) in self.ts.extensions
 
-    def passed_on(self, path: str) -> Iterator[Node]:
+    def passed_on(self, path: str, told_values: set[ValueName] | None = None) -> Iterator[Node]:
         """The names that the file with this old path gave without a definition that is asked for by itself, and does not give now."""
         if asks_who_uses(path) and (judge := self._judge_of(suffix(path))) is not None:
-            yield from (replace(n, metadata={_DEFINED: True}) for n in judge.values_gone(path, self.moved.get(path, path)))
+            told = told_values if told_values is not None else set()
+            for key, node in judge.values_gone(path, self.moved.get(path, path)):
+                if key not in told:
+                    told.add(key)
+                    yield replace(node, metadata={_DEFINED: True})
             return
         if self._was_typescript(path):
             before, language = self.side.before(path), {} if suffix(path) else {LANGUAGE: "typescript"}
