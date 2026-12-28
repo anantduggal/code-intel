@@ -9,9 +9,11 @@ import gc
 import json
 import weakref
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 from click.testing import CliRunner
+from tree_sitter import Node
 
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
@@ -21,7 +23,10 @@ from code_intel.mcp.tools.api_surface import _unlisted_clients
 from code_intel.synthesis.module_docs import generate_docs
 from code_intel.tests.differential import Repo, load
 from pipeline.languages.http_clients import PACKAGES
-from pipeline.languages.ts_calls import TsCallTracer
+from pipeline.languages.ts_calls import Flow, Marks, Module, TsCallTracer
+
+if TYPE_CHECKING:
+    from pipeline.languages.ts_calls import _Walker
 
 ROUTES = """from fastapi import FastAPI
 
@@ -992,13 +997,38 @@ def test_an_update_gives_what_a_build_gives(tmp_path: Path, beside: bool) -> Non
         assert set(named) == ({"some-router"} if push in texts.values() else set()), number
 
 
+#: Files, their classes and the types in them name one another.
+ANIMALS = {
+    "web/animal.ts": """import { Dog } from "./dog"
+export type Maybe<T> = T | null
+export type Unboxed<T> = T extends Box<infer U> ? U : T
+export type Nested<T> = T | Nested<Maybe<T>>
+export type Rules<A, B = Dog> = { first: A } & { second: B }
+export class Box<T> { constructor(public held: T) {} open(): T { return this.held } }
+export class Animal { static made = 0; static make() { return new Animal() } friend: Maybe<Dog> = null; home; constructor() { this.home = new Box(1) } walk() { return this.home.open() } }
+""",
+    "web/dog.ts": """import { Animal, Box, type Maybe, type Nested, type Rules, type Unboxed } from "./animal"
+export class Dog extends Animal { static make() { return new Dog() } bark() { return this.walk() } }
+export const boxed = (dog: Maybe<Dog>, box: Box<Dog>, other: Unboxed<Box<Dog>>, pack: Nested<Dog>, rules: Rules<Dog>) => {
+  dog?.bark(); box.open().bark(); pack.bark(); rules.first.bark(); rules.second.bark(); return other.walk()
+}
+""",
+    "web/yard.ts": """import { useCallback } from "react"
+import { Dog } from "./dog"
+export function useYard() { const dog: Dog = new Dog(); return useCallback(() => dog.bark(), []) }
+""",
+}
+
+
 def test_the_parsed_files_are_free_when_the_walk_ends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The tracer holds the syntax tree of every file. The build frees them before its large steps, and it collects cycles
-    rarely, so nothing may point back at the tracer."""
+    rarely, so nothing may point back at the tracer, and no file at itself. In an update, too."""
     repo = Repo(tmp_path / "repo")
     repo.write("web/package.json", json.dumps({"name": "web", "dependencies": DEPENDENCIES}))
     repo.write("web/send.ts", CALL_MADE)
     repo.write("web/made.ts", MADE)
+    for path, text in ANIMALS.items():
+        repo.write(path, text)
     repo.commit("base")
     tracers: list[weakref.ref[TsCallTracer]] = []
     run = TsCallTracer.run
@@ -1007,10 +1037,68 @@ def test_the_parsed_files_are_free_when_the_walk_ends(tmp_path: Path, monkeypatc
         tracers.append(weakref.ref(self))
         return run(self, files)
 
+    texts: set[bytes] = set()
+
+    def of_these_files(one: object) -> bool:
+        """A place in one of them: it keeps the whole tree. Other tests leave trees of theirs in the caches of the server."""
+        if type(one) is not Node:
+            return False
+        while one.parent is not None:
+            one = one.parent
+        return one.text in texts
+
     monkeypatch.setattr(TsCallTracer, "run", watched)
+    gc.collect()
     gc.disable()
     try:
-        _build(repo, tmp_path / "graph.db")
-        assert [tracer() for tracer in tracers] == [None]
+        for number, how in enumerate(((), ("--incremental",)), 1):
+            texts.update(path.read_bytes() for path in (repo.path / "web").glob("*.ts"))
+            _build(repo, tmp_path / "graph.db", *how)
+            assert [tracer() for tracer in tracers] == [None] * number
+            assert [held for held in gc.get_objects() if any(map(of_these_files, gc.get_referents(held)))] == []
+            repo.write("web/animal.ts", ANIMALS["web/animal.ts"] + f"export const more{number} = new Animal()\n")
+            repo.commit("more")
     finally:
         gc.enable()
+
+
+def test_what_is_found_out_inside_a_file_goes_with_its_walk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """All of it together was most of what a large project needed. What many files ask of one that is through is found out once more, not for each,
+    and what one of its variables holds not again at all."""
+    repo = Repo(tmp_path / "repo")
+    repo.write("web/package.json", json.dumps({"name": "web"}))
+    state = "export class Log { write() {} }\n"
+    for number in range(9):
+        state += f"export let make{number} = () => new Log()\nexport function set{number}(f: any) {{ make{number} = f }}\n"
+        own = f"let log = make{number}()\n  if (again) {{ log = make{number}() }}\n  if (log instanceof Log) {{ log.write() }}"
+        text = f'import {{ Log, make{number} }} from "./a_state"\nexport function use(again: boolean) {{\n  {own}\n}}\n'
+        repo.write(f"web/use{number}.ts", text)
+    repo.write("web/a_state.ts", state + "export function first() { make0().write() }\n")
+    repo.commit("base")
+    alive: list[int] = []  # when a walk begins: files that are through and of which it is still held, and the places kept beside an answer
+    marks: list[tuple[bool, weakref.ref[Marks]]] = []  # each time that a file is gone through for them: is it the one that the nine ask?
+    followed: list[str] = []  # each time that it is found out what a variable holds
+    walk, mark, follow = TsCallTracer._walk, Marks.__init__, Flow._follow
+
+    def watched(self: TsCallTracer, m: Module) -> _Walker:
+        notes = sum(len(flow.path) for flow in gc.get_objects() if type(flow) is Flow and flow.done)
+        alive.append(sum(held() is not None for is_asked, held in marks if not is_asked) + notes)
+        return walk(self, m)
+
+    def counted(self: Marks, root: Node) -> None:
+        marks.append((root.text is not None and root.text.startswith(b"export class Log"), weakref.ref(self)))
+        mark(self, root)
+
+    monkeypatch.setattr(TsCallTracer, "_walk", watched)
+
+    def noted(self: Flow) -> None:
+        followed.append(self.name)
+        follow(self)
+
+    monkeypatch.setattr(Marks, "__init__", counted)
+    monkeypatch.setattr(Flow, "_follow", noted)
+    graph = _build(repo, tmp_path / "graph.db")
+    assert alive == [0] * 10
+    assert [is_asked for is_asked, _ in marks].count(True) == 2  # for itself, and once for the nine
+    assert followed.count("make0") == 1
+    assert len([edge for edge in graph.get_edges(EdgeType.CALLS) if edge.target_id.endswith("Log.write:Method")]) == 10

@@ -24,11 +24,12 @@ from __future__ import annotations
 import logging
 import re
 import sys
+import weakref
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from functools import cached_property, lru_cache
-from itertools import zip_longest
+from itertools import chain, zip_longest
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, NotRequired, TypedDict, overload
 
@@ -394,10 +395,11 @@ class TsCallTracer:
         self._given: dict[str, Any] = {}  # path of a component -> the type of what it is given
         self.namesakes: dict[str, list[str]] = {}  # method -> all of its name in the same class, where it is not the only one
         self._set_on_this: dict[ClassInfo, dict[str, list[Any]]] = {}
+        # What is found out inside a file, by its path: it goes when the file is through, see `_through`
         self._checks: dict[str, dict[tuple[str, ...], list[Check]]] = {}
         self._marks: dict[str, Marks] = {}
-        self._flows: dict[tuple[str, int, str], Flow] = {}
-        self._bound: dict[tuple, dict[str, int | None]] = {}
+        self._flows: dict[str, dict[tuple[int, str], Flow]] = defaultdict(dict)
+        self._bound: dict[str, dict[tuple[str, int, int], dict[str, int | None]]] = defaultdict(dict)
         self._annotated: dict[tuple[str, int, int, str], Any] = {}  # place of a written type -> the type
         self._added: dict[tuple, list[Any]] = {}  # (path, scope, name of a list) -> the types of what is put into it
         self._filled: dict[tuple, tuple[Any, Any]] = {}  # the same key -> the type of the list alone, and with what is put into it
@@ -405,6 +407,7 @@ class TsCallTracer:
         self._function_types: dict[tuple, list[tuple[Module, Node | None]]] = {}
         self._shapes: dict[tuple[Any, ...], ClassInfo] = {}
         self._with_defaults: dict[ClassInfo, ClassInfo] = {}
+        self.stand_in_types: weakref.WeakSet[_Stands] = weakref.WeakSet()  # those with a type that is written with others: it can lead back to them
         self.constants: set[str] = set()
         self.late_exports: set[str] = set()
         self.nodes_by_file: dict[str, list] = defaultdict(list)
@@ -1284,7 +1287,7 @@ class TsCallTracer:
         stands: dict[str, tuple[Any, Any]] = {}
         for parameter, ty in zip(parameters, self.arguments(m, end, given, c.module, parameters, inside), strict=True):
             name = _text(parameter.child_by_field_name("name"))
-            inside.names[name].types[_place(ty)] = ty
+            self.put_in(inside.names[name], ty)
             stands[name] = parameter, self._as_argument(ty)
         del self._in_hand[place]
         needs_itself, self._low = self._low <= at, min(before, self._low)
@@ -1305,6 +1308,15 @@ class TsCallTracer:
         if is_plain and is_first:
             self._applied[place] = self._shapes[key]
         return self._shapes[key]
+
+    def put_in(self, stands: _Stands, ty: _Type) -> bool:
+        """Lets a type stand for a type parameter, too; whether it is a new one."""
+        if (place := _place(ty)) in stands.types:
+            return False
+        stands.types[place] = ty
+        if ty[2] is not None:
+            self.stand_in_types.add(stands)
+        return True
 
     def _as_argument(self, ty: _Type) -> Any:
         """The type that is written for a parameter of ``A & B``. ``Omit<Box, "size">`` stays one that leaves something out, and ``"size" | "id"`` names
@@ -2081,10 +2093,10 @@ class TsCallTracer:
         return flow if flow is not None and flow.values > 1 else None
 
     def variable(self, m: Module, name: str, scope: Any) -> Flow:
-        key = (m.path, scope.id, name)
-        if key not in self._flows:
-            self._flows[key] = Flow(self.marks(m), scope, name, lambda node: self.bound_in(m, node))
-        return self._flows[key]
+        flows, key = self._flows[m.path], (scope.id, name)
+        if key not in flows:
+            flows[key] = Flow(self.marks(m), scope, name, lambda node: self.bound_in(m, node))
+        return flows[key]
 
     def marks(self, m: Module) -> Marks:
         if m.path not in self._marks:
@@ -2241,10 +2253,10 @@ class TsCallTracer:
 
     def bound_in(self, m: Module, node: Any) -> dict[str, int | None]:
         """``_bound_names``, read once per node."""
-        key = (m.path, node.type, node.start_byte, node.end_byte)
-        if key not in self._bound:
-            self._bound[key] = _bound_names(node)
-        return self._bound[key]
+        bound, key = self._bound[m.path], (node.type, node.start_byte, node.end_byte)
+        if key not in bound:
+            bound[key] = _bound_names(node)
+        return bound[key]
 
     def scope_of(self, m: Module, name: Any) -> Any:
         """The nearest function, block, loop or catch around a name that declares it; None when the file or nothing does."""
@@ -2492,6 +2504,7 @@ class TsCallTracer:
             for e in (*w.edges, *w.fields.edges(), *set_anew(self, ((n.id, self.class_of(n.id)) for n in w.own_classes()))):
                 self.graph.add_edge(e)
             added += len(w.edges)
+            self._through(m)
         added += self._link_module_values()
         self._link_constructors()
         link_given_bases(self.graph, self.bases_given, files)
@@ -2504,6 +2517,7 @@ class TsCallTracer:
         for path in sorted(asking):
             if (m := self.module(path)) is not None:
                 self._walk(m)
+                self._through(m)
         asked = {path: [[*question, answer] for question, answer in sorted(those.items())] for path, those in self._asked.items()}
         bases = {path: sorted(map(list, given)) for path, given in self.bases_given.items()}
         notes = {**self.requests.notes(), LOADS: self.loads.found, GIVEN: self.given.found, ASKED_OF_SETTINGS: asked, BASES_GIVEN: bases}
@@ -2543,12 +2557,38 @@ class TsCallTracer:
         self.sends = sends
         return walker
 
+    def _through(self, m: Module) -> None:
+        """A file is walked: what was found out inside it goes, for that of all files together is most of what this step holds. Another file seldom
+        asks for it again; what one asks for is found out again, and stays. Only what a variable was found to hold stays from the start: that is
+        little, and one who asks for it stands deeper in the calls than its own file did, where it could not be found out again."""
+        for held in (self._checks, self._marks, self._bound):
+            held.pop(m.path, None)
+        if found := {key: flow for key, flow in self._flows.pop(m.path, {}).items() if flow.done}:
+            self._flows[m.path] = found
+
+    def let_go(self) -> None:
+        """The step is over: the files, their classes and what was found out about them name one another, so each parsed file would stay until
+        Python's next collection of everything, which a build puts off (:mod:`pipeline.build_memory`)."""
+        modules = [m for m in self.modules.values() if m is not None]
+        classes = [c for m in modules for c in (*m.classes.values(), *m.class_infos.values()) if c is not None]
+        for c in chain(classes, self._shapes.values(), self._applied.values(), self._on_base.values(), self._with_defaults.values()):
+            for side in (c, c.itself):
+                if side is not None:
+                    side.ways.clear()
+            c.itself = None
+        for stands in list(self.stand_in_types):
+            stands.types.clear()
+        for m in modules:
+            for held in (m.classes, m.class_infos, m.bound):
+                held.clear()
+
     def walk_again(self, path: str) -> None:
         """A file that this update leaves as it is, for what it gives to functions (:mod:`pipeline.languages.ts_given`). Its links are in
         the graph already."""
         m = self.module(path)
         if m is not None:
             self.given.exported(self._walk(m))
+            self._through(m)
 
     def _built(self, key: tuple[str, str]) -> list[_Use]:
         """What the value of a module-level name is made with. The graph keeps that for symbols only, so a file that an
@@ -2558,6 +2598,7 @@ class TsCallTracer:
             reads, given, used = self.reads, self.given, self.used
             self.reads, self.given, self.used = defaultdict(list), Given(self), []
             self._walk(m)
+            self._through(m)
             self.reads, self.given, self.used = reads, given, used
         return self.built.get(key, [])
 
@@ -2855,10 +2896,9 @@ def _type_arguments(ann: Any) -> list[Any]:
 
 @dataclass(eq=False)
 class _Stands:
-    """The types that stand for a type parameter, and who reads it: they are told of each one that is found later, too."""
+    """The types that stand for a type parameter."""
 
     types: dict[tuple[Any, ...], _Type] = field(default_factory=dict)
-    readers: list[tuple[Callable[[_Type], None], bool, bool]] = field(default_factory=list)  # and how it was come to, see `_Ends.later`
 
 
 @dataclass(eq=False)
@@ -2912,10 +2952,13 @@ class _Ends:
         self.seen: set[tuple[Any, ...]] = set()
         self.entered: dict[tuple[Any, ...], _Given] = {}
         self.uses: Counter[tuple[str, int]] = Counter()
+        # who reads a type parameter: they are told of each type that is found later, too; and how it was come to, see `later`
+        self.readers: dict[_Stands, list[tuple[Callable[[_Type], None], bool, bool]]] = defaultdict(list)
         self.work: deque[tuple[Callable[[_Type], None], _Type, bool, bool]] = deque((self.follow, ty, False, False) for ty in types)
         while self.work:
             read, ty, self._open_now, self._there_now = self.work.popleft()
             read(ty)
+        self.readers.clear()  # they hold this, and with it the tracer and every parsed file
 
     def later(self, read: Callable[[_Type], None], ty: _Type, *, is_open: bool = False, is_there: bool = False) -> None:
         """*is_there*: behind ``NonNullable``, which takes ``undefined`` and ``null`` out."""
@@ -3025,13 +3068,12 @@ class _Ends:
         return list(zip_longest(ours[: len(theirs)], theirs))
 
     def give(self, stands: _Stands, ty: _Type) -> None:
-        if (place := _place(ty)) not in stands.types:
-            stands.types[place] = ty
-            self.work.extend((read, ty, self._open_now or is_open, self._there_now or is_there) for read, is_open, is_there in stands.readers)
+        if self.tracer.put_in(stands, ty):
+            self.work.extend((read, ty, self._open_now or is_open, self._there_now or is_there) for read, is_open, is_there in self.readers.get(stands, ()))
 
     def read(self, stands: _Stands, reader: Callable[[_Type], None]) -> None:
         is_several = self.names and len(stands.types) > 1  # it was read for several places at once: each of them has one of these
-        stands.readers.append((reader, self._open_now or is_several, self._there_now))
+        self.readers[stands].append((reader, self._open_now or is_several, self._there_now))
         for ty in stands.types.values():
             self.later(reader, ty, is_open=is_several)
 
@@ -3330,24 +3372,24 @@ def _value_set(assignment: Any) -> Any:
     return value
 
 
+def _put_on_this(out: dict[str, list[Any]], target: Any, value: Any) -> None:
+    target = _unwrap(target)
+    taken = _taken(target) if target is not None else None  # also ``this["store"]``
+    if taken is not None and _text(_unwrap(taken[0])) == "this":
+        out.setdefault(taken[1], []).append(value)
+    elif target is not None and target.type.endswith("_pattern"):
+        for part in target.named_children:
+            _put_on_this(out, part, None)
+
+
 def _set_on_this(info: ClassInfo) -> dict[str, list[Any]]:
     out: dict[str, list[Any]] = {}
-
-    def put(target: Any, value: Any) -> None:
-        target = _unwrap(target)
-        taken = _taken(target) if target is not None else None  # also ``this["store"]``
-        if taken is not None and _text(_unwrap(taken[0])) == "this":
-            out.setdefault(taken[1], []).append(value)
-        elif target is not None and target.type.endswith("_pattern"):
-            for part in target.named_children:
-                put(part, None)
-
     # ``this`` of a method and of the arrow functions in it is the object, and of a static one the class; of any other function it is neither
     todo = [m for m in info.body.named_children if _is_static(m) == (info.whose is not None) and _this_parameter(m) is None]
     while todo:
         for c in todo.pop().named_children:
             if c.type in _ASSIGNS:
-                put(c.child_by_field_name("left"), _value_set(c))
+                _put_on_this(out, c.child_by_field_name("left"), _value_set(c))
             if c.type not in _CLASSES and (c.type not in _FUNCTIONS or c.type == "arrow_function"):
                 todo.append(c)
     return out
@@ -5464,6 +5506,7 @@ def trace_ts_calls(graph: KnowledgeGraph, frontend_root: Path, changed_files: se
         mark_public_api(tracer)
     finally:
         sys.setrecursionlimit(frames)
+        tracer.let_go()
         PARSED.clear()  # trees are only shared within one build
         TsCallTracer.is_shadowed.cache_clear()  # they hold the trees, too
         for kept in (_parameters, _type_parameter, _type_parameters_in, _types_declared_in, names_from_react):

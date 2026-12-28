@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Container, Iterable
+from collections.abc import Callable, Container, Iterable, Iterator
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -79,6 +79,15 @@ def _runs_later(node: Node) -> bool:
     return node.type in FUNCTIONS or (node.type in _FIELDS and not any(c.type == "static" for c in node.children))
 
 
+def _own_calls(node: Node) -> tuple[int, int, Iterator[Node]]:
+    """For `Marks.calls`: a node, what it says itself, and the parts of it that can say more."""
+    if _runs_later(node) or node.type in NO_CALLS:
+        return node.id, 0, iter(())
+    if node.type in _WAITS:
+        return node.id, 2, iter(())
+    return node.id, 1 if node.type in _CALLS else 0, iter(node.named_children)
+
+
 class _Row(NamedTuple):
     """The parts of a node, and which of them do more than go on to the next one."""
 
@@ -91,7 +100,8 @@ class _Row(NamedTuple):
 
 class Marks:
     """What all variables of a file have in common: where each name stands, and what each statement does that does not concern them. Each
-    is found once, so that a variable costs what its own places cost, however long the file is."""
+    is found once, so that a variable costs what its own places cost, however long the file is. What a node says hangs on the nodes in it, and a
+    long ``else if``, ``a + b + c`` or ``.then().then()`` is nested as deep as it is long: they are gone through with a list, not by calls."""
 
     def __init__(self, root: Node) -> None:
         self.root = root
@@ -121,13 +131,25 @@ class Marks:
 
     def calls(self, node: Node) -> int:
         """Whether running a node calls something, 2 when it waits for it as well; a function that it only makes is not run."""
-        if node.id not in self._calls:
-            if _runs_later(node) or node.type in NO_CALLS:
-                self._calls[node.id] = 0
-            else:
-                own = 2 if node.type in _WAITS else 1 if node.type in _CALLS else 0
-                self._calls[node.id] = max(own, *map(self.calls, node.named_children), 0) if own < 2 else own
-        return self._calls[node.id]
+        found = self._calls
+        if node.id not in found:
+            around: list[tuple[int, int, Iterator[Node]]] = []
+            at, most, parts = _own_calls(node)
+            while True:
+                part = next(parts, None)
+                if part is None:
+                    found[at] = most
+                    if not around:
+                        break
+                    inside = most
+                    at, most, parts = around.pop()
+                    most = max(most, inside)
+                elif part.id in found:
+                    most = max(most, found[part.id])
+                else:
+                    around.append((at, most, parts))
+                    at, most, parts = _own_calls(part)
+        return found[node.id]
 
     def row(self, node: Node) -> _Row:
         if node.id not in self._rows:
@@ -155,9 +177,19 @@ class Marks:
         if node is None or _runs_later(node):
             return _GOES_ON
         if node.id not in self._outcomes:
-            i = bisect_left(self.jumps, node.start_byte)
-            may_jump = i < len(self.jumps) and self.jumps[i] < node.end_byte
-            self._outcomes[node.id] = self._outcomes_of(node) if may_jump else _GOES_ON
+            jumping, todo = [], [node]
+            while todo:
+                one = todo.pop()
+                if one.id in self._outcomes or _runs_later(one):
+                    continue
+                i = bisect_left(self.jumps, one.start_byte)
+                if i < len(self.jumps) and self.jumps[i] < one.end_byte:
+                    jumping.append(one)
+                    todo += one.named_children
+                else:
+                    self._outcomes[one.id] = _GOES_ON
+            for one in reversed(jumping):  # those inside before those around them
+                self._outcomes[one.id] = self._outcomes_of(one)
         return self._outcomes[node.id]
 
     def _outcomes_of(self, node: Node) -> frozenset[Outcome]:
@@ -304,6 +336,9 @@ class Flow:
         except RecursionError:  # code nested deeper than the calls of a function are looked for
             self.reads = {spot: {_CHANGED} for spot in self.spots}
             self.ends = frozenset({_CHANGED})
+        # What it has found stays. The rest is as large as the code around the variable, and nobody asks for it again.
+        del self.marks
+        self.path, self.spots, self.later, self.called = set(), [], {}, {}
 
     def _follow(self) -> None:
         later = sorted(self.later.values(), key=lambda f: f.node.start_byte)

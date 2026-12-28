@@ -138,3 +138,16 @@ def test_a_try_goes_on_only_where_a_part_of_it_does(code: str, left: set[str]) -
     statement = root.descendant_for_byte_range(19, 18 + len(code))
     assert statement is not None and statement.type == "try_statement"
     assert {how for how, _ in Marks(root).outcomes(statement)} == left
+
+
+@pytest.mark.parametrize(
+    "code", ["a" + " + a" * 3000, "a" + ".then(b)" * 3000, "if (a) {} else " * 3000 + "return"], ids=["sum", "chain", "else if"]
+)
+def test_code_as_deep_as_it_is_long(code: str) -> None:
+    root = Parser(TSX_LANGUAGE).parse(b"function f(a, b) { " + code.encode() + b" }").root_node
+    assert not root.has_error
+    body = root.named_children[0].child_by_field_name("body")
+    assert body is not None
+    marks = Marks(root)
+    assert marks.calls(body) == ("then" in code)
+    assert {how for how, _ in marks.outcomes(body)} == {"on"} | ({"return"} if "return" in code else set())
