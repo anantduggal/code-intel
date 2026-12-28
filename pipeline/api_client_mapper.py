@@ -12,7 +12,7 @@ import re
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cache, cached_property, partial
 from types import MappingProxyType
 from typing import Any
 
@@ -33,7 +33,7 @@ from code_intel.constants import (
 )
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
-from pipeline.frameworks.route_match import ANY, OWN_TEXT, Route, RouteTable, path_parts, segment_score
+from pipeline.frameworks.route_match import ANY, Route, RouteTable, SegmentScore, path_parts, segment_score
 from pipeline.languages.http_clients import VERBS
 from pipeline.of_tests import FilesOfTests
 from pipeline.own_clients import Leads, OwnRequest, Way, own_requests
@@ -211,7 +211,7 @@ def match_api_calls(graph: KnowledgeGraph) -> int:
         return 0
     servers = _Servers(graph)
     paths = {route.id: route.parts for route in _endpoints(graph.iter_nodes())}
-    own = own_requests(graph, servers.leads)
+    own = own_requests(graph, cache(servers.leads))  # callers can lead to the same method and address by several paths
     changed = set[str]()
     for request in own.found:
         if may_be_address(request.way.address):
@@ -238,7 +238,7 @@ def match_api_calls(graph: KnowledgeGraph) -> int:
         if node.id in changed and len({paths[endpoint] for endpoint, *_ in found}) > 1:
             found = []  # a function of the project does something unknown to the address
         node.metadata = {**call, "matched": bool(found)} if address.host is None else call
-        for endpoint, sure, handlers in found:
+        for endpoint, sure, handlers, _ in found:
             links.append(Edge(source_id=node.id, target_id=endpoint, type=EdgeType.CALLS_ENDPOINT, confidence=sure))
             for handler, certain in _handlers(node, list(handlers), sure, address.open_start, files):
                 certain = min(certain, handlers[handler])
@@ -251,13 +251,14 @@ def match_api_calls(graph: KnowledgeGraph) -> int:
     return len(links)
 
 
-_Answer = tuple[str, float, Mapping[str, float]]  # a route, how sure it is, and its handlers with how sure each is one
+_Answer = tuple[str, float, Mapping[str, float], bool]  # a route, confidence, handlers with confidence, and whether literal text fits
 
 
 class _Routes:
     """Routes that can answer a request, each with its handlers and how sure each is one."""
 
-    def __init__(self, *others: _Routes) -> None:
+    def __init__(self, score_segment: SegmentScore, *others: _Routes) -> None:
+        self._score_segment = score_segment
         self.endpoints: dict[str, _Endpoint] = {}
         self.handlers: dict[str, dict[str, float]] = defaultdict(dict)
         for other in others:
@@ -267,14 +268,17 @@ class _Routes:
 
     @cached_property
     def table(self) -> RouteTable[_Endpoint]:
-        return RouteTable(self.endpoints.values())
+        return RouteTable(self.endpoints.values(), score_segment=self._score_segment)
 
     def reached(self, call: Mapping[str, Any], address: Address, *, sure: bool = True) -> list[_Answer]:
         found = _reached(self.table, call["http_method"], address, sure)
         if unsure := call.get("unsure", ()):  # what the code says stays possible, and beside it the routes of the other methods
             others = _reached(self.table, "ANY", address) if "method" in unsure else []
-            found = [(endpoint, _POSSIBLE) for endpoint in dict.fromkeys(endpoint for endpoint, _ in [*found, *others])]
-        return [(endpoint, certain, self.handlers[endpoint]) for endpoint, certain in found]
+            found = [
+                (endpoint, _POSSIBLE, own_text)
+                for endpoint, own_text in dict.fromkeys((endpoint, own_text) for endpoint, _, own_text in [*found, *others])
+            ]
+        return [(endpoint, certain, self.handlers[endpoint], own_text) for endpoint, certain, own_text in found]
 
 
 class _Servers:
@@ -288,8 +292,9 @@ class _Servers:
         for edge in graph.get_edges(EdgeType.ROUTES_TO):
             handlers[edge.source_id].append(edge)
         files = FilesOfTests(graph)
-        self._application, self._perhaps, self._of_tests, self._shown = _Routes(), _Routes(), _Routes(), _Routes()
-        self._served: dict[str, _Routes] = defaultdict(_Routes)  # by the file that serves them
+        self._routes = partial(_Routes, cache(segment_score))  # all the tables belong to this matching pass
+        self._application, self._perhaps, self._of_tests, self._shown = (self._routes() for _ in range(4))
+        self._served: dict[str, _Routes] = defaultdict(self._routes)  # by the file that serves them
         self._own: dict[frozenset[str], _Routes] = {}
         for i, endpoint in endpoints.items():
             node, links = nodes[i], handlers[i]
@@ -319,11 +324,11 @@ class _Servers:
     def answer(self, file: str, call: Mapping[str, Any], address: Address) -> list[_Answer]:
         loads = frozenset(self._loads.get(file, ()))
         if loads and loads not in self._own:
-            self._own[loads] = _Routes(*(self._served[one] for one in sorted(loads)))
+            self._own[loads] = self._routes(*(self._served[one] for one in sorted(loads)))
         if loads and (own := self._own[loads].reached(call, address)):
             return own
         found = self._application.reached(call, address)
-        if self._perhaps.endpoints and not self._says_a_part_of(address, found):
+        if self._perhaps.endpoints and not any(own_text for _, _, _, own_text in found):
             found = self._or_better(found, self._with_perhaps.reached(call, address))
         if self._shown.endpoints:
             found = self._or_better(found, self._with_shown.reached(call, address, sure=False))
@@ -338,15 +343,10 @@ class _Servers:
         asked = path_parts(address.path.replace(_COMPUTED, ANY))
         for routes in (self._application, self._with_perhaps, self._everybody) if address.host is None else ():
             if found := _routes(routes.table, _verb(way.method), address):
-                ends = [zip(reversed(route.parts), reversed(asked), strict=False) for route, _ in found]
+                ends = [zip(reversed(route.parts), reversed(asked), strict=False) for route, _, _ in found]
                 surely = any(all(_in_place(want, got) for want, got in end) for end in ends)
-                return Leads(frozenset(route.id for route, _ in found), surely)
+                return Leads(frozenset(route.id for route, _, _ in found), surely)
         return Leads(frozenset(), surely=False)
-
-    def _says_a_part_of(self, address: Address, found: list[_Answer]) -> bool:
-        """Whether a route has some of the address in its own words, and is not one for all that is left: ``/:page/:id``."""
-        asked = path_parts(address.path.replace(_COMPUTED, ANY))
-        return any(OWN_TEXT in _fits(self._application.endpoints[endpoint], asked) for endpoint, *_ in found)
 
     @staticmethod
     def _or_better(found: list[_Answer], best: list[_Answer]) -> list[_Answer]:
@@ -355,19 +355,23 @@ class _Servers:
             return best
         if not best or not {endpoint for endpoint, *_ in found}.isdisjoint(endpoint for endpoint, *_ in best):
             return found
-        return [(endpoint, min(sure, _POSSIBLE), handlers) for endpoint, sure, handlers in [*found, *best]]
+        return [(endpoint, min(sure, _POSSIBLE), handlers, own_text) for endpoint, sure, handlers, own_text in [*found, *best]]
 
     @cached_property
     def _with_perhaps(self) -> _Routes:
-        return _Routes(self._application, self._perhaps)
+        if not self._perhaps.endpoints:
+            return self._application
+        return self._routes(self._application, self._perhaps)
 
     @cached_property
     def _with_shown(self) -> _Routes:
-        return _Routes(self._application, self._shown)
+        return self._routes(self._application, self._shown)
 
     @cached_property
     def _everybody(self) -> _Routes:
-        return _Routes(self._with_perhaps, self._of_tests)
+        if not self._of_tests.endpoints:
+            return self._with_perhaps
+        return self._routes(self._with_perhaps, self._of_tests)
 
 
 def _app(file_path: str, files: Mapping[str, Node]) -> tuple[str | None, str]:
@@ -424,11 +428,11 @@ def _endpoints(nodes: Iterable[Node]) -> Iterator[_Endpoint]:
             yield _Endpoint(method, path_parts(meta["route_path"]), node.id, open_prefix=open_prefix)
 
 
-def _reached(routes: RouteTable[_Endpoint], method: str, address: Address, sure: bool = True) -> list[tuple[str, float]]:
-    return [(route.id, certain) for route, certain in _routes(routes, method, address, sure)]
+def _reached(routes: RouteTable[_Endpoint], method: str, address: Address, sure: bool = True) -> list[tuple[str, float, bool]]:
+    return [(route.id, certain, own_text) for route, certain, own_text in _routes(routes, method, address, sure)]
 
 
-def _routes(routes: RouteTable[_Endpoint], method: str, address: Address, sure: bool = True) -> list[tuple[_Endpoint, float]]:
+def _routes(routes: RouteTable[_Endpoint], method: str, address: Address, sure: bool = True) -> list[tuple[_Endpoint, float, bool]]:
     """The routes a call reaches, with how sure that is. One route is certain when all of the address is read and fits, each
     computed part in the place of a parameter. Else the call may reach the routes that fit best: then some of the route's
     own text has to be in the address, and too many such routes say nothing. So it is where the method is not known, and where
@@ -437,18 +441,15 @@ def _routes(routes: RouteTable[_Endpoint], method: str, address: Address, sure: 
     read = sure and not address.open_start and method != "ANY"
     if not read and all(ANY in part for part in asked):
         return []  # none of a route's own text can be in it
-    best = routes.best_ends(method, asked) if address.open_start else routes.best(method, asked)
-    if len(best) == 1 and read and not best[0].open_prefix and all(map(_in_place, best[0].parts, asked)):
-        return [(best[0], 0.85 if address.computed else 0.95)]
-    possible = [route for route in best if OWN_TEXT in _fits(route, asked)]
-    return [(route, _POSSIBLE) for route in possible] if len(possible) <= _MAX_POSSIBLE else []
+    best = routes.matches(method, asked, ends=address.open_start)
+    if read and (only := best.routes(limit=1)):
+        route, own_text = only[0]
+        if not route.open_prefix and all(map(_in_place, route.parts, asked)):
+            return [(route, 0.85 if address.computed else 0.95, own_text)]
+    return [(route, _POSSIBLE, own_text) for route, own_text in best.routes(with_text_only=True, limit=_MAX_POSSIBLE)]
 
 
 def _in_place(want: str, got: str) -> bool:
     """Whether what is computed in a segment stands exactly where the route has its parameters: ``${id}`` on ``{id}``, but
     not ``items${query}`` on ``{name}``."""
     return ANY not in got or re.sub(r"\{[^}]*\}", ANY, want) == got
-
-
-def _fits(route: Route, asked: Sequence[str]) -> list[int | None]:
-    return [segment_score(want, got) for want, got in zip(reversed(route.parts), reversed(asked), strict=False)]
