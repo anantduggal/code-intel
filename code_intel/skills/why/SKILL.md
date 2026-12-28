@@ -10,7 +10,8 @@ description: Explains why code is written the way it is, from the commits, PRs a
 ## Steps
 
 1. `code-intel why <X>`: the commits, PR and issue numbers, and stated reasons behind X's current lines, each
-   cited (local git history and why-comments; no network). For a large symbol, `--budget 800` keeps it short.
+   cited from git history and comments. Git may fetch missing file contents in a partial clone.
+   For a large symbol, `--budget 800` keeps it short.
 2. Read the cited commit messages or lines that explain the behaviour you are asking about
    (`git show <sha> -- <path>` for one commit's change).
 3. If the reason names a condition (a bug, an old version, a platform), check whether it still holds, with

@@ -1,6 +1,6 @@
 """why(symbol): why the code is the way it is, as a short timeline in which every line cites a commit or a file:line.
 
-Every source is local and read at query time. There is no build stage, so the build costs nothing more, and the next
+Sources are read at query time. There is no build stage, so the build costs nothing more, and the next
 answer already includes a new commit.
 
 1. ``git log -L <start>,<end>:<path>`` lists every commit that changed the symbol's current lines; the oldest one
@@ -22,7 +22,7 @@ Mechanical commits (formatters, typing passes, typo fixes, and the shas listed i
 kept, but folded into one line: they change lines without saying why. Blame also skips them (``--ignore-rev``), so
 "today's lines" names the commit that last changed a line's meaning.
 
-PR descriptions and review threads from GitHub are not read here: this module never uses the network.
+Git may fetch missing file contents in a partial clone. We do not request PR descriptions or review threads.
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any
 
 from code_intel.advanced.budget import DEFAULT_TOKEN_BUDGET, Budget
 from code_intel.advanced.gitutil import GitError, repo_top, run_git, run_git_bytes
+from code_intel.advanced.history import History
 from code_intel.advanced.resolve import (
     NodeInfo,
     Resolution,
@@ -293,11 +294,16 @@ class _Repo:
     cwd: Path
     git_dir: Path | None = None  # a bare mirror (evaluation); then ``rev`` names the revision read
     rev: str | None = None
+    reader: History | None = None
 
     def git(self, *args: str, timeout: float = 30.0) -> str:
+        if self.reader:
+            return self.reader.text(*args, timeout=timeout)
         return run_git(self.cwd, *args, timeout=timeout, git_dir=self.git_dir)
 
     def lines(self, *args: str, timeout: float = 30.0) -> list[str]:
+        if self.reader:
+            return as_lines(self.reader.read(*args, timeout=timeout).decode(errors="replace"))
         return as_lines(run_git_bytes(self.cwd, *args, timeout=timeout, git_dir=self.git_dir).decode(errors="replace"))
 
     @property
@@ -651,7 +657,8 @@ def why(
         result.elapsed_ms = (time.perf_counter() - t0) * 1000
         return result
     cwd, path, disk = loc
-    repo = _Repo(cwd, gd, rev)
+    reader = History(cwd, path, max(10.0, timeout_s), gd, rev)
+    repo = _Repo(cwd, gd, rev, reader)
     result.path = path
     whole_file = node.kind == "File" or not node.start_line or not node.end_line
     lines = _read_lines(repo, disk, path)
@@ -687,6 +694,8 @@ def why(
             if not commits:
                 result.note = f"git blame failed: {exc}"
         result.docs = fut_docs.result()
+    if reader.failure:
+        result.note = reader.failure
 
     by_sha = {c.sha: c for c in commits}
     for c in commits:
@@ -776,7 +785,7 @@ def format_why(result: WhyResult, *, token_budget: int = DEFAULT_TOKEN_BUDGET,
                f"{result.elapsed_ms / 1000:.1f} s); today's lines come from {owners} of them."
     head.append(line)
     if result.note:
-        head.append(f"Note: {result.note}.")
+        head.append(f"Note: {result.note.removesuffix('.')}.")
     if result.uncommitted_lines:
         head.append(f"{result.uncommitted_lines} line(s) are not committed yet.")
     budget.force("\n".join(head))

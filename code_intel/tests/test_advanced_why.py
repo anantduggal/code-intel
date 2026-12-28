@@ -7,10 +7,12 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from click.testing import CliRunner
 
+from code_intel.advanced import history
 from code_intel.advanced.mcp import register_advanced_tools
 from code_intel.advanced.why import (
     code_notes,
@@ -136,6 +138,27 @@ def test_timeline_cites_intro_prs_refs_reasons_notes_and_docs(shop) -> None:
     assert "Introduced 2024-01-01" in text and "PR #12" in text and "PR #15" in text and "refs #7" in text
     assert "1 mechanical:" in text and "apply black" in text
     assert "shop/cart.py:6 NOTE:" in text and "docs/adr/0001-rounding.md:3" in text
+
+
+def test_slow_local_git_still_resolves_the_merge_pr(shop, monkeypatch) -> None:
+    adapter, repo, _, shas = shop
+    elapsed = 0.0
+    run = history.run_git_bytes
+
+    def slow(cwd, command, *args, **kwargs):
+        nonlocal elapsed
+        answer = run(cwd, command, *args, **kwargs)
+        if command == "blame":
+            elapsed = 8.5
+        if command == "name-rev":
+            elapsed += 2
+        return answer
+
+    monkeypatch.setattr(history, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(history, "run_git_bytes", slow)
+    result = why(adapter, "Cart.total", {"": repo})
+    assert elapsed == 10.5
+    assert next(c.pr for c in result.commits if c.sha == shas["free"]) == 15
 
 
 def test_detached_head_finds_the_same_merge_pr(shop) -> None:
