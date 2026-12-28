@@ -6,7 +6,6 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
-from pipeline.call_tracer import _scope_nodes
 from pipeline.source import python_literal
 
 
@@ -201,4 +200,6 @@ def walk(node: Any, types: frozenset[str] | set[str]) -> Iterator[Any]:
     """*node* and its descendants of one of *types*, a node before those it holds."""
     if node.type in types:
         yield node
+    from pipeline.call_tracer import _scope_nodes  # the call tracer shares the expression helpers above
+
     yield from _scope_nodes(node, tuple(sorted(types)))

@@ -61,7 +61,7 @@ _ON_A_VALUE = Query(PY_LANGUAGE, "(attribute object: [(identifier) (attribute)] 
 def open_values(linked: list[RawCall], unlinked: list[RawCall], classes: _ClassResolver) -> list[list[Any]]:
     """The values of one file on which a call has no link, and that a parameter without a type brings, for :data:`OPEN_VALUES`. Where
     another call on the same value is linked, or known to lead outside, somebody knows what the value is: nothing is left to guess."""
-    asked = [call for call in unlinked if _value(call) is not None and not call.as_value]
+    asked = [call for call in unlinked if not call.text_methods and _value(call) is not None and not call.as_value]
     if not asked:
         return []
     held: dict[tuple[str, str], list[RawCall]] = {}

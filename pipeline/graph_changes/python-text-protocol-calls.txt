@@ -1,0 +1,6 @@
+Python text conversions and formatting add call edges to the object methods they invoke.
+Refresh Python text dispatch and representation hooks.
+Preserve declared-base confidence on text dispatch.
+Persist text calls whose hook is supplied by a subclass.
+Keep unresolved formatting out of structural receiver inference.
+Refresh text hooks using the receiver at its source position and builtin reads.
