@@ -512,6 +512,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Claude Code gets callers from the graph when it searches with `rg`, `grep` or `git grep` in Bash. If you installed the Grep hook earlier, run `code-intel setup --agents claude --grep-hook --no-mcp` again in the project.
 - The nightly tests on macOS finish again. They run on five Macs, since the suite no longer fitted into the time limit of one.
 - `callers` and `impact` find a TypeScript constant that is exported below its declaration, as in `const api = make()` followed by `export { api }` or `export default api`. Before, they said that there is no such symbol.
 - Callers and impact identify framework entries and show where an exported TypeScript object makes a member available.
