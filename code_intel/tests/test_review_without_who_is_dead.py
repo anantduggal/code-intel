@@ -138,3 +138,24 @@ def test_a_kept_graph_that_does_not_say_it_is_the_start_for_one_that_does(shop, 
                 _status(builder.at(snapshot.WORKTREE).graph, dead) == "dead"
                 and _status(builder.at(snapshot.WORKTREE, judged=False).graph, dead) is None
             )
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("head", ["HEAD", snapshot.WORKTREE, "a copy of the open files"])
+def test_a_side_that_does_not_say_it_is_the_start_for_one_that_does(shop, monkeypatch, tmp_path, head, cached):
+    """The other side of the review has the same files, so there is nothing else to work out. Who does not ask takes that graph as it is."""
+    dead = "shop/cart.py:forgotten:Function"
+    with snapshot.SnapshotBuilder(shop.path, tmp_path / "cache" if cached else None) as builder:
+        half = [builder.at("HEAD", judged=False) for _ in range(1 + cached)][-1]
+        if head not in ("HEAD", snapshot.WORKTREE):
+            builder.keep_open_files()
+            head = snapshot.WORKTREE
+        with monkeypatch.context() as patch:
+            patch.setattr(dead_code, "ways_in", lambda *_of: pytest.fail("what is there is worked out again"))
+            same = builder.at(head, seed=half, judged=False)
+        assert not half.judged and not same.judged and _status(same.graph, dead) is None
+        whole = builder.at(head, seed=half)
+        assert whole.judged and _status(whole.graph, dead) == "dead"
+        base = [builder.at("HEAD") for _ in range(1 + cached)][-1]
+        monkeypatch.setattr(dead_code, "ways_in", lambda *_of: pytest.fail("what is there is worked out again"))
+        assert _status(builder.at(head, seed=base).graph, dead) == "dead"

@@ -497,7 +497,7 @@ class _Kept(NamedTuple):
     files: list[str]
     languages: list[str]
     converted: list[str]
-    judged: bool = True
+    judged: bool
 
 
 @dataclass(frozen=True)
@@ -508,7 +508,7 @@ class _Seed:
     graph: KnowledgeGraph
     asked: RepoReads
     differ: Set[str]  # the files that are not as it read them
-    judged: bool = True  # what runs and what does not is found out, as in the graph of a review; that of a build found it on joined links
+    judged: bool  # False: what runs and what does not is found out again on it, as on the graph of a build, which found it on joined links
 
 
 class Side(NamedTuple):
@@ -522,6 +522,7 @@ class Side(NamedTuple):
     kept_as: str = ""  # the name of its file in the cache
     refused: Sequence[str] = ()  # files that it lacks, for this disk cannot hold their names
     converted: tuple[str, ...] | None = None  # files in the partial archive, None when root holds the complete tree
+    judged: bool = False
 
 
 class SnapshotBuilder:
@@ -559,16 +560,17 @@ class SnapshotBuilder:
             files, hidden, root = self._open or self._open_files()
             # what differs is asked last: what somebody saves meanwhile differs, too
             kept = root if self._open else None
-            starts = _starts(self._start(seed, WORKTREE, kept), self.repo, WORKTREE, self.cache_dir, self._version, root, files,
+            starts = _starts(self._start(seed, WORKTREE, judged, kept), self.repo, WORKTREE, self.cache_dir, self._version, root, files,
                              _notes_for(self.repo, self.cache_dir), _refusing(self.log), kept)
             graph, asked = _derive(self.repo, WORKTREE, root, files, starts, self.log, judged)
             if self._open:  # the copy has of each file what is to be read, also of those that the user hides
-                return Snapshot(ref, WORKTREE, root, graph, files, asked=asked, kept=True)
-            return Snapshot(ref, WORKTREE, root, graph, files, copied=self.repo if root != self.repo else None, hidden=hidden, asked=asked)
+                return Snapshot(ref, WORKTREE, root, graph, files, asked=asked, kept=True, judged=judged)
+            copied = self.repo if root != self.repo else None
+            return Snapshot(ref, WORKTREE, root, graph, files, copied=copied, hidden=hidden, asked=asked, judged=judged)
         sha = resolve_ref(self.repo, ref)
         root = self._scratch.path / sha
         side = commit_side(
-            self.repo, sha, root, self.cache_dir, self._version, self.log, self._start(seed, sha), judged, self._loading
+            self.repo, sha, root, self.cache_dir, self._version, self.log, self._start(seed, sha, judged), judged, self._loading
         )
         self._end_old_graphs(side)
         return self._snapshot(ref, sha, side)
@@ -582,11 +584,12 @@ class SnapshotBuilder:
         # the parsers read the folder, so what the user hides from git takes a copy too
         return files, hidden, lay_out(self.repo, self._scratch.path / "working-files", as_links=True) if hidden or copy else self.repo
 
-    def _start(self, seed: Snapshot | None, sha: str, kept: Path | None = None) -> _Seed | None:
-        """The graph of another side, for that of *sha* to start from; none of open files, which change. *kept*: see :func:`differing`."""
+    def _start(self, seed: Snapshot | None, sha: str, judged: bool, kept: Path | None = None) -> _Seed | None:
+        """The graph of another side, for that of *sha* to start from; none of open files, which change. *judged*: whether that one has to say
+        who is dead. *kept*: see :func:`differing`."""
         if seed is None or seed.sha == WORKTREE:
             return None
-        return _Seed(seed.sha[:12], seed.graph, seed.asked, differing(self.repo, seed.sha, sha, kept))
+        return _Seed(seed.sha[:12], seed.graph, seed.asked, differing(self.repo, seed.sha, sha, kept), seed.judged or not judged)
 
     def _end_old_graphs(self, *sides: Side) -> None:
         self._used |= {side.kept_as for side in sides}
@@ -597,7 +600,7 @@ class SnapshotBuilder:
         languages = frozenset(side.languages) if side.languages is not None else None
         return Snapshot(ref, sha, self._scratch.path / sha, side.graph, side.files, repo=self.repo, asked=RepoReads.from_json(side.asked),
                         languages=languages, refused=tuple(side.refused),
-                        converted=frozenset(side.converted) if side.converted is not None else None)
+                        converted=frozenset(side.converted) if side.converted is not None else None, judged=side.judged)
 
     def pair(self, base: str, head: str) -> tuple[Snapshot, Snapshot, dict[str, float]]:
         """Both sides of a review, and each side's build seconds (``graphs_at_once`` 1 when they built in parallel).
@@ -657,7 +660,7 @@ class SnapshotBuilder:
 
     def from_dir(self, root: Path, files: list[str], label: str = "TREE") -> Snapshot:
         """A snapshot of a folder that is not a commit (a mutated copy of a tree, for tests and evaluations)."""
-        return Snapshot(label, label, root, build_graph(root, files, self.log), files)
+        return Snapshot(label, label, root, build_graph(root, files, self.log), files, judged=True)
 
     def scratch(self) -> Path:
         return self._scratch.path
@@ -715,6 +718,7 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
             path.name if path is not None else "",
             refused_files,
             converted,
+            kept.judged,
         )
     written: dict[str, str] = {}
     if not root.exists():
@@ -734,7 +738,8 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
         _keep(kept, path, notes)
     refused = [path for path, content in written.items() if not content]
     return Side(
-        kept.graph, files, round(time.perf_counter() - t, 3), kept.asked, kept.languages, path.name if path is not None else "", refused
+        kept.graph, files, round(time.perf_counter() - t, 3), kept.asked, kept.languages, path.name if path is not None else "", refused,
+        judged=judged,
     )
 
 
