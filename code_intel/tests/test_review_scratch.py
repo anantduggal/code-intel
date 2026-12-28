@@ -35,17 +35,19 @@ def wait_for_snapshot_deletion(root: Path) -> None:
 
 # A review whose snapshot stalls at one stage (argv[3]) and says so by touching a file (argv[2]).
 STALLED_REVIEW = """
-import hashlib, sys, time
+import hashlib, sys
+from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 import code_intel.review.snapshot as snapshot
 from code_intel.review.engine import review
+from code_intel.review.latency import wait_heard
 
 def stall_after(step):
     def stalled(*args, **kwargs):
         step(*args, **kwargs)
         Path(sys.argv[2]).touch()
-        time.sleep(300)
+        wait_heard([Future()], timeout=300)
     return stalled
 
 if sys.argv[3] == "extract":  # at the first file, whose content gets its name: git archive still has the rest of the tree to write
