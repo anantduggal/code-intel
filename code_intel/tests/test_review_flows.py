@@ -9,6 +9,9 @@ import subprocess
 import sys
 import threading
 from collections.abc import Sequence
+from contextlib import nullcontext
+from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
@@ -564,6 +567,115 @@ def test_the_collector_does_not_walk_both_graphs_again_while_they_are_asked(chan
         assert gc.get_threshold() == (700, 10, 10)
     finally:
         gc.set_threshold(*before)
+
+
+_AS_THE_PROGRAM = """
+import gc, pickle, runpy, sys
+from code_intel.review import flows
+from code_intel.review.snapshot import GraphReader
+loading, seen = [False], set()
+
+def load(reader):
+    loading[0] = True
+    try:
+        return pickle.Unpickler.load(reader)
+    finally:
+        loading[0] = False
+
+def runs(phase, _info):
+    frame, around = sys._getframe(1), set()
+    while frame is not None:
+        around.add(frame.f_code.co_qualname)
+        frame = frame.f_back
+    if phase == "start" and (loading[0] or "Index.of" in around):
+        seen.add("a graph is loaded" if loading[0] else "an index is laid")
+
+def asked(report, *_):
+    walked = {id(each) for each in gc.get_objects()}
+    sides = (report.context.bix, report.context.hix)
+    print("LATER:", any(id(each) in walked for side in sides for each in (side.nodes, side.incoming, *side.nodes.values())))
+
+GraphReader.load, flows.examined = load, asked
+gc.set_threshold(20, 5, 10)  # so often that it would be seen in a small graph, too
+gc.callbacks.append(runs)
+runpy.run_module("code_intel.review.one_reader", run_name="__main__", alter_sys=True)
+print("MEANWHILE:", sorted(seen))
+"""
+
+
+def test_the_program_of_a_review_keeps_both_graphs_out_of_the_collectors_way(change, tmp_path: Path) -> None:
+    """It ends with them, so none of it can go before: neither while they are loaded and their indexes laid, nor later."""
+    repo, _report = change
+    asked = [
+        "--repo",
+        str(repo.path),
+        "--base",
+        "HEAD~1",
+        "--head",
+        "HEAD",
+        "--model",
+        "m",
+        "--checks-only",
+        "--stays",
+        "--cache",
+        str(tmp_path),
+    ]
+    with flows.graphs(repo.path, "HEAD~1", "HEAD", tmp_path):
+        pass  # both graphs are kept from here on
+    done = subprocess.run([sys.executable, "-P", "-c", _AS_THE_PROGRAM, *asked], capture_output=True, text=True, check=True)
+    assert "MEANWHILE: []" in done.stdout and "LATER: False" in done.stdout, done.stdout
+
+
+def test_a_review_by_a_model_loads_its_graphs_as_its_program_says(change, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, _report = change
+    said: list[object] = []
+
+    def run(*_: object, loading: object, **_more: object) -> NoReturn:
+        said.append(loading)
+        raise RuntimeError("nobody is asked")
+
+    def graphs(*_: object, loading: object, **_more: object) -> NoReturn:
+        said.append(loading)
+        raise RuntimeError("no graph")
+
+    with pytest.raises(SystemExit):
+        flows.main(
+            ["--repo", str(repo.path), "--base", "HEAD~1", "--head", "HEAD", "--model", "m", "--stays"],
+            run,
+            one_reader.questions,
+            nullcontext,
+        )
+    monkeypatch.setattr(one_reader, "graphs", graphs)
+    with pytest.raises(RuntimeError, match="no graph"):
+        one_reader.review(repo.path, "HEAD~1", "HEAD", "m", strict=True, loading=nullcontext)
+    assert said == [nullcontext, nullcontext]
+
+
+_ONE_AFTER_THE_OTHER = """
+import gc, sys, weakref
+from pathlib import Path
+from code_intel.review import engine
+gc.freeze()
+gc.collect()  # so few objects are old now that each review counts beside them
+gc.set_threshold(100, 5, 5)
+left = []
+for _ in range(8):
+    report = engine.review(Path(sys.argv[1]), "HEAD~1..HEAD", cache_dir=Path(sys.argv[2]))
+    assert report.context.hix.names and report.context.bix.names
+    left += [weakref.ref(report.context.hix), weakref.ref(report.context.bix)]
+    del report
+print(sum(ref() is not None for ref in left[:8]))  # of the first four: the last ones can still wait for the collector
+"""
+
+
+def test_a_process_that_reviews_again_and_again_lets_the_graphs_go(change, tmp_path: Path) -> None:
+    """A server does. An index and what finds names in it hold each other, so only the collector frees them, and nobody calls it here: it has to
+    come by itself, as it does when it sees what has grown old."""
+    repo, _report = change
+    done = subprocess.run(
+        [sys.executable, "-P", "-c", _ONE_AFTER_THE_OTHER, repo.path, tmp_path], capture_output=True, text=True, check=True
+    )
+    assert int(done.stdout) == 0
 
 
 def test_what_the_graph_noticed_is_told_the_model_and_is_no_issue_without_an_answer(git_repo, monkeypatch, capsys):

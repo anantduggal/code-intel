@@ -14,7 +14,7 @@ import sys
 import threading
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -53,7 +53,7 @@ from code_intel.review.start import PLACES, Lead
 from code_intel.review.too_large import Read
 from code_intel.review.ways.links import one_line
 from code_intel.review.whole import Whole, unread_notices, written_by_tools
-from pipeline.build_memory import build_collection_interval
+from pipeline.build_memory import Loading, build_collection_interval
 
 #: The net under a run that hangs, a quarter of an hour: so long the questions to the graph are answered, and so much more the answer may take. One end for
 #: both, for nothing shows from outside when the writing begins. What bounds a review are its tokens, and the model hears of those alone.
@@ -91,13 +91,15 @@ def graphs(
     cache: Path | None = None,
     at_once: Callable[[Report, str], None] = lambda _report, _change: None,
     judged: bool = True,
+    loading: Loading = nullcontext,
 ) -> Iterator[tuple[Report, str]]:
     """Both sides of the change, and its text. They stay as they are now while they are asked, also where somebody goes on writing in the open
     files. No check of the review is run: the agent looks for itself. Both graphs live until it ends, so Python's collector does not walk
     them again and again, in the middle of an answer. *at_once* hears of the change before they are built. *judged*: see
-    :meth:`code_intel.review.snapshot.SnapshotBuilder.at`; the checks need it (:func:`code_intel.review.engine.examined`)."""
+    :meth:`code_intel.review.snapshot.SnapshotBuilder.at`; the checks need it (:func:`code_intel.review.engine.examined`). *loading*: entered while a
+    kept graph is read, and while the indexes are laid."""
     repo = repo.resolve()
-    with build_collection_interval(), SnapshotBuilder(repo, cache_dir=cache, log=say) as builder:
+    with build_collection_interval(), SnapshotBuilder(repo, cache_dir=cache, log=say, loading=loading) as builder:
         if head == WORKTREE:
             builder.keep_open_files()
         shas = [ref if ref == WORKTREE else resolve_ref(repo, ref) for ref in (base, head)]
@@ -110,7 +112,8 @@ def graphs(
             say("the graph of the base is there")
             after = builder.at(shas[1], seed=before, judged=judged)
             say("the graph of the head is there")
-            was, now = index_for(before, shas[0]), index_for(after, shas[1])
+            with loading():
+                was, now = index_for(before, shas[0]), index_for(after, shas[1])
             parsed = coverage(diff, was, now)
             report.context, report.not_in_graph = build_context(was, now, diff, parsed), parsed.not_in_graph
         yield report, text
@@ -672,8 +675,14 @@ class Unread(Exception):
         self.leads, self.notes, self.spent, self.examined = leads, notes, spent, examined
 
 
-def main(argv: list[str] | None, run: Callable[..., Flows], ask: Callable[..., list[str]]) -> None:
-    """The command of a review. *run*: makes it; *ask*: its questions, which nobody is asked then (both: :mod:`code_intel.review.one_reader`)."""
+def main(
+    argv: list[str] | None,
+    run: Callable[..., Flows],
+    ask: Callable[..., list[str]],
+    loading: Loading = nullcontext,
+) -> None:
+    """The command of a review. *run*: makes it; *ask*: its questions, which nobody is asked then (both: :mod:`code_intel.review.one_reader`).
+    *loading*: see :func:`graphs`."""
     ap = argparse.ArgumentParser(prog="python -P -m code_intel.review.one_reader")
     ap.add_argument("--repo", type=Path, required=True)
     ap.add_argument("--base", required=True)
@@ -713,7 +722,8 @@ def main(argv: list[str] | None, run: Callable[..., Flows], ask: Callable[..., l
                 print("\n".join(ask(repo, base, head, model, says=says, cache=args.cache, rules_off=args.rules_off)), end="")
                 return
             if args.checks_only:
-                with graphs(repo, base, head, args.cache) as (report, _):  # without a context: what was open is taken back by now
+                # without a context: what was open is taken back by now
+                with graphs(repo, base, head, args.cache, loading=loading) as (report, _):
                     words = parse(says, args.source) if args.source is not None else None
                     print(
                         json.dumps({"examined": examined(report, words, args.rules_off) if report.context is not None else None}),
@@ -722,7 +732,7 @@ def main(argv: list[str] | None, run: Callable[..., Flows], ask: Callable[..., l
                 return
             more = {"seconds": args.seconds, "out": args.out, "strict": args.strict, "source": args.source, "rules_off": args.rules_off}
             more["with_checks"] = not args.no_checks
-            found = run(repo, base, head, model, says=says, cache=args.cache, **more)
+            found = run(repo, base, head, model, says=says, cache=args.cache, loading=loading, **more)
     except Exception as exc:
         why = str(exc) if isinstance(exc, Unread) else f"{type(exc).__name__}: {exc}"[:600]
         if isinstance(exc, Unread):
