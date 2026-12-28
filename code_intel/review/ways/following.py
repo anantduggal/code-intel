@@ -107,7 +107,7 @@ def _beside(ctx: Context, links: Around, thing: Thing) -> Iterator[tuple[str, li
     leaves behind, and no edge leads from one to the other."""
     ix, seen = ctx.hix, {thing.node.id}
     for who, at in links.users(thing.node.id).items():
-        lines = {n for n, how in at.items() if n and how == DOES[EdgeType.REFERENCES]}
+        lines = {n for n, roles in at.items() if n and DOES[EdgeType.REFERENCES] in roles}
         for other, line, how in sorted(links.made.get(who, ())):
             if (
                 line in lines
@@ -132,7 +132,7 @@ def _sisters(ctx: Context, links: Around, thing: Thing) -> Iterator[tuple[str, l
         if len(others) <= _FEW:
             does = {EdgeType.READS: "reads", EdgeType.WRITES: "sets"}.get(how, "calls")
             for who, at in others.items():
-                lines = sorted(n for n, word in at.items() if n and word == DOES[how])
+                lines = sorted(n for n, roles in at.items() if n and DOES[how] in roles)
                 if lines and (who not in rows or rows[who][0] > len(others)):
                     rows[who] = (len(others), lines, f"{does} {qual_of(shared)}, too")
     for who, (_, lines, why) in sorted(rows.items(), key=lambda row: (row[1][0], row[0])):

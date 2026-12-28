@@ -75,30 +75,32 @@ class Links:
 
     def __init__(self, ix: Index) -> None:
         self.ix = ix
-        self.to = _Asked(self._into)  # target -> user -> line -> how
+        self.to = _Asked(self._into)  # target -> user -> line -> roles in graph order
         self.made = _Asked(self._out_of)  # user -> what it uses, on which line, how
 
     def _is_use(self, e: Edge) -> bool:
         return e.type in DOES and e.source_id != e.target_id and e.source_id in self.ix.nodes and e.target_id in self.ix.nodes
 
-    def _into(self, sid: str) -> dict[str, dict[int, str]]:
-        found: defaultdict[str, dict[int, str]] = defaultdict(dict)
+    def _into(self, sid: str) -> dict[str, dict[int, tuple[str, ...]]]:
+        found: defaultdict[str, dict[int, tuple[str, ...]]] = defaultdict(dict)
         for e in filter(self._is_use, self.ix.links_into(sid)):
-            users = found[e.source_id]
+            users, role = found[e.source_id], DOES[e.type]
             for line in _lines(e):
-                users.setdefault(line, DOES[e.type])
+                roles = users.get(line, ())
+                if role not in roles:
+                    users[line] = (*roles, role)
         return found
 
     def _out_of(self, sid: str) -> set[tuple[str, int, EdgeType]]:
         return {(e.target_id, line, e.type) for e in filter(self._is_use, self.ix.links_out_of(sid)) for line in _lines(e)}
 
-    def users(self, sid: str) -> dict[str, dict[int, str]]:
+    def users(self, sid: str) -> dict[str, dict[int, tuple[str, ...]]]:
         """Who uses it, tests apart, and apart from the line of a file that only names it as a type."""
         return {
             who: at
             for who, at in self.to.get(sid, {}).items()
             if not self.ix.is_test(self.ix.nodes[who])
-            and not (self.ix.nodes[who].kind == NodeKind.FILE and set(at.values()) == {DOES[EdgeType.USES_TYPE]})
+            and not (self.ix.nodes[who].kind == NodeKind.FILE and all(roles == (DOES[EdgeType.USES_TYPE],) for roles in at.values()))
         }
 
 

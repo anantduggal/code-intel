@@ -152,7 +152,14 @@ def test_of_a_shared_field_the_line_that_does_the_other_end_is_shown(start_of):
         {"cart.py": CART, "mail.py": MAIL}, {"cart.py": CART.replace("        self.paid = True\n", "        self.items = []\n")}
     )
     asks = "    > reads Cart.paid, which Cart.close no longer sets now: is that still what this one means by it?"
-    assert f"{asks}\n    6 |     if cart.paid:" in text, text
+    assert f"{asks}\n    5 |     cart.paid = cart.paid or False\n    6 |     if cart.paid:" in text, text
+
+
+def test_a_shared_field_site_can_read_and_write_in_review_context(start_of):
+    toggle = "from cart import Cart\n\ndef toggle(cart: Cart):\n    cart.paid ^= True\n"
+    text = start_of({"cart.py": CART, "toggle.py": toggle}, {"cart.py": CART.replace("self.paid = True", "self.paid = False")})
+    assert "### toggle.py\n    > reads Cart.paid, which Cart.close sets now" in text, text
+    assert "### toggle.py\n    > a sister of Cart.close, not changed (sets Cart.paid, too)" in text, text
 
 
 def test_who_carries_the_siblings_of_a_new_field_is_asked_whether_it_knows_that_one(start_of):
@@ -445,6 +452,18 @@ def test_who_makes_an_object_without_what_is_read_of_it_now(start_of):
     assert text.count(asks) == 1 and "    6 |     options = Options()" in text[text.index(asks) :].partition("###")[0], text
     reads = {**files, "send.py": send.replace("return options.host", "return options.host, options.timeout")}
     assert "does not set its timeout" not in start_of(reads, {"send.py": reads["send.py"].replace("options.host, ", "")})
+
+
+def test_a_copy_to_a_new_object_counts_as_a_write_at_its_own_site(start_of):
+    options = "class Options:\n    timeout: int\n"
+    send = "from options import Options\n\ndef send(options: Options):\n    return 0\n"
+    beginning = "from options import Options\nfrom send import send\n\ndef make(old: Options):\n    options = Options()\n"
+    copy = beginning + "    options.timeout = old.timeout\n    return send(options)\n"
+    augment = beginning + "    options.timeout += 3\n    return send(options)\n"
+    files = {"options.py": options, "send.py": send, "copy.py": copy, "augment.py": augment}
+    answer = start_of(files, {"send.py": send.replace("return 0", "return options.timeout")})
+    assert "### copy.py\n    > makes a Options" not in answer
+    assert "### augment.py\n    > makes a Options" in answer
 
 
 def test_the_declaration_of_what_a_changed_line_uses_stands_there(start_of):
