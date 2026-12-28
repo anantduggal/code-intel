@@ -5,10 +5,12 @@ path."""
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from click.testing import CliRunner
@@ -16,6 +18,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from pipeline.languages.cfamily import CPlugin, CppPlugin, is_test_path, source_language
+from pipeline.languages.cfamily_macros import _strip_calls, macro_rewriter
 from pipeline.languages.cfamily_text import better_namespace, namespace_at, text_guard, text_namespaces
 
 FILES = {
@@ -472,6 +475,45 @@ def test_macros_that_hide_syntax_are_rewritten_in_place(graph) -> None:
 def test_an_attribute_only_macro_call_is_blanked(graph) -> None:
     # `void close() SHOP_REQUIRES(lock_);`: the method after it parses
     assert _node(graph, "src/api.hpp:shop::Store::close:Method")
+
+
+def test_a_header_with_many_macros_builds_its_patterns_once() -> None:
+    counts = []
+    for size, trace_count in ((200, 40), (400, 40), (200, 80)):
+        traces = b"".join(b"#define TRACE_%d(x)\n" % i for i in range(trace_count))
+        registers = b"".join(b"#define REG_%d 0x%08x\n" % (i, i) for i in range(size))
+        # One annotation calls another, and a specifier uses the last one found.
+        header = registers + traces + b"#define LOG(x) TRACE_%d(x)\n#define LIB_API extern LOG(on)\n" % (trace_count - 1)
+        with patch.object(re, "compile", wraps=re.compile) as compile_pattern:
+            rewrite = macro_rewriter([header])
+        counts.append(compile_pattern.call_count)
+        assert rewrite(b"LIB_API int f(void) { TRACE_1(x) return REG_1; }") == b"extern  int f(void) {            return REG_1; }"
+    assert counts == [2, 2, 2]  # one pattern each for annotations and specifiers
+
+
+def test_ordinary_calls_do_not_need_a_python_lookup_per_name() -> None:
+    class Names(set[bytes]):
+        lookups = 0
+
+        def __contains__(self, name: object) -> bool:
+            self.lookups += 1
+            return super().__contains__(name)
+
+    names = Names({b"ATTR", b"TRACE"})
+    body = b"ordinary(x) " * 1000
+    assert _strip_calls(body, names) == body
+    assert names.lookups == 0
+
+
+def test_annotation_calls_inside_other_calls_leave_the_outer_word_alone() -> None:
+    names = {b"TRACE_1"}
+    assert _strip_calls(b"X TRACE_1 (a) FOO(TRACE_1(a)) TRACE_10(b)", names) == b"X   FOO( ) TRACE_10(b)"
+    assert _strip_calls(b"XTRACE_1(a) TRACE_1(b)TRACE_1(c)", names) == b"XTRACE_1(a)   "
+    assert _strip_calls(b"FOO(TRACE_1(a)", names) == b"FOO( "
+    assert _strip_calls(b"FOO(TRACE_1(a", names) is None
+    # Removing B exposes another invocation, including one without a closing parenthesis.
+    assert _strip_calls(b"A B(1) (2)", {b"A", b"B"}) == b" "
+    assert _strip_calls(b"A B(1) (2", {b"A", b"B"}) is None
 
 
 def test_specifier_macros_before_a_return_type_become_their_specifiers(graph) -> None:
