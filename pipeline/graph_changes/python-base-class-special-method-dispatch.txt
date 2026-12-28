@@ -1,0 +1,1 @@
+Python context manager calls use the same receiver facts as other override dispatch.
