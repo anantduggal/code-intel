@@ -339,7 +339,8 @@ def test_warm_typescript_member_recheck_lays_out_each_whole_tree_once(git_repo, 
     head = repo.commit("after")
     cache = tmp_path / "cache"
     cold = _said(repo, base, head, cache)
-    assert any("total" in finding["title"] for finding in cold["findings"])
+    findings = cold["findings"]
+    assert isinstance(findings, list) and any("total" in finding["title"] for finding in findings)
     archives.clear()
 
     first = set()
