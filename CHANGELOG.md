@@ -512,6 +512,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- TypeScript reviews check known subtypes first after a member is removed, so they can start sooner when a linked subtype still provides it.
 - Repeat reviews avoid copying an entire commit when Git converts the line endings or encoding of a few files.
   Existing cached review graphs are rebuilt once.
 - Agent review JSON still reports deleted Go constants and variables that other files use, even after the same finding has appeared in the agent’s leads.
