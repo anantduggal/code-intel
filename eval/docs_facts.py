@@ -76,6 +76,11 @@ def check_sym(fact: dict, src: Checkout) -> tuple[bool, str]:
     line = fact.get("line")
     if not line or line < 1 or line > len(lines):
         return False, f"line {line} out of range"
+    if fact["path"].endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")):
+        name = re.escape(fact["name"])
+        # A member assignment must stand at the cited line. The broader declaration window can contain unrelated writes.
+        if re.search(rf"""(?:\.\s*{name}|\[\s*(["'`]){name}\1\s*\])\s*=(?![=>])""", lines[line - 1]):
+            return True, ""
     pats = _def_patterns(fact["name"])
     window = lines[line - 1 : line + 40]
     if gets := _GETS_A_FUNCTION.search(fact["name"]):  # ``app.get("/x")``: that call stands before the function, which begins on the line
