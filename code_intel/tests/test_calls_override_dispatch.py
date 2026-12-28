@@ -1,6 +1,4 @@
-"""A call to a base method also reaches its in-repo overrides when the receiver's type is declared, not exact:
-``self.m()`` / ``cls.m()`` (any subclass of the enclosing class) and annotated receivers. Constructor-typed
-receivers are exact (no dispatch); dunders never dispatch."""
+"""Calls on declared receivers may reach overrides in the receiver's subclasses."""
 
 from __future__ import annotations
 
@@ -89,6 +87,89 @@ def test_declared_receivers_dispatch_and_exact_ones_do_not(tmp_path: Path) -> No
     assert set(_edges(g, "shop/page.py:draw:Function")) == {BASE, FANCY, GLOW}
     assert set(_edges(g, "shop/page.py:draw_fancy:Function")) == {FANCY, GLOW}  # not up to the base
     assert set(_edges(g, "shop/page.py:draw_new:Function")) == {"shop/widgets.py:Widget:Class", BASE}
+
+
+@pytest.mark.parametrize(
+    ("hook", "use", "asynchronous", "parameters", "arguments"),
+    [
+        ("__enter__", "with value: pass", False, "self", ""),
+        ("__exit__", "with value: pass", False, "self, *exc", "None, None, None"),
+        ("__aenter__", "async with value: pass", True, "self", ""),
+        ("__aexit__", "async with value: pass", True, "self, *exc", "None, None, None"),
+    ],
+)
+@pytest.mark.parametrize("explicit", [False, True], ids=["with", "explicit-hook"])
+def test_context_manager_hooks_dispatch_only_on_receivers_that_can_be_subclasses(
+    tmp_path: Path,
+    hook: str,
+    use: str,
+    asynchronous: bool,
+    parameters: str,
+    arguments: str,
+    explicit: bool,
+) -> None:
+    prefix, awaiting = ("async ", "await ") if asynchronous else ("", "")
+    if explicit:
+        use = f"return {awaiting}value.{hook}({arguments})"
+    graph = build_python_graph(
+        tmp_path,
+        {
+            "base.py": (
+                f"class Base:\n"
+                f"    {prefix}def {hook}({parameters}): return ''\n"
+                f"    {prefix}def use(self):\n        {use.replace('value', 'self')}\n"
+            ),
+            "child.py": (
+                f"from base import Base\n\n"
+                f"class Child(Base):\n"
+                f"    {prefix}def {hook}({parameters}): return {awaiting}super().{hook}({arguments})\n"
+                f"class Unrelated:\n"
+                f"    {prefix}def {hook}({parameters}): return ''\n"
+            ),
+            "caller.py": (
+                f"from base import Base\n\n"
+                f"{prefix}def declared(value: Base):\n    {use}\n"
+                f"{prefix}def exact():\n    value = Base()\n    {use}\n"
+            ),
+        },
+        dead_code=False,
+    )
+    base = f"base.py:Base.{hook}:Method"
+    child = f"child.py:Child.{hook}:Method"
+    declared = list(graph.get_edges(edge_type=EdgeType.CALLS, source_id="caller.py:declared:Function"))
+    self_calls = list(graph.get_edges(edge_type=EdgeType.CALLS, source_id="base.py:Base.use:Method"))
+
+    for edges in (declared, self_calls):
+        assert [(edge.confidence, edge.metadata["dispatch_of"]) for edge in edges if edge.target_id == child] == [(0.6, base)]
+        assert {(edge.target_id, edge.confidence) for edge in edges} == {(base, 0.8), (child, 0.6)}
+    assert set(_edges(graph, "caller.py:exact:Function")) == {"base.py:Base:Class", base}
+    assert set(_edges(graph, child)) == {base}
+
+
+def test_context_manager_reassignment_does_not_dispatch_to_the_annotated_class(tmp_path: Path) -> None:
+    graph = build_python_graph(
+        tmp_path,
+        {
+            "managers.py": textwrap.dedent("""\
+                class Base:
+                    def __enter__(self): return self
+                    def __exit__(self, *exc): pass
+
+                class Child(Base):
+                    def __enter__(self): return self
+                    def __exit__(self, *exc): pass
+
+                class Other:
+                    def __enter__(self): return self
+                    def __exit__(self, *exc): pass
+                """),
+            "caller.py": "from managers import Base, Other\n\ndef use(value: Base):\n    value = Other()\n    with value: pass\n",
+        },
+        dead_code=False,
+    )
+    calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id="caller.py:use:Function")
+    hooks = {(edge.target_id, edge.confidence) for edge in calls if edge.target_id.endswith(":Method")}
+    assert hooks == {("managers.py:Other.__enter__:Method", 0.8), ("managers.py:Other.__exit__:Method", 0.8)}
 
 
 PANELS = (
