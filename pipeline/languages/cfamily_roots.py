@@ -38,7 +38,7 @@ from code_intel.models import Node
 from pipeline.languages.base import uses_are_resolved
 from pipeline.languages.cfamily import _ALL_SUFFIXES
 from pipeline.languages.cfamily_builds import Builds, Repo
-from pipeline.languages.cfamily_calls import _BODY_CALL, _HEADER_SUFFIXES, _LITERALS, Functions, _is_macro, _outermost, function_bodies
+from pipeline.languages.cfamily_calls import _BODY_CALL, _HEADER_SUFFIXES, _LITERALS, Functions, _is_macro, _outermost
 from pipeline.languages.cfamily_emit import _DEFINE_HEAD, ParsedFile, _core
 from pipeline.languages.cfamily_macros import object_macros
 
@@ -198,13 +198,13 @@ class _Uses:
         self._expanded: dict[tuple[str, str, tuple[str, ...]], frozenset[str]] = {}
         self._plain: dict[tuple[str, str], frozenset[str]] = {}
 
-    def at(self, f: ParsedFile, ident) -> Iterable[str]:
+    def at(self, f: ParsedFile, ident, parent=None) -> Iterable[str]:
         """What an identifier written in a file may stand for; a use's arguments are read only for a pasting macro."""
         name = f.source[ident.start_byte : ident.end_byte].decode("utf-8", "replace")
         if name not in self.known:
             return ()
         if name in self.pasting:
-            return self.of(name, f.path, _arguments(f, ident))
+            return self.of(name, f.path, _arguments(f, ident, parent))
         if (name, f.path) not in self._plain:
             self._plain[(name, f.path)] = frozenset(self.of(name, f.path))
         return self._plain[(name, f.path)]
@@ -332,7 +332,7 @@ def needs_arguments(macros: Iterable[Node]) -> frozenset[str]:
 
 
 # a name, and a type's name: a macro used as a statement alone on its line (`ALL_EVENTS` with no `;`) parses as a type
-_C_NAMES = "[(identifier) (type_identifier)] @i"
+_C_NAMES = frozenset({"identifier", "type_identifier"})
 _DIRECTIVES = frozenset({"preproc_def", "preproc_function_def", "preproc_include", "preproc_call", "preproc_params"})
 _CONDITIONS = frozenset({"preproc_if", "preproc_elif", "preproc_ifdef", "preproc_elifdef"})
 
@@ -344,44 +344,25 @@ def _uses_start(definition, body) -> int:
     return declarator.end_byte if declarator is not None else body.start_byte
 
 
-def _file_scope_use(ident) -> bool:
-    """Whether an identifier outside every function definition names something: not the name being declared (a
-    prototype's, a global's, an enumerator's), nor a directive's own names, nor an `#if`'s condition."""
-    if _declared(ident):
-        return False
-    child, n = ident, ident.parent
-    while n is not None:
-        if n.type in _DIRECTIVES or (
-            n.type in _CONDITIONS and child in (n.child_by_field_name("condition"), n.child_by_field_name("name"))
-        ):
-            return False
-        child, n = n, n.parent
-    return True
+_QUERIES: dict = {}  # per grammar
 
 
-def _declared(ident) -> bool:
-    """Whether an identifier is the name its parent declares."""
-    parent = ident.parent
-    return parent is None or ident in (parent.child_by_field_name("declarator"), parent.child_by_field_name("name"))
-
-
-_QUERIES: dict = {}  # per grammar: the query for every identifier
-
-
-def _identifier_nodes(tree, query: str) -> list:
-    """The nodes a query captures as ``@i`` (C: every identifier), in source order."""
+def _body_names(f: ParsedFile, definition, names: frozenset[str], known: frozenset[bytes], start: int) -> list:
+    """Inside a function the grammar can collect all uses directly, including constructor initializers."""
     from tree_sitter import Query, QueryCursor
 
-    key = (tree.language, query)
+    key = (f.tree.language, names)
     if key not in _QUERIES:
-        _QUERIES[key] = Query(tree.language, query)
-    found = QueryCursor(_QUERIES[key]).captures(tree.root_node).get("i", [])
-    return sorted(found, key=lambda n: n.start_byte)
+        _QUERIES[key] = Query(f.tree.language, "[" + " ".join(f"({kind})" for kind in sorted(names)) + "] @i")
+    found = QueryCursor(_QUERIES[key]).captures(definition).get("i", ())
+    uses = [n for n in found if start <= n.start_byte < n.end_byte and f.source[n.start_byte : n.end_byte] in known]
+    return sorted(uses, key=lambda n: n.start_byte)
 
 
-def _arguments(f: ParsedFile, ident) -> tuple[str, ...]:
+def _arguments(f: ParsedFile, ident, call) -> tuple[str, ...]:
     """The argument texts when the identifier is called (`REGISTER_API(Alloc)`), else none."""
-    call = ident.parent
+    if call is None:
+        call = ident.parent
     if call is None or call.type != "call_expression" or call.child_by_field_name("function") != ident:
         return ()
     arguments = call.child_by_field_name("arguments")
@@ -394,17 +375,19 @@ class Uses(Protocol):
 
     known_bytes: frozenset[bytes]
 
-    def at(self, f: ParsedFile, ident) -> Iterable[str]: ...
+    def at(self, f: ParsedFile, ident, parent=None) -> Iterable[str]: ...
 
     def of(self, name: str, path: str) -> Iterable[str]: ...
 
 
 class Collector:
     """Walks every file once: uses in bodies become refs of the function, names at file scope become roots.
-    ``by_start``: the function or method node defined at (path, first line); ``query`` captures the names (`@i`)."""
+    ``by_start``: the function or method node defined at (path, first line)."""
 
-    def __init__(self, by_start: dict[tuple[str, int], str], uses: Uses, read: Callable[[str], bytes], query: str = _C_NAMES) -> None:
-        self.uses, self.by_start, self.read, self.query = uses, by_start, read, query
+    def __init__(
+        self, by_start: dict[tuple[str, int], str], uses: Uses, read: Callable[[str], bytes], names: frozenset[str] = _C_NAMES
+    ) -> None:
+        self.uses, self.by_start, self.read, self.names = uses, by_start, read, names
         self.refs: dict[str, set[str]] = defaultdict(set)
         self.named: dict[str, str] = {}  # function id -> why a name at file scope keeps it
 
@@ -413,38 +396,39 @@ class Collector:
         self._included_text(f)
 
     def _identifiers(self, f: ParsedFile) -> None:
-        """Each identifier of the file that may name a function, found by a query (the grammar's own walk) and swept
-        against the function definitions by position. In a body it is a use by that function. Outside every definition
-        it keeps what it names: a global's initializer (`static const luaL_Reg base_funcs[] = {{"assert",
-        luaB_assert}, ..}`), or a macro used at file scope that defines functions (jemalloc's `ph_gen(..)`)."""
-        spans = sorted(
-            (
-                definition.start_byte,
-                definition.end_byte,
-                _uses_start(definition, body),
-                self.by_start.get((f.path, definition.start_point[0] + 1)),
-            )
-            for definition, body in function_bodies(f.tree.root_node)
-        )
-        i = 0
-        for ident in _identifier_nodes(f.tree, self.query):
-            start = ident.start_byte
-            if f.source[start : ident.end_byte] not in self.uses.known_bytes:
-                continue
-            while i < len(spans) and spans[i][1] <= start:
-                i += 1
-            if i == len(spans) or start < spans[i][0]:
-                self._at_file_scope(f, ident)
-                continue
-            user = spans[i][3]
-            if user is not None and start >= spans[i][2]:  # past the declarator: the name and parameters use nothing
-                self.refs[user].update(self.uses.at(f, ident))
+        """Walk to the outermost function definitions in source order. In a generated table with #line
+        the grammar can nest a level per row. Carry the parent and directive context down to each name:
+        looking up a parent starts from the root again, even for a missing identifier."""
+        stack = [(f.tree.root_node, None, False, True)]
+        known = self.uses.known_bytes
+        while stack:
+            node, parent, directive, outside = stack.pop()
+            kind = node.type
+            if outside and kind == "function_definition":
+                if (body := node.child_by_field_name("body")) is not None:
+                    user = self.by_start.get((f.path, node.start_point[0] + 1))
+                    if user is not None:
+                        for ident in _body_names(f, node, self.names, known, _uses_start(node, body)):
+                            self.refs[user].update(self.uses.at(f, ident))
+                    continue
+                # As in function_bodies, only the outermost definition can own uses. A constructor
+                # try block has no body field, so even a local class's methods stay at file scope.
+                outside = False
+            if not directive and kind in self.names and node.start_byte < node.end_byte:
+                if f.source[node.start_byte : node.end_byte] in known and parent is not None:
+                    self._at_file_scope(f, node, parent)
+            directive = directive or kind in _DIRECTIVES
+            # In an #if or #ifdef the branches themselves still contain uses.
+            condition = (node.child_by_field_name("condition"), node.child_by_field_name("name")) if kind in _CONDITIONS else ()
+            for child in reversed(node.named_children):
+                stack.append((child, node, directive or child in condition, outside))
 
-    def _at_file_scope(self, f: ParsedFile, ident) -> None:
-        if _file_scope_use(ident):
-            why = f"alive_reference: named at file scope, {f.rel}:{ident.start_point[0] + 1}"
-            for target in self.uses.at(f, ident):
-                self.named.setdefault(target, why)
+    def _at_file_scope(self, f: ParsedFile, ident, parent) -> None:
+        if ident in (parent.child_by_field_name("declarator"), parent.child_by_field_name("name")):
+            return  # a name being declared
+        why = f"alive_reference: named at file scope, {f.rel}:{ident.start_point[0] + 1}"
+        for target in self.uses.at(f, ident, parent):
+            self.named.setdefault(target, why)
 
     def _included_text(self, f: ParsedFile) -> None:
         """A file that is not C but that the source includes (`#include "commands.def"`) is compiled as its text."""
