@@ -589,6 +589,26 @@ class Context:
     ts_member_breaks: list[tuple[str, str, int]] = field(default_factory=list)
     omitted_ts_member_leads: int = 0
     _ancestry: dict[Path, Ancestry] = field(default_factory=dict, repr=False)
+    _old_lines: dict[str, tuple[int, dict[int, int]]] = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    def line_before(self, path: str, line: int) -> tuple[str | None, int]:
+        """Where a line stood before the change. Share the inverse across removed names, reading only as far as needed."""
+        file = self.diff.by_new().get(path)
+        if file is None:
+            return path, line
+        was = file.old_path
+        if was is None:
+            return None, 0
+        last, before = self._old_lines.get(path, (0, {}))
+        if line not in before:
+            for old in range(last + 1, len(self.base.lines(was)) + 1):
+                last = old
+                if (now := file.map_line(old)) is not None:
+                    before.setdefault(now, old)
+                    if now == line:
+                        break
+            self._old_lines[path] = last, before
+        return was, before.get(line, 0)
 
     def ignored_use_notes(self, without: Collection[str] = ()) -> list[str]:
         """Where the remaining callers may depend on a source file generated outside Git."""
