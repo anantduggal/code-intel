@@ -39,8 +39,10 @@ Docs that mention it:
 
 ## Where the answer comes from
 
-Everything is local and read when you ask. Nothing is built ahead of time, so the build is not slower, and the
-answer includes the latest commit. No network is used.
+History is read when you ask, so the answer includes the latest commit without an extra build step.
+If your clone has the commits but lacks old file contents (for example, `git clone --filter=blob:none`),
+`why` and `changes SYMBOL` can fetch the missing versions from the remote using your Git connection settings.
+Once those versions are present, the same question needs no further download.
 
 | Source | What it gives |
 |--------|---------------|

@@ -115,7 +115,8 @@ def why_cmd(symbol: str, db: str, repo: str | None, max_commits: int, timeout_s:
     """Why is SYMBOL the way it is? The commits, PRs, issues and stated reasons behind its current lines.
 
     Every line cites a commit, a PR or issue number, or a file:line. Read from local git history (git log -L and
-    blame); comments in the code that say why and docs that mention the symbol are included. No network.
+    blame). Includes comments that say why and docs that mention the symbol. In a partial clone, git may
+    fetch missing file contents from the remote.
     """
     from code_intel.advanced.why import format_why, why
     from search.build import load_source_roots
@@ -217,7 +218,7 @@ def changes_cmd(target: str, since: str, db: str, repo: str | None, max_commits:
     """What changed in and around TARGET (a symbol, a file, a folder; none: the repo) since --since?
 
     The commits that touched it (for a symbol, its current lines), the symbols they changed, ranked by lines, and for
-    a symbol its callers and callees that changed too. Read from local git history.
+    a symbol its callers and callees that changed too. In a partial clone, git may fetch missing file contents.
     """
     from code_intel.advanced.changes import changes, format_changes
 

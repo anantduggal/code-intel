@@ -70,7 +70,7 @@ and Cursor: start the agent in the folder `click`, approve the server `codeintel
   `code-intel prepush` ([Pull requests](docs/pull-requests.md)).
 - **Why it is this way:** `code-intel why <symbol>` cites the history behind a symbol's current lines: the commit
   that introduced them, the commits and PRs that changed them, issue references and the reasons their messages give.
-  It reads local git, with no network and no build step ([Why](docs/why.md)).
+  It reads git history on demand. In a partial clone, git may fetch missing file contents ([Why](docs/why.md)).
 - **Code review:** `code-intel review main...HEAD --no-model` builds the graph of both sides of a diff and reports broken calls,
   removed-but-used symbols, API breaks, override drift, logic flips and new dead code, each with `path:line`
   evidence. The same findings appear in the pull-request comment. Without `--no-model` a model reviews the change: Codex, as

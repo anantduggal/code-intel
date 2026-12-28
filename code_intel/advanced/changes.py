@@ -22,14 +22,17 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from code_intel.advanced.budget import DEFAULT_TOKEN_BUDGET, Budget
 from code_intel.advanced.gitutil import GitError, run_git
 from code_intel.advanced.graphview import as_view
+from code_intel.advanced.history import History
 from code_intel.advanced.losses import losses
 from code_intel.advanced.resolve import SYMBOL_KINDS, NodeInfo, not_found_text, resolution_note, resolve
 from code_intel.advanced.tests_for import is_test_file
@@ -155,11 +158,12 @@ def _fill(adapter: GraphStore, root: Path, result: ChangesResult, max_commits: i
     assert result.window is not None and result.area is not None
     window, area = result.window, result.area
     neighbours = _neighbours(adapter, area.node) if area.node else {}
-    diff, moved_from = _diff(root, window.sha, _paths(adapter, area, neighbours))
+    read = History(root, area.node.file_path, _GIT_TIMEOUT_S).text if area.node else partial(run_git, root)
+    diff, moved_from = _diff(read, window.sha, _paths(adapter, area, neighbours))
     touched = _touched(adapter, root, diff)
     result.changed, result.around, result.tests_around = _sort_out(touched, area, neighbours)
     result.other_files = [] if area.node else _other_files(diff, touched, area)
-    result.commits, result.total_commits = _commits(root, window, area, max_commits, moved_from)
+    result.commits, result.total_commits = _commits(read, window, area, max_commits, moved_from)
 
 
 def _paths(adapter: GraphStore, area: Area, neighbours: dict[str, str]) -> tuple[str, ...]:
@@ -305,7 +309,7 @@ def _neighbours(adapter: GraphStore, node: NodeInfo) -> dict[str, str]:
 # -- the diff -------------------------------------------------------------------------------------------------------
 
 
-def _diff(repo: Path, base: str, paths: tuple[str, ...]) -> tuple[Diff, list[str]]:
+def _diff(read: Callable[..., str], base: str, paths: tuple[str, ...]) -> tuple[Diff, list[str]]:
     """The net diff from the window's start to HEAD, with no context, renames followed, over ``paths``; and the old
     paths of the files the window moved into ``paths``.
 
@@ -313,13 +317,13 @@ def _diff(repo: Path, base: str, paths: tuple[str, ...]) -> tuple[Diff, list[str
     elsewhere reads as added (every symbol in it "new"), and a file moved out reads as deleted. When the diff shows
     either, the other side of each such move (from a names-only diff of the whole tree) joins the pathspec.
     """
-    diff = _read_diff(repo, base, paths)
+    diff = _read_diff(read, base, paths)
     lone = _unpaired(diff) if paths else set()
-    moves = _renames(repo, base, lone) if lone else []
+    moves = _renames(read, base, lone) if lone else []
     if not moves:
         return diff, []
     others = sorted({new if old in lone else old for old, new in moves})
-    return _read_diff(repo, base, (*paths, *others)), sorted(old for old, new in moves if new in lone)
+    return _read_diff(read, base, (*paths, *others)), sorted(old for old, new in moves if new in lone)
 
 
 def _unpaired(diff: Diff) -> set[str | None]:
@@ -327,15 +331,15 @@ def _unpaired(diff: Diff) -> set[str | None]:
     return {f.new_path or f.old_path for f in diff.files if f.status in ("added", "deleted")}
 
 
-def _read_diff(repo: Path, base: str, paths: tuple[str, ...]) -> Diff:
+def _read_diff(read: Callable[..., str], base: str, paths: tuple[str, ...]) -> Diff:
     args = ("diff", "--no-color", "--no-ext-diff", "-U0", "-M", "--end-of-options", base, "HEAD", "--", *(paths or (".",)))
-    return parse_unified(run_git(repo, *args, timeout=_GIT_TIMEOUT_S), base, "HEAD")
+    return parse_unified(read(*args, timeout=_GIT_TIMEOUT_S), base, "HEAD")
 
 
-def _renames(repo: Path, base: str, paths: set[str | None]) -> list[tuple[str, str]]:
+def _renames(read: Callable[..., str], base: str, paths: set[str | None]) -> list[tuple[str, str]]:
     """(old path, new path) of each file the window renamed from or to one of ``paths``, read across the whole tree
     (names only, no patches)."""
-    out = run_git(repo, "diff", "--name-status", "-z", "-M", "--diff-filter=R", "--end-of-options", base, "HEAD", timeout=_GIT_TIMEOUT_S)
+    out = read("diff", "--name-status", "-z", "-M", "--diff-filter=R", "--end-of-options", base, "HEAD", timeout=_GIT_TIMEOUT_S)
     fields = out.split("\0")  # R<score>, old, new, R<score>, old, new, ...
     return [(old, new) for old, new in zip(fields[1::3], fields[2::3], strict=False) if old in paths or new in paths]
 
@@ -387,7 +391,7 @@ def _is_new(node: NodeInfo, added_by_file: dict[str, set[int]]) -> bool:
 # -- the commits ----------------------------------------------------------------------------------------------------
 
 
-def _commits(repo: Path, window: Window, area: Area, limit: int, moved_from: list[str]) -> tuple[list[CommitWhy], int]:
+def _commits(read: Callable[..., str], window: Window, area: Area, limit: int, moved_from: list[str]) -> tuple[list[CommitWhy], int]:
     """The window's commits that touched the area (for a symbol, its current lines), newest first, and how many.
 
     A path's commits include those to the files moved into it, made before they moved (``moved_from``): their lines
@@ -397,11 +401,11 @@ def _commits(repo: Path, window: Window, area: Area, limit: int, moved_from: lis
     if area.node is not None:
         n = area.node
         lines = f"-L{n.start_line},{n.end_line or n.start_line}:{n.file_path}"
-        commits = parse_log(run_git(repo, "log", lines, "-s", f"--format={LOG_FORMAT}", span, timeout=_GIT_TIMEOUT_S))
+        commits = parse_log(read("log", lines, "-s", f"--format={LOG_FORMAT}", span, timeout=_GIT_TIMEOUT_S))
         return commits[:limit], len(commits)
     pathspec = ("--", *area.paths, *moved_from) if area.paths else ()
-    total = int(run_git(repo, "rev-list", "--count", span, *pathspec).strip() or 0)
-    out = run_git(repo, "log", f"-n{limit * 3}", f"--format={LOG_FORMAT}", span, *pathspec, timeout=_GIT_TIMEOUT_S)
+    total = int(read("rev-list", "--count", span, *pathspec).strip() or 0)
+    out = read("log", f"-n{limit * 3}", f"--format={LOG_FORMAT}", span, *pathspec, timeout=_GIT_TIMEOUT_S)
     return parse_log(out), total
 
 

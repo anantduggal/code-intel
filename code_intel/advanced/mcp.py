@@ -168,7 +168,7 @@ def register_advanced_tools(
 
             Gives the commit that introduced it, the commits that changed it with their PR and issue numbers and the
             reasons their messages state, the why-comments in the code (NOTE / HACK / TODO / "because ..."), and the
-            docs that mention it. Read from local git history (git log -L + blame); no network.
+            docs that mention it. Uses git log -L and blame. In a partial clone, git may fetch missing file contents.
 
             Args:
                 symbol: A name ("checkout"), "Class.method", "path/file.py:name", a file path or a node id.
@@ -255,7 +255,8 @@ def register_advanced_tools(
 
             For a symbol, the commits that changed its current lines and the callers and callees that changed too
             (a regression next door is the usual suspect); for a file or folder, its commits and the symbols they
-            changed, ranked by lines. PR and issue numbers come from the commit messages. Read from local git.
+            changed, ranked by lines. PR and issue numbers come from the commit messages. In a partial clone,
+            git may fetch missing file contents.
 
             Args:
                 target: A symbol ("checkout", "Cart.total", "path/file.py:name"), a file, a folder, or "" for the
