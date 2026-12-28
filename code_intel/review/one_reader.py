@@ -406,7 +406,9 @@ def review(
         if runs and not done:
             rows = _checked(None, leads, None, sure)
             notes = [*read.scope_notes(), *_apart([], rows, ctx, change)]
-            raise Unread([one for one in runs if isinstance(one, Exception)], rows, notes, _spent(runs), checks_say(0))
+            raise Unread(
+                [one for one in runs if isinstance(one, Exception)], rows, notes, _spent(runs), checks_say(0), unread=read.scope_unread()
+            )
         said_of_it = checks_say(LAST_LOOK)
         there = (
             tried(failed, of.result, None) if is_there(of) else None

@@ -292,7 +292,8 @@ graph and is asked on every run.
   A move stays in scope when either name is in scope, including code moved into a test folder.
   Markdown stays in scope if it starts with `name` and `description` front matter, or shares its folder or the one above with non-test code below the repository root.
   The nearby-code rule excludes pages under `doc` and `docs`. Standard names such as README and CHANGELOG are still documentation. The front matter follows the [Agent Skills format](https://agentskills.io/specification#frontmatter).
-  The review reports how many files it skipped. When the retained diff has no added or deleted lines, the review uses the original diff.
+  The review names up to five skipped files of each kind, then gives the remaining count. The JSON `unread` map lists every skipped file.
+  When the retained diff has no added or deleted lines, the review uses the original diff.
   The whole change determines how many agents review it. Larger changes can get two or three agents, who divide the code and settings that remain.
   The review uses fewer agents when the remaining edits cannot be divided that many ways. Each agent gets the room of a whole review.
   Files in the same area stay together where possible. Each agent sees its part of the diff, can open the code around it, and hears which files the other parts cover.

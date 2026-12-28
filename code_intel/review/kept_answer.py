@@ -21,7 +21,7 @@ from code_intel.review import backend
 from code_intel.review.llm import diff_text
 from code_intel.review.scratch import ScratchDir
 from code_intel.review.snapshot import KEPT_GRAPHS, WORKTREE, git, read_listed, review_cache, working_files
-from code_intel.review.too_large import most_lines
+from code_intel.review.too_large import SCOPE_EXCLUSION, most_lines
 from code_intel.review.whole import patch_attributes, patches, unread_notices
 from pipeline.repo_files import RepoReads
 
@@ -203,7 +203,8 @@ def _local(repo: Path, cache: Path) -> bool:
 def _complete(answer: dict[str, Any]) -> bool:
     advisory = answer.get("first") or []
     open_ = set(answer.get("open") or [])
-    exclusions = unread_notices(answer.get("unread") or {})
+    unread = answer.get("unread") or {}
+    exclusions = unread_notices({path: why for path, why in unread.items() if not why.startswith(SCOPE_EXCLUSION)})
     return (
         isinstance(answer.get("cacheable"), str)
         and len(answer["cacheable"]) == 64

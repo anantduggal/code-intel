@@ -195,7 +195,7 @@ def test_a_change_of_which_no_file_can_be_read_ends_before_a_graph_is_built(git_
     assert (len(built), len(seen["prompts"]), said["steps"]) == ((2, 1, 1) if beside else (0, 0, 0)), said
     assert said["issues"] == said["problems"] == [], said
     if beside:
-        assert "The review skipped 1 generated file." in said["notes"] and not said["open"]
+        assert "The review skipped a generated file (client.py)." in said["notes"] and not said["open"]
         assert "client.py" not in seen["prompts"][0]
     else:
         assert ["client.py" in line for line in (*said["notes"], *said["open"])] == [True, True], said
@@ -260,7 +260,7 @@ def test_a_large_change_is_read_in_parts_side_by_side_each_with_the_room_of_a_wh
         assert f"{mine}_1 (shop/{mine}.py:5)" in changes and "relied on at shop/desk.py:6" in changes and f"{other}_1 (" not in changes
         assert room(prompt) - len(prompt) // 4 > room(whole[0]) - len(whole[0]) // 4 > 60_000  # what is left to look around with
     assert all("tests/test_pay.py" not in prompt for prompt, _ in parts.values())
-    assert "The review skipped 1 test file." in said["notes"]
+    assert "The review skipped a test file (tests/test_pay.py)." in said["notes"]
     assert not said["left"]
     is_late = True
     late = _run(repo, monkeypatch, capsys, ask)
@@ -314,7 +314,13 @@ def test_the_review_filters_before_the_changed_lines_limit(git_repo, monkeypatch
     )
     assert "Review the code and settings changes below" in prompt
     assert not said["first"] and not said["problems"] and not said["open"]
-    assert said["notes"].count("The review skipped 1 documentation file, 1 generated file, 1 lock file, 5 test files.") == 1
+    assert set(said["notes"]) >= {
+        "The review skipped a documentation file (README.mdx).",
+        "The review skipped a generated file (generated.py).",
+        "The review skipped a lock file (uv.lock).",
+    }
+    assert "shop/cart.snap" in said["unread"]
+    assert "5 test files" in next(note for note in said["notes"] if " test files " in note)
     assert _complete(said)
 
     repo.write("shop/cart.test.mjs", "// test-only change\n")
@@ -341,7 +347,9 @@ def test_layout_only_files_leave_the_diff_before_readers_are_counted(git_repo, m
     result = _run(repo, monkeypatch, capsys, ask, "--no-checks")
     [prompt] = seen["prompts"]
     assert "+++ b/shop/cart.py" in prompt and not any(name in prompt for name in names)
-    assert "The review skipped 12 layout-only files." in result["notes"]
+    first_five = ", ".join(sorted(names)[:5])
+    assert f"The review skipped 12 layout-only files ({first_five} and 7 more)." in result["notes"]
+    assert set(result["unread"]) == set(names)
     assert not result["first"] and not result["open"]
 
 
@@ -404,7 +412,10 @@ def test_moves_remain_in_scope_when_either_name_is_in_scope(git_repo, monkeypatc
     assert "helper (gone, too)" in changes
     assert "docs/old.md" not in prompt and "docs/new.md" not in prompt
     assert "old.auto.py" not in prompt and "new.auto.py" not in prompt
-    assert "The review skipped 1 documentation file, 1 generated file." in result["notes"]
+    assert set(result["notes"]) >= {
+        "The review skipped a documentation file (docs/new.md).",
+        "The review skipped a generated file (new.auto.py).",
+    }
 
 
 @pytest.mark.parametrize("second_edit", [False, True])
@@ -742,7 +753,7 @@ def test_what_the_program_noticed_is_told_where_nobody_answered(unfit, monkeypat
         _run(repo, monkeypatch, capsys, _model(TimeoutError("too long"))[0])
     said = json.loads(capsys.readouterr().out.splitlines()[-1])
     assert said["leads"] and any("noticed by the graph, not checked" in note for note in said["notes"]), said
-    assert said["notes"].count("The review skipped 1 test file.") == 1
+    assert said["notes"].count("The review skipped a test file (tests/test_cart.py).") == 1
 
 
 @pytest.mark.parametrize("step", ["ways.needing.places", "start.Around", "start.cochange", "one_reader.certain", "one_reader.candidates"])

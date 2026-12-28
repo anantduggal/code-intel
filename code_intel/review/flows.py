@@ -605,7 +605,7 @@ def _joined(
             first=read.said(),
             answer=second.answer,
             problems=problems,
-            unread=read.unread | whole.unread,
+            unread=read.scope_unread() | read.unread | whole.unread,
         ),
     )
     if ctx is not None:
@@ -665,10 +665,13 @@ class Unread(Exception):
         notes: list[str],
         spent: Sequence[Use] = (),
         examined: dict[str, Any] | None = None,
+        *,
+        unread: dict[str, str] | None = None,
     ) -> None:
         # 600 characters can be the service's, behind up to 300 of ours
         super().__init__("; ".join(dict.fromkeys(why_it_ended(one)[:1000] for one in why)))
         self.leads, self.notes, self.spent, self.examined = leads, notes, spent, examined
+        self.unread = unread or {}
 
 
 def main(
@@ -732,7 +735,7 @@ def main(
     except Exception as exc:
         why = str(exc) if isinstance(exc, Unread) else f"{type(exc).__name__}: {exc}"[:600]
         if isinstance(exc, Unread):
-            nothing = Flows([], [], 0.0, 0, [], why, 0, [why], leads=exc.leads, notes=exc.notes, examined=exc.examined)
+            nothing = Flows([], [], 0.0, 0, [], why, 0, [why], leads=exc.leads, notes=exc.notes, examined=exc.examined, unread=exc.unread)
             print(json.dumps(nothing.to_dict() | {"spent": [asdict(use) for use in exc.spent]}), flush=True)
         print(why, file=sys.stderr)
         raise SystemExit(2) from exc

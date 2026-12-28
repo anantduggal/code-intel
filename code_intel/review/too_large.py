@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 MOST_LINES = 2_000
 MOST_TOKENS = 40 * MOST_LINES  # of their text: a line of code has about ten, and one of a table or of packed code thousands
 _SMALL = 300  # characters: a file is not cut into smaller pieces
+SCOPE_EXCLUSION = "outside the review scope"
 
 
 def most_lines(repo: Path) -> int:
@@ -63,11 +64,21 @@ class Read:
 
     def scope_notes(self) -> list[str]:
         """Intentional exclusions describe the review scope rather than an incomplete result."""
-        if not self.excluded:
-            return []
-        kinds = Counter(self.excluded.values())
-        counts = ", ".join(f"{count} {kind} {'file' if count == 1 else 'files'}" for kind, count in sorted(kinds.items()))
-        return [f"The review skipped {counts}."]
+        kinds: dict[str, list[str]] = defaultdict(list)
+        for path, kind in sorted(self.excluded.items()):
+            kinds[kind].append(path.replace("\n", "␤").replace("\r", "␍"))
+        notes = []
+        for kind, paths in sorted(kinds.items()):
+            count = len(paths)
+            names = ", ".join(paths[:5])
+            more = f" and {count - 5} more" if count > 5 else ""
+            files = f"a {kind} file" if count == 1 else f"{count} {kind} files"
+            notes.append(f"The review skipped {files} ({names}{more}).")
+        return notes
+
+    def scope_unread(self) -> dict[str, str]:
+        """The full list for the existing unread map in the JSON report."""
+        return {path: f"{SCOPE_EXCLUSION} ({kind} file)" for path, kind in sorted(self.excluded.items())}
 
 
 def is_too_large(change: str, tools: Mapping[str, str], most: int) -> bool:
