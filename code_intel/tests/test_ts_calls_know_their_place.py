@@ -157,4 +157,4 @@ def test_what_stands_behind_a_name_is_read_once_however_often_it_is_used(tmp_pat
     graph = build_graph(write_repo(tmp_path / "repo", files), None)
     [link] = [e for e in graph.iter_edges() if e.source_id == "use.ts:sum:Constant"]  # one from the start, not 40 to be joined
     assert len(places_of(link.metadata)) == 40
-    assert walks.count(("frontend/use.ts", "half")) == 1
+    assert walks.count(("use.ts", "half")) == 1

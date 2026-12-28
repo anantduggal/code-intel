@@ -95,9 +95,8 @@ from pipeline.ts_import_resolver import (
     unknown_packages,
 )
 from pipeline.ts_parser import parse_file, parse_ts_repo, read_symbols
-from pipeline.ts_real_paths import put_ts_back, ts_alone, ts_file_paths
+from pipeline.ts_real_paths import ts_alone, ts_file_paths
 from pipeline.type_analyzer import analyze_types
-from pipeline.workspace_graph import FRONTEND
 from search.bm25 import build_bm25_index
 from search.build import default_source_roots, write_search_indexes, write_source_roots
 from search.text_repr import generate_text_representations
@@ -691,9 +690,7 @@ def _moved_imports(
         if before == {node.file_path for node in frontend_files(ts_walk, None)}:
             return set(), set()
     stored = ts_alone(graph) if ts_real_paths else graph
-    mount = f"{FRONTEND}/" if ts_real_paths else ""  # what the TS stages put before a path of the graph
-    moved, asked = imports_that_move(stored, ts_walk, ts_root)
-    return {path.removeprefix(mount) for path in moved}, {path.removeprefix(mount) for path in asked}
+    return imports_that_move(stored, ts_walk, ts_root)
 
 
 @dataclass(frozen=True)
@@ -1162,23 +1159,21 @@ def _forget_symbols(graph: KnowledgeGraph, files: set[str]) -> None:
 def _redo_own_typescript(
     work: SourceState, changes: _Changes, cascade: set[str], quiet: Mapping[str, list[Node]], root: Path, log: Log
 ) -> None:
-    """The changed files of the repository's own TS/JS and those that import them, done as a full build does it: alone,
-    under ``frontend/``, and then put at the real paths."""
+    """Parse and trace the repository’s TS/JS through the same view as the full build."""
     log("Redoing the repository's own TypeScript...")
     own = {node.file_path for node in work.graph.iter_nodes() if node.kind == NodeKind.FILE and is_ts(node)}
     files = (changes.fe_paths | (cascade & own)) - set(changes.fe.removed)
-    mounted = {f"{FRONTEND}/{path}" for path in files}
     stage("parse")
     for symbol in chain.from_iterable(quiet.values()):  # so that the links of the files that are not read again lead there
         work.graph.add_node(symbol)
     graph = ts_alone(work.graph)
-    _forget_symbols(graph, mounted)
-    graph, symbols = parse_ts_repo(graph, root, changed_files=mounted)
+    _forget_symbols(graph, files)
+    _, symbols = parse_ts_repo(graph, root, changed_files=files)
     stage("resolve_imports")
-    graph = resolve_ts_imports(graph, symbols, root, changed_files=mounted)
+    resolve_ts_imports(graph, symbols, root, changed_files=files)
     stage("ts_trace_calls")
-    asked_again = trace_ts_calls(graph, root, changed_files=mounted).get("asked_again", ())
-    put_ts_back(work.graph, work.symbols, graph, symbols, files, {path.removeprefix(f"{FRONTEND}/") for path in asked_again})
+    trace_ts_calls(graph, root, changed_files=files)
+    work.symbols.merge(symbols)
 
 
 def _resolve_python_imports(

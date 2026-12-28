@@ -108,7 +108,12 @@ def apply_post_calls(graph: KnowledgeGraph, symtab: SymbolTable, plans: list[Rep
     return graph
 
 
-def language_phases(plans: list[RepoPlan], *, walk_root: Callable[[RepoPlan], KnowledgeGraph] | None = None) -> LanguageBuild:
+def language_phases(
+    plans: list[RepoPlan],
+    *,
+    walk_root: Callable[[RepoPlan], KnowledgeGraph] | None = None,
+    after_walk: Callable[[KnowledgeGraph], KnowledgeGraph] | None = None,
+) -> LanguageBuild:
     """The skeleton and the language phases for every repository plan, in order, without the overlays (a build that
     joins graphs applies them once, to the join)."""
     from pipeline.file_walker import walk_repo
@@ -133,6 +138,8 @@ def language_phases(plans: list[RepoPlan], *, walk_root: Callable[[RepoPlan], Kn
                 part = plugin.walk(plan.ctx)
                 if part is not None:
                     _merge(graph, part)
+    if after_walk is not None:
+        graph = after_walk(graph)
     for phase in PHASES:
         stage(phase)
         for plan in plans:

@@ -34,7 +34,7 @@ from pipeline.symbol_table import SymbolTable
 from pipeline.ts_components import COMPONENT_EXTENSIONS, Code, code_of
 from pipeline.ts_fields import fields_of
 from pipeline.ts_file_walker import TS_ONLY_EXTENSIONS, is_ts, is_ts_test_path
-from pipeline.ts_files import frontend_files
+from pipeline.ts_files import frontend_files, note_prefix, ts_mount
 from pipeline.ts_flow import Flow, Held, Marks
 from pipeline.ts_recover import modules_in_types, parse_ts
 from pipeline.ts_scopes import (
@@ -50,6 +50,7 @@ from pipeline.ts_scopes import (
     parameters,
     pattern_names,
 )
+from pipeline.workspace_graph import FRONTEND
 
 # The TypeScript grammar is used only for TS files without JSX; .tsx and every JavaScript file (which may hold
 # JSX) use the TSX grammar, which parses plain JavaScript as well.
@@ -285,12 +286,13 @@ def parse_ts_repo(
         Tuple of (enriched KnowledgeGraph, SymbolTable).
     """
     symbol_table = SymbolTable()
+    prefix = note_prefix(graph)
 
     for node in frontend_files(graph, changed_files):
         file_path = node.file_path
         if not is_ts(node):
             continue
-        real_path = frontend_root / file_path.removeprefix("frontend/")
+        real_path = frontend_root / file_path.removeprefix(ts_mount(graph))
 
         # Read file bytes
         try:
@@ -327,6 +329,8 @@ def parse_ts_repo(
             defines_edges.append(Edge(source_id=node.id, target_id=component.id, type=EdgeType.DEFINES))
 
         for sym_node in symbol_nodes:
+            if prefix and sym_node.metadata and MEMBER_BODY in sym_node.metadata:
+                sym_node.metadata[MEMBER_BODY] = prefix + sym_node.metadata[MEMBER_BODY]
             if node.is_test:  # a test file's definitions are tests: dead code keeps them, impact lists them apart
                 sym_node.is_test = True
             graph.add_node(sym_node)
@@ -403,6 +407,14 @@ MEMBER_BODY = "member_body"
 MUTABLE_FUNCTION_AT = "mutable_function_at"
 MUTABLE_FUNCTION_PARAMETERS = "mutable_function_parameters"
 LATE_VALUE_EXPORT = "late_value_export"
+
+
+def member_body(node: Node) -> str | None:
+    """The supplying function is in the same file. Its stored id keeps the TS mount even at real paths."""
+    body = (node.metadata or {}).get(MEMBER_BODY)
+    if body is not None and body.startswith(f"{FRONTEND}/{node.file_path}:"):
+        return body.removeprefix(f"{FRONTEND}/")
+    return body
 
 
 def require_alias(statement: SyntaxNode) -> tuple[SyntaxNode, SyntaxNode] | None:

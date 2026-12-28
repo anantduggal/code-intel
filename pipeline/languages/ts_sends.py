@@ -31,7 +31,6 @@ from pipeline.ts_texts import is_number, is_text, member, text_of
 if TYPE_CHECKING:
     from tree_sitter import Node as SyntaxNode
 
-    from code_intel.graph import KnowledgeGraph
     from code_intel.models import Node
     from pipeline.languages.ts_calls import ClassInfo, Module, TsCallTracer, _Walker
     from pipeline.languages.ts_requests import Reader, Written
@@ -46,7 +45,6 @@ _LONGEST = 500  # characters of a text, else it is no address
 _GIVES = {"assignment_expression": "left", "augmented_assignment_expression": "left", "update_expression": "argument"}
 _GIVES_RIGHT = ("=", "+=", "??=", "||=", "&&=")
 _SAME_TEXT = frozenset({"toString", "valueOf"})  # of a string and of a URL
-_FRONTEND = "frontend/"
 _T = TypeVar("_T")
 
 
@@ -78,7 +76,7 @@ class Sends:
             method, address = (reader.said(text) for text in read(reader))
             if reader.has_holes:
                 sent = SentRequest(
-                    of=_plain(symbol),
+                    of=self.tr.relative(symbol),
                     line=walker.line_of(call),
                     column=walker.written_at(call)[1] + 1,
                     method=method,
@@ -108,8 +106,10 @@ class Sends:
         given_back, of_fields = self._asked_for(held, requests, calls)
         texts, fields = _by_file(given_back), _by_file(of_fields)
         for path, node in nodes.items():
-            own, of_classes = texts.get(_plain(path), {}), fields.get(_plain(path), {})
-            notes = SendNotes(file=_plain(path), requests=requests.get(path, []), calls=calls.get(path, []), texts=own, fields=of_classes)
+            own, of_classes = texts.get(self.tr.relative(path), {}), fields.get(self.tr.relative(path), {})
+            notes = SendNotes(
+                file=self.tr.relative(path), requests=requests.get(path, []), calls=calls.get(path, []), texts=own, fields=of_classes
+            )
             names = [_name_of(one) for one in (*notes["requests"], *notes["calls"])]
             names += [*own, *(f"{name}.{one}" for name, those in of_classes.items() for one in those)]
             before = held[path].get("read", {}) if path in held and path not in self.tr.walked else {}
@@ -144,7 +144,7 @@ class Sends:
                 said[call["function"]].append((path, call))
         found: dict[str, list[SentCall]] = defaultdict(list)
         todo, asked = [r["of"] for those in self._all_requests(held).values() for r in those], set[str]()
-        bases = replaced_by(self.tr.graph, built_in=_FRONTEND) if todo else {}
+        bases = replaced_by(self.tr.graph, built_in=self.tr.mount) if todo else {}
         while todo:
             if (function := todo.pop()) in asked:
                 continue
@@ -160,15 +160,15 @@ class Sends:
         }
 
     def _calls_named(self, function: str) -> list[tuple[_Walker, SyntaxNode]]:
-        return self._calls.get(f"{_FRONTEND}{function}", [])
+        return self._calls.get(f"{self.tr.mount}{function}", [])
 
     def _not_walked(self, calls: Mapping[str, list[SentCall]], held: Mapping[str, SendNotes]) -> set[str]:
         """The files with a call of a function that sends something, of which there is no note: it did not when they were read. Only one in a
         file that was read again can be such a function."""
-        asked = {name for name in self._asked if f"{_FRONTEND}{name.partition(':')[0]}" in self.tr.walked}
+        asked = {name for name in self._asked if f"{self.tr.mount}{name.partition(':')[0]}" in self.tr.walked}
         there = {(path, call["function"]) for path, those in calls.items() for call in those}
         links = (e for kind in (EdgeType.CALLS, EdgeType.USES_HOOK) for e in self.tr.graph.get_edges(kind)) if asked else ()
-        new = {(e.source_id.partition(":")[0], name) for e in links if (name := _plain(e.target_id)) in asked}
+        new = {(e.source_id.partition(":")[0], name) for e in links if (name := self.tr.relative(e.target_id)) in asked}
         return {path for path, _ in new - there if path not in self.tr.walked}
 
     def _asked_for(
@@ -199,13 +199,13 @@ class Sends:
     def _family(self, name: str) -> list[str]:
         """A class, those that extend it, and those that it extends, over any others between."""
         if self._extends is None:
-            self._extends = extending(self.tr.graph, built_in=_FRONTEND)
+            self._extends = extending(self.tr.graph, built_in=self.tr.mount)
         return [name, *reached(name, self._extends.above), *reached(name, self._extends.below)]
 
     def _field_of(self, name: str, field_name: str) -> Said:
         """What a class gives a field of its objects itself: in its constructor, else where it declares it. An empty list for nothing, and ANY
         where any code of it can give it something else."""
-        c = self.tr.class_of(f"{_FRONTEND}{name}")
+        c = self.tr.class_of(f"{self.tr.mount}{name}")
         if c is None or c.body is None:
             return []
         reader = _Reader(self, self.tr.walker(c.module), None)
@@ -237,7 +237,7 @@ class Sends:
 
     def _given_back(self, name: str) -> list[Said]:
         """The texts that a function returns, ANY for one that cannot be read."""
-        symbol = f"{_FRONTEND}{name}"
+        symbol = f"{self.tr.mount}{name}"
         path = symbol.partition(":")[0]
         if path not in self._functions and path in self.tr.nodes_by_file and (m := self.tr.module(path)) is not None:
             self._functions[path] = _functions_in(self.tr.walker(m))
@@ -260,9 +260,11 @@ class Sends:
             reader = _Reader(self, walker, around)
             handed = reader.given(call)
             if reader.has_holes:
-                of, given, read = _plain(symbol), handed, reader.read
+                of, given, read = self.tr.relative(symbol), handed, reader.read
                 break
-        sent = SentCall(function=function, of=of, line=line, column=column, owner=_plain(walker.owner(line, walking=False)), given=given)
+        sent = SentCall(
+            function=function, of=of, line=line, column=column, owner=self.tr.relative(walker.owner(line, walking=False)), given=given
+        )
         self._read[walker.m.path, _name_of(sent)] = read
         return sent
 
@@ -422,7 +424,9 @@ class _Reader:
         walker = self._at(m)
         if of.type in ("this", "super"):
             c = walker.class_at(of)
-            return [["this", ["same", _plain(c.node_id)]]] if c is not None and c.node_id is not None and c.of_this(of) is c else []
+            return (
+                [["this", ["same", self.tr.relative(c.node_id)]]] if c is not None and c.node_id is not None and c.of_this(of) is c else []
+            )
         there, value = self.tr.requests.declared(m, of) or (m, of)
         value = unwrap_expression(value)
         is_made = value is not None and value.type == "new_expression"
@@ -430,7 +434,7 @@ class _Reader:
         kind, c = (*(at.standing_at(asked, lambda: at.infer(asked)) or ()), None, None)[:2]
         if kind != "class" or c is None or c.node_id is None:
             return []
-        return [["this", ["made" if is_made else "typed", _plain(c.node_id)]]]
+        return [["this", ["made" if is_made else "typed", self.tr.relative(c.node_id)]]]
 
     def _set_later(self, m: Module, name: SyntaxNode) -> list[str]:
         """The keys of an object that code gives a value after it was made: ``init.method = "POST"``."""
@@ -601,7 +605,7 @@ class _Reader:
         c = self._at(m).class_at(node)
         if c is None or c.node_id is None or c.of_this(node.child_by_field_name("object")) is not c:
             return ANY
-        return self._part("field", _plain(c.node_id), name)
+        return self._part("field", self.tr.relative(c.node_id), name)
 
     def _or_else(self, m: Module, node: SyntaxNode, steps: int) -> str:
         """``method ?? "GET"`` and ``options.method || "GET"``."""
@@ -625,7 +629,7 @@ class _Reader:
         target = self._at(m).target_of(fn)
         node = self.tr.graph.get_node(target) if target is not None else None
         if node is not None:
-            return self._part("result", _plain(node.id), *self.given(call, m, steps + 1)) if node.kind in _SYMBOLS else ANY
+            return self._part("result", self.tr.relative(node.id), *self.given(call, m, steps + 1)) if node.kind in _SYMBOLS else ANY
         if fn.type != "member_expression":
             return ANY
         text = self.text(m, fn.child_by_field_name("object"), steps=steps + 1)
@@ -640,13 +644,6 @@ class _Reader:
             return ANY
         read = partial(self.text, m, steps=steps + 1)
         return self._part("resolved", *(self.said(read(a)) for a in given[:2]))
-
-
-def take_over_notes(graph: KnowledgeGraph, done: KnowledgeGraph) -> None:
-    """For an update, which takes only the files that it did again from ``done``: the notes of all others."""
-    for node in graph.iter_nodes():
-        if node.kind == NodeKind.FILE and (new := done.get_node(node.id)) is not None and new is not node:
-            _note(node, (new.metadata or {}).get(SENDS))
 
 
 def _note(file: Node, notes: SendNotes | None) -> None:
@@ -735,11 +732,6 @@ def _key_and_value(part: SyntaxNode) -> tuple[str, SyntaxNode | None]:
     if key is None or key.type == "computed_property_name":
         return "*", key
     return _text(key).strip("\"'"), part.child_by_field_name("value")
-
-
-def _plain(symbol: str) -> str:
-    """A path or an id without the folder that the build puts before a frontend."""
-    return symbol.removeprefix(_FRONTEND)
 
 
 def _text(node: SyntaxNode | None) -> str:

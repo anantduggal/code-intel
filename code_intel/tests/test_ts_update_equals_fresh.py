@@ -17,6 +17,8 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.tests.differential import Repo, load, stored_db_diff
 from pipeline.invariants import diff_layer1
 from pipeline.languages.ts_calls import Module, TsCallTracer
+from pipeline.ts_parser import MEMBER_BODY
+from pipeline.workspace_graph import _Move
 
 # Declarations are separated by an empty line.
 FILES = {
@@ -634,19 +636,43 @@ def test_an_update_reads_the_changed_file_and_those_that_import_it(tmp_path: Pat
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
-def test_a_question_after_an_edit_mounts_only_for_tracing(tmp_path: Path, layout: str) -> None:
+def test_a_question_after_an_edit_traces_without_moving_rows(tmp_path: Path, layout: str) -> None:
     repo = Repo(tmp_path / "web")
-    repo.write("frontend/price.ts", "export function bill() { return 1 }\n")
+    prices = "function bill() { return 1 }\nfunction price() { return 2 }\nexports.bill = "
+    repo.write("frontend/price.js", prices + "bill;\n")
+    repo.write("frontend/pay.js", "const lib = require('./price');\nfunction pay() { return lib.bill() }\n")
     repo.write("tool", "#!/usr/bin/env node\nconsole.log(1)\n")
     for n in range(12):
         repo.write(f"src/pad{n}.ts", f"export const pad{n} = {n}\n")
     repo.commit("base")
     db, fresh = tmp_path / "kept/graph.db", tmp_path / "fresh/graph.db"
     _build(repo, layout, db)
-    repo.write("frontend/price.ts", "export function price() { return 2 }\n")
-    with patch.object(refresh, "ts_alone", wraps=refresh.ts_alone) as mounted:
+    repo.write("frontend/price.js", prices + "price;\n")
+    redo = refresh._redo_own_typescript
+    copies = []
+
+    def counted(*args, **kwargs):
+        with (
+            patch.object(_Move, "node", autospec=True, side_effect=_Move.node) as nodes,
+            patch.object(_Move, "edge", autospec=True, side_effect=_Move.edge) as edges,
+        ):
+            redo(*args, **kwargs)
+            copies.append((nodes.call_count, edges.call_count))
+
+    with (
+        patch.object(refresh, "_redo_own_typescript", counted),
+        patch.object(refresh, "ts_alone", wraps=refresh.ts_alone) as views,
+    ):
         updated = up_to_date(db)
-    assert mounted.call_count == (1 if layout == "its own" else 0)
+    assert views.call_count == (1 if layout == "its own" else 0)
+    assert copies == ([(0, 0)] if layout == "its own" else [])
+    graph = load(updated)
+    mount = "frontend/" if layout == "--frontend" else ""
+    calls = graph.get_edges(EdgeType.CALLS, f"{mount}frontend/pay.js:pay:Function")
+    assert f"{mount}frontend/price.js:price:Function" in {edge.target_id for edge in calls}
+    assert [(n.metadata or {})[MEMBER_BODY] for n in graph.iter_nodes() if MEMBER_BODY in (n.metadata or {})] == [
+        "frontend/frontend/price.js:price:Function"
+    ]
     _build(repo, layout, fresh)
     assert not stored_db_diff(updated, fresh)
 
@@ -815,6 +841,9 @@ def test_what_a_mixin_is_given_changes(tmp_path: Path) -> None:
     results = _kept_and_fresh(tmp_path, "its own", files, [step for step, _ in steps])
     for (_, updated, fresh), (_, bases) in zip(results, steps, strict=True):
         assert updated == fresh
+        if bases:
+            mixin = load(tmp_path / "kept/graph.db").get_node("src/mix.ts:mix.class:Class")
+            assert mixin and mixin.metadata and mixin.metadata["base_asked"] == ["frontend/src/mix.ts:mix:Function", 0]
         links = [row for row in fresh if "src/mix.ts:mix.class:Class" in row.split(" -> ")[0] and "EXTENDS" in row]
         assert {base for base in ("Y", "W") if any(f"src/y.ts:{base}:Class" in row for row in links)} == bases, links
 

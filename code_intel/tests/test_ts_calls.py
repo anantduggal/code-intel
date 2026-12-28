@@ -923,7 +923,7 @@ def test_what_a_name_of_a_module_is_is_worked_out_once(tmp_path: Path, monkeypat
     bound_by = TsCallTracer._bound_by
 
     def counted(self: TsCallTracer, m: Module, name: str) -> tuple | None:
-        if m.path == "frontend/use.ts":
+        if m.path == "use.ts":
             asked[m.path, name] += 1
         return bound_by(self, m, name)
 

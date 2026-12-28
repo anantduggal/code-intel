@@ -177,12 +177,12 @@ class Given:
             for text, _, of in self._leaves(walker, walker.m, argument, (), 0):
                 texts[str(i)] = [text, of]
         path, _, symbol = function.partition(":")
-        self._notes(walker)["calls"].append(_Call(file=path.removeprefix("frontend/"), function=symbol, texts=texts))
+        self._notes(walker)["calls"].append(_Call(file=self.tr.relative(path), function=symbol, texts=texts))
         return [f"{walker.m.path}:{of}" for _, of in texts.values() if of]
 
     def _notes(self, walker: _Walker) -> _Notes:
         path = walker.m.path
-        return self.found.setdefault(path, _Notes(file=path.removeprefix("frontend/"), texts=[], calls=[], settings=[]))
+        return self.found.setdefault(path, _Notes(file=self.tr.relative(path), texts=[], calls=[], settings=[]))
 
     def _texts(self, walker: _Walker, value: SyntaxNode, at: SyntaxNode, to: str) -> list[_Text]:
         line = at.start_point[0] + 1
@@ -219,7 +219,7 @@ class Given:
     def _from_packages(self, m: Module) -> set[str]:
         """The names of a file that hold something from a package: what it imports, and what the file makes with that."""
         if m.path not in self._known:
-            file = m.path.removeprefix("frontend/")
+            file = self.tr.relative(m.path)
             outside = {spec: not is_node_module(spec) and self.tr.resolver.is_package(spec, file) for spec, _ in m.imports.values()}
             known = {name for name, (spec, _) in m.imports.items() if outside[spec]}
             for name, (_, value) in m.variables.items():
@@ -263,7 +263,7 @@ class Given:
     def _folders_near(self, walker: _Walker, m: Module) -> frozenset[str]:
         """The names of the folders that a word in a file may mean, noted as asked by the file that is walked: a folder that comes later
         is nothing that anybody imports. The word may stand in another file, ``export const DIR = "migrations"``."""
-        file = m.path.removeprefix("frontend/")
+        file = self.tr.relative(m.path)
         self.tr.of_settings(walker.m.path, "folders", "" if m.path == walker.m.path else file)
         return self.tr.resolver.folders_near(file)
 
@@ -330,7 +330,7 @@ class Given:
 
     def _sources_of(self, walker: _Walker, m: Module, text: str) -> list[str]:
         """A package runs the build: ``entities: ["dist/**/*.entity.js"]`` are the files of ``src``."""
-        file = m.path.removeprefix("frontend/")
+        file = self.tr.relative(m.path)
         if text.startswith(HERE):
             paths = {text[1:].lstrip("/")}
         elif "/" in text and not text.startswith((ANY, "/", _HOLE)) and not SCHEME.match(text):

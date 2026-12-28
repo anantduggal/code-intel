@@ -44,7 +44,7 @@ def mark_public_api(tracer: TsCallTracer) -> int:
     given: dict[str, str] = {}
     entries: set[str] = set()
     for home, name in tracer.resolver.publishable():
-        paths = [f"frontend/{path}" for path in tracer.resolver.public_entries(home, _named_sources(tracer, home))]
+        paths = [tracer.mount + path for path in tracer.resolver.public_entries(home, _named_sources(tracer, home))]
         entries.update(paths)
         for node_id in _exported(tracer, paths):
             given.setdefault(node_id, GIVEN + name)
@@ -59,15 +59,6 @@ def mark_public_api(tracer: TsCallTracer) -> int:
         if (node := graph.get_node(node_id)) is not None:
             _set_marks(node, given.get(node_id), keeps.get(node_id, ()))
     return len(given)
-
-
-def take_over_marks(graph: KnowledgeGraph, done: KnowledgeGraph) -> None:
-    """For an update, which takes only the files that it did again from ``done``: the marks of all others."""
-    for node in graph.iter_nodes():
-        new = done.get_node(node.id)
-        if new is not None and new is not node and node.kind != NodeKind.FILE:
-            meta = new.metadata or {}
-            _set_marks(node, meta[ROOT] if _is_given(meta) else None, meta.get(KEEPS, ()))
 
 
 def _set_marks(node: Node, given: str | None, keeps: Collection[str]) -> None:
@@ -170,7 +161,7 @@ def _named_sources(tracer: TsCallTracer, home: str) -> list[tuple[str | None, st
     "src/index.ts"}``. Its settings are the ``*.config.*`` files beside its package.json, and the commands in there."""
     found: list[tuple[str | None, str]] = [(None, path) for path in tracer.resolver.sources_in_scripts(home)]
     for path in tracer.resolver.config_files(home):
-        module = tracer.module(f"frontend/{path}")
+        module = tracer.module(tracer.mount + path)
         stack = [module.tree.root_node] if module is not None else []
         while stack:
             node = stack.pop()
