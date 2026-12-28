@@ -512,6 +512,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- `build --enrich` reads a file's comment history once and keeps each comment with its source line, including in edited files.
+  A non-UTF-8 author or source line no longer stops the remaining files.
 - `code-intel pr --post` keeps the finished report in the job summary and `--output` file when GitHub cannot return the previous report.
   The job now reports connection failures and HTTP rate limits without repeating a write whose reply was lost.
 - Python callers and change impact now show which subclass hooks a context manager may invoke through a declared base type.
