@@ -512,6 +512,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Agent review JSON still reports deleted Go constants and variables that other files use, even after the same finding has appeared in the agent’s leads.
 - Reviews that recheck removed TypeScript members reuse cached graphs and read files directly from each revision, reducing the wait before the agent starts.
 - **After an edit, calls through a Python name that several files hand on lead where a full build has them.** With `try: from a import x`,
   `except ImportError: from b import x`, where `a` itself takes `x` from another module, calls through `x` could be gone after an edit of a file near
