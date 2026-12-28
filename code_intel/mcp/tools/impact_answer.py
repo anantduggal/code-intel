@@ -11,7 +11,9 @@ The traversal is ``impact._batch_bfs`` (reverse CALLS, confidence tiers); this m
 
 from __future__ import annotations
 
+import functools
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -64,7 +66,12 @@ def _is_test(sym: dict[str, Any], symbols: Any) -> bool:
     return entry.is_test if entry is not None else looks_like_test_path(sym["file_path"] or "")
 
 
-def _is_case(sym: dict[str, Any], adapter: Any) -> bool:
+def _makes_a_fixture(adapter: Any, decorators: str, file: str) -> bool:
+    """Whether these decorators make a function of the file a fixture, which its imports say."""
+    return is_fixture(decorators, lambda: found[METADATA] if (found := adapter.find_node(file)) is not None else None)
+
+
+def _is_case(sym: dict[str, Any], adapter: Any, makes_a_fixture: Callable[[str, str], bool]) -> bool:
     """Whether what stands in test code is itself a test, by the rule of ``tests-for``: a helper, a fixture and a file that
     only imports the code are none."""
     info = NodeInfo(sym["id"], sym["name"], sym["kind"], sym["file_path"] or "", sym["start_line"], None, True)
@@ -73,8 +80,7 @@ def _is_case(sym: dict[str, Any], adapter: Any) -> bool:
         return is_test_case(info, set())
     if info.file_path.endswith(".rs"):
         return is_test_case(info, {info.id} if is_rust_test(row[DECORATORS]) else set())
-    file = file_id(info.file_path)
-    fixture = is_fixture(row[DECORATORS], lambda: found[METADATA] if (found := adapter.find_node(file)) is not None else None)
+    fixture = makes_a_fixture(row[DECORATORS], file_id(info.file_path))
     return is_test_case(info, set(), {info.id} if fixture else ())
 
 
@@ -159,7 +165,8 @@ def format_impact_answer(
     affected, shape = who_reaches(node_id, adapter, max_depth)
     prod = [s for s in affected if not _is_test(s, symbols)]
     tests = [s for s in affected if _is_test(s, symbols)]
-    cases = [s for s in tests if _is_case(s, adapter)]
+    makes_a_fixture = functools.cache(functools.partial(_makes_a_fixture, adapter))  # a file can have hundreds of tests, and as many imports
+    cases = [s for s in tests if _is_case(s, adapter, makes_a_fixture)]
     prod.sort(key=_surest_and_nearest)
     nearest: dict[str, tuple] = {}  # test file -> its closest test's key: the files to run, nearest first
     for s in tests:

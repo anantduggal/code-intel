@@ -36,6 +36,7 @@ from code_intel.graph import KnowledgeGraph, Place, places_at
 from code_intel.mcp.formatting import doubtful_lines
 from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
 from code_intel.models import Node, can_be_run, is_aside, is_property, is_variable
+from code_intel.skills.beside import says_nothing_of
 from code_intel.skills.grammar import THROUGH_ITS_OWNER, Stands
 from code_intel.skills.reach import Reach
 from code_intel.skills.source import (
@@ -315,8 +316,9 @@ def find_sites_of_each(
     """`find_sites` of several symbols at the cost of little more than one: the graph is asked once for all of them, and each file is
     read and parsed once, one after the other, so that never more than one is held. ``alike``: for each symbol all of its name that are asked
     for with it: a use of one of them is none of another thing. ``means``: for who wants only the places of which no link says what is meant,
-    whether a link to the one symbol means the other, None where it may; a file with no such place is not opened. ``enough``: by symbol, whether
-    these hits leave more lines open than an answer can hold. From there on a file of code is not opened for it, and its lines are counted."""
+    whether a link to the one symbol means the other, None where it may; a file with no such place is not opened, and docs are not searched, for
+    nothing in them is such a place. ``enough``: by symbol, whether these hits leave more lines open than an answer can hold. From there on a file
+    of code is not opened for it, and its lines are counted."""
     each = []
     for node_id, others in zip(node_ids, alike or [()] * len(node_ids), strict=True):
         target, *more = (Target.lookup(adapter, i) for i in (node_id, *(other for other in others if other != node_id)))
@@ -333,27 +335,41 @@ def find_sites_of_each(
         )
     _Edges.load(adapter, [(q.edges, {*q.sites.names, q.sites.target.name}) for q in each if q.sites.target.has_source_name()], root, mounts)
     files = _Files(adapter, root, mounts)
-    holding, unknown = files_that_can_hold(adapter, root, mounts, {name for q in each for name in q.sites.names}, seen)
     names = {name for q in each for name in q.sites.names}
-    found = files.search(names, unknown.union(*(holding[name] for name in names)))
+    holding, unknown, stamps = files_that_can_hold(adapter, root, mounts, names, seen)
+    names_in: dict[str, set[str]] = defaultdict(set)
+    for name in names:
+        for path in holding[name]:
+            names_in[path].add(name)
+    names_in |= dict.fromkeys(unknown, names)
     if means is not None:
-        found = {path: by_name for path, by_name in found.items() if not _is_settled(by_name, each, means)}
+        names_in = {path: its for path, its in names_in.items() if path in files.indexed or not says_nothing_of(path)}
+    asking: dict[str, list[_Question]] = defaultdict(list)
+    for q in each:
+        for name in q.sites.names:
+            asking[name].append(q)
+
+    def asked_in(by_name: Iterable[str]) -> list[_Question]:
+        return list({id(q): q for name in by_name for q in asking.get(name, ())}.values())
+
+    found = files.search(names_in, names, stamps)
+    if means is not None:
+        found = {path: by_name for path, by_name in found.items() if not _is_settled(by_name, asked_in(by_name), means)}
 
     def is_wanted(path: str, by_name: dict[str, list[Match]]) -> bool:
         if path not in files.indexed:
             return True  # new since the build, or no code: there no link says anything
-        asked = [q for q in each if not by_name.keys().isdisjoint(q.sites.names)]
-        wanting = [q for q in asked if not q.has_enough(path, by_name)]  # each is asked, for it counts the lines
+        wanting = [q for q in asked_in(by_name) if not q.has_enough(path, by_name)]  # each is asked, for it counts the lines
         return bool(wanting)
 
     for file, matches in files.each(found, names, is_wanted):
-        for q in each:
+        for q in asked_in(matches):
             if file.path not in q.sites.unjudged and q.take(file, matches, q.sites.names) and follow_import_aliases and not aliases:
                 q.note_other_names(file)
     if renamed := [(q, set().union(*q.other_names.values())) for q in each if q.other_names]:
         where = {path for q, _ in renamed for path in (*q.other_names, *q.linked)}
         others = {name for _, names in renamed for name in names}
-        for file, matches in files.each(files.search(others, where), others, known=names):
+        for file, matches in files.each(files.search(dict.fromkeys(where, others), others, {}), others, known=names):
             for q, names in renamed:
                 if file.path in q.linked:
                     q.note_imported_names(file, matches, names)
@@ -397,11 +413,15 @@ class _Files:
 
         return Titles(self._root, functools.partial(_leads_to, self._adapter, self._mounts, self.indexed))
 
-    def search(self, names: Collection[str], where: Collection[str]) -> _Found:
-        """The places of the names in the text of these files."""
+    def search(self, names_in: Mapping[str, Collection[str]], all_names: Collection[str], stamps: Mapping[str, list[int] | None]) -> _Found:
+        """The places in the text of each file of the names that are looked for in it."""
         found: _Found = {}
-        for m in search(self._root, sorted(names), sorted(where)) if names else ():
-            found.setdefault(m.path, {}).setdefault(m.name, []).append(m)
+        every = sorted(all_names)
+        for path, names in sorted(names_in.items()):
+            stamp = stamps.get(path)
+            changed = (stamp, every) if stamp is not None and len(names) < len(every) else None
+            for m in search(self._root, sorted(names), [path], if_changed=changed) if names else ():
+                found.setdefault(m.path, {}).setdefault(m.name, []).append(m)
         return found
 
     def each(

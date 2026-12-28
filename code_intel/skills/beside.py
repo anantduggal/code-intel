@@ -99,6 +99,12 @@ class _File(NamedTuple):
         )  # a plain search is many times faster
 
 
+def says_nothing_of(path: str) -> bool:
+    """Whether :func:`by_form` tells no place in this file that the graph does not read: in docs, but for a file with an ending of docs that can
+    hold commands, crontab.txt."""
+    return is_docs(path) and not path.endswith(".txt")
+
+
 def by_form(places: Iterable[Match], homes: Collection[Home]) -> tuple[list[Match], list[Match]]:
     """Of the ``places`` of a name in files that the graph does not read: those that may use a symbol defined at one of these ``homes``, and
     those that only have the word, for their form shows that it means something else there. Docs are neither.
@@ -115,8 +121,8 @@ def by_form(places: Iterable[Match], homes: Collection[Home]) -> tuple[list[Matc
             continue  # only a key can say more: that the project declares a command
         m = _near(place)
         before, after = m.text[: m.col], m.text[m.col + len(m.name) :]
-        if file.docs:  # but for commands in a file with an ending of docs, crontab.txt
-            if m.path.endswith(".txt") and runs_as_text(m) and file.says_one(before):
+        if file.docs:
+            if not says_nothing_of(m.path) and runs_as_text(m) and file.says_one(before):
                 uses.append(place)
             continue
         if not file.reached:

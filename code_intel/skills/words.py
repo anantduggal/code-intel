@@ -9,6 +9,7 @@ import functools
 import json
 import os
 import re
+import sys
 import time
 import unicodedata
 import zlib
@@ -33,6 +34,8 @@ _WORD = {"": re.compile(r"\w+"), "$": re.compile(r"[\w$]+")}
 #: How the words are cut and counted. Rows of another way are not read: what a letter is changes with the tables of Unicode, too.
 CUT = f"1, Unicode {unicodedata.unidata_version}"
 _BYTES = 4  # of the number of a word
+#: So many names are found faster one by one, each by a search in the bytes of a row; of more the numbers of the row are read once for all.
+_FEW = 3
 
 
 def _number(word: str) -> bytes:
@@ -135,31 +138,53 @@ def _parts(names: Iterable[str]) -> dict[str, dict[str, list[bytes]]]:
 
 def files_that_can_hold(
     store: GraphStore, root: Path, mounts: Mounts, names: Collection[str], seen: Seen | None = None
-) -> tuple[dict[str, set[str]], set[str]]:
-    """By name, the files under ``root`` that had it when they were last read; and those of which that is not known, or not any more. ``seen``:
+) -> tuple[dict[str, set[str]], set[str], dict[str, list[int] | None]]:
+    """By name, the files under ``root`` that had it when they were last read; and those of which that is not known, or not any more,
+    and the stamps to check when opening a file for only some of the names. ``seen``:
     what the look at the disk found that was taken for this question: a stamp that it has is not taken again."""
     rows, files = store.once("rows of FileWords", lambda: _rows_of(store)), _files(store, root, mounts, seen)
     unknown = {path for path in files if not _is_as_read(rows.get(path), f"{root}/{files[path]}", seen)}
-    holding = {name: {files[path] for path in _having(store, rows, name) if path in files and path not in unknown} for name in names}
-    return holding, {files[path] for path in unknown}
+    having = _having(store, rows, names)
+    holding = {name: {files[path] for path in having[name] if path in files and path not in unknown} for name in names}
+    stamps = {files[path]: rows[path][0] for path in files if path not in unknown}
+    return holding, {files[path] for path in unknown}, stamps
 
 
-def _having(store: GraphStore, rows: _Rows, name: str) -> Set[str]:
-    """The files, by their paths in the graph, whose row has the name."""
+def _having(store: GraphStore, rows: _Rows, names: Collection[str]) -> dict[str, Set[str]]:
+    """By name, the files, by their paths in the graph, whose row has it."""
 
     def by_cut() -> dict[str, list[tuple[str, bytes]]]:
         return {also: [(path, words) for path, (_, words) in rows.items() if source.also_in_a_name(path) == also] for also in _WORD}
 
-    def found() -> set[str]:
-        having = set[str]()
-        for also, numbers in _parts([name]).items():
-            left = store.once("words by how they are cut", by_cut)[also]
-            for number in numbers[name]:
-                left = [(path, words) for path, words in left if number in words and _has(words, number)]
-            having.update(path for path, _ in left)
+    @functools.cache  # the first name that was not asked for before looks for all of them
+    def found() -> dict[str, set[str]]:
+        having = {name: set[str]() for name in names}
+        for also, numbers in _parts(names).items():
+            each = store.once("words by how they are cut", by_cut)[also]
+            for name, paths in (_one_by_one if len(names) <= _FEW else _in_one_pass)(each, numbers).items():
+                having[name] |= paths
         return having
 
-    return store.once(("files that have", name), found)
+    return {name: store.once(("files that have", name), lambda name=name: found()[name]) for name in names}
+
+
+def _one_by_one(rows: Collection[tuple[str, bytes]], numbers: Mapping[str, list[bytes]]) -> dict[str, set[str]]:
+    """By name, the paths of the rows that have all the numbers of its words; of each row for a name without one, ``$`` where that is no letter."""
+    return {
+        name: {path for path, words in rows if all(number in words and _has(words, number) for number in its)}
+        for name, its in numbers.items()
+    }
+
+
+def _in_one_pass(rows: Collection[tuple[str, bytes]], numbers: Mapping[str, list[bytes]]) -> dict[str, set[str]]:
+    """The same: each row is read once, however many names there are."""
+    of = {name: {int.from_bytes(number, sys.byteorder) for number in its} for name, its in numbers.items()}
+    there = {number: set[str]() for its in of.values() for number in its}
+    asked = frozenset(there)
+    for path, words in rows:
+        for number in asked.intersection(memoryview(words).cast("I")):
+            there[number].add(path)
+    return {name: set.intersection(*(there[number] for number in its)) if its else {path for path, _ in rows} for name, its in of.items()}
 
 
 def _is_as_read(row: tuple[list[int] | None, bytes] | None, path: str, seen: Seen | None) -> bool:
