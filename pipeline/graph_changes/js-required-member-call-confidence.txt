@@ -1,0 +1,5 @@
+Preserve named CommonJS calls and declared class method links alongside concrete installed members.
+Keep accessors out of callable export bindings and show importer-side replacements as possible calls.
+Retain field uses and calls through class method return types alongside installations.
+Follow all returned initializer paths without a per-path limit, and resolve a definite prototype replacement in call order.
+Keep framework refs, stores, and component properties on their ordinary lookup path.

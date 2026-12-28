@@ -92,7 +92,7 @@ export function show(s: Circle | Square) { s.draw() }
 
 @pytest.mark.parametrize("ending", ["ts", "js"])
 def test_a_method_that_is_put_on_the_prototype(tmp_path: Path, ending: str) -> None:
-    """In TypeScript an interface has to say it; in JavaScript nothing does, so a call on one of two is never sure of the other."""
+    """TypeScript gets the method from the interface and JavaScript gets it from the prototype installation."""
     said = "export interface Old { open(): void }\n" if ending == "ts" else ""
     code = f"""export class Box {{ open() {{}} }}
 export class Old {{ old = 1 }}
@@ -101,7 +101,8 @@ export function f(yes) {{ const x = yes ? new Box() : new Old(); x.open() }}
 """
     links = build_graph(tmp_path, {f"a.{ending}": code}).iter_edges()
     found = {e.target_id.split(":")[1]: e.confidence >= 0.7 for e in links if e.type == EdgeType.CALLS and ".open:" in e.target_id}
-    assert found == ({"Box.open": False, "Old.open": False} if ending == "ts" else {"Box.open": False})
+    installed = "Old.open" if ending == "ts" else "Old.prototype.open"
+    assert found == {"Box.open": False, installed: False}
 
 
 def test_calls_inside_calls_ask_for_the_type_of_an_argument_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

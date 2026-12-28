@@ -87,7 +87,32 @@ LONG = {
 }
 
 
-def _times_run(folder: Path, code: str) -> Counter[tuple[str, int]]:
+JS_LONG = {
+    "installed object members called by top-level users": (
+        "const api = {}",
+        "api.f{i} = () => {i}; function use{i}() {{ return api.f{i}() }}; use{i}()",
+        "",
+    ),
+    "prototype members calling through this": (
+        "function Shop() {}",
+        "Shop.prototype.m{i} = function () {{ return this.m0() }}",
+        "",
+    ),
+    "one export installed repeatedly": ("", "exports.f = () => {i}", "function use() { return exports.f() }"),
+    "uncalled functions that call a prototype member": (
+        "function Box() {}; Box.prototype.open = () => 1;",
+        "function use{i}() {{ const box = new Box(); return box.open() }}",
+        "",
+    ),
+    "many callers of one installed member": (
+        "const api = {}; api.f = () => 1;",
+        "function use{i}() {{ return api.f() }}; use{i}()",
+        "",
+    ),
+}
+
+
+def _times_run(folder: Path, files: dict[str, str]) -> Counter[tuple[str, int]]:
     """How often each line of the pipeline runs while this code is built."""
     folder.mkdir()
     times: Counter[tuple[str, int]] = Counter()
@@ -99,25 +124,47 @@ def _times_run(folder: Path, code: str) -> Counter[tuple[str, int]]:
     before = sys.gettrace()
     sys.settrace(lambda frame, event, _: line if frame.f_code.co_filename.startswith(OURS) else None)
     try:
-        build_graph(folder, {"a.tsx": code})
+        build_graph(folder, files)
     finally:
         sys.settrace(before)
     return times
 
 
-@pytest.mark.parametrize("kind", LONG)
+@pytest.mark.parametrize("kind", {**LONG, **JS_LONG})
 def test_no_line_runs_four_times_as_often_for_twice_the_code(tmp_path: Path, kind: str) -> None:
-    first, each, last = LONG[kind]
+    first, each, last = (LONG | JS_LONG)[kind]
+    filename = "a.js" if kind in JS_LONG else "a.tsx"
     short, long = (
-        _times_run(tmp_path / str(n), "\n".join([first, *(each.format(i=i) for i in range(n)), last, ""])) for n in (LENGTH, 2 * LENGTH)
+        _times_run(tmp_path / str(n), {filename: "\n".join([first, *(each.format(i=i) for i in range(n)), last, ""])})
+        for n in (LENGTH, 2 * LENGTH)
     )
     assert {at: (short[at], times) for at, times in long.items() if short[at] > LENGTH and times > 2.6 * short[at]} == {}
+
+
+def test_imported_object_writes_are_looked_up_by_member(tmp_path: Path) -> None:
+    def times(count: int) -> Counter[tuple[str, int]]:
+        lib = ["const api = {};"]
+        use = ["const api = require('./lib');"]
+        for i in range(count):
+            lib.append(f"class K{i} {{ static make() {{}} }} api.k{i} = K{i};")
+            use.append(f"function use{i}() {{ api.k{i}.make(); }}")
+        lib.append("module.exports = api;")
+        return _times_run(tmp_path / str(count), {"lib.js": "\n".join(lib), "use.js": "\n".join(use)})
+
+    short, long = times(LENGTH), times(2 * LENGTH)
+    assert {
+        at: (short[at], count)
+        for at, count in long.items()
+        if at[0].endswith("ts_changed.py") and short[at] > LENGTH and count > 2.6 * short[at]
+    } == {}
 
 
 NAMES = "\n".join(f"  a{i}," for i in range(1000))
 
 
-SEARCHED = {kind: "\n".join([first, *(each.format(i=i) for i in range(1000)), last]) for kind, (first, each, last) in LONG.items()} | {
+SEARCHED = {
+    kind: "\n".join([first, *(each.format(i=i) for i in range(1000)), last]) for kind, (first, each, last) in (LONG | JS_LONG).items()
+} | {
     "an export of many": f"export {{\n{NAMES}\n}}",
     "an export of many from a file": f"export {{\n{NAMES}\n}} from './b'",
     "an import of many": f"import {{\n{NAMES}\n}} from './b'",
@@ -129,10 +176,22 @@ def test_a_search_keeps_no_match_open_for_each_line(kind: str) -> None:
     """A pattern whose end is told by what stands behind a long list, ``export { a, b, ... } from``, keeps one match open for each of its names,
     and goes through all of them at each step."""
     root = Parser(TSX_LANGUAGE).parse(SEARCHED[kind].encode()).root_node
-    for query in (ts_parser._file_query, ts_shown._query, ts_fields._query, ts_recover._marked_query, ts_recover._first_names_query):
-        cursor = QueryCursor(query(TSX_LANGUAGE), match_limit=200)
+    queries = {
+        f"ts_parser._file_query(member_writes={writes}, typed={typed})": ts_parser._file_query(TSX_LANGUAGE, writes, typed)
+        for writes, typed in ((False, False), (True, False), (True, True))
+    }
+    queries.update(
+        {
+            "ts_shown._query": ts_shown._query(TSX_LANGUAGE),
+            "ts_fields._query": ts_fields._query(TSX_LANGUAGE),
+            "ts_recover._marked_query": ts_recover._marked_query(TSX_LANGUAGE),
+            "ts_recover._first_names_query": ts_recover._first_names_query(TSX_LANGUAGE),
+        }
+    )
+    for name, query in queries.items():
+        cursor = QueryCursor(query, match_limit=200)
         cursor.captures(root)
-        assert not cursor.did_exceed_match_limit, query.__module__
+        assert not cursor.did_exceed_match_limit, name
 
 
 @pytest.mark.parametrize(

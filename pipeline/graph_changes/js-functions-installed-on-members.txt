@@ -1,0 +1,3 @@
+JavaScript functions installed on members now have graph definitions and own the
+calls in their bodies. The graph records member links through constructor values,
+prototype aliases, and CommonJS exports.

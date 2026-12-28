@@ -1,0 +1,3 @@
+CommonJS member reads retain the exported object's own members and can use the
+module's existing lookup if a new object or installation lookup cannot give a
+single target.

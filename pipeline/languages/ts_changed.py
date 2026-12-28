@@ -14,6 +14,8 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Container, Iterable, Iterator, Mapping
+from heapq import merge
+from operator import itemgetter
 from typing import TYPE_CHECKING, Generic, NamedTuple, Protocol, TypeVar
 
 from pipeline.languages.http_clients import GLOBALS, PACKAGES
@@ -266,7 +268,7 @@ class Changes(Generic[At]):
         self.names = names
         self._uncertain: dict[tuple[str, int], tuple[_Ways, _Ways]] = {}  # (file, place of a variable or an exported literal) -> its
         # keys that are uncertain, and those of them that are written
-        self._put: dict[tuple[str, int], list[tuple[At, _Change]]] = {}  # the same -> where each is written
+        self._put: dict[tuple[str, int], dict[str, list[tuple[int, At, _Change]]]] = {}  # the same -> writes by their first key
         self._named: dict[tuple[str, str], dict[int, list[Node]]] = {}  # (file, name) -> its places, by what declares it
 
     def may_differ(self, at: At, literal: Node, name: str) -> bool:
@@ -280,8 +282,14 @@ class Changes(Generic[At]):
     def given(self, at: At, literal: Node, name: str) -> list[tuple[At, Node | None]]:
         """(where, expression) of each value that a place gives a key of an object literal; None for one that cannot be read."""
         key, wanted = self._place(at, literal, name)
+        if key is None:
+            return []
+        writes = self._put.get(key, {})
+        relevant = writes.get(wanted[0], ())
+        wildcard = writes.get(_ANY, ()) if wanted[0] != _ANY else ()
         found: list[tuple[At, Node | None]] = []
-        for there, (way, _, value) in self._put.get(key, ()) if key is not None else ():
+        candidates = merge(relevant, wildcard, key=itemgetter(0)) if relevant and wildcard else relevant or wildcard
+        for _, there, (way, _, value) in candidates:
             if len(way) > len(wanted) or any(one not in (other, _ANY) for one, other in zip(way, wanted, strict=False)):
                 continue
             for more in wanted[len(way) :]:  # ``API.v1 = { orders: "/api/v1/orders" }``
@@ -292,7 +300,11 @@ class Changes(Generic[At]):
     def writers(self, at: At, literal: Node) -> list[str]:
         """The files that write into an object."""
         key, _ = self._place(at, literal, _ANY)
-        return sorted({self.names.place(there)[0] for there, _ in self._put.get(key, ())}) if key is not None else []
+        return (
+            sorted({self.names.place(there)[0] for group in self._put.get(key, {}).values() for _, there, _ in group})
+            if key is not None
+            else []
+        )
 
     def _is_in(self, at: At, literal: Node, name: str, which: int) -> bool:
         key, wanted = self._place(at, literal, name)
@@ -330,7 +342,11 @@ class Changes(Generic[At]):
             self._uncertain[key] = _Ways(()), _Ways(())  # an object that is exported in itself
             found = [*self._uncertain_in(at, literal, variable)]
             self._uncertain[key] = _Ways(c.way for _, c in found), _Ways(c.way for _, c in found if c.written)
-            self._put[key] = [(there, c) for there, c in found if c.written]
+            written: dict[str, list[tuple[int, At, _Change]]] = defaultdict(list)
+            for index, (there, change) in enumerate(found):
+                if change.written:
+                    written[change.way[0]].append((index, there, change))
+            self._put[key] = written
         return self._uncertain[key]
 
     def _uncertain_in(self, at: At, literal: Node | None, variable: Node | None = None) -> Iterator[tuple[At, _Change]]:

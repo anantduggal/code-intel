@@ -846,9 +846,11 @@ export function other() { let run; run = async (p) => p.files.undo(); return run
 """,
     }
     users = {user.split("#")[0] for user, used in _calls(tmp_path, files, "types.ts").items() if "Files.undo" in used}
-    ways = ("constructor", "later", "empty", "entry", "named")
+    ways = ("later", "empty", "entry", "named")
     assert {user.removesuffix(".run").removesuffix(".handler") for user in users} == {
-        *(f"App.{way}" for way in ways), "member", "inside", "handler", "local", "given",
+        # Calls in installed bodies belong to those bodies, including in a constructor or a local function.
+        "App.constructor.this.table.undo", "inside.shared.table.a",
+        *(f"App.{way}" for way in ways), "member", "handler", "local", "given",
     }  # fmt: skip
 
 

@@ -63,6 +63,12 @@ MAY_RUN = 0.6
 # A reference from code that installs this function body in a binding.
 INSTALLED_FUNCTION_BODY = "installed_function_body"
 
+#: The places where JavaScript gives a function to an object member.
+MEMBER_INSTALLATIONS = "member_installations"
+
+#: A dependency at a use inside an installed member, for the definition that encloses it.
+MEMBER_DEPENDENCY = "through_installed_member"
+
 #: ``resolution_tier`` of the CALLS edge to a method of each class that has everything the code uses on a value without a type.
 USED_ON_VALUE = "used_on_value"
 

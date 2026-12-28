@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
-from code_intel.constants import ASIDE_KINDS, EdgeType, NodeKind
+from code_intel.constants import ASIDE_KINDS, MEMBER_DEPENDENCY, MEMBER_INSTALLATIONS, EdgeType, NodeKind
 from code_intel.graph import CONFIDENT, places_of
 from code_intel.review.checks import _touches, by_name_alone, changed_ids, lines_outside, own_span, qual_of, span
 from code_intel.review.reach import _LINE_CHARS
@@ -50,6 +50,7 @@ class User:
     may: bool  # nothing in the code settles that it is this symbol
     test: bool
     code: str  # its text with the numbers of its lines: whole, or around each use where it is long
+    enclosing: str = ""  # where an installed member was written, when that is a named symbol
 
 
 @dataclass
@@ -177,7 +178,7 @@ def _links(ix: Index, targets: Collection[str]) -> dict[str, list[Edge]]:
     into: dict[str, list[Edge]] = defaultdict(list)
     if targets:
         for e in ix.links_into(*targets):
-            if e.type in _DOES and e.source_id != e.target_id and e.source_id in ix.nodes:
+            if e.type in _DOES and e.source_id != e.target_id and e.source_id in ix.nodes and not (e.metadata or {}).get(MEMBER_DEPENDENCY):
                 into[e.target_id].append(e)
     return into
 
@@ -209,6 +210,9 @@ def _users(
         if lines := sorted(line for line in at if (source, line, target.name) not in found_again):
             does = {_does(e, target) for e in told}
             name = "" if node.kind == NodeKind.FILE else qual_of(source)
+            meta = node.metadata or {}
+            holder = ix.nodes.get(meta.get("nested_in", "")) if meta.get(MEMBER_INSTALLATIONS) else None
+            enclosing = qual_of(holder.id) if holder is not None and holder.kind != NodeKind.FILE else ""
             out.append(
                 User(
                     name,
@@ -218,6 +222,7 @@ def _users(
                     not sure,
                     ix.is_test(node),
                     _code(ix, node, lines),
+                    enclosing,
                 )
             )
     return out
