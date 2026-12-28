@@ -136,6 +136,21 @@ module.exports = { before, after: new K() };
     assert calls == {("use.js:before:Function", "lib.js:K.run:Method"), ("use.js:after:Function", "lib.js:K#2.run:Method")}
 
 
+@pytest.mark.parametrize("write", ["K = __decorate([], K);", "K = K || Other;", "function set(value) { K = value; }"])
+def test_a_javascript_class_keeps_its_links_when_a_write_is_unresolved(tmp_path, write):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"members"}',
+            "lib.js": "class Other {}\nlet K = class { run() { return 1 } };\n"
+            "function __decorate(decorators, target) { for (const decorate of decorators) target = decorate(target); return target; }\n"
+            f"{write}\nexport function page() {{ return new K().run(); }}\n",
+        },
+    )
+    calls = {edge.target_id for edge in graph.get_edges(edge_type=EdgeType.CALLS) if edge.source_id == "lib.js:page:Function"}
+    assert {"lib.js:K:Class", "lib.js:K.run:Method"} <= calls
+
+
 def test_javascript_assignments_keep_types_from_an_imported_typescript_module(tmp_path):
     graph = build_graph(
         tmp_path,

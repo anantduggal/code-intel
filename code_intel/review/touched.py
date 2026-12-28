@@ -230,14 +230,13 @@ def _compare(
             came.append((now, len(out.symbols) - 1))
             continue
         added, removed = now.changed_in(n), was.changed_in(before) if before is not None else []
-        installed_changed = before is not None and now.is_ts_constructor(n) and was.installed_keys(before) != now.installed_keys(n)
         code, code_before = now.code(n), was.code(before) if before is not None else None
         if code is not None and code_before is not None:
             modified = code != code_before
         else:
             modified = any(ln not in now.quiet for ln in added) or any(ln not in was.quiet for ln in removed)
         implicit = lost.get(now.places[n.id], set())
-        if modified or added or removed or implicit or installed_changed:
+        if modified or added or removed or implicit:
             dropped = dropped_attributes(was.defined(before), now.defined(n)) if modified and before is not None else frozenset()
             fields, only = _fields_of(was, before, removed, now, n, added) if modified and before is not None else ((), False)
             fields_differ = _fields_differ(was, before, now, n, sides, go, fields) if before is not None else {}
@@ -246,10 +245,7 @@ def _compare(
                 fields = tuple(replace(f, change="moved") if f.name in same else f for f in fields if f.name not in same or f.has_moved)
             only = only and implicit <= {"constructor"}  # who builds one is asked by itself
             text = only and not fields and code is None  # a comment in a language that is judged by line
-            change = "modified" if (modified and not text) or implicit or installed_changed else "text"
-            interface = _differs(was, before, now, n, sides, go, implicit) if change == "modified" and before is not None else None
-            if installed_changed and interface is not None:
-                interface = replace(interface, what=(*interface.what, "the members it installs changed"))
+            change = "modified" if (modified and not text) or implicit else "text"
             out.symbols.append(
                 TouchedSymbol(
                     n,
@@ -259,7 +255,7 @@ def _compare(
                     fields,
                     only and bool(fields),
                     now.declared(n, fields),
-                    interface,
+                    _differs(was, before, now, n, sides, go, implicit) if change == "modified" and before is not None else None,
                     before,
                     fields_differ,
                     was.function_point(before) if before is not None else None,
@@ -540,19 +536,6 @@ class _File:
         found = self.lines.within(self.spans(n)) if self.lines is not None else []
         return [f for f in found if not any(a <= f.first and f.last <= b for a, b in members)]
 
-    def installed_keys(self, n: Node) -> set[tuple[str, ...]]:
-        """The member paths a constructor puts on its receiver."""
-        return {
-            tuple(keys)
-            for member in self.members[qual_of(n.id)]
-            if self._installs_on_receiver(member, n)
-            for _, keys, _, direct, *_ in (member.metadata or {}).get(MEMBER_INSTALLATIONS, ())
-            if direct
-        }
-
-    def is_ts_constructor(self, n: Node) -> bool:
-        return n.name == "constructor" and n.kind == NodeKind.METHOD and suffix(self.written) in TS
-
     @staticmethod
     def _installs_on_receiver(member: Node, owner: Node) -> bool:
         metadata = member.metadata or {}
@@ -576,7 +559,7 @@ class _File:
         if (body := self._member_body(n)) is not None:
             spans += self.spans(body)
         # A TypeScript constructor is also affected when the code it gives its instances changes.
-        constructor = self.is_ts_constructor(n)
+        constructor = n.name == "constructor" and n.kind == NodeKind.METHOD and suffix(self.written) in TS
         members = [
             span
             for member in self.members[qual_of(n.id)]

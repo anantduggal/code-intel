@@ -166,7 +166,7 @@ def test_two_commit_changes_to_an_installed_export(tmp_path, edit):
         assert not any(row["name"] == "page" and row["tier"] != "uses_it" for row in report["outside_callers"])
 
 
-@pytest.mark.parametrize("edit,tier", [("body", "uses_it"), ("parameter", "will_break"), ("rename", "may_not_fit")])
+@pytest.mark.parametrize("edit,tier", [("body", "uses_it"), ("parameter", "will_break"), ("rename", "uses_it")])
 def test_a_typescript_constructor_installation_keeps_its_outside_caller(tmp_path, edit, tier):
     before = "export class Box {\n  constructor() {\n    this.tool = { run: (x: number) => x + 1 }\n  }\n}\n"
     after = {
@@ -195,3 +195,19 @@ def test_a_typescript_constructor_with_an_any_field_keeps_the_builder(tmp_path, 
     path, _ = _report(tmp_path, before, after, use, extension="ts")
     reviewed = json.loads(_type(path, "pr", "--base", "HEAD~1", "--head", "HEAD", "--json"))
     assert any(row["name"] == "use" for row in reviewed["outside_callers"]), reviewed["tiers"]
+
+
+@pytest.mark.parametrize(
+    "field,change",
+    [
+        ("tool: any;", ", stop: () => 0"),
+        ("tool: { run: (x: number) => number; stop?: () => number };", ", stop: () => 0"),
+        ("tool: any; log: any;", "; this.log = { say: () => 0 }"),
+    ],
+)
+def test_a_constructor_adding_a_member_keeps_existing_builders_compatible(tmp_path, field, change):
+    before = f"export class Box {{ {field} name = 'box'; constructor() {{ this.tool = {{ run: (x: number) => x + 1 }}; }} }}\n"
+    after = before.replace("x + 1 }", f"x + 1{change} }}") if change.startswith(",") else before.replace("x + 1 };", f"x + 1 }}{change};")
+    use = "import { Box } from './lib';\nexport function use() { return new Box().name; }\n"
+    _, report = _report(tmp_path, before, after, use, extension="ts")
+    assert [(row["name"], row["tier"]) for row in report["outside_callers"] if row["name"] == "use"] == [("use", "uses_it")]

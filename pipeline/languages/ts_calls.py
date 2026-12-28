@@ -6320,7 +6320,8 @@ class _Walker:
                 # A class declaration is the binding's own value before a write replaces it.
                 if (held := flow.at(ref)) is not None and held != {Held("own")}:
                     ty = self.held(flow, held)
-                    return ty[1] if ty is not None and ty[0] == "static" else None
+                    if ty is not None and ty[0] == "static":
+                        return ty[1]
             c = self.tr.class_named(self.m, ref)
             if c is not None and c.node_id is not None:
                 self.node_of(self.tr.bind_module_name(self.m, _text(ref)))  # notes a second name
