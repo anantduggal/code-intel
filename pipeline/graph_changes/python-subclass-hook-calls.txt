@@ -1,0 +1,1 @@
+Python subclass definitions add call edges to their inherited initialization hooks.

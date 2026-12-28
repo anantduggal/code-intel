@@ -89,6 +89,7 @@ from pipeline.py_imports import (
     typing_name,
 )
 from pipeline.py_reaching import Reach, reaching
+from pipeline.py_subclass_hooks import link_subclass_hooks
 from pipeline.py_text import TEXT_NODES, text_uses
 from pipeline.py_variables import variable_id
 from pipeline.py_wrappers import hands_on
@@ -343,6 +344,7 @@ def trace_calls(
     link_used_values(graph, classes)
     dispatched = _add_override_dispatch(graph, classes, class_method_index)
     inits = _add_constructor_inits(graph, classes)
+    link_subclass_hooks(graph, classes)
 
     logger.info(
         "Override dispatch: %d edges; constructor __init__: %d edges; names read and resolved: %d", dispatched, inits, value_stats.resolved)
