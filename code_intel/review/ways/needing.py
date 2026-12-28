@@ -4,18 +4,19 @@ without what they need now."""
 from __future__ import annotations
 
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 from code_intel.constants import RUNS, EdgeType, NodeKind
+from code_intel.graph import places_of
 from code_intel.review.checks import own_span, qual_of
 from code_intel.review.ways import CALLED, Place
 from code_intel.review.ways.links import COMMON, DOES, VALUES, Around, Thing, before_it, on_changed_lines, owner_of
 
 if TYPE_CHECKING:
     from code_intel.models import Node
-    from code_intel.review.checks import Context
+    from code_intel.review.checks import Context, Index
     from code_intel.review.sources import Snapshot
 
 
@@ -39,15 +40,29 @@ def _made_without_it(ctx: Context, links: Around, thing: Thing, now: set[tuple[s
         if owner is None:
             continue
         own, field = owner.id.rsplit(":", 1)[0], ix.nodes[shared].name
-        sets = {who for who, at in links.to.get(shared, {}).items() if DOES[EdgeType.WRITES] in at.values()}
+        sets = _field_writers(ix, shared)
         makers = {}
         for who, at in links.users(owner.id).items():
-            lines = tuple(sorted(n for n, does in at.items() if n and does in (DOES[EdgeType.CALLS], DOES[EdgeType.REFERENCES])))
+            lines = tuple(
+                sorted(n for n, roles in at.items() if n and (DOES[EdgeType.CALLS] in roles or DOES[EdgeType.REFERENCES] in roles))
+            )
             if lines and who not in sets and who != thing.node.id and not who.startswith(f"{own}."):
                 makers[who] = lines
         for who, lines in makers.items() if len(makers) <= COMMON else ():
             question = f"makes a {owner.name} and does not set its {field}, which {qual_of(thing.node.id)} reads now: what does that find?"
             yield Place(ix.file_of(who), lines, question, 1, thing.node.id)
+
+
+def _field_writers(ix: Index, field: str) -> set[str]:
+    """Who sets the field at a place of its own. An increment reads and writes the same name."""
+    reads: defaultdict[str, set[tuple[int, int | None]]] = defaultdict(set)
+    writes: defaultdict[str, set[tuple[int, int | None]]] = defaultdict(set)
+    for edge in ix.links_into(field):
+        if edge.type not in (EdgeType.READS, EdgeType.WRITES):
+            continue
+        sites = reads if edge.type == EdgeType.READS else writes
+        sites[edge.source_id].update((line, rest[0] if rest else None) for line, *rest in places_of(edge.metadata))
+    return {who for who, sites in writes.items() if any((line, column) not in reads[who] or column is None for line, column in sites)}
 
 
 def _declared(ctx: Context, links: Around, thing: Thing, now: set[tuple[str, EdgeType]]) -> Iterator[Place]:

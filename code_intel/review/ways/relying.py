@@ -68,7 +68,8 @@ def places(ctx: Context, links: Around) -> Iterator[Place]:
                         continue
                     if ctx.added_by_file.get(ix.file_of(who), set()).issuperset(lines):
                         continue  # it came with the change, and is read there
-                    does = at[lines[0]] if lines[0] in at else next(iter(at.values()))
+                    roles = at[lines[0]] if lines[0] in at else next(iter(at.values()))
+                    does = roles[0]
                     so = f"{does.partition(' ')[0]} {other}"
                     yield Place(ix.file_of(who), lines, f"{so}: {asks}", 1, node.id, RELIES)
             for one in overriding(ix, links, node):
@@ -93,7 +94,7 @@ def _of_the_class(ctx: Context, links: Links, thing: Thing) -> UsedOutside | Non
         return None
     users = []
     for who, at in links.users(owner).items():
-        user, lines = ix.nodes[who], sorted(n for n, how in at.items() if n and how == DOES[EdgeType.CALLS])
+        user, lines = ix.nodes[who], sorted(n for n, roles in at.items() if n and DOES[EdgeType.CALLS] in roles)
         if lines and not ctx.changed_file(user.file_path):
             users.append(User(qual_of(who), user.file_path, lines, ["makes one"], False, False, _code(ix, user, lines)))
     return (
@@ -112,7 +113,7 @@ def overriding(ix: Index, links: Links, node: Node) -> list[Node]:
     queue = [n.id for n in owners]
     while queue:
         for sub, at in links.to.get(queue.pop(), {}).items():
-            if sub in seen or not {DOES[EdgeType.EXTENDS], DOES[EdgeType.IMPLEMENTS]} & set(at.values()):
+            if sub in seen or not any(DOES[EdgeType.EXTENDS] in roles or DOES[EdgeType.IMPLEMENTS] in roles for roles in at.values()):
                 continue
             seen.add(sub)
             queue.append(sub)
@@ -130,7 +131,11 @@ def _by_its_base(ix: Index, links: Links, node: Node, name: str) -> Iterator[Pla
     own = owner.id.rsplit(":", 1)[0]
     for base in sorted({t for t, _, how in links.made.get(owner.id, ()) if how in (EdgeType.EXTENDS, EdgeType.IMPLEMENTS)}):
         others = {who: at for who, at in links.users(base).items() if not who.startswith(own) and ix.nodes[who].kind != NodeKind.FILE}
-        others = {w: at for w, at in others.items() if not {DOES[EdgeType.EXTENDS], DOES[EdgeType.IMPLEMENTS]} & set(at.values())}
+        others = {
+            w: at
+            for w, at in others.items()
+            if not any(DOES[EdgeType.EXTENDS] in roles or DOES[EdgeType.IMPLEMENTS] in roles for roles in at.values())
+        }
         for who, at in others.items() if len(others) <= _FEW else ():
             if lines := tuple(sorted(n for n in at if n)):
                 question = f"works with any {ix.nodes[base].name}, and {name}, which is changed, is of one: does it still hold for that?"
@@ -146,7 +151,7 @@ def _other_end(ctx: Context, links: Around, thing: Thing, name: str) -> Iterator
             if how != EdgeType.WRITES or shared not in ix.nodes:  # who sets what is only read here does not rely on it
                 continue
             other = DOES[EdgeType.READS]
-            ends = {w: tuple(sorted(n for n, does in at.items() if n and does == other)) for w, at in links.users(shared).items()}
+            ends = {w: tuple(sorted(n for n, roles in at.items() if n and other in roles)) for w, at in links.users(shared).items()}
             ends = {w: lines for w, lines in ends.items() if lines and w != thing.node.id}
             does = f"{word}sets"
             for who, lines in ends.items():

@@ -131,7 +131,7 @@ def _through(ctx: Context, links: Around, node: Node) -> Iterator[Place]:
     known = links.users(node.id)
     for target in sorted({target for target, _, how in links.made.get(node.id, ()) if how == EdgeType.IMPLEMENTS}):
         for who, at in links.users(target).items():
-            if who not in known and (lines := tuple(sorted(n for n, does in at.items() if n and does == DOES[EdgeType.CALLS]))):
+            if who not in known and (lines := tuple(sorted(n for n, roles in at.items() if n and DOES[EdgeType.CALLS] in roles))):
                 yield Place(ctx.hix.file_of(who), lines, f"called as {qual_of(target)}", 1, node.id)
 
 
@@ -244,8 +244,9 @@ def _one_end(ctx: Context, links: Around, thing: Thing) -> str:
     if node.kind in VALUES:
         if language_for_path(node.file_path) in _NO_READERS_OF.get(NodeKind(node.kind), ()):
             return ""
-        reads = any(set(lines.values()) - {DOES[EdgeType.WRITES]} for lines in at.values())
-        sets = {who for who, lines in at.items() if DOES[EdgeType.WRITES] in lines.values()}
+        write = DOES[EdgeType.WRITES]
+        reads = any(roles != (write,) for lines in at.values() for roles in lines.values())
+        sets = {who for who, lines in at.items() if any(write in roles for roles in lines.values())}
         if not reads:
             return "NEW, and no reader of it in the graph"
         first = sets and all(ix.nodes[who].name in CONSTRUCTORS for who in sets)
