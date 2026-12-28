@@ -92,6 +92,19 @@ def test_a_value_leads_to_the_classes_that_have_what_is_used(tmp_path):
     assert found == {way: links for way, (_, links) in LINKED.items()}
 
 
+def test_implicit_text_does_not_hide_calls_on_an_untyped_value(tmp_path):
+    ways = {
+        operation: f"def declare(entity):\n    entity.bind()\n    {operation}\n    entity.declare()\n"
+        for operation in ('repr(f"{entity}")', "print(entity)", "str(entity)")
+    }
+    queue = """\
+class Queue:
+    def bind(self): pass
+    def declare(self): pass
+"""
+    assert _built(tmp_path, ways, queue) == {operation: {"declare": {"Queue.bind", "Queue.declare"}} for operation in ways}
+
+
 NOT_LINKED = {
     "no class has all the names": "def pay(cart):\n    cart.wrap()\n    cart.refund()\n",
     "too many arguments": "def pay(cart):\n    return cart.wrap(1, 2)\n",
