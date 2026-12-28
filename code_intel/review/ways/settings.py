@@ -19,7 +19,7 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Literal, TypeAlias
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.review.checks import TEST_SEARCH_EXCLUDES, is_test_path, qual_of, span
+from code_intel.review.checks import HEADER_TYPE_KINDS, TEST_SEARCH_EXCLUDES, is_test_path, qual_of, span
 from code_intel.review.sources import WORKTREE
 from code_intel.review.ways import Place
 from code_intel.review.ways.links import VALUES, Around, owner_of
@@ -43,8 +43,6 @@ _READ_FROM_ENV = re.compile(r"\benv\.(?P<name>[A-Z][A-Z0-9_]{2,60})\b")
 _IS_ENV = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
 _NAME = re.compile(r"[A-Za-z_][\w-]*")
 _ASCII_NAME = re.compile(_NAME.pattern.encode())
-
-_TYPES = (NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.TYPE_ALIAS)
 
 Words: TypeAlias = tuple[str, ...]
 
@@ -177,9 +175,7 @@ def _named_first(ix: Index, one: Node) -> list[Node]:
         return []
     found = []
     for name in sorted(set(_NAME.findall(head)) - {one.name}):
-        known = [n for n in ix.by_name.get(name, []) if n.kind in _TYPES and not ix.is_test(n)]
-        here = [n for n in known if n.file_path == one.file_path]
-        found += here or (known if len(known) == 1 else [])  # of two with one name nobody knows here which it is
+        found += ix.types_for_header(name, one.file_path)
     return found
 
 
@@ -473,7 +469,7 @@ def _has_to_do_with(ix: Index, links: Around, family: _Family, where: _Block) ->
 def _is_linked(ix: Index, links: Around, family: _Family, where: _Block, names: Iterable[str]) -> bool:
     """Whether the graph knows whose fields a function reads and sets by these names: another type's, or two of this one, and then
     :mod:`code_intel.review.ways.following` asks."""
-    if not family.types or not where.id or ix.nodes[where.id].kind in _TYPES:
+    if not family.types or not where.id or ix.nodes[where.id].kind in HEADER_TYPE_KINDS:
         return False
     words = {spelled(name) for name in names}
     fields = [
@@ -500,7 +496,7 @@ def _made_of_it(ctx: Context, links: Around) -> Iterator[Place]:
         return
     below: defaultdict[str, list[Node]] = defaultdict(list)
     for node in ix.symbols.values():
-        if node.kind in _TYPES and not ix.is_test(node):
+        if node.kind in HEADER_TYPE_KINDS and not ix.is_test(node):
             for base in _named_first(ix, node):
                 below[base.id].append(node)
     by_owner: dict[str, list[Node]] = {}
@@ -534,6 +530,6 @@ def _naming(ctx: Context, node: Node, matches: Iterable[tuple[str, int]]) -> dic
     for path, line in matches:
         if language_for_path(path) == language_for_path(node.file_path) and not is_test_path(path) and not ctx.changed_file(path):
             where = _block(ix, path, line)
-            if where is not None and ix.nodes[where.id].kind not in _TYPES:
+            if where is not None and ix.nodes[where.id].kind not in HEADER_TYPE_KINDS:
                 out[where].append(line)
     return out

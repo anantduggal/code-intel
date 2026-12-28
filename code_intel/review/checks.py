@@ -64,6 +64,7 @@ if TYPE_CHECKING:
 
 SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK,
                           NodeKind.INTERFACE, NodeKind.TYPE_ALIAS, NodeKind.ENUM})
+HEADER_TYPE_KINDS = (NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.TYPE_ALIAS)
 REF_EDGES = (EdgeType.CALLS, EdgeType.IMPORTS, EdgeType.EXTENDS, EdgeType.IMPLEMENTS, EdgeType.USES_TYPE)
 #: The other edges by which code uses code: it renders a component, uses a hook, hands a function on, asks an address, routes to a handler.
 #: They stand apart from :data:`REF_EDGES`, which the checks walk; :meth:`Index.used_by` gives both.
@@ -256,6 +257,23 @@ class Index:
     def place(self) -> dict[str, int]:
         """The place of each symbol in the graph."""
         return {sid: at for at, sid in enumerate(self.nodes)}
+
+    @cached_property
+    def _header_types(self) -> dict[str, tuple[dict[str, list[Node]], tuple[Node, ...]]]:
+        """Types named in headers, grouped in graph order once per requested name on this side."""
+        return {}
+
+    def types_for_header(self, name: str, path: str) -> Sequence[Node]:
+        """All eligible local types, or the single eligible type if the name is unambiguous elsewhere."""
+        if name not in self._header_types:
+            by_file: defaultdict[str, list[Node]] = defaultdict(list)
+            for node in self.by_name.get(name, ()):
+                if node.kind in HEADER_TYPE_KINDS and not self.is_test(node):
+                    by_file[node.file_path].append(node)
+            sole_file = next(iter(by_file.values())) if len(by_file) == 1 else ()
+            self._header_types[name] = by_file, tuple(sole_file) if len(sole_file) == 1 else ()
+        files, sole_type = self._header_types[name]
+        return files.get(path, sole_type)
 
     @cached_property
     def _in_file(self) -> dict[str, list[Node]]:
