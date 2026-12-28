@@ -22,6 +22,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline.languages.of_file import is_written_in
 from pipeline.py_imports import PACKAGE_INITS, PyImport, imported_module, module_keys, records
+from pipeline.syntax_search import captures
 
 #: Flags an unread import can carry (comma-joined in storage).
 TRY = "try"  # in a ``try`` whose handler catches ImportError: an availability probe, removing it changes behaviour
@@ -226,10 +227,7 @@ class _Scopes:
 
 
 def _import_statements(tree: Any) -> list[Any]:
-    from tree_sitter import QueryCursor
-
-    captures = QueryCursor(_import_query(tree.language)).captures(tree.root_node)
-    return sorted(captures.get("imp", []), key=lambda n: n.start_byte)
+    return captures(_import_query(tree.language), tree.root_node).get("imp", [])
 
 
 @functools.cache

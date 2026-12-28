@@ -25,10 +25,11 @@ from collections.abc import Callable, Collection, Iterator, Set
 from typing import Any
 
 import tree_sitter_python
-from tree_sitter import Language, Query, QueryCursor
+from tree_sitter import Language, Query
 from tree_sitter import Node as SyntaxNode
 
 from pipeline.py_reaching import reaching
+from pipeline.syntax_search import captures
 
 _BARE_NAME = re.compile(r"(?<![\w.])[^\W\d]\w*(?![\w\0])")  # none that has its place already (`read_at`)
 _SCOPES = frozenset({"function_definition", "class_definition", "lambda"})
@@ -569,7 +570,7 @@ def _bound_elsewhere(root: SyntaxNode, names: Set[str]) -> set[str]:
     """Those of the module's *names* that a ``for``, a ``with``, a ``:=`` or an assignment to several binds, too, or a function that
     declares them ``global``."""
     found: set[str] = set()
-    for how, targets in QueryCursor(_BINDS).captures(root).items() if names else ():
+    for how, targets in captures(_BINDS, root).items() if names else ():
         for target in targets:
             hit = names & set(_BARE_NAME.findall(name_text(target)))
             if hit - found and (how == "by_a_function" or _at_module_scope(target)):

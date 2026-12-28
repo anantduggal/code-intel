@@ -26,6 +26,7 @@ from typing import Any
 
 from pipeline.package_names import declared_import_names
 from pipeline.py_imports import module_keys
+from pipeline.syntax_search import captures
 
 _IMPORTS = ("import_statement", "import_from_statement", "future_import_statement")
 
@@ -82,10 +83,8 @@ def _bound_names(stmt: Any) -> Iterator[tuple[str, str]]:
 def _identifier_counts(tree: Any, names: set[str]) -> Counter[str]:
     """How many identifiers with each of *names* the file has outside import statements, attribute names and
     keyword-argument names: the loads and the bindings."""
-    from tree_sitter import QueryCursor
-
     counts: Counter[str] = Counter()
-    for node in QueryCursor(_query(tree.language, "(identifier) @id")).captures(tree.root_node).get("id", []):
+    for node in captures(_query(tree.language, "(identifier) @id"), tree.root_node).get("id", []):
         text = _text(node)
         if text in names and not _not_a_name(node):
             counts[text] += 1
@@ -112,10 +111,8 @@ def _in_import(node: Any) -> bool:
 
 
 def _import_statements(tree: Any) -> list[Any]:
-    from tree_sitter import QueryCursor
-
     query = _query(tree.language, "[(import_statement) (import_from_statement)] @imp")
-    return list(QueryCursor(query).captures(tree.root_node).get("imp", []))
+    return captures(query, tree.root_node).get("imp", [])
 
 
 @functools.cache

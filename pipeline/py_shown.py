@@ -27,10 +27,11 @@ from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
 import tree_sitter_python
-from tree_sitter import Language, Node, Query, QueryCursor, Tree
+from tree_sitter import Language, Node, Query, Tree
 
 from pipeline.py_imports import PyImport, module_keys
 from pipeline.shown import came_or_went
+from pipeline.syntax_search import captures
 
 #: Stands for every reader of the file: a module's ``__getattr__`` answers for any name, a star brings names that the text has not.
 EVERYBODY = "*"
@@ -414,9 +415,9 @@ class _Scope:
 
 def _scopes(tree: Tree) -> tuple[_Scope, list[Node], list[Node]]:
     """The file with all that is in it, its comments and statements that are only text, and its numbers and sums."""
-    captures = QueryCursor(_query()).captures(tree.root_node)
-    kinds = {node.id: kind for kind in ("scope", "part") for node in captures.get(kind, ())}
-    nodes = sorted((*captures.get("scope", ()), *captures.get("part", ())), key=lambda node: (node.start_byte, -node.end_byte))
+    groups = captures(_query(), tree.root_node)
+    kinds = {node.id: kind for kind in ("scope", "part") for node in groups.get(kind, ())}
+    nodes = sorted((*groups.get("scope", ()), *groups.get("part", ())), key=lambda node: (node.start_byte, -node.end_byte))
     top = _Scope(tree.root_node)
     around = [top]
     for node in nodes:
@@ -426,7 +427,7 @@ def _scopes(tree: Tree) -> tuple[_Scope, list[Node], list[Node]]:
         if kinds[node.id] == "scope":
             around[-1].inner.append(scope := _Scope(node))
             around.append(scope)
-    return top, captures.get("text", []), captures.get("value", [])
+    return top, groups.get("text", []), groups.get("value", [])
 
 
 def _unseen(source: bytes, top: _Scope, only_text: list[Node], values: list[Node]) -> list[tuple[int, int, bool]]:

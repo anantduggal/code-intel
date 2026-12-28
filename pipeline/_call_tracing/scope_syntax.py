@@ -18,6 +18,7 @@ from pipeline.py_declared_types import split_top_level as _split_top_level
 from pipeline.py_declared_types import unparenthesized as _unparenthesized
 from pipeline.py_field_links import set_on_a_type, use_of
 from pipeline.py_reaching import reaching
+from pipeline.syntax_search import captures
 
 if TYPE_CHECKING:
     from pipeline._call_tracing.callee_syntax import _Alias
@@ -34,29 +35,7 @@ def _types_query(types: tuple[str, ...]) -> Any:
 def _scope_nodes(root: Any, types: tuple[str, ...]) -> list[Any]:
     """The nodes of *types* below *root*, in source order (a node before the nodes it holds). A tree-sitter query
     finds them in C: a walk in Python of every node cost more, and each scope of a file was walked again."""
-    from tree_sitter import QueryCursor
-
-    keyed = [((n.start_byte, -n.end_byte), n) for n in QueryCursor(_types_query(types)).captures(root).get("n", [])]
-    # The query's order is not the source's. Of two nodes that start together the longer is first; of two with one
-    # span (``with_item`` and its ``as_pattern``), the outer one.
-    keyed.sort(key=lambda item: item[0])
-    found: list[Any] = []
-    i = 0
-    while i < len(keyed):
-        j = i + 1
-        while j < len(keyed) and keyed[j][0] == keyed[i][0]:
-            j += 1
-        run = [n for _, n in keyed[i:j] if n.id != root.id]
-        found.extend(sorted(run, key=_depth) if len(run) > 1 else run)
-        i = j
-    return found
-
-
-def _depth(node: Any) -> int:
-    depth = 0
-    while (node := node.parent) is not None:
-        depth += 1
-    return depth
+    return [n for n in captures(_types_query(types), root).get("n", ()) if n.id != root.id]
 
 
 def _own_nodes(root: Any, types: tuple[str, ...], fences: frozenset[str], found: list[Any] | None = None) -> list[Any]:

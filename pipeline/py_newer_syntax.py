@@ -10,7 +10,9 @@ from __future__ import annotations
 import re
 
 import tree_sitter_python
-from tree_sitter import Language, Parser, Query, QueryCursor
+from tree_sitter import Language, Parser, Query
+
+from pipeline.syntax_search import captures
 
 _LANGUAGE = Language(tree_sitter_python.language())
 #: ``type X = ...``; ``[T]`` behind the name of a function, a class or such a type (3.12); a string in the braces of an f-string, which can
@@ -32,7 +34,7 @@ def in_older_syntax(source: bytes) -> bytes | None:
     root = Parser(_LANGUAGE).parse(source).root_node  # not ``cached_parse``: that one repairs, and asks here whether Python reads it
     if root.has_error:
         return None
-    found = sorted((node.start_byte, -node.end_byte, how) for how, nodes in QueryCursor(_NEWER).captures(root).items() for node in nodes)
+    found = sorted((node.start_byte, -node.end_byte, how) for how, nodes in captures(_NEWER, root).items() for node in nodes)
     out, done = bytearray(source), 0
     for start, end, how in found:
         if start >= done:  # else it stands in a string that has none of it any more

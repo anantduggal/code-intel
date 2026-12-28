@@ -11,7 +11,7 @@ from difflib import SequenceMatcher
 from functools import cached_property, lru_cache, partial
 from typing import TYPE_CHECKING, NamedTuple
 
-from tree_sitter import Language, Node, Query, QueryCursor
+from tree_sitter import Language, Node, Query
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import places_of
@@ -44,6 +44,7 @@ from pipeline.languages.ts_calls import (
     names_from_react,
 )
 from pipeline.languages.ts_field_uses import FieldUses
+from pipeline.syntax_search import captures
 from pipeline.ts_parser import parse_file, unwrap_expression
 from pipeline.ts_scopes import member_key
 
@@ -158,7 +159,7 @@ def _competing_names(head: Snapshot, wanted: set[str], reads: Callable[[str], bo
             tree = parse_file(path, source).tree
             counts.update(
                 name
-                for node in QueryCursor(_declaration_queries(tree.language)).captures(tree.root_node).get("name", ())
+                for node in captures(_declaration_queries(tree.language), tree.root_node).get("name", ())
                 if (name := _text(node)) in wanted
             )
     return {name for name, count in counts.items() if count > 1}
@@ -231,7 +232,7 @@ class _MemberTracer(TsCallTracer):
             if (module := self.module(path)) is None:
                 continue
             inferred.update(module.classes.values())
-            types = QueryCursor(_guard_queries(module.tree.language)).captures(module.tree.root_node).get("predicate_type", ())
+            types = captures(_guard_queries(module.tree.language), module.tree.root_node).get("predicate_type", ())
             inferred.update(
                 option[1] for node in types for option in _options(self.ty_from_annotation(module, node)) if option[0] == "class"
             )
@@ -380,7 +381,7 @@ class _MemberWalker(_Walker):
 
     def file_guards(self) -> set[str]:
         """Use of a predicate can narrow types anywhere in the file, including inside callbacks."""
-        found = QueryCursor(_guard_queries(self.m.tree.language)).captures(self.m.tree.root_node)
+        found = captures(_guard_queries(self.m.tree.language), self.m.tree.root_node)
         named = {member_key(key) for key in found.get("name", ())} & self.wanted.keys()
         if found.get("narrowing") or (named != self.wanted.keys() and any(self.uses_predicate(call) for call in found.get("call", ()))):
             return set(self.wanted)
