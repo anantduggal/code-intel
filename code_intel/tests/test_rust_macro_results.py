@@ -5,6 +5,8 @@ from __future__ import annotations
 import pytest
 
 from code_intel.tests.graph_fixture import build_graph, call_pairs
+from pipeline.languages.rust import Grammar
+from pipeline.languages.rust_calls import CallTracer
 from pipeline.languages.rust_rules import MacroRules
 
 pytest.importorskip("tree_sitter_rust")
@@ -252,6 +254,53 @@ pub fn render() { rows![$CELLS].show(); }
 
 def test_macro_calls_in_macro_arguments_keep_their_source_scope(calls):
     assert ("shop/src/lib.rs:nested_arguments.run:Function", "shop/src/lib.rs:made!:Function") in calls
+
+
+def test_macro_lookup_parses_a_definition_file_once_and_keeps_only_each_macro(tmp_path, monkeypatch):
+    definitions = "// The definition file contains other source.\n" + "".join(
+        f"#[macro_export]\nmacro_rules! {name} {{ () => {{ $crate::Value }}; }}\n" for name in ("first", "second", "third")
+    )
+    source = "mod z_macros;\npub struct Value;\nimpl Value { fn show(&self) {} }\n" + "".join(
+        f"fn {name}_caller() {{ crate::{name}!().show(); }}\n" for name in ("first", "second", "third")
+    )
+    full_parses = 0
+    in_lookup = False
+    kept_sizes = set()
+    parse = Grammar.parse
+    lookup = CallTracer._macro_definition
+
+    def count_parse(self, text):
+        nonlocal full_parses
+        if in_lookup and text == definitions.encode():
+            full_parses += 1
+        return parse(self, text)
+
+    def check_lookup(self, node_id):
+        nonlocal in_lookup
+        in_lookup = True
+        try:
+            node = lookup(self, node_id)
+        finally:
+            in_lookup = False
+        if node is not None and node.parent is not None:
+            kept_sizes.add((node.end_byte - node.start_byte, node.parent.end_byte - node.parent.start_byte))
+        return node
+
+    monkeypatch.setattr(Grammar, "parse", count_parse)
+    monkeypatch.setattr(CallTracer, "_macro_definition", check_lookup)
+    graph = build_graph(
+        tmp_path,
+        {
+            "Cargo.toml": '[package]\nname = "calls"\nversion = "0.1.0"\nedition = "2021"\n',
+            "src/lib.rs": source,
+            "src/z_macros.rs": definitions,
+        },
+    )
+    assert all(
+        (f"src/lib.rs:{name}_caller:Function", "src/lib.rs:Value.show:Method") in call_pairs(graph) for name in ("first", "second", "third")
+    )
+    assert full_parses == 1
+    assert kept_sizes and all(macro == tree for macro, tree in kept_sizes)
 
 
 @pytest.mark.parametrize(

@@ -746,8 +746,10 @@ class CallTracer:
         self.body_types: dict[str, list[_BodyType]] = defaultdict(list)  # a macro -> the types that its rules' bodies name
         self.body_constants: dict[str, list[tuple[str, int]]] = defaultdict(list)  # a macro -> the paths in its rules' bodies that may name one
         self.macro_users: dict[str, dict[tuple, Frame]] = defaultdict(dict)  # a macro -> one frame for each place that its names are looked up in
-        self.macro_at = {(nid.rsplit(":", 2)[0], start): nid for nid, start in st.macro_defs}
-        self.macro_place = {nid: place for place, nid in self.macro_at.items()}
+        self.macro_place = {nid: (nid.rsplit(":", 2)[0], start) for nid, start in st.macro_defs}
+        self.macros_in_file: dict[str, dict[int, str]] = defaultdict(dict)
+        for nid, (path, start) in self.macro_place.items():
+            self.macros_in_file[path][start] = nid
         self.macro_rules = MacroRules(self.p._grammar)
         self.macro_syntax: dict[str, Node | None] = {}
         self.macro_env: dict[str, dict[str, Ty | None]] = {}
@@ -758,7 +760,11 @@ class CallTracer:
 
     # -- driver ------------------------------------------------------------------------------------------------------
     def run(self) -> None:
-        macro_files = {p for p, _b in self.macro_at} | {p for p, _b in self.st.item_macros} | (self.st.macro_attributes.keys() if self.attribute_macros else set())
+        macro_files = (
+            self.macros_in_file.keys()
+            | {p for p, _b in self.st.item_macros}
+            | (self.st.macro_attributes.keys() if self.attribute_macros else set())
+        )
         for path in sorted(macro_files - self.st.bodies.keys()):
             self.st.bodies[path] = []  # a file of macros only: its macro bodies are walked too
         for path, bodies in self.st.bodies.items():
@@ -776,6 +782,7 @@ class CallTracer:
             self.read_from.clear()
             self.columns, self.line_starts = Places(src), [0, *(end.end() for end in re.finditer(b"\n", src))]
             tree = self.p._grammar.parse(src)
+            self._keep_macro_definitions(path, tree.root_node, src)
             units: list[_Unit] = []
             self.walk(tree.root_node, src, 0, spans, None, units)
             self._under_other_cfgs(units, src, spans)
@@ -1956,12 +1963,11 @@ class CallTracer:
         CALLS edges: rust-analyzer indexes no reference in a macro definition, and the expansion sites are where
         the call happens. A definition in a re-parsed token tree (no ``spans``) is skipped: its byte offsets are
         not the file's."""
-        caller = self.macro_at.get((self.path, node.start_byte)) if spans is not None else None
+        caller = self.macros_in_file.get(self.path, {}).get(node.start_byte) if spans is not None else None
         if caller is None or caller not in self.st.items:
             if spans is not None:
                 self._keep_names_in(node, "")
             return
-        self.macro_syntax[caller] = node
         if frame is not None:
             self.macro_env[caller] = dict(frame.env)
         for rule in node.named_children:
@@ -3614,16 +3620,25 @@ class CallTracer:
             self.expanding.remove(key)
 
     def _macro_definition(self, node_id: str) -> Node | None:
-        if node_id not in self.macro_place:
-            return None
-        if node_id not in self.macro_syntax:
-            path, start = self.macro_place[node_id]
-            tree = self.p._grammar.parse(self.st.files[path].read())
-            node = tree.root_node.named_descendant_for_byte_range(start, start + 1)
+        if node_id not in self.macro_syntax and (place := self.macro_place.get(node_id)) is not None:
+            path, _ = place
+            src = self.st.files[path].read()
+            self._keep_macro_definitions(path, self.p._grammar.parse(src).root_node, src)
+        return self.macro_syntax.get(node_id)
+
+    def _keep_macro_definitions(self, path: str, root: Node, src: bytes) -> None:
+        """Use one file parse for its macros and keep only their own trees. A node retains its entire tree."""
+        for start, node_id in self.macros_in_file.get(path, {}).items():
+            if node_id in self.macro_syntax:
+                continue
+            node = root.named_descendant_for_byte_range(start, start + 1)
             while node is not None and node.type != "macro_definition":
                 node = node.parent
-            self.macro_syntax[node_id] = node
-        return self.macro_syntax[node_id]
+            if node is None:
+                self.macro_syntax[node_id] = None
+                continue
+            definition = self.p._grammar.parse(src[node.start_byte : node.end_byte]).root_node
+            self.macro_syntax[node_id] = next((child for child in definition.named_children if child.type == "macro_definition"), None)
 
     def _macro_value(self, definition: Node, arguments: Node, macro: Item, frame: Frame, depth: int, at: int) -> Ty | None:
         scope = frame.scope
