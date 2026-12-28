@@ -10,7 +10,8 @@ from tree_sitter import Node
 
 from code_intel.constants import EdgeType
 from code_intel.tests.graph_fixture import build_graph
-from pipeline.languages.ts_calls import TsCallTracer
+from pipeline.languages.ts_calls import Module, TsCallTracer
+from pipeline.languages.ts_changed import Changes
 from pipeline.languages.ts_given import Given
 from pipeline.ts_parser import parse_file
 from pipeline.ts_scopes import extent, node_at
@@ -124,3 +125,96 @@ def test_a_type_holds_no_node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, f
     monkeypatch.setattr(Given, "finish", looked_at)
     graph = build_graph(tmp_path, files)
     assert any(held) and called <= {(e.source_id, e.target_id) for e in graph.iter_edges() if e.type == EdgeType.CALLS}
+
+
+CHANGED = "{ let x = new A(); if (a) x = new B(); return x }"
+FILLED = "{ const all = []; all.push(new A()); return all }"
+LISTED, SENT = '{ method: "GET", cache: "no" }', '{ method: "GET" }'
+CODE = f"""export class A {{ go() {{}} }}
+class B extends A {{}}
+interface Named {{ name: string }}
+interface Shop extends Readonly<Named> {{ open(): void }}
+export function changed(a: boolean) {CHANGED}
+export function filled() {FILLED}
+export function list() {{ const init = {LISTED}; init.method = "POST"; return fetch("/list", init) }}
+export function send() {{ const init = {SENT}; init.method = "PUT"; return fetch("/send", init) }}
+"""
+
+
+@pytest.fixture
+def traced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[TsCallTracer, Module]:
+    """The tracer of a build, and its file."""
+    made: list[TsCallTracer] = []
+    monkeypatch.setattr(TsCallTracer, "let_go", lambda tracer: made.append(tracer))
+    build_graph(tmp_path, {"a.ts": CODE})
+    m = made[0].module("a.ts")
+    assert m is not None
+    return made[0], m
+
+
+def _at(m: Module, text: str) -> Node:
+    start = CODE.index(text)
+    node = m.tree.root_node.named_descendant_for_byte_range(start, start + len(text))
+    assert node.text == text.encode()
+    return node
+
+
+def _parse_anew(tracer: TsCallTracer, m: Module) -> None:
+    tracer._through(m)
+    m.tree = parse_file(m.path, m.source).tree
+
+
+def _what_a_variable_holds(tracer: TsCallTracer, m: Module) -> object:
+    flow = tracer.variable(m, "x", _at(m, CHANGED))
+    flow.at_last()  # one that is worked out stays
+    return flow
+
+
+def _what_a_list_is_filled_with(tracer: TsCallTracer, m: Module) -> object:
+    tracer.with_added(m, _at(m, FILLED), "all", ("elem", None))
+    return len(tracer._added)
+
+
+def _what_a_base_can_be(tracer: TsCallTracer, m: Module) -> object:
+    return id(tracer._ends_of_part(m.classes["Shop"], _at(m, "Readonly<Named>")))
+
+
+@pytest.mark.parametrize("ask", [_what_a_variable_holds, _what_a_list_is_filled_with, _what_a_base_can_be])
+def test_what_was_found_is_found_again_in_the_next_tree(
+    traced: tuple[TsCallTracer, Module], ask: Callable[[TsCallTracer, Module], object]
+) -> None:
+    before = ask(*traced)
+    _parse_anew(*traced)
+    assert ask(*traced) == before
+
+
+def test_a_write_into_an_object_is_seen_in_the_next_tree(traced: tuple[TsCallTracer, Module]) -> None:
+    tracer, m = traced
+    changes = Changes(tracer.requests.names)
+    assert changes.may_differ(m, _at(m, LISTED), "method")
+    _parse_anew(tracer, m)
+    assert changes.may_differ(m, _at(m, SENT), "method")
+
+
+def test_what_a_commonjs_file_was_asked_is_found_again_in_the_next_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    made: list[TsCallTracer] = []
+    monkeypatch.setattr(TsCallTracer, "let_go", lambda tracer: made.append(tracer))
+    code = "function again(it) { return new it.constructor() }\nconst one = { open() {} }\nmodule.exports = { ...one, again }\n"
+    build_graph(tmp_path, {"lib.js": code})
+    tracer, m = made[0], made[0].module("lib.js")
+    assert m is not None
+
+    def asked() -> dict[tuple[object, ...], object]:
+        """Which argument of ``again`` is made anew, and what the object that is given out copies from ``one``."""
+        assert (
+            m is not None
+            and tracer.constructor_argument(("local", m, "again")) == 0
+            and tracer.commonjs_copied_member(m, "open") is not None
+        )
+        return dict(tracer._types)
+
+    before, tree = asked(), m.tree  # with the first tree still there, the next one has other numbers
+    _parse_anew(tracer, m)
+    m.commonjs = m.commonjs_object = m.commonjs_members = None
+    tracer._declared.clear()
+    assert asked() == before and m.tree is not tree
