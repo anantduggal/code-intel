@@ -262,7 +262,7 @@ class Sends:
             if reader.has_holes:
                 of, given, read = _plain(symbol), handed, reader.read
                 break
-        sent = SentCall(function=function, of=of, line=line, column=column, owner=_plain(walker.owner(line)), given=given)
+        sent = SentCall(function=function, of=of, line=line, column=column, owner=_plain(walker.owner(line, walking=False)), given=given)
         self._read[walker.m.path, _name_of(sent)] = read
         return sent
 

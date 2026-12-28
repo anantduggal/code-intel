@@ -60,6 +60,9 @@ SCOPE_KINDS = DEFINITION_KINDS - {NodeKind.CONSTANT}
 #: The confidence of a link that only may be: an override, one of several imports or definitions of a name.
 MAY_RUN = 0.6
 
+# A reference from code that installs this function body in a binding.
+INSTALLED_FUNCTION_BODY = "installed_function_body"
+
 #: ``resolution_tier`` of the CALLS edge to a method of each class that has everything the code uses on a value without a type.
 USED_ON_VALUE = "used_on_value"
 

@@ -155,6 +155,19 @@ def test_an_address_that_is_made_step_by_step(tmp_path: Path, body: str, sure: f
     assert _asked(db) == {("page", LIST, sure)}
 
 
+def test_request_notes_keep_the_owner_at_the_call_site(tmp_path: Path) -> None:
+    _, db = _shop(
+        tmp_path,
+        {
+            "web/page.ts": "function send(url: string) { return fetch(url) }\n"
+            "export const page = () => send('/api/orders');\n"
+            "send('/api/orders/2');\n"
+        },
+    )
+    assert {name for name, route, _ in _asked(db) if route == LIST} == {"page"}
+    assert {name for name, route, _ in _asked(db) if route == ONE} == {"page.ts"}
+
+
 def _paths_asked(folder: Path, own: str, page: str) -> set[str]:
     """What the calls in a page ask for."""
     _, db = _shop(folder, {"web/api.ts": own + "\n", "web/page.ts": page + "\n"})
