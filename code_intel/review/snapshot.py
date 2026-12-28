@@ -676,7 +676,7 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
         log(f"Review graph cache hit for {sha[:12]}")
         there = set(kept.files) & held.keys()  # what was laid out, and what this commit still holds
         converted: tuple[str, ...] | None = None
-        refused: tuple[str, ...] = ()
+        refused_files: tuple[str, ...] = ()
         if not root.exists():
             changed = there.intersection(kept.converted)
             converted = ()
@@ -685,8 +685,8 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
                 dest.mkdir(exist_ok=True)
                 materialized = extract(repo, sha, dest, paths=changed)
                 converted = tuple(file for file, digest in materialized.items() if digest)
-                refused = tuple(sorted(changed - set(converted)))
-                there.difference_update(refused)
+                refused_files = tuple(sorted(changed - set(converted)))
+                there.difference_update(refused_files)
         return Side(
             kept.graph,
             [f for f in held if f in there],
@@ -694,7 +694,7 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
             kept.asked,
             kept.languages,
             path.name if path is not None else "",
-            refused,
+            refused_files,
             converted,
         )
     written: dict[str, str] = {}
