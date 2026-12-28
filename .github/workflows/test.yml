@@ -2,8 +2,16 @@ name: Tests
 
 on:
   workflow_call:
+    outputs:
+      docs_attempt:
+        description: Run attempt that built and uploaded the verified site
+        value: ${{ jobs.docs.outputs.run_attempt }}
   pull_request:
   workflow_dispatch:
+    inputs:
+      base_sha:
+        description: Parent commit of the candidate to compare with the full build
+        type: string
 
 permissions:
   contents: read
@@ -20,10 +28,24 @@ jobs:
   lint:
     # Config lives in pyproject.toml ([tool.ruff]). The version is pinned here and in the dev extra: bump both together.
     name: ruff (lint + format ratchet)
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+
+      - name: Check the pull request's changelog entry
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" --jq '.[].head.sha' |
+            python3 tools/changelog.py --pull-request
 
       - uses: astral-sh/setup-uv@v6
 
@@ -225,27 +247,18 @@ jobs:
 
   dogfood:
     # code-intel on its own repository (eval/dogfood.py): full build + `code-intel check` (fails on any violation). On a
-    # PR it also builds the base branch, updates that graph incrementally to the PR head and compares it with the full
-    # build (reported, not enforced yet). Dead code and graph stats go to the job summary.
+    # dispatch the release line supplies the candidate parent. Its graph is updated to the candidate and compared
+    # with the full build. Dead code and graph stats go to the job summary.
     name: dogfood (code-intel on itself)
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
-      pull-requests: read
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0  # coupling reads git history; the PR comparison needs the base commit
-
-      - name: Check the pull request's changelog entry
-        if: github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" --jq '.[].head.sha' |
-            python3 tools/changelog.py --pull-request
+          fetch-depth: 0  # coupling reads git history; the candidate comparison needs its parent
 
       - uses: astral-sh/setup-uv@v6
         with:
@@ -255,9 +268,18 @@ jobs:
         run: uv sync --locked --python 3.12
 
       - name: Build, check and report
+        shell: bash
         env:
-          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
+          BASE_REF: ${{ inputs.base_sha }}
+          BEFORE_PUSH: ${{ github.event.before }}
         run: |
+          if [ -z "$BASE_REF" ] && [ -n "$BEFORE_PUSH" ] && git cat-file -e "$BEFORE_PUSH^{commit}" 2>/dev/null; then
+            BASE_REF=$(git merge-base "$BEFORE_PUSH" HEAD)
+          fi
+          if [ -n "$BASE_REF" ] && { [[ ! "$BASE_REF" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$BASE_REF" HEAD; }; then
+            echo "::error::The comparison base must be an ancestor commit of the candidate."
+            exit 1
+          fi
           rc=0
           uv run --python 3.12 python eval/dogfood.py ${BASE_REF:+--base "$BASE_REF"} --summary "$RUNNER_TEMP/dogfood.md" || rc=$?
           cat "$RUNNER_TEMP/dogfood.md" >> "$GITHUB_STEP_SUMMARY" || true
@@ -266,6 +288,7 @@ jobs:
   install-smoke:
     # What a new user does: plain pip, no lock file, no API keys.
     name: fresh pip install + structural build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -288,3 +311,23 @@ jobs:
           "$RUNNER_TEMP/venv/bin/code-intel" build --repo . --db "$RUNNER_TEMP/state/graph.db"
           # A build publishes graphs/<rev>/ and points CURRENT at it; graph_dir() is how every reader finds it.
           "$RUNNER_TEMP/venv/bin/python" -c "import sys; from code_intel.freshness.revisions import graph_dir; m = graph_dir(sys.argv[1]) / 'manifest.json'; print(m); sys.exit(not (m.is_file() and m.stat().st_size))" "$RUNNER_TEMP/state/graph.db"
+
+  docs:
+    name: Docs facts and strict site
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      run_attempt: ${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/build-docs-site
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docs-site-${{ github.sha }}-${{ github.run_attempt }}
+          path: site
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
