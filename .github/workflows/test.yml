@@ -127,8 +127,8 @@ jobs:
           changed=$(git status --porcelain -- ../static)
           [ -z "$changed" ] || { echo "::error::code_intel/explorer/static is not what its source builds. Run npm ci && npm run build in code_intel/explorer/frontend and commit it:"; echo "$changed"; exit 1; }
 
-  # The tests run on five machines for each Python. One job says who runs what, five run it, and one, which has the name that the tests
-  # have always had, is green only when all five were and every test file ran in one of them, once (.github/scripts/test_parts.py).
+  # Owner PRs run one Python in ten parts. The full suite runs five parts per Python within the shared runner capacity.
+  # One job assigns the files and the existing pytest check passes only after every file ran in exactly one part.
   divide:
     name: divide the tests
     runs-on: ubuntu-latest
@@ -138,16 +138,24 @@ jobs:
       contents: read
     outputs:
       parts: ${{ steps.divide.outputs.parts }}
+      count: ${{ steps.divide.outputs.count }}
     steps:
       - uses: actions/checkout@v4
 
       - id: divide
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/test_parts.py divide 5
+          PART_COUNT: >-
+            ${{ github.event_name == 'pull_request' &&
+                github.event.pull_request.user.login == github.repository_owner &&
+                github.event.pull_request.head.repo.full_name == github.repository &&
+                '10' || '5' }}
+        run: |
+          python3 .github/scripts/test_parts.py divide "$PART_COUNT"
+          echo "count=$PART_COUNT" >> "$GITHUB_OUTPUT"
 
   tests:
-    name: tests (Python ${{ matrix.python }}, part ${{ matrix.part }} of 5)
+    name: tests (Python ${{ matrix.python }}, part ${{ matrix.part }} of ${{ matrix.count }})
     needs: divide
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -159,7 +167,16 @@ jobs:
               github.event.pull_request.user.login == github.repository_owner &&
               github.event.pull_request.head.repo.full_name == github.repository &&
               '["3.11"]' || '["3.11", "3.12", "3.13"]') }}
-        part: ["1", "2", "3", "4", "5"]
+        part: >-
+          ${{ fromJSON(github.event_name == 'pull_request' &&
+              github.event.pull_request.user.login == github.repository_owner &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              '["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]' || '["1", "2", "3", "4", "5"]') }}
+        count: >-
+          ${{ fromJSON(github.event_name == 'pull_request' &&
+              github.event.pull_request.user.login == github.repository_owner &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              '["10"]' || '["5"]') }}
     env:
       TEST_FILES: ${{ fromJSON(needs.divide.outputs.parts)[matrix.part] }}
     steps:
@@ -236,7 +253,9 @@ jobs:
 
       - name: Every test file ran, once
         if: ${{ !cancelled() }}
-        run: python3 .github/scripts/test_parts.py gather 5 ${{ runner.temp }}/parts ${{ runner.temp }}/test-seconds.json
+        env:
+          PART_COUNT: ${{ needs.divide.outputs.count }}
+        run: python3 .github/scripts/test_parts.py gather "$PART_COUNT" ${{ runner.temp }}/parts ${{ runner.temp }}/test-seconds.json
 
       - uses: actions/upload-artifact@v4  # by these the next runs divide their files, once this commit is on main
         if: matrix.python == '3.13'

@@ -50,7 +50,7 @@ def _steps(wf: dict):
         yield from job.get("steps", [])
 
 
-def _linux_python_versions(expression: str) -> tuple[list[str], list[str]]:
+def _owner_pr_matrix(expression: str) -> tuple[list[str], list[str]]:
     match = re.fullmatch(
         r"\$\{\{ fromJSON\(github.event_name == 'pull_request' &&\s+"
         r"github.event.pull_request.user.login == github.repository_owner &&\s+"
@@ -68,7 +68,7 @@ def test_test_workflow_matrix_within_requires_python() -> None:
     lower, upper = _python_range()
     matrix = wf["jobs"]["pytest"]["strategy"]["matrix"]
     assert wf["jobs"]["tests"]["strategy"]["matrix"]["python"] == matrix["python"]  # who gathers waits for those that ran
-    owner, full = _linux_python_versions(matrix["python"])
+    owner, full = _owner_pr_matrix(matrix["python"])
     assert owner == [f"3.{lower}"]  # what is too new for it falls there, and no later than in the pull request
     versions = set(full)
     minors = {int(v.split(".")[1]) for v in versions}
@@ -154,7 +154,7 @@ def test_hosted_macos_runs_the_same_suite_separately() -> None:
     [nightly] = triggers["schedule"]
     assert re.fullmatch(r"\d+ \d+ \* \* \*", nightly["cron"])
     python = (ROOT / ".python-version").read_text().strip()
-    assert python in _linux_python_versions(linux["strategy"]["matrix"]["python"])[1]
+    assert python in _owner_pr_matrix(linux["strategy"]["matrix"]["python"])[1]
     divide, tests, proof = mac["jobs"]["divide"], mac["jobs"]["tests"], mac["jobs"]["pytest"]
     assert tests["runs-on"] == "macos-latest" and tests["timeout-minutes"] == linux["timeout-minutes"]
     assert tests["strategy"]["matrix"]["python"] == proof["strategy"]["matrix"]["python"] == [python]
@@ -166,19 +166,30 @@ def test_hosted_macos_runs_the_same_suite_separately() -> None:
     assert proof["needs"] == ["divide", "tests"] and proof["if"] == "always()"
     green, _, reports, once = proof["steps"]
     assert [green, reports] == [gather["steps"][0], gather["steps"][2]]
-    assert once["run"] == gather["steps"][3]["run"].replace(
-        f" gather {len(checks['jobs']['tests']['strategy']['matrix']['part'])} ", f" gather {len(parts)} "
-    )
+    assert once["run"] == gather["steps"][3]["run"].replace(' gather "$PART_COUNT" ', f" gather {len(parts)} ")
 
 
-def test_the_tests_run_in_five_parts_and_the_check_that_a_merge_asks_for_waits_for_all() -> None:
+def test_the_test_parts_fit_the_python_matrix_and_prove_each_file_ran_once() -> None:
     jobs = _load("test.yml")["jobs"]
     divide, tests, gather = jobs["divide"], jobs["tests"], jobs["pytest"]
-    parts = tests["strategy"]["matrix"]["part"]
-    assert parts == [str(n) for n in range(1, len(parts) + 1)] and tests["name"].endswith(f"of {len(parts)})")
-    scripts = {step.get("name") or step.get("id"): step["run"] for job in (divide, tests, gather) for step in job["steps"] if "run" in step}
-    assert scripts["divide"].endswith(f"test_parts.py divide {len(parts)}")
-    assert f"test_parts.py gather {len(parts)} " in scripts["Every test file ran, once"]
+    matrix = tests["strategy"]["matrix"]
+    owner_parts, full_parts = _owner_pr_matrix(matrix["part"])
+    owner_counts, full_counts = _owner_pr_matrix(matrix["count"])
+    assert owner_parts == [str(n) for n in range(1, 11)] and owner_counts == ["10"]
+    assert full_parts == [str(n) for n in range(1, 6)] and full_counts == ["5"]
+    assert tests["name"].endswith("of ${{ matrix.count }})")
+    [divide_step] = [step for step in divide["steps"] if step.get("id") == "divide"]
+    expression = divide_step["env"]["PART_COUNT"].removeprefix("${{ ").removesuffix(" }}")
+    # The release-line matrix and divider must use the identical owner predicate and counts.
+    count_expression = expression.removesuffix("'10' || '5'") + """'["10"]' || '["5"]'"""
+    assert matrix["count"] == "${{ fromJSON(" + count_expression + ") }}"
+    assert 'test_parts.py divide "$PART_COUNT"' in divide_step["run"]
+    assert 'echo "count=$PART_COUNT" >> "$GITHUB_OUTPUT"' in divide_step["run"]
+    assert divide["outputs"]["count"] == "${{ steps.divide.outputs.count }}"
+    [gather_step] = [step for step in gather["steps"] if step.get("name") == "Every test file ran, once"]
+    assert gather_step["env"] == {"PART_COUNT": "${{ needs.divide.outputs.count }}"}
+    assert 'test_parts.py gather "$PART_COUNT" ' in gather_step["run"]
+    scripts = {step["name"]: step["run"] for step in tests["steps"] if "run" in step and "name" in step}
     # one place says who runs what, and a part runs and reports exactly that
     assert tests["env"] == {"TEST_FILES": "${{ fromJSON(needs.divide.outputs.parts)[matrix.part] }}"}
     assert scripts["Run tests"].endswith(" code_intel/tests") and scripts["What ran"].endswith(" $TEST_FILES")
