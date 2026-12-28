@@ -32,7 +32,7 @@ DEFAULT_DB_PATH = ".code-intel/graph.db"  # the same default as `code-intel buil
     "--grep-hook",
     is_flag=True,
     default=False,
-    help="Claude Code: annotate every Grep result with the graph (enclosing symbol, resolved callee, callers)",
+    help="Claude Code: annotate Grep and Bash searches (rg, grep, git grep) with symbols, callees and callers",
 )
 @click.option("--no-mcp", is_flag=True, default=False, help="Leave MCP registrations and rules alone (with --grep-hook)")
 @click.option(
@@ -58,7 +58,7 @@ def setup(
     Claude Code: .mcp.json + a managed block in CLAUDE.md. Codex: .codex/config.toml (trusted projects) + AGENTS.md.
     Cursor: .cursor/mcp.json + .cursor/rules/code-intel.mdc. Idempotent; only the managed parts are ever rewritten.
     --grep-hook (opt-in): a Claude Code PostToolUse hook in .claude/settings.local.json that adds the graph's view of
-    each Grep hit (stdlib only, ~3 ms of work per Grep plus interpreter start).
+    Grep hits and of searches with rg, grep and git grep in Bash.
     """
     from code_intel.agent.setup import run_setup
     from code_intel.freshness.revisions import resolve_graph

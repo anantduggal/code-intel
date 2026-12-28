@@ -435,6 +435,145 @@ def test_hook_reads_identifiers_out_of_regex_patterns():
     assert gh.idents("class Foo") == ["Foo"]
 
 
+def _bash(repo: Path, command: str, stdout: str) -> dict:
+    return {"cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": command}, "tool_response": {"stdout": stdout, "stderr": ""}}
+
+
+@pytest.mark.parametrize(
+    "command, stdout",
+    [
+        ("rg -n fail", "pkg/types.py:7:        self.fail('bad')"),
+        ("cd pkg && grep -rn fail . | head", "other output\n./types.py:7:        self.fail('bad')"),
+        ("git grep -n -e 'fail' -- pkg/types.py", "pkg/types.py:7:        self.fail('bad')"),
+        ("rg --glob '*.py' -n 'fail' pkg/types.py", "7:        self.fail('bad')"),
+        ("echo before\ngrep -n fail pkg/types.py", "before\n7:        self.fail('bad')"),
+        ("ls pkg && grep -rn fail pkg | head", "pkg/types.py:10: unrelated\npkg/types.py:7:        self.fail('bad')"),
+        ("rg -n -- fail pkg/types.py", "7:        self.fail('bad')"),
+        ("grep -n --color fail pkg/types.py", "7:        self.fail('bad')"),
+        ("grep -n fail pkg/types.py 2>/dev/null", "7: self.fail('bad')"),
+        ("grep -n fail pkg/types.py 2>&1", "7: self.fail('bad')"),
+        ("grep -n fail pkg/types.py > out.txt", "7: self.fail('bad')"),
+        ("LC_ALL=C grep -n fail pkg/types.py", "7: self.fail('bad')"),
+        ("! grep -n fail pkg/types.py", "7: self.fail('bad')"),
+        ("time grep -n fail pkg/types.py", "7: self.fail('bad')"),
+        ("command grep -n fail pkg/types.py", "7: self.fail('bad')"),
+        ("/usr/bin/grep -n fail pkg/types.py", "7: self.fail('bad')"),
+        ("egrep -n fail pkg/types.py", "7: self.fail('bad')"),
+        ("fgrep -n fail pkg/types.py", "7: self.fail('bad')"),
+        ("for f in a b; do grep -rn fail pkg; done", "pkg/types.py:7: self.fail('bad')"),
+        ("if true; then rg -n fail pkg; fi", "pkg/types.py:7: self.fail('bad')"),
+        ("git -C pkg grep -n fail", "types.py:7: self.fail('bad')"),
+        ("cat <<'EOF'\nIt's not code\nEOF\ngrep -rn fail pkg", "pkg/types.py:7: self.fail('bad')"),
+        ("grep -rn fail pkg; echo 'truncated", "pkg/types.py:7: self.fail('bad')"),
+        ('echo "$(grep -n fail pkg/types.py)"', "7: self.fail('bad')"),
+        ("lines=$(grep -n fail pkg/types.py)", "7: self.fail('bad')"),
+    ],
+)
+def test_shell_hits_and_callers(tmp_path, command, stdout):
+    repo, db = _repo(tmp_path)
+    index = Path(build_index(db, repo)["index"])
+    answer = _hook(repo, index, "", raw=json.dumps(_bash(repo, command, stdout)))
+    assert "in Choice.convert -> calls ParamType.fail" in answer
+    assert "10: def Context.fail" not in answer
+    assert "Choice.convert (pkg/types.py:7)" in answer
+
+
+@pytest.mark.parametrize("command", ["rg -l fail", "grep fail pkg/types.py", "git grep --files-with-matches fail"])
+def test_shell_without_line_numbers_still_names_callers(tmp_path, command):
+    repo, db = _repo(tmp_path)
+    index = Path(build_index(db, repo)["index"])
+    text = _hook(repo, index, "", raw=json.dumps(_bash(repo, command, "pkg/types.py\n7:fail\npkg/types.py:7:fail")))
+    assert "Choice.convert (pkg/types.py:7)" in text and "per hit" not in text
+
+
+@pytest.mark.parametrize("command", ["ls", "npm test", "npm test | grep fail", "cat a | rg fail", "cat a | \n grep fail", "echo 'rg fail'"])
+def test_shell_filter_does_not_open_index(tmp_path, monkeypatch, command):
+    index = tmp_path / "index"
+    index.touch()
+    monkeypatch.setattr(gh, "Index", lambda *args: pytest.fail("opened the index"))
+    assert gh.annotate(_bash(tmp_path, command, "fail"), str(index)) == ("", {})
+
+
+def test_shell_keeps_names_but_no_relative_hits_in_an_unknown_directory(tmp_path):
+    repo, db = _repo(tmp_path)
+    index = Path(build_index(db, repo)["index"])
+    data = _bash(repo, 'cd "$ROOT" && grep -rn fail .', "pkg/types.py:7: self.fail('bad')")
+    text, stats = gh.annotate(data, str(index))
+    assert "Choice.convert" in text and stats["hits"] == 0
+    assert not gh.annotate(_bash(repo, "cat <<EOF\ngrep fail\nEOF", ""), str(index))[0]
+    assert not gh.annotate(_bash(repo, "echo '$(grep fail)'", ""), str(index))[0]
+
+
+def test_installed_shell_hooks_speak_once_and_only_for_known_names(tmp_path):
+    repo, db = _repo(tmp_path)
+    build_index(db, repo)
+    settings = repo / ".claude/settings.local.json"
+    setup = ["setup", "--repo", str(repo), "--agents", "claude", "--grep-hook", "--no-mcp"]
+    assert CliRunner().invoke(cli, setup).exit_code == 0
+    groups = json.loads(settings.read_text())["hooks"]["PostToolUse"]
+    handlers = [h for g in groups if g["matcher"] == "Bash" for h in g["hooks"]]
+    assert {h["if"] for h in handlers} == {
+        "Bash(rg *)",
+        "Bash(grep *)",
+        "Bash(git grep *)",
+        "Bash(git -C * grep *)",
+        "Bash(/usr/bin/grep *)",
+        "Bash(egrep *)",
+        "Bash(fgrep *)",
+    }
+
+    def replies(command, stdout, rules):
+        return [
+            r.stdout
+            for h in handlers
+            if h["if"] in rules
+            and (
+                r := subprocess.run(
+                    h["command"],
+                    shell=True,
+                    cwd=repo,
+                    env={**os.environ, "CLAUDE_PROJECT_DIR": str(repo)},
+                    input=json.dumps(_bash(repo, command, stdout)),
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                    timeout=30,
+                )
+            ).stdout
+        ]
+
+    hits = "pkg/types.py:7:        self.fail('bad')"
+    [answer] = replies("rg -n fail", hits, ["Bash(rg *)"])
+    assert "Choice.convert" in answer
+    [answer] = replies("git -C pkg grep -n fail", "types.py:7: self.fail('bad')", ["Bash(git -C * grep *)"])
+    assert "in Choice.convert -> calls ParamType.fail" in answer
+    [answer] = replies("git grep -n fail; git -C . grep -n Choice", hits, ["Bash(git grep *)", "Bash(git -C * grep *)"])
+    assert answer.count("definitions named") == 1
+    for program in ("/usr/bin/grep", "egrep", "fgrep"):
+        [answer] = replies(f"{program} -rn fail pkg", hits, [f"Bash({program} *)"])
+        assert "in Choice.convert -> calls ParamType.fail" in answer
+    [answer] = replies("rg -n fail; grep -rn Choice pkg", hits + "\npkg/types.py:5:class Choice", ["Bash(rg *)", "Bash(grep *)"])
+    assert answer.count("definitions named") == 1 and "Choice" in answer and "fail" in answer
+    assert not replies("rg -n absent", hits, ["Bash(rg *)"])
+
+
+def test_old_hook_is_announced_and_upgraded(tmp_path, monkeypatch):
+    repo, db = _repo(tmp_path)
+    monkeypatch.chdir(repo)
+    build_index(db, repo)
+    settings = repo / ".claude/settings.local.json"
+    settings.parent.mkdir()
+    old = st.hook_command(sys.executable, ".code-intel/grep_hook.sqlite", True)
+    group = {"matcher": "Grep", "hooks": [{"type": "command", "command": old, "timeout": 10}]}
+    settings.write_text(json.dumps({"hooks": {"PostToolUse": [group]}}))
+    run = CliRunner().invoke
+    args = ["check", "--db", str(db)]
+    assert "setup --agents claude --grep-hook" in run(cli, args).stderr
+    result = run(cli, ["setup", "--repo", str(repo), "--agents", "claude", "--grep-hook", "--no-mcp"])
+    assert "updated   .claude/settings.local.json" in result.output
+    assert "setup --agents claude --grep-hook" not in run(cli, args).stderr
+
+
 def test_setup_grep_hook_keeps_other_settings_and_removes_cleanly(tmp_path):
     repo, _ = _repo(tmp_path)
     settings = repo / ".claude" / "settings.local.json"

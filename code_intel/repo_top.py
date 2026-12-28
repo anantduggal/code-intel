@@ -14,6 +14,8 @@ from pathlib import Path
 import click
 from click.core import ParameterSource
 
+from code_intel.agent.hook_settings import old_hook
+
 DEFAULT_DB = ".code-intel/graph.db"
 CONFIG_FILENAME = ".code-intel.toml"
 
@@ -209,6 +211,8 @@ def as_meant(ctx: click.Context) -> dict[str, object]:
     else:  # where any graph will do, ``--db`` is where one goes and says nothing about the repository
         typed = None if named or any_graph or "db" not in given else owner_of(Path(str(given["db"])))
         repository = typed or repository_of(folder)
+    if ctx.info_name != "setup" and old_hook(repository):
+        click.echo("To include shell searches, run code-intel setup --agents claude --grep-hook --no-mcp in the project.", err=True)
     if not named and str(given.get("repo")) == "." and repository != here:
         out["repo"] = type(given["repo"])(repository)
     if repository_of(here) == repository:

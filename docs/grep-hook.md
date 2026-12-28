@@ -13,9 +13,16 @@ registration and rules. The Grep hook doesn't wait for them to adopt one: it add
 of the tool they already use.
 Why it is built this way, and what lost: [decision 0020](decisions/0020-grep-hook.md).
 
-`--grep-hook` (opt-in, Claude Code only) writes a PostToolUse hook for `Grep` into `.claude/settings.local.json`.
+`--grep-hook` (opt-in, Claude Code only) writes PostToolUse hooks for `Grep` and Bash searches into `.claude/settings.local.json`.
 That is the personal settings file, because the command holds this machine's interpreter and install paths. Every
 other setting and hook in the file is kept.
+
+If you set this up when the hook handled only Grep, run `code-intel setup --agents claude --grep-hook --no-mcp` again.
+In Bash, the hook looks for `rg`, `grep`, `egrep`, `fgrep` or `git grep` at the start of a command, even after another step such as
+`cd app && grep -rn checkout src | head`. It skips filters such as `cat log.txt | grep FAIL`.
+One Bash call gets one answer when the graph knows a name in the search pattern. Use `-n` for details on each hit.
+Claude Code has to allow the command and match a search step before the hook runs. It can ask for permission for
+`git -C app grep checkout` and skip searches inside loops or command substitutions.
 
 After each Grep, the agent's context also gets:
 - **per hit line:** the symbol the hit is in, and the callee the graph resolves for a call on that line. So

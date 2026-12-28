@@ -27,6 +27,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import sqlite3
 import sys
 import time
@@ -34,6 +35,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     import subprocess
+    from collections.abc import Iterator
 
 MAX_HITS = 80  # hit lines examined
 MAX_HIT_LINES = 40  # hit lines annotated
@@ -363,8 +365,162 @@ def bring_up_to_date(idx: Index, index_path: str, wait_s: float | None = None) -
         return False
 
 
-def annotate(data: dict, index_path: str, wait_s: float | None = None) -> tuple[str, dict]:
-    if data.get("tool_name") != "Grep" or not os.path.exists(index_path):
+def _arguments(words: list[str]) -> tuple[list[str], list[str], bool]:
+    """Patterns and operands of rg, grep or git grep, without running any of the shell input."""
+    patterns: list[str] = []
+    operands: list[str] = []
+    numbered = False
+    lines = True
+    args = iter(words[2:] if words[0] == "git" else words[1:])
+    for word in args:
+        if word == "--":
+            operands.extend(args)
+            break
+        if word in ("-e", "--regexp"):
+            patterns.append(next(args, ""))
+        elif word.startswith("--regexp="):
+            patterns.append(word.partition("=")[2])
+        elif word.startswith("-e") and len(word) > 2:
+            patterns.append(word[2:])
+        elif word in ("-f", "--file") or word.startswith(("-f", "--file=")):
+            return [], [], False  # the pattern is in another file
+        elif (word == "--color" and words[0] == "rg") or word in (
+            "-A",
+            "-B",
+            "-C",
+            "-m",
+            "-g",
+            "-t",
+            "-T",
+            "-j",
+            "--after-context",
+            "--before-context",
+            "--context",
+            "--max-count",
+            "--glob",
+            "--iglob",
+            "--type",
+            "--type-not",
+            "--include",
+            "--exclude",
+            "--exclude-dir",
+            "--max-depth",
+            "--threads",
+            "--sort",
+            "--sortr",
+        ):
+            next(args, None)
+        elif word in ("--files-with-matches", "--files-without-match", "--files-without-matches", "--count", "--quiet"):
+            lines = False
+        elif word in ("--line-number", "--no-line-number"):
+            numbered = word == "--line-number"
+        elif re.fullmatch(r"-[a-zA-Z]+", word):
+            numbered |= "n" in word
+            lines &= not any(c in word for c in "lcq") and (words[0] == "rg" or "L" not in word)
+        elif not word.startswith("-"):
+            if not patterns:
+                patterns.append(word)
+            else:
+                operands.append(word)
+    if not patterns and operands:
+        patterns.append(operands.pop(0))
+    return patterns, operands, numbered and lines
+
+
+def _commands(command: str) -> Iterator[str]:
+    """Leave here-document data, including any unmatched quotes, out of the shell input."""
+    lines = iter(command.splitlines(keepends=True))
+    for line in lines:
+        yield line
+        for marker in re.finditer(r"""(?<!<)<<-?[ \t]*(['"]?)(\w+)\1""", line):
+            for body in lines:
+                if body.lstrip("\t").rstrip("\r\n") == marker[2]:
+                    break
+
+
+def _steps(command: str) -> Iterator[list[str]]:
+    """Read completed steps. Neither data fed into a command nor a filter of its output is a search."""
+    if "<<" in command:
+        command = "".join(_commands(command))
+    if '"$(' in command:
+        # shlex keeps a quoted command substitution in one word. Expose its parentheses, leaving literals alone.
+        command = re.sub(r"""'[^']*'|"(\$\([^"\n]*\))["]""", lambda m: m[1] or m[0], command)
+    reader = shlex.shlex(command.replace("\\\n", ""), posix=True, punctuation_chars=";&|()<>\n")
+    reader.whitespace, reader.whitespace_split = " \t\r", True
+    words: list[str] = []
+    piped = False
+    try:
+        for word in itertools.chain(reader, [";"]):
+            if word and not word.strip("<>&") and ("<" in word or ">" in word):
+                if words and words[-1].isdigit():
+                    words.pop()
+                next(reader, None)
+                continue
+            if not word or word.strip(";&|()\n"):
+                words.append(word)
+                continue
+            if piped and not words and not word.strip():
+                continue
+            if not piped and words:
+                while words and (
+                    words[0] in ("!", "time", "command", "do", "then", "if", "else", "{") or re.match(r"[a-zA-Z_]\w*=", words[0])
+                ):
+                    words.pop(0)
+                if words:
+                    yield words
+            words = []
+            piped = word.strip() in ("|", "|&")
+    except ValueError:
+        return  # an unfinished quote in a later command
+
+
+def _directory(cwd: str, path: str) -> str:
+    if re.search(r"[$~*?\x60]", path) or path == "-" or (not cwd and not os.path.isabs(path)):
+        return ""
+    return os.path.normpath(os.path.join(cwd, path))
+
+
+def _search(command: str, cwd: str, stdout: str, handler: str) -> tuple[str, str, str] | None:
+    """Of several matching handlers only the first answers."""
+    searches = []
+    for words in _steps(command):
+        folder = cwd
+        if words[0] == "cd":
+            cwd = _directory(cwd, words[1]) if len(words) == 2 else ""
+            continue
+        program = words[0]
+        if words[:2] == ["git", "-C"] and words[3:4] == ["grep"]:
+            program = "git-C"
+            folder = _directory(cwd, words[2])
+            words = ["git", *words[3:]]
+        if program in ("grep", "rg", "/usr/bin/grep", "egrep", "fgrep") or words[:2] == ["git", "grep"]:
+            patterns, paths, numbered = _arguments(words)
+            if patterns:
+                searches.append((program, folder, patterns, paths, numbered))
+    if not searches or (handler and handler != searches[0][0]):
+        return None
+    pattern = " ".join(p for _, _, patterns, _, _ in searches for p in patterns)
+    if not idents(pattern):
+        return None
+    _, folder, _, paths, _ = searches[0]
+    names = [name.casefold() for _, _, patterns, _, numbered in searches if numbered for p in patterns for name in idents(p)]
+    if not folder or not names or any(at != folder for _, at, *_ in searches):
+        return pattern, folder, ""  # no line numbers, or relative paths from different folders
+    if len(searches) == 1 and len(paths) == 1:
+        stdout = re.sub(r"(?m)^(?=\d+:)", lambda _: paths[0] + ":", stdout)
+    # Other steps may print locations too. Never execute a search pattern as a Python regex.
+    hits = []
+    for line in stdout.splitlines():
+        if match := HIT.match(line):
+            code = line[match.end() :].casefold()
+            if any(name in code for name in names):
+                hits.append(line)
+    return pattern, folder, "\n".join(hits)
+
+
+def annotate(data: dict, index_path: str, wait_s: float | None = None, handler: str = "") -> tuple[str, dict]:
+    tool = data.get("tool_name")
+    if tool not in ("Grep", "Bash"):
         return "", {}
     ti = data.get("tool_input") or {}
     tr = data.get("tool_response")
@@ -374,12 +530,24 @@ def annotate(data: dict, index_path: str, wait_s: float | None = None) -> tuple[
     # realpath: on macOS /var is /private/var, and the hook's cwd and CLAUDE_PROJECT_DIR may spell it differently
     cwd = os.path.realpath(data.get("cwd") or os.getcwd())
     root = os.path.realpath(os.environ.get("CLAUDE_PROJECT_DIR") or cwd)
+    pattern = ti.get("pattern") or ""
+    if tool == "Bash":
+        search = _search(ti.get("command", ""), cwd, tr.get("stdout", tr.get("content", "")), handler)
+        if not search:
+            return "", {}
+        pattern, cwd, content = search
+        tr = {"content": content, "mode": "content"}
+    if not os.path.exists(index_path):
+        return "", {}
     idx = Index(index_path, root)
     if idx.behind():
         if not bring_up_to_date(idx, index_path, wait_s):
             return "", {"behind": True}
         idx = Index(index_path, root)
     mode = tr.get("mode") or ti.get("output_mode") or "files_with_matches"
+    il = ident_lines(idx, pattern)
+    if tool == "Bash" and not il:
+        return "", {}
     parts: list[str] = []
     stats: dict = {"mode": mode}
     if mode == "content" and isinstance(tr.get("content"), str):
@@ -388,7 +556,6 @@ def annotate(data: dict, index_path: str, wait_s: float | None = None) -> tuple[
         if hl:
             parts.append("code-intel graph, per hit: the symbol it is in, and what the call on that line resolves to:")
             parts.extend(hl)
-    il = ident_lines(idx, ti.get("pattern") or "")
     stats["idents"] = sum(1 for x in il if x.startswith("`"))
     if il:
         parts.append(
@@ -414,7 +581,8 @@ def main(argv: list[str]) -> int:
         # ``setup`` leaves it out. With it a test does not depend on how fast its machine is.
         wait_s = float(argv[argv.index("--wait") + 1]) if "--wait" in argv else None
         data = json.load(sys.stdin)
-        text, stats = annotate(data, index_path, wait_s)
+        handler = argv[argv.index("--search") + 1] if "--search" in argv else ""
+        text, stats = annotate(data, index_path, wait_s, handler)
         if text:
             sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}))
     except Exception as e:  # noqa: BLE001 -- a hook must never break the agent's Grep
