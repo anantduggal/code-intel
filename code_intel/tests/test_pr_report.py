@@ -121,6 +121,66 @@ def test_pr_posts_one_sticky_comment_and_updates_it_in_place(shop, tmp_path, mon
     assert fake.comments[0]["body"] == "LGTM from a human"  # other comments untouched
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [
+        httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError,
+        httpx.Response(200, text="<html>Unavailable</html>"), httpx.Response(200, json=[None]),
+        httpx.Response(502, text="Bad Gateway"),
+        httpx.Response(403, headers={"X-RateLimit-Remaining": "0"}),
+        httpx.Response(403, headers={"Retry-After": "60"}),
+        httpx.Response(429),
+    ],
+    ids=["refused", "silent", "cut", "invalid-json", "invalid-list", "gateway", "quota", "retry-after", "too-many"],
+)
+def test_a_failed_comment_lookup_keeps_the_finished_report(shop, tmp_path, monkeypatch, failure):
+    event = write_event(tmp_path, shop[0])
+    out, summary = tmp_path / "comment.md", tmp_path / "summary.md"
+    fake = FakeGitHub()
+    requests, closed = [], []
+
+    def unavailable(request):
+        requests.append(request.method)
+        if isinstance(failure, httpx.Response):
+            return failure
+        raise failure("connection lost", request=request)
+
+    monkeypatch.setattr(fake, "handler", unavailable)
+    monkeypatch.setattr(httpx.MockTransport, "close", lambda self: closed.append(self))
+    result = invoke_pr(shop, event, fake, monkeypatch, "--post", "--output", str(out), env={"GITHUB_STEP_SUMMARY": str(summary)})
+    body = out.read_text()
+    assert MARKER in body and "Changed symbols" in body and "`legacy_discount`" in body
+    assert "previous" in body.lower()
+    assert summary.read_text() == body.replace(MARKER, "") + "\n"
+    assert result.exit_code == 1 and "GitHub" in result.stderr, result.output
+    assert requests == ["GET"]
+    assert len(closed) == 1
+
+
+def test_a_lost_reply_to_a_create_leaves_one_comment_on_the_next_push(shop, tmp_path, monkeypatch):
+    event = write_event(tmp_path, shop[0])
+    out = tmp_path / "comment.md"
+    fake = FakeGitHub()
+    accept = fake.handler
+
+    def lose_reply(request):
+        response = accept(request)
+        if request.method == "POST":
+            raise httpx.RemoteProtocolError("response ended early", request=request)
+        return response
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake, "handler", lose_reply)
+        result = invoke_pr(shop, event, fake, patch, "--post", "--output", str(out))
+    assert result.exit_code == 1 and "GitHub" in result.stderr, result.output
+    assert fake.comments[-1]["body"] == out.read_text()
+    again = invoke_pr(shop, event, fake, monkeypatch, "--post", "--note", "new build")
+    assert again.exit_code == 0 and "updated comment" in again.output, again.output
+    assert "new build" in fake.comments[-1]["body"]
+    assert fake.requests.count(("POST", "/repos/octo/shop/issues/7/comments")) == 1
+    assert len(fake.ours) == 1
+
+
 def test_a_comment_of_somebody_else_with_our_marker_in_it_is_left_alone(shop, tmp_path, monkeypatch):
     event = write_event(tmp_path, shop[0])
     fake = FakeGitHub()
@@ -164,9 +224,12 @@ def test_dry_run_prints_the_comment_and_writes_the_job_summary(shop, tmp_path, m
 
 def test_a_fork_token_that_cannot_comment_still_passes_with_the_summary(shop, tmp_path, monkeypatch):
     event = write_event(tmp_path, shop[0], head_repo="someone/shop-fork")
-    res = invoke_pr(shop, event, FakeGitHub(status=403), monkeypatch, "--post")
+    summary = tmp_path / "summary.md"
+    res = invoke_pr(shop, event, FakeGitHub(status=403), monkeypatch, "--post",
+                    env={"GITHUB_STEP_SUMMARY": str(summary), "GITHUB_ACTIONS": "true"})
     assert res.exit_code == 0, res.output
-    assert "could not post the comment" in res.output
+    assert "::warning::could not post the comment" in res.output
+    assert "Changed symbols" in summary.read_text()
 
 
 def test_fail_on_gates_the_job(shop, tmp_path, monkeypatch):

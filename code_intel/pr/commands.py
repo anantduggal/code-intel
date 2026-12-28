@@ -166,13 +166,26 @@ def pr(
     In GitHub Actions it reads the pull request from the event; locally pass --base/--head (a dry run unless
     --post). The comment is sticky: each push edits the same comment.
     """
+    from code_intel.pr.github import GitHubError, GitHubUnavailable, NotTold
+
     target = _target(event_path, base, head, repo, gh_repo)
+    problem: GitHubError | GitHubUnavailable | None = None
+    unknown: NotTold | None = None
     with for_others(Path(repo), db, "the report is made") as handed:
         report, report_ms = _build(str(handed.db), str(handed.repo), target, depth, checks)
         client = _client(post, target.number, target.gh_repo, token, api_url)
-        body = _comment(report, report_ms, str(handed.db), target, client, previous, note, server_url, quiet=as_json)
+        if client is not None:
+            click.get_current_context().call_on_close(client.close)
+        try:
+            last = _last_comment(client, target.number, previous)
+        except NotTold as exc:
+            unknown, last = exc, None
+        except (GitHubError, GitHubUnavailable) as exc:
+            problem, last = exc, None
+        body = _comment(report, report_ms, str(handed.db), target, last, note, server_url, quiet=as_json,
+                        lookup_failed=problem is not None or unknown is not None)
         # Read again rather than threaded out of build_report: only --review pays for it (one `git diff`).
-        diffs = _read_diff(str(handed.repo), target.spec) if with_review else None
+        diffs = _read_diff(str(handed.repo), target.spec) if with_review and problem is None else None
     _write_out(body, output)
     if as_json:
         click.echo(json.dumps(report, indent=2, default=str))
@@ -180,8 +193,22 @@ def pr(
         click.echo(body)
         if with_review:
             _print_review_plan(report, diffs)
-    if post:
-        _post(client, target, body, report, diffs, review_event, resolve_fixed)
+    if unknown is not None:
+        _warn(f"the comment was not updated ({unknown})")
+    operation = "read the previous report"
+    if post and problem is None:
+        operation = "confirm delivery of the report or review"
+        try:
+            _post(client, target, None if unknown else body, report, diffs, review_event, resolve_fixed)
+        except (GitHubError, GitHubUnavailable) as exc:
+            problem = exc
+    if (problem or unknown) and not (output or os.environ.get("GITHUB_STEP_SUMMARY") or as_json):
+        click.echo(body)
+    if problem is not None:
+        if isinstance(problem, GitHubError) and problem.status in (403, 404):
+            _warn(f"could not post the comment ({problem})")
+        else:
+            raise click.ClickException(f"could not {operation}: {problem}")
     failed = failures(report, fail_on)
     if failed:
         click.echo("code-intel: " + "; ".join(failed), err=True)
@@ -265,18 +292,18 @@ def _comment(
     report_ms: int,
     db: str,
     target: _Target,
-    client: GitHub | None,
-    previous: Path | None,
+    last: str | None,
     note: str,
     server_url: str,
     quiet: bool,
+    lookup_failed: bool,
 ) -> str:
     """The sticky comment: the report, the line saying what moved since the last one, the state the next push reads,
     and the footer. Warns (unless quiet) when the graph was built at another commit than the head."""
     from code_intel.pr.markdown import render_markdown
     from code_intel.pr.since import read_state, since_line, state_comment
 
-    since = since_line(read_state(_last_comment(client, target.number, previous)), report, target.head_sha)
+    since = "Could not read the previous report for comparison." if lookup_failed else since_line(read_state(last), report, target.head_sha)
     built = _graph_sha(db)
     if built is not None and target.head_sha and built != target.head_sha and not quiet:
         when = f"at {built[:8]}" if built else "before the first commit"
@@ -321,31 +348,25 @@ def _read_diff(repo: str, spec: str) -> Any:
     return read_diff(repo, spec)
 
 
+def _warn(message: str) -> None:
+    prefix = "::warning::" if os.environ.get("GITHUB_ACTIONS") == "true" else "Warning: "
+    click.echo(prefix + message, err=True)
+
+
 def _post(
-    client: GitHub | None, target: _Target, body: str, report: dict[str, Any], diffs: Any, review_event: str, resolve_fixed: bool
+    client: GitHub | None, target: _Target, body: str | None, report: dict[str, Any], diffs: Any, review_event: str, resolve_fixed: bool
 ) -> None:
-    """Create or edit the sticky comment; with --review (diffs given), post the findings as a review and sync their
-    threads. A fork's token is read-only (403/404): a warning, since the report is still in the job summary."""
-    from code_intel.pr.github import GitHubError, NotTold
+    """Skip the sticky comment when its owner is unknown. The review checks its own finding IDs independently."""
     from code_intel.pr.markdown import MARKER
 
     if client is None or not target.number:
         click.echo("Error: --post needs a pull_request event (--event), a repository and a token (GITHUB_TOKEN).", err=True)
         sys.exit(1)
-    try:
-        try:
-            action, comment = client.upsert_comment(target.number, body, MARKER)
-            click.echo(f"{action} comment {comment.get('html_url') or comment.get('id')}")
-        except NotTold as exc:
-            click.echo(f"Warning: the comment was not updated ({exc}); the report is in the job summary.", err=True)
-        if diffs is not None:
-            _post_review(client, target, report, diffs, review_event, resolve_fixed)
-    except GitHubError as exc:
-        click.echo(f"Warning: could not post the comment ({exc}); the report is in the job summary.", err=True)
-        if exc.status not in (403, 404):
-            sys.exit(1)
-    finally:
-        client.close()
+    if body is not None:
+        action, comment = client.upsert_comment(target.number, body, MARKER)
+        click.echo(f"{action} comment {comment.get('html_url') or comment.get('id')}")
+    if diffs is not None:
+        _post_review(client, target, report, diffs, review_event, resolve_fixed)
 
 
 def _post_review(client: GitHub, target: _Target, report: dict[str, Any], diffs: Any, review_event: str, resolve_fixed: bool) -> None:
@@ -371,19 +392,13 @@ def _client(post: bool, number: int | None, gh_repo: str | None, token: str | No
 def _last_comment(client: GitHub | None, number: int | None, previous: Path | None) -> str | None:
     """The comment the last run left: the pull request's sticky comment when posting, else the --previous file.
 
-    The lookup is the one the edit needs anyway (the client lists the comments once). A failure here only costs the
-    'since the last report' line: posting reports its own error."""
-    from code_intel.pr.github import GitHubError
+    The lookup is the one the edit needs anyway. If it fails, the caller saves the report without updating the comment."""
     from code_intel.pr.markdown import MARKER
 
     if client is not None and number:
-        try:
-            found = client.find_comment(number, MARKER)
-        except GitHubError as exc:
-            click.echo(f"Warning: could not read the earlier comment ({exc}); no 'since the last report' line.", err=True)
-        else:
-            if found:
-                return found.get("body")
+        found = client.find_comment(number, MARKER)
+        if found:
+            return found.get("body")
     return previous.read_text(encoding="utf-8") if previous else None
 
 

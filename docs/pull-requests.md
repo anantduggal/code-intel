@@ -64,6 +64,12 @@ With no cache it builds in full. An action that is named by a commit from before
 each run builds in full with the newest program: name a newer commit, or `@main`. A fork's token cannot comment: the action then prints a warning, writes the report to
 the job summary and still passes, so a fork's pull request is never red over a permission it cannot have.
 
+If GitHub cannot list the comments, `pr --post` saves the new report without a comparison and skips posting.
+The report stays in the job summary and the file named by `--output`. A connection failure, an unreadable response or
+an HTTP rate limit fails the job. If GitHub cannot confirm who wrote an earlier comment, the job warns and leaves
+the comment alone. The separate review still posts new findings. After a lost reply to a write, the next push checks the existing comment and review findings
+before posting.
+
 `will-break-outside` fails for a caller outside the diff that will break, and for one of which nobody can tell whether its call fits the new
 parameters. A changed body fails nothing.
 
