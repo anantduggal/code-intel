@@ -449,6 +449,7 @@ def use(value: Cert | Other | Third, replacement: Other, pair, items, manager, f
 @pytest.mark.parametrize("count", [20, 40])
 def test_checked_loop_analyzes_each_assignment_a_bounded_number_of_times(tmp_path: Path, monkeypatch, count: int) -> None:
     from pipeline import call_tracer
+    from pipeline._call_tracing import bindings, callee_syntax, scope_syntax
 
     real = call_tracer.reaching
     checked_reads = 0
@@ -460,7 +461,9 @@ def test_checked_loop_analyzes_each_assignment_a_bounded_number_of_times(tmp_pat
             assert checked_reads <= count * (count + 1), "revisited a reaching assignment"
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(call_tracer, "reaching", reaching)
+    monkeypatch.setattr(bindings, "reaching", reaching)
+    monkeypatch.setattr(callee_syntax, "reaching", reaching)
+    monkeypatch.setattr(scope_syntax, "reaching", reaching)
     branches = "\n".join(f"        if selector == {i}:\n            value = value.go()" for i in range(count))
     code = f"""\
 class Cursor:

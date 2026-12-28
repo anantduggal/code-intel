@@ -9,6 +9,7 @@ import pytest
 from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.tests.graph_fixture import build_python_graph
 from pipeline import call_tracer
+from pipeline._call_tracing import dispatch
 
 LIB = """from typing import Callable, ClassVar
 
@@ -291,7 +292,7 @@ def test_what_a_call_is_made_on_is_worked_out_once(tmp_path, monkeypatch):
     """``x.missing()`` has no target, and then the class of x was asked again, to see whether x holds an object that can be called so."""
     asked = Counter[str]()
     work = call_tracer._receiver_type
-    monkeypatch.setattr(call_tracer, "_receiver_type", lambda call, classes: (asked.update([call.call_name]), work(call, classes))[1])
+    monkeypatch.setattr(dispatch, "_receiver_type", lambda call, classes: (asked.update([call.call_name]), work(call, classes))[1])
     build_python_graph(tmp_path, {"lib.py": LIB, "app.py": HEAD + "def use(x: Tools):\n    x.missing(), x.go(), x.kind()\n"})
     assert (asked["missing"], asked["go"], asked["kind"]) == (1, 1, 1)
 
