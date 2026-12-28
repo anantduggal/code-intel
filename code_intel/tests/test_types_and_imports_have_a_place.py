@@ -189,7 +189,7 @@ def test_an_update_leaves_the_places_that_a_fresh_build_finds(repo: Repo, tmp_pa
 def test_a_line_more_above_an_import_leads_nowhere_else(tmp_path: Path) -> None:
     """An update reads the files again that depend on where a file's imports lead: a place says nothing about that."""
 
-    def digest(name: str, text: str) -> str:
+    def digest(name: str, text: str) -> dict[str, str]:
         graph: KnowledgeGraph = build_graph(write_repo(tmp_path / name, {"lib.py": LIB, "use.py": text}), None)
         return graph._import_digests["use.py"]
 

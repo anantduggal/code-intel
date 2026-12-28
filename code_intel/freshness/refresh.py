@@ -21,7 +21,7 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property
 from itertools import chain
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from code_intel.constants import ASIDE_EDGES, EdgeType, NodeKind
 from code_intel.db import GraphStore, UnreadableDatabase
@@ -58,7 +58,7 @@ from pipeline.fingerprint import (
 )
 from pipeline.frameworks.stage import finds_routes_in
 from pipeline.heritage import analyze_heritage
-from pipeline.import_resolver import loaders, resolve_imports, waits_for
+from pipeline.import_resolver import STAR, loaders, resolve_imports, waits_for
 from pipeline.languages import UPDATED_BY_FILE, LanguagePlugin, cgo, load_plugins
 from pipeline.languages.of_file import is_python, language_of
 from pipeline.languages.python_checker import ask_again, ask_ahead
@@ -615,7 +615,14 @@ class _Cascade:
 
     resolve: set[str]
     reparse: set[str]
-    said: frozenset[str] = frozenset()  # edited files whose readers are known by the names that the edit changed
+    said: Mapping[str, _Said] = field(default_factory=dict)  # edited files whose readers are known by the names that the edit changed
+
+
+class _Said(NamedTuple):
+    """An edited file that says by name what others can see of the edit."""
+
+    names: AbstractSet[str]  # what its own text says is something else now: who sees that is known
+    imports: Mapping[str, str] | None  # what its imports resolved to before, by name
 
 
 def _tracked_files(graph: KnowledgeGraph) -> tuple[set[str], set[str]]:
@@ -758,6 +765,7 @@ def _invalidate(work: SourceState, changes: _Changes, typescript: _TypeScript, r
     old_fields = {node.name for node in graph.iter_nodes() if node.kind == NodeKind.FIELD}
     tracked, tracked_py = _tracked_files(graph)
     edits = _python_edits(graph, changes, repo_path)
+    before = graph.import_digests(edits.names)
     removed_ids = graph.remove_nodes_for_files(changes.paths)
     log(f"Removed {len(removed_ids)} nodes for changed files")
     removed = set(removed_ids)
@@ -788,7 +796,7 @@ def _invalidate(work: SourceState, changes: _Changes, typescript: _TypeScript, r
         removed.update(node.id for node in graph.iter_nodes() if node.file_path in reparse)
     graph.remove_edges_for_sources(removed, recheck_files=cascade if reuse else None)
     work.symbols.remove_for_files(changes.paths | reparse)
-    return _Cascade(cascade, reparse, frozenset(edits.names))
+    return _Cascade(cascade, reparse, {path: _Said(names, before[path]) for path, names in edits.names.items()})
 
 
 @dataclass(frozen=True)
@@ -1129,31 +1137,38 @@ def _redo_own_typescript(
 
 
 def _resolve_python_imports(
-    work: SourceState, files: set[str], repo_path: Path, held: Iterable[str], log: Log, said: AbstractSet[str] = frozenset()
+    work: SourceState, files: set[str], repo_path: Path, held: Iterable[str], log: Log, said: Mapping[str, _Said]
 ) -> set[str]:
     """Resolve the imports of ``files`` and of each file that reads an import which now binds something else: to look up its
     own there (``from pkg import n``, and pkg takes n from a module that is new) or to type its calls; and of each that waits
     for a module which one of ``files`` loads now. Returns every file resolved. A reader of imports that did not move has nothing new to see: what it read beyond them is a source of
-    its own (0018). ``held``: the files git holds. ``said``: files whose imports only move by their own text, so that who can see it is
-    known already (:func:`_who_can_see`)."""
-    before: dict[str, str | None] = {}
-    readers = files
-    while True:
-        before.update(work.graph.import_digests(readers))
+    its own (0018). ``held``: the files git holds. ``said``: edited files of which it is known who can see what their own text changed
+    (:func:`_who_can_see`): of these only the names count that another file moved."""
+    done: set[str] = set()
+    while files:
+        before = work.graph.import_digests(files)
         work.graph = resolve_imports(work.graph, work.symbols, repo_path, changed_files=files, files=held)
         after = work.graph.import_digests(files)
-        moved = {f for f in files - said if before[f] is None or before[f] != after[f]}
+        by_name = {f: names for f in files & said.keys() if (names := _moved_by_others(said[f], after[f] or {}, repo_path / f))}
+        moved = {f for f in files - said.keys() if before[f] is None or before[f] != after[f]}
+        moved |= {f for f, names in by_name.items() if py_shown.EVERYBODY in names}
         loaded = {waits_for(module) for module in loaders(work.graph, files)}  # a file asked for it when nothing loaded it yet
-        readers = (work.graph.files_importing_through(moved) | work.graph.files_typed_by(moved | loaded)) - files
-        if not readers:
-            return files
-        log(f"Cascade: {len(readers)} more files read an import that moved")
-        work.route_files |= _invalidate_routes(work.graph, set(), readers)
-        work.graph.remove_edges_for_sources(set(), recheck_files=readers)
-        # All again, together: one resolved before may take a name with several choices from one that joins.
-        again = {n.id for n in work.graph.iter_nodes() if n.kind == NodeKind.FILE and n.file_path in files}
-        work.graph.remove_edges([e for e in work.graph.get_edges(EdgeType.IMPORTS) if e.source_id in again])
-        files = files | readers
+        done |= files
+        files = work.graph.files_importing_through(moved) | work.graph.files_typed_by(moved | loaded)
+        files = (files | (_who_can_see(work.graph, by_name, repo_path) if by_name else set())) - done
+        if files:
+            log(f"Cascade: {len(files)} more files read an import that moved")
+            work.route_files |= _invalidate_routes(work.graph, set(), files)
+            work.graph.remove_edges_for_sources(set(), recheck_files=files)
+    return done
+
+
+def _moved_by_others(said: _Said, now: Mapping[str, str], path: Path) -> set[str]:
+    """The names of an edited file that lead elsewhere since another file was edited with it, and the names of the file that say one."""
+    before = said.imports or {}
+    moved = {name for name in before.keys() | now.keys() if before.get(name) != now.get(name)}
+    names = moved - said.names - {STAR}  # a star import moves by the file's own text alone: a module that comes or goes is another case
+    return py_shown.along(names, py_shown.statements(parse_tree(read_source(path)))) if names else set()
 
 
 def _reresolve(
@@ -1173,7 +1188,7 @@ def _reresolve(
         stage("resolve_imports")
         held = scan.walk_kwargs("be", repo_path)["files"]
         alone = not (changes.be.added or changes.be_gone or changes.packages)
-        python = _resolve_python_imports(work, python, repo_path, held, log, invalid.said if alone else frozenset())
+        python = _resolve_python_imports(work, python, repo_path, held, log, invalid.said if alone else {})
         answers = None
         if checker.wanted() and "python" not in work.graph.unanswered:  # else it was asked about all of them just now
             stage("checker")
@@ -1183,7 +1198,7 @@ def _reresolve(
                 log(f"Cascade: names of {len(moved)} more files lead elsewhere now")
                 work.route_files |= _invalidate_routes(work.graph, set(), moved)
                 work.graph.remove_edges_for_sources(set(), recheck_files=python | moved)
-                python = _resolve_python_imports(work, python | moved, repo_path, held, log)
+                python = _resolve_python_imports(work, python | moved, repo_path, held, log, {})
         cascade = cascade | (python - changes.be_paths)
         stage("trace_calls")
         work.graph = trace_calls(work.graph, work.symbols, repo_path, changed_files=python, answers=answers)
