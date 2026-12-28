@@ -5,7 +5,12 @@ from __future__ import annotations
 
 import pytest
 
+from code_intel.constants import NodeKind
+from code_intel.graph import KnowledgeGraph
+from code_intel.models import Node
 from code_intel.review import flows, word_search
+from code_intel.review.checks import Index
+from code_intel.review.sources import Snapshot
 from code_intel.review.ways import settings
 from code_intel.review.ways.links import Around
 
@@ -182,3 +187,71 @@ def test_who_takes_a_type_that_is_made_of_the_one_with_the_new_field_is_asked(pl
     )
     question = "takes a SocketOptions, which has the new `maxBatchSize` of HandlerOptions, too: does it honour that?"
     assert found == [("socket.ts", 7, question)], found
+
+
+@pytest.mark.parametrize("type_count", [250, 500])
+def test_settings_filters_a_name_bucket_once_for_the_side(tmp_path, monkeypatch, type_count):
+    class CountedNodes(list):
+        visits = 0
+
+        def __iter__(self):
+            for node in super().__iter__():
+                self.visits += 1
+                yield node
+
+    class CountedType(Node):
+        path_reads = 0
+
+        def __getattribute__(self, name):
+            if name == "file_path":
+                CountedType.path_reads += 1
+            return super().__getattribute__(name)
+
+    snap = Snapshot("head", "head", tmp_path, KnowledgeGraph())
+    ix = Index(snap)
+    candidates = CountedNodes()
+    for number in range(type_count):
+        path = f"candidate{number}.ts"
+        candidates.append(CountedType(f"{path}:Parent:Class", "Parent", NodeKind.CLASS, path))
+        candidates.append(Node(f"{path}:Parent:Function", "Parent", NodeKind.FUNCTION, path))
+    ix.by_name["Parent"] = candidates
+    checked = []
+    is_test = ix.is_test
+
+    def checked_once(node):
+        checked.append(node.id)
+        return is_test(node)
+
+    monkeypatch.setattr(ix, "is_test", checked_once)
+    headers = []
+    for number in range(100):
+        path = f"header{number}.ts"
+        name = f"Child{number}"
+        snap._lines[path] = [f"interface {name} extends Parent {{}}"]
+        headers.append(Node(f"{path}:{name}:Interface", name, NodeKind.INTERFACE, path, start_line=1))
+
+    assert settings._named_first(ix, headers[0]) == []
+    assert candidates.visits == len(candidates)
+    assert CountedType.path_reads == 2 * type_count
+    for family in headers[1:6]:
+        assert settings._made_of(ix, family) == {family.id}
+    assert all(settings._named_first(ix, header) == [] for header in headers)
+    assert candidates.visits == len(candidates)
+    assert len(checked) == len(set(checked)) == type_count
+    assert CountedType.path_reads == 2 * type_count
+
+
+def test_header_resolution_preserves_local_order_and_unique_cross_file_match(tmp_path):
+    snap = Snapshot("head", "head", tmp_path, KnowledgeGraph())
+    ix = Index(snap)
+    shared = Node("elsewhere.ts:Parent:Class", "Parent", NodeKind.CLASS, "elsewhere.ts")
+    local_late = Node("local.ts:Z.Parent:Interface", "Parent", NodeKind.INTERFACE, "local.ts")
+    local_early = Node("local.ts:A.Parent:Class", "Parent", NodeKind.CLASS, "local.ts")
+    unique = Node("main.ts:Unique:TypeAlias", "Unique", NodeKind.TYPE_ALIAS, "main.ts")
+    flagged = Node("fixture.ts:Unique:Class", "Unique", NodeKind.CLASS, "fixture.ts", is_test=True)
+    test_path = Node("tests/type.ts:Unique:Class", "Unique", NodeKind.CLASS, "tests/type.ts")
+    ix.by_name.update(Parent=[shared, local_late, local_early], Unique=[test_path, unique, flagged])
+    for path, expected in (("local.ts", [local_late, local_early, unique]), ("consumer.ts", [unique])):
+        snap._lines[path] = ["type Child = Parent & Unique & {}"]
+        node = Node(f"{path}:Child:TypeAlias", "Child", NodeKind.TYPE_ALIAS, path, start_line=1)
+        assert settings._named_first(ix, node) == expected
