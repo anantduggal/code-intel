@@ -16,6 +16,7 @@ import pytest
 from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.tests.graph_fixture import build_python_graph, called_by
 from pipeline import call_tracer
+from pipeline._call_tracing import bindings, callee_syntax, scope_syntax
 
 SHOP = {
     "shop/__init__.py": "",
@@ -96,6 +97,8 @@ def test_what_a_later_guard_rules_out_counts_beside_an_earlier_one(tmp_path: Pat
 
 def test_no_reaching_walk_for_an_unguarded_receiver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     walked, real = [], call_tracer.reaching
-    monkeypatch.setattr(call_tracer, "reaching", lambda *asked, **options: walked.append(asked) or real(*asked, **options))
+    monkeypatch.setattr(bindings, "reaching", lambda *asked, **options: walked.append(asked) or real(*asked, **options))
+    monkeypatch.setattr(callee_syntax, "reaching", lambda *asked, **options: walked.append(asked) or real(*asked, **options))
+    monkeypatch.setattr(scope_syntax, "reaching", lambda *asked, **options: walked.append(asked) or real(*asked, **options))
     _callees(tmp_path, "    value.copy()\n" * 20)
     assert walked == []

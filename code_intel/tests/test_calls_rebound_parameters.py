@@ -18,6 +18,7 @@ from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph, called_by
 from pipeline import call_tracer
+from pipeline._call_tracing import bindings, callee_syntax, expressions, resolver_names, resolver_returns, scope_syntax, walk
 from pipeline.call_tracer import _ClassResolver
 
 LIB = """import typing
@@ -484,8 +485,16 @@ def test_a_long_function_that_assigns_it_again_and_again(tmp_path: Path, monkeyp
         work["values"] += sum(1 + hint[1].count(",") for hint in found if hint is not None)
         return joined(found)
 
-    monkeypatch.setattr(call_tracer, "_isinstance_classes", counted)
-    monkeypatch.setattr(call_tracer, "_one_of", seen)
+    monkeypatch.setattr(bindings, "_isinstance_classes", counted)
+    monkeypatch.setattr(callee_syntax, "_isinstance_classes", counted)
+    monkeypatch.setattr(scope_syntax, "_isinstance_classes", counted)
+    monkeypatch.setattr(bindings, "_one_of", seen)
+    monkeypatch.setattr(callee_syntax, "_one_of", seen)
+    monkeypatch.setattr(expressions, "_one_of", seen)
+    monkeypatch.setattr(resolver_names, "_one_of", seen)
+    monkeypatch.setattr(resolver_returns, "_one_of", seen)
+    monkeypatch.setattr(scope_syntax, "_one_of", seen)
+    monkeypatch.setattr(walk, "_one_of", seen)
     done = []
     for times in (15, 30):
         work.clear()

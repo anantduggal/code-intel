@@ -114,6 +114,7 @@ def test_a_file_too_deep_for_a_tracer_helper_is_skipped_and_counted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     import pipeline.call_tracer as tracer
+    from pipeline._call_tracing import bindings, resolver_names, resolver_returns, walk
 
     real = tracer._collect_receiver_hints
 
@@ -122,7 +123,10 @@ def test_a_file_too_deep_for_a_tracer_helper_is_skipped_and_counted(
             raise RecursionError
         return real(root, *args, **kwargs)
 
-    monkeypatch.setattr(tracer, "_collect_receiver_hints", too_deep_for_one_file)
+    monkeypatch.setattr(bindings, "_collect_receiver_hints", too_deep_for_one_file)
+    monkeypatch.setattr(resolver_names, "_collect_receiver_hints", too_deep_for_one_file)
+    monkeypatch.setattr(resolver_returns, "_collect_receiver_hints", too_deep_for_one_file)
+    monkeypatch.setattr(walk, "_collect_receiver_hints", too_deep_for_one_file)
     with caplog.at_level(logging.WARNING, logger="pipeline.call_tracer"):
         graph = build_python_graph(
             tmp_path,

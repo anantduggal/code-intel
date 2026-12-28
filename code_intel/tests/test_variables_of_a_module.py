@@ -14,6 +14,7 @@ from code_intel.graph import KnowledgeGraph, places_of
 from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_graph
 from pipeline import call_tracer
+from pipeline._call_tracing import resolver_values
 
 USERS = """import os
 
@@ -317,7 +318,7 @@ def test_a_file_beside_a_star_is_gone_through_once_for_all_its_names(tmp_path, m
     """Which statements bind a name is read of the file, not anew for each name that somebody reads."""
     read: list[int] = []
     binders = call_tracer.Binders
-    monkeypatch.setattr(call_tracer, "Binders", lambda tree: (read.append(1), binders(tree))[1])
+    monkeypatch.setattr(resolver_values, "Binders", lambda tree: (read.append(1), binders(tree))[1])
     names = [f"v{n}" for n in range(30)]
     code = "from many import *\n" + "".join(f"{name} = 1\n" for name in names) + "\n\ndef use():\n    return [" + ", ".join(names) + "]\n"
     graph = build_graph(tmp_path, {"many.py": "v0 = 0\n", "app.py": code})

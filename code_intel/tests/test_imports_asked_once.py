@@ -8,7 +8,8 @@ import pytest
 
 from code_intel.constants import EdgeType
 from code_intel.tests.graph_fixture import build_python_graph
-from pipeline import call_tracer, py_fixtures, py_imports
+from pipeline import py_fixtures, py_imports
+from pipeline._call_tracing import passes, resolver_names, resolver_returns, resolver_values
 
 LIB = "from typing import Any\n\n\nclass Cart:\n    def total(self) -> Any:\n        return 1\n\n\ncart = Cart()\n"
 IMPORTS = "".join(f"from lib import cart as cart{n}\n" for n in range(9)) + "from typing import Optional, cast\nimport lib\n\n\n"
@@ -32,7 +33,7 @@ def _tests(uses: int) -> dict[str, str]:
 @pytest.mark.parametrize("files", [_calls, _tests], ids=["calls", "tests that ask for a fixture"])
 def test_twice_the_questions_read_the_imports_no_more_often(files, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     read = []
-    for module in (call_tracer, py_fixtures, py_imports):
+    for module in (passes, resolver_names, resolver_returns, resolver_values, py_fixtures, py_imports):
         for name in ("records", "imported_name", "bound_by"):
             if (work := getattr(module, name, None)) is not None:
                 monkeypatch.setattr(module, name, lambda *args, work=work: (read.append(1), work(*args))[1])

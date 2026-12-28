@@ -77,7 +77,8 @@ pipeline/                        # Code parsing and analysis stages
   file_walker.py                 # Python filesystem traversal
   parser.py                      # tree-sitter Python AST
   import_resolver.py             # Optimized Python import resolution
-  call_tracer.py                 # 4-tier call resolution
+  call_tracer.py                 # Python call-tracing entry point
+  _call_tracing/                 # Python scope, resolution, dispatch, and graph passes
   entry_points.py                # FastAPI / Flask / Temporal / Ray Serve
   heritage.py                    # Class inheritance / protocols
   type_analyzer.py               # Type annotation dependencies
