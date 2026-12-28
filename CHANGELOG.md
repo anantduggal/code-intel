@@ -2211,6 +2211,8 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- `code-intel pr` and `code-intel prepush` release the graph used to select tests
+  before loading the graphs for review.
 - **Reviews reuse line numbers when checking references to removed names.** If several references appear in the same edited or renamed file,
   the review now remembers where each unchanged line came from as it reads through the file.
 - The code that follows Python calls is split into smaller files by what each part does. Answers and graphs stay the same.
