@@ -5,13 +5,16 @@ Which calls are requests is test_ts_requests.py.
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 
 from code_intel.constants import UNLISTED_CLIENTS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.api_client_mapper import Address, Request, match_api_calls, place_requests
-from pipeline.frameworks.route_match import ANY
+from pipeline.frameworks import route_match
+from pipeline.frameworks.route_match import ANY, Route, RouteTable
 
 FILE = "frontend/src/shop.ts"
 SENDER = f"{FILE}:send:Function"
@@ -105,6 +108,34 @@ def test_which_routes_a_request_reaches(method: str, text: str, reached: dict[st
 
 def test_too_many_possible_routes_say_nothing() -> None:
     assert not _graph(("GET", f"{ANY}/list"), routes=[f"GET /{n}/list" for n in range(4)]).get_edges(EdgeType.CALLS_ENDPOINT)
+
+
+def test_a_table_does_not_score_the_same_request_again() -> None:
+    route = Route("GET", ("api", "items"))
+    longer = Route("GET", ("v1", "api", "items"))
+    asked = (ANY, "items")
+    with patch.object(route_match, "segment_score", wraps=route_match.segment_score) as score:
+        table = RouteTable([route, longer])
+        result = table.best("GET", asked)
+        assert result == [route]
+        result.clear()
+        score.reset_mock()
+        assert table.best("GET", list(asked)) == [route]
+        score.assert_not_called()
+        assert table.best_ends("GET", asked) == [route, longer]
+        assert table.best("DELETE", asked) == []
+
+
+def test_twice_the_routes_with_the_same_segments_score_no_more() -> None:
+    route = Route("GET", ("assets", "{kind}.json"), open_prefix=True)
+    asked = ("v1", ANY, "draft.json")
+    with patch.object(route_match, "segment_score", wraps=route_match.segment_score) as score:
+        assert RouteTable([route]).best("GET", asked) == [route]
+        once = score.call_count
+        assert once > 0
+        score.reset_mock()
+        assert RouteTable([route, route]).best("GET", asked) == [route, route]
+        assert score.call_count == once
 
 
 def test_a_route_whose_prefix_was_not_read_is_possible() -> None:
