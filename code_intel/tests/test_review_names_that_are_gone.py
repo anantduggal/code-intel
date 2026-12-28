@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-from code_intel.review import flows
+from code_intel.review import flows, ts_names
 from code_intel.review.ways import relying
 from code_intel.review.ways.links import Around
 
@@ -74,6 +74,27 @@ def test_only_what_can_mean_it_is_told_in_typescript(told, use):
         del files["forest.ts"]
     suspicions, _ = told(files | {"view.ts": VIEW}, {"view.ts": STAYS})
     assert suspicions == {("use.ts", n) for n in lines}
+
+
+@pytest.mark.parametrize("extra", [0, 100])
+def test_only_the_names_used_for_a_lost_import_are_checked_for_shadowing(told, monkeypatch, extra):
+    use = """import { makeView as mk } from './view';
+export const first = mk(1);
+export function local(mk: () => number) { return mk(); }
+export const last = mk(2);
+"""
+    use += "".join(f"const other{i} = {i};\n" for i in range(extra))
+    asked, rebound = [], ts_names.is_rebound
+
+    def counted(node):
+        asked.append(node.text)
+        return rebound(node)
+
+    monkeypatch.setattr(ts_names, "is_rebound", counted)
+    suspicions, _ = told({"view.ts": VIEW, "checks.ts": CHECKS, "use.ts": use}, {"view.ts": STAYS})
+    assert suspicions == {("use.ts", n) for n in (1, 2, 4)}
+    assert set(asked) == {b"mk"}
+    assert len(asked) <= 8  # three uses and one parameter declaration, by link and by name
 
 
 OTHERS = {
