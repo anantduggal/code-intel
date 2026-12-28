@@ -109,7 +109,12 @@ def test_a_computed_empty_story_selection_is_only_a_possible_entry(tmp_path: Pat
 @pytest.mark.parametrize("type_export", ["export type { Cart, api }", "export { type Cart, type api }"])
 def test_a_type_export_does_not_export_an_object_value(tmp_path: Path, type_export: str) -> None:
     graph = build_graph(tmp_path, {"cart.ts": f"class Cart {{}};\nconst api = {{ run() {{}} }};\n{type_export}"})
-    cart = graph.get_node("cart.ts:Cart:Class")
-    member = graph.get_node("cart.ts:api.run:Function")
-    assert cart is not None and cart.metadata["exported"] and cart.metadata["dead_status"] == "suspected"
-    assert member is not None and "object_export_line" not in member.metadata
+
+    def metadata(node_id: str):
+        node = graph.get_node(node_id)
+        assert node is not None and node.metadata is not None
+        return node.metadata
+
+    cart = metadata("cart.ts:Cart:Class")
+    assert cart["exported"] and cart["dead_status"] == "suspected"
+    assert "object_export_line" not in metadata("cart.ts:api.run:Function")
