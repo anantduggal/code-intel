@@ -270,14 +270,17 @@ class TsFiles:
         def add(line: int, says: bool | None) -> None:
             out[line] = either(out.get(line, False), says)
 
+        @cache
+        def of_the_file(local: str) -> bool:
+            return any(not is_rebound(at) for at in file.declared.get(local, ()))
+
         for line, there, specifier in file.named:
             if there == name:
                 add(line, lost(specifier, there))
-        of_the_file = {local for local in file.declared if any(not is_rebound(at) for at in file.declared[local])}
         for local in {name} | {local for local, (specifier, there) in file.imports.items() if lost(specifier, there)}:
             for at, on in (*file.used.get(local, ()), *file.taken.get(local, ())):
                 line = at.start_point[0] + 1
-                if on is None and (is_rebound(at) or (local in of_the_file and local not in file.required)):
+                if on is None and (is_rebound(at) or (local not in file.required and of_the_file(local))):
                     add(line, False)
                 elif on is None and local in file.imports:
                     add(line, lost(*file.imports[local]))
