@@ -514,6 +514,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Python callers and impact follow checked receiver types through assignments, conditional paths, loops, and class patterns.
 - Python callers and impact connect a subclass declaration to the inherited initialization hook it runs.
 - Python callers and impact show the Click options and arguments that register a custom parameter converter.
 - Python graph tests now catch unregistered call-resolution tiers before they can break `code-intel check`.
