@@ -2205,6 +2205,9 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`impact` answers sooner about a symbol with many users.** It looks for each name only in the files that have it, and no longer reads pages of
+  docs, of which it tells nothing. The answers stay the same but for one case: a second name that only a page of docs gives, `import X as Y`, is not
+  looked for in the code any more. `callers` and `sites` still count the lines in docs.
 - **The graph of a large TypeScript project needs less memory.** While calls were linked, what had been found out inside each file stayed until the last file was through, and every parsed file stayed until long after that. Now a file lets go of it
   when it is through, and the files go when the calls are linked, in a build and in an update. The graph is the same.
 - Owner pull requests split the test suite across ten runners while release candidates keep five parts per Python.
