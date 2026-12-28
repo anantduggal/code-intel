@@ -512,6 +512,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- `code-intel pr --post` keeps the finished report in the job summary and `--output` file when GitHub cannot return the previous report.
+  The job now reports connection failures and HTTP rate limits without repeating a write whose reply was lost.
 - Python callers and change impact now show which subclass hooks a context manager may invoke through a declared base type.
 - Python callers and impact link formatting and printing expressions to the object methods they run. String joins show calls from explicit conversions that produce their input.
 - Python callers and impact show where a with or async with statement calls a context manager's entry and exit methods.
