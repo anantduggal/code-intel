@@ -2174,6 +2174,9 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **In a large project a review by Codex that you read in the terminal asks the model sooner.** Before, it first worked out which code of the whole
+  project is not used, and only `--format json` and `--out` say that. Now it does so for these alone. A graph that is kept without it is finished
+  when somebody asks for more, and need not be built again.
 - Reviews select tests faster when many changed symbols reach the same code.
 - Builds and updates reuse route matches for repeated requests and compare shared route text once, so projects with many API routes spend less time linking client calls to server handlers.
 - **The code of the review by Codex in two steps is gone.** A review by Codex with the code graph is one agent that searches it, and `code-intel review` did not start the two steps any more. Two sentences read differently: a review that ended because it had
