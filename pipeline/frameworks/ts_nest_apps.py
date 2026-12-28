@@ -17,15 +17,15 @@ from __future__ import annotations
 
 import functools
 import re
+import weakref
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
 from pipeline.frameworks import routes, tsast
-from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.route_match import ANY
-from pipeline.frameworks.tsindex import LANG, TsIndex, ts_index
+from pipeline.frameworks.tsindex import TsIndex
 from pipeline.ts_flow import Flow, Marks
 from pipeline.ts_parser import unwrap_expression
 from pipeline.ts_recover import called, calling
@@ -43,6 +43,16 @@ _ROOT = ("", "")  # the module without a name that a test makes its app of
 CallAt = tuple[str, int]  # (file, where it ends): ``made().then(..)`` starts where ``made()`` does
 Versions = list[str] | None  # with ANY for one that is computed when the code runs; None where none is said
 Decorated = tuple[str, Any, list[tuple[str, list[Any]]]]  # (file, class node, [(decorator name, arguments)])
+
+# The names _calls looks for across the whole project. A helper need not import Nest.
+FACTORIES = ("NestFactory", "createNestApplication")
+START = ("listen", "init")
+SETTINGS = ("setGlobalPrefix", "enableVersioning")
+ROUTER = ("RouterModule",)
+_WORDS = tuple(word.encode() for word in (*FACTORIES, *START, *SETTINGS, *ROUTER))
+# Marks.words needs a whole name, including when an import gives it a local alias.
+# An ASCII identifier character beside it rules that out (for example, initialize is not init).
+APP_WORD = re.compile(rb"(?<![\w$])(?:" + b"|".join(_WORDS) + rb")(?![\w$])")
 
 
 @dataclass(frozen=True)
@@ -124,25 +134,27 @@ class _App:
 
 
 class NestApps:
-    def __init__(self, ctx: FrameworkCtx, classes: list[Decorated]) -> None:
-        self.ctx, self.idx = ctx, ts_index(ctx)
-        self.origins = _Origins(ctx)
+    def __init__(self, idx: TsIndex, classes: list[Decorated], app_words: Mapping[str, list[str]]) -> None:
+        self.ctx, self.idx = idx.ctx, idx
+        self.app_words = app_words
+        self.factories: set[str] = set()
+        self.origins = _Origins(idx)
         self.classes: dict[ClassAt, Decorated] = {(one[0], tsast.txt(one[1].child_by_field_name("name"))): one for one in classes}
         self.made: dict[CallAt, list[_App]] = defaultdict(list)
         self.nobodys: set[bool] = set()  # whether a test says it: a part of the address, of an app that is not found
-        for file, call in self._calls("NestFactory", "createNestApplication"):
+        for file, call in self._calls(*FACTORIES):
             for root in self._roots(file, call):
                 made_in = frozenset({file, *(at for at, _ in root.calls)})
-                self.made[file, call.node.end_byte].append(_App(made_in, any(map(ctx.loaded_by_tests, made_in)), root))
+                self.made[file, call.node.end_byte].append(_App(made_in, any(map(self.ctx.loaded_by_tests, made_in)), root))
         self.apps = [app for apps in self.made.values() for app in apps]
         self._say()
-        trees = {(file, call.node.end_byte): (file, call) for file, call in self._calls("RouterModule") if self._is_tree(file, call)}
+        trees = {(file, call.node.end_byte): (file, call) for file, call in self._calls(*ROUTER) if self._is_tree(file, call)}
         for app in self.apps:
             for at in self._reach(app):
                 trees.pop(at, None)
         for file, call in trees.values():  # no app is seen to import it: which one has these paths nobody can say
             for app in self.apps:
-                if app.in_a_test == bool(ctx.loaded_by_tests(file)):
+                if app.in_a_test == bool(self.ctx.loaded_by_tests(file)):
                     self._plant(app, file, call, is_sure=False)
 
     def fronts(self, controller: ClassAt) -> list[Front]:
@@ -174,8 +186,11 @@ class NestApps:
     def _calls(self, *words: str, files: Iterable[str] | None = None) -> Iterator[tuple[str, tsast.Call]]:
         """Each call ``x.word(..)`` or ``word.x(..)``."""
         # any file: ``export const setup = (app) => app.setGlobalPrefix("api")`` needs nothing of Nest
-        for file in self.ctx.files(LANG) if files is None else files:
-            for word in self.origins.places(file, {*words}):
+        wanted = set(words)
+        for file in self.app_words if files is None else files:
+            if wanted.isdisjoint(self.app_words.get(file, ())):
+                continue
+            for word in self.origins.places(file, wanted):
                 around = word.parent
                 call = tsast.as_call(calling(around)) if around is not None and around.type == "member_expression" else None
                 if call is not None:
@@ -206,11 +221,11 @@ class NestApps:
 
     def _say(self) -> None:
         """Gives each app its prefix and its versions, and says which are started."""
-        for file, call in self._calls("listen", "init") if len(self.apps) > 1 else ():
+        for file, call in self._calls(*START) if len(self.apps) > 1 else ():
             apps = self._said_of(file, call) if call.method in ("listen", "init") else []
             for app in apps if apps is not None else self.apps:
                 app.is_started |= apps is not None or file in app.files  # ``apps.map((app) => app.init())``, where they are made
-        for file, call in self._calls("setGlobalPrefix", "enableVersioning"):
+        for file, call in self._calls(*SETTINGS):
             if call.method not in ("setGlobalPrefix", "enableVersioning") or (call.method == "setGlobalPrefix" and not call.args):
                 continue
             apps = self._said_of(file, call)
@@ -232,7 +247,7 @@ class NestApps:
         """The apps that the same function starts before it comes to this, ``if (x) { await app.listen(1); return }``: Nest puts the addresses
         together as an app starts. ``app.get(Cache).init()`` does not start it."""
         found = set[_App]()
-        for _, call in self._calls("listen", "init", files=[file]):
+        for _, call in self._calls(*START, files=[file]):
             if call.method in ("listen", "init") and call.node.end_byte < node.start_byte and _function_of(call.node) == _function_of(node):
                 for origin in self.origins.of(file, call.receiver):
                     made = tsast.as_call(origin.at[1]) if origin.at is not None else None
@@ -325,7 +340,7 @@ class NestApps:
         def beyond(at: str, node: Any, steps: int) -> str:
             call = tsast.as_call(node)
             places = [tsast.txt(one) for one in call.args] if call is not None and call.method in ("slice", "substring") else []
-            text = text_of(at, call.receiver, declared, beyond, steps + 1) if call is not None and places else ANY
+            text = text_of(at, call.receiver, declared, recur, steps + 1) if call is not None and places else ANY
             if ANY in text or len(places) > 2 or not all(place.isdecimal() for place in places):
                 return ANY
             start, end = [*map(int, places), len(text)][:2]
@@ -333,6 +348,8 @@ class NestApps:
                 start, end = sorted((start, end))
             return text[start:end]
 
+        # A direct reference to itself would keep declared, this resolver and all its trees until cyclic collection.
+        recur = weakref.proxy(beyond)
         return self.idx.text(file, node, declared, beyond)
 
     def _versioning(self, file: str, args: list[Any]) -> Versioning:
@@ -388,6 +405,7 @@ class NestApps:
         module = class_at(self.idx, file, call.receiver)
         if module in self.classes:
             yield (file, unwrap_expression(call.receiver)), None
+            self.factories.add(module[0])
             body = self.classes[module][1].child_by_field_name("body")
             for method in body.named_children if body is not None else ():
                 if method.type == "method_definition" and tsast.txt(method.child_by_field_name("name")) == call.method:
@@ -470,8 +488,8 @@ class NestApps:
 class _Origins:
     """What an expression may stand for, behind variables, parameters and functions of the project."""
 
-    def __init__(self, ctx: FrameworkCtx) -> None:
-        self.ctx, self.idx = ctx, ts_index(ctx)
+    def __init__(self, idx: TsIndex) -> None:
+        self.ctx, self.idx = idx.ctx, idx
         self._marks: dict[str, Marks] = {}
         self._flows: dict[tuple[str, int, str], Flow] = {}
         self._callers: dict[tuple[str, int], list[tuple[str, tsast.Call, frozenset[CallAt]]]] = {}
@@ -616,7 +634,7 @@ class _Origins:
         name = _name_of(function)
         if not name or function.type == "method_definition" or self.idx.module(file).default_export == name:
             return False
-        for at in self.ctx.that_load(file):
+        for at in sorted(self.ctx.that_load(file)):
             for word in self.places(at, {name}):
                 around = word.parent
                 if around is None:
