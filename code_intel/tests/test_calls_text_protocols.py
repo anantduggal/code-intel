@@ -3,6 +3,7 @@ from pathlib import Path
 from code_intel.constants import MAY_RUN
 from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph, call_pairs
+from pipeline.invariants import check_invariants
 
 
 def test_text_protocols_call_the_methods_python_selects(tmp_path: Path) -> None:
@@ -99,7 +100,8 @@ def unknown_object(value):
 def class_object():
     return str(Item)
 """
-    calls = call_pairs(build_python_graph(tmp_path, {"texts.py": source}))
+    graph = build_python_graph(tmp_path, {"texts.py": source})
+    calls = call_pairs(graph)
 
     def targets(owner: str) -> set[str]:
         return {target.rsplit(":", 2)[1] for src, target in calls if src == f"texts.py:{owner}:Function" and target.endswith(":Method")}
@@ -107,6 +109,7 @@ def class_object():
     assert targets("explicit") == {"Item.__str__", "Item.__repr__", "Item.__format__"}
     assert targets("default_format") == {"Item.__format__"}
     assert targets("fstring_str") == {"Item.__str__"}
+    assert "calls_have_known_tier" not in {violation.check for violation in check_invariants(graph)}
     assert targets("fstring_repr") == {"Item.__repr__"}
     assert targets("fstring_ascii") == {"Item.__repr__"}
     assert targets("nested_format") == {"Item.__format__", "Item.__str__"}
