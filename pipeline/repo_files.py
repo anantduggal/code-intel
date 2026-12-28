@@ -672,6 +672,25 @@ def read_text(root: Path, path: Path, errors: str = "strict") -> str:
     return io.TextIOWrapper(io.BytesIO(read_as_noted(path)), encoding="utf-8", errors=errors).read()
 
 
+class RepositoryFiles:
+    """File access for a rooted resolver. Its default view is the build's filesystem."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def is_file(self, path: Path) -> bool:
+        return is_file(self.root, path)
+
+    def is_dir(self, path: Path) -> bool:
+        return path.is_dir()
+
+    def glob(self, folder: Path, pattern: str) -> Iterable[Path]:
+        return folder.glob(pattern)
+
+    def read_text(self, path: Path, errors: str = "strict") -> str:
+        return read_text(self.root, path, errors=errors)
+
+
 def read_small(root: Path, path: Path, most: int = 256 * 1024) -> str:
     """The text of a regular file of at most ``most`` bytes; "" for anything else (missing, a FIFO, a link, a huge file)."""
     if not is_file(root, path):  # noted, also when it is missing

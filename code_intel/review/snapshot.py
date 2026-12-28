@@ -175,9 +175,14 @@ def _inside(member: tarfile.TarInfo, dest: str) -> tarfile.TarInfo | None:
 
 
 def _held(repo: Path, sha: str) -> dict[str, str]:
-    """The name of the content of each file that git holds of a commit, by its path."""
+    """Content IDs by regular file path. The archive snapshot does not expand links or submodules."""
     rows = (row.partition("\t") for row in str(git(repo, "ls-tree", "-r", "-z", sha)).split("\0") if row)
-    return {path: said.split()[2] for said, _, path in rows}
+    files = {}
+    for said, _, path in rows:
+        mode, _, content = said.split()
+        if mode.startswith("100"):
+            files[path] = content
+    return files
 
 
 def _rows(repo: Path, *args: str, check: bool = True) -> list[str]:

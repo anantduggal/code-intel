@@ -54,11 +54,12 @@ def _scan_jsonc(raw: str, comments: bool) -> str:
     return "".join(out)
 
 
-def read_tsconfig(root: Path, tsconfig_file: Path, depth: int = 0) -> dict | None:
+def read_tsconfig(root: Path, tsconfig_file: Path, depth: int = 0, *, repository: repo_files.RepositoryFiles | None = None) -> dict | None:
     """A tsconfig as a dict, with ``extends`` (relative paths, one or a list) merged under it: compilerOptions
     keys of the file win over its bases'."""
+    repository = repository or repo_files.RepositoryFiles(root)
     try:
-        raw = repo_files.read_text(root, tsconfig_file, errors="replace").removeprefix("\ufeff")
+        raw = repository.read_text(tsconfig_file, errors="replace").removeprefix("\ufeff")
     except OSError:
         return None
     try:
@@ -85,7 +86,7 @@ def read_tsconfig(root: Path, tsconfig_file: Path, depth: int = 0) -> dict | Non
         for base in [bases] if isinstance(bases, str) else list(bases):
             if not isinstance(base, str) or not base.startswith("."):
                 continue  # a package (e.g. "@tsconfig/node18") is not read from node_modules
-            parent = read_tsconfig(root, config_at(tsconfig_file.parent / base), depth + 1)
+            parent = read_tsconfig(root, config_at(tsconfig_file.parent / base, repository=repository), depth + 1, repository=repository)
             if parent:
                 merged.update(parent["compilerOptions"])
                 lists.update({key: parent[key] for key in _FILE_LISTS if key in parent})
@@ -94,21 +95,24 @@ def read_tsconfig(root: Path, tsconfig_file: Path, depth: int = 0) -> dict | Non
     return data
 
 
-def config_at(path: Path) -> Path:
+def config_at(path: Path, *, repository: repo_files.RepositoryFiles | None = None) -> Path:
     """The tsconfig that ``extends`` or a reference names: a folder's own, or the file, whose ``.json`` may be left out.
     Links are kept in the path: one may lead out of the repository."""
     path = Path(os.path.normpath(path))
-    if path.is_dir():
+    is_dir = repository.is_dir(path) if repository is not None else path.is_dir()
+    if is_dir:
         return path / "tsconfig.json"
     return path if path.suffix else path.with_suffix(".json")
 
 
-def source_layout(root: Path, config: str, sources: list[str]) -> tuple[list[tuple[Path, Path]], Path | None]:
+def source_layout(
+    root: Path, config: str, sources: list[str], *, repository: repo_files.RepositoryFiles | None = None
+) -> tuple[list[tuple[Path, Path]], Path | None]:
     """(output folder, the folder whose layout it repeats) pairs a project declares, and the folder its sources are in.
 
     Without ``rootDir``, TypeScript repeats the layout from the folder of the tsconfig since version 6, and from the common
     folder of the sources before; both are given, because a config does not say its version."""
-    data = read_tsconfig(root, root / config) or {}
+    data = read_tsconfig(root, root / config, repository=repository) or {}
     home = (root / config).parent
     options = data.get("compilerOptions") or {}
     if isinstance(options.get("rootDir"), str):

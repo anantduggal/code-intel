@@ -1363,6 +1363,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
     a model is asked (:class:`code_intel.review.ways.meant.Meant`): where the code does not say it, the line may use it, and is no error."""
     from code_intel.review.removed_uses import Verdict, passed_on, uses_left  # here: that module reads this one
     from code_intel.review.ts_member_uses import (  # uses the review snapshot and TypeScript call tracer
+        member_recheck,
         recheck_member_declarations,
         recheck_members,
     )
@@ -1408,8 +1409,9 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             (site.path, site.line): site for site in _text_references(ctx, bn, set(), limit=None)
             if site.line is not None and names_it.at(site.path, site.line)
         }
-    checked = recheck_members(ctx, ts_members, {sid: set(sites) for sid, sites in legacy.items()})
-    declaration_errors, uncertain_declarations = recheck_member_declarations(ctx, contracts)
+    with member_recheck(ctx) as read:
+        checked = recheck_members(ctx, ts_members, {sid: set(sites) for sid, sites in legacy.items()}, read)
+        declaration_errors, uncertain_declarations = recheck_member_declarations(ctx, contracts, read)
     findings.extend(declaration_errors)
     if checked:
         ctx.ts_member_breaks.clear()

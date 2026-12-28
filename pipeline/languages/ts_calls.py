@@ -58,10 +58,12 @@ from pipeline.languages.ts_loads import Loads
 from pipeline.languages.ts_requests import Requests
 from pipeline.languages.ts_sends import Sends
 from pipeline.overrides import OUTSIDE_BASES
+from pipeline.repo_files import RepositoryFiles
 from pipeline.source import read_source
 from pipeline.ts_checks import REPEATS, Check, Use, checks_of, path_of
 from pipeline.ts_components import Code
 from pipeline.ts_fields import alias_of
+from pipeline.ts_file_walker import is_ts
 from pipeline.ts_flow import Flow, Held, Marks
 from pipeline.ts_modules import below
 from pipeline.ts_parser import handed_back, is_hook_name, names_from_react
@@ -352,17 +354,26 @@ class _Symbols(NamedTuple):
 
 
 class TsCallTracer:
-    """Resolves the call sites of TS/JS files of one frontend root (graph paths under ``frontend/``)."""
+    """Resolves call sites in a frontend build, or reads the same types at their paths in a review graph."""
 
-    def __init__(self, graph: KnowledgeGraph, frontend_root: Path) -> None:
+    def __init__(
+        self,
+        graph: KnowledgeGraph,
+        frontend_root: Path,
+        *,
+        real_paths: bool = False,
+        repository: RepositoryFiles | None = None,
+        source: Callable[[str], bytes | None] | None = None,
+    ) -> None:
         from pipeline import ts_import_resolver as tsr
         from pipeline.ts_parser import replaces_require
 
         self.graph = graph
         self.root = frontend_root
+        self._source = source
         self._replaces_require = replaces_require
-        # The import resolver ran moments ago on the same root and left what it read of the configuration here.
-        self.resolver = tsr.LOADED.pop(Path(frontend_root).resolve(), None) or tsr.module_resolver(graph, frontend_root)
+        self._mount = "" if real_paths else "frontend/"
+        self._real_paths = real_paths
         self.modules: dict[str, Module | None] = {}
         self._targets: dict[tuple[str, str, str | None], Module | None] = {}
         self._exported: dict[tuple[str, str], tuple | None] = {}
@@ -394,11 +405,27 @@ class TsCallTracer:
         self._function_types: dict[tuple, list[tuple[Module, Node | None]]] = {}
         self._shapes: dict[tuple[Any, ...], ClassInfo] = {}
         self._with_defaults: dict[ClassInfo, ClassInfo] = {}
-        self.constants = {n.id for n in graph.iter_nodes() if n.kind == NodeKind.CONSTANT}
+        self.constants: set[str] = set()
         self.nodes_by_file: dict[str, list] = defaultdict(list)
-        for n in graph.iter_nodes():
-            if n.file_path.startswith("frontend/"):
-                self.nodes_by_file[n.file_path].append(n)
+        source_files = []
+        for node in graph.iter_nodes():
+            if node.kind == NodeKind.CONSTANT and not real_paths:
+                self.constants.add(node.id)
+            if real_paths:
+                if node.kind == NodeKind.FOLDER or not node.id.startswith(f"{node.file_path}:") or not is_ts(node):
+                    continue
+                if node.kind == NodeKind.FILE:
+                    source_files.append(node.file_path)
+                elif node.kind == NodeKind.CONSTANT:
+                    self.constants.add(node.id)
+            elif not node.file_path.startswith(self._mount):
+                continue
+            self.nodes_by_file[node.file_path].append(node)
+        if real_paths:
+            self.resolver = tsr.ModuleResolver(frontend_root, source_files, repository=repository, source=source)
+        else:
+            # A build hands over the resolver it just used to link imports.
+            self.resolver = tsr.LOADED.pop(Path(frontend_root).resolve(), None) or tsr.module_resolver(graph, frontend_root)
         # (file, name) -> each use in its value, how sure and where: of a symbol, or of a name that is none
         self.built: dict[tuple[str, str], list[_Use]] = defaultdict(list)
         self.behind: dict[tuple[str, str], dict[str, float]] = {}  # a name that is no symbol -> the symbols it is made with
@@ -409,7 +436,7 @@ class TsCallTracer:
         self.called: dict[tuple[str, str], list[Place]] = defaultdict(list)  # (caller, what it calls, renders or uses as a hook) -> where
         self.own_built: dict[str, set[tuple[int, int]]] = {}  # class -> the places where a field of its own builds one
         self.used: list[tuple[_Place, str, str]] = []  # (where, user, symbol): a constant whose name a call uses, a function that is named
-        for e in graph.iter_edges():
+        for e in graph.iter_edges() if not real_paths else ():
             if e.type in (EdgeType.CALLS, EdgeType.RENDERS, EdgeType.USES_HOOK) and e.source_id.startswith("frontend/"):
                 self.called[e.source_id, e.target_id] += places_of(e.metadata)
         self.guessed_ways = self._guessed_ways()
@@ -430,11 +457,14 @@ class TsCallTracer:
 
         # Parsed earlier in this build: the very tree the graph's definitions came from. Re-reading the file to
         # compare cost one open per file (0.1 s on 510 files) and could only disagree if it changed mid-build.
-        parsed = PARSED.pop(path, None)
+        parsed = None if self._real_paths else PARSED.pop(path, None)
         if parsed is None:
+            name = path.removeprefix(self._mount)
             try:
-                source = read_source(self.root / path.removeprefix("frontend/"))
+                source = self._source(name) if self._source is not None else read_source(self.root / name)
             except OSError:
+                return None
+            if source is None:
                 return None
             parsed = parse_file(path, source)
         m = Module(path=path, tree=parsed.tree, source=parsed.source, typed=parsed.typed, code=parsed.code)
@@ -837,8 +867,8 @@ class TsCallTracer:
         if key in self._targets:
             return self._targets[key]
         self._targets[key] = None
-        found = self.resolver.resolve(spec, m.path.removeprefix("frontend/"), loaded_by)
-        result = self.module(f"frontend/{found.path}") if found is not None else None
+        found = self.resolver.resolve(spec, m.path.removeprefix(self._mount), loaded_by)
+        result = self.module(self._mount + found.path) if found is not None else None
         self._targets[key] = result
         return result
 
@@ -853,7 +883,7 @@ class TsCallTracer:
         for e in imports if guessed else ():
             importers[files[e.target_id]].add(files[e.source_id])
         for e in guessed:
-            home, todo = self.resolver.package_around(files[e.target_id].removeprefix("frontend/")), [files[e.source_id]]
+            home, todo = self.resolver.package_around(files[e.target_id].removeprefix(self._mount)), [files[e.source_id]]
             while todo:
                 path = todo.pop()
                 if path not in ways[home]:
@@ -868,7 +898,7 @@ class TsCallTracer:
         source, node = self.graph.get_node(user), self.graph.get_node(target)
         if source is None or node is None:
             return False
-        ends = source.file_path.removeprefix("frontend/"), node.file_path.removeprefix("frontend/")
+        ends = source.file_path.removeprefix(self._mount), node.file_path.removeprefix(self._mount)
         return any(
             source.file_path in files and below(ends[1], home) and not below(ends[0], home) for home, files in self.guessed_ways.items()
         )
@@ -917,7 +947,7 @@ class TsCallTracer:
     def of_package(self, m: Module, specifier: str, name: str) -> tuple | None:
         """``name`` of the package outside the repository that ``specifier`` means in ``m``: ``*`` is all it exports. None
         when the specifier means no package, as an alias to a file that another program generates."""
-        return ("package", specifier, name) if self.resolver.is_package(specifier, m.path.removeprefix("frontend/")) else None
+        return ("package", specifier, name) if self.resolver.is_package(specifier, m.path.removeprefix(self._mount)) else None
 
     def _bound_by(self, m: Module, name: str) -> tuple | None:
         """As ``_exported_by``, for a module-level name: its own declaration, or what it imports under that name."""
@@ -2438,6 +2468,8 @@ class TsCallTracer:
                     info.methods[name] = node.id
 
     def run(self, files: set[str] | None = None) -> int:
+        if self._real_paths:
+            raise ValueError("a review graph is read-only")
         self._add_typed_members(files)
         self.requests.names.files = files
         added = 0
@@ -2490,7 +2522,7 @@ class TsCallTracer:
 
     def of_settings(self, path: str, question: str, text: str) -> bool | list[str]:
         """An answer of the project's settings about a text in the file that is walked: noted, for an update to ask again."""
-        answer = self.resolver.of_settings(question, text, path.removeprefix("frontend/"))
+        answer = self.resolver.of_settings(question, text, path.removeprefix(self._mount))
         self._asked.setdefault(path, {})[question, text] = answer
         return answer
 
