@@ -450,3 +450,362 @@ def test_a_file_cue_keeps_an_existing_method_error(tmp_path: Path) -> None:
     [finding] = [f for f in report.findings if f.rule == "removed-still-referenced"]
     assert finding.severity == "error"
     assert [(place.path, place.line) for place in finding.places] == [("pay.ts", 2)]
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "declaration", "kept", "error_line", "missing"),
+    [
+        (
+            "interface Order { total(): number }",
+            "interface Order { sum(): number }",
+            "class Paid implements Order",
+            "total() { return 2; }",
+            2,
+            "sum",
+        ),
+        (
+            "interface Order { total: () => number }",
+            "interface Order { sum: () => number }",
+            "class Paid implements Order",
+            "total = () => 2;",
+            2,
+            "sum",
+        ),
+        (
+            "abstract class Order { abstract total(): number }",
+            "abstract class Order { abstract sum(): number }",
+            "class Paid extends Order",
+            "total() { return 2; }",
+            2,
+            "sum",
+        ),
+        (
+            "class Order { total() { return 1; } }",
+            "class Order {}",
+            "class Paid extends Order",
+            "override total() { return 2; }",
+            3,
+            "total",
+        ),
+        (
+            "class Order { total() { return 1; } }",
+            "class Order { sum() { return 1; } }",
+            "class Paid extends Order",
+            "override total() { return 2; }",
+            3,
+            "total",
+        ),
+        ("class Order { total = 1; }", "class Order {}", "class Paid extends Order", "override total = 2;", 3, "total"),
+        (
+            "class Order { total() { return 1; } }",
+            "class Order {}",
+            "class Paid extends Order",
+            "override total() { return 2; }\n  static total() { return 3; }",
+            3,
+            "total",
+        ),
+        (
+            "interface Order { total(): number; sum?: number }",
+            "interface Order { sum: number }",
+            "class Paid implements Order",
+            "constructor(public sum?: number) {}\n  total() { return 2; }",
+            2,
+            "sum",
+        ),
+        (
+            "interface Order { id: number; total(): number }",
+            "interface Order { id: number }",
+            "class Paid implements Order",
+            "total() { return 2; }",
+            None,
+            "",
+        ),
+        (
+            "interface Order { id: number; total?(): number }",
+            "interface Order { id: number; sum?(): number }",
+            "class Paid implements Order",
+            "total() { return 2; }",
+            None,
+            "",
+        ),
+        ("class Order { total() { return 1; } }", "class Order {}", "class Paid extends Order", "total() { return 2; }", None, ""),
+        (
+            "abstract class Order { abstract total(): number }",
+            "abstract class Order { abstract sum(): number }",
+            "abstract class Paid extends Order",
+            "total() { return 2; }",
+            None,
+            "",
+        ),
+    ],
+    ids=(
+        "interface-method",
+        "interface-callable-field",
+        "abstract-method",
+        "removed-override",
+        "renamed-override",
+        "override-field",
+        "instance-override-with-same-static-name",
+        "optional-constructor-property-is-not-required",
+        "removed-obligation",
+        "optional-replacement",
+        "unmarked-method",
+        "abstract-defers",
+    ),
+)
+def test_a_kept_declaration_can_have_a_broken_typescript_contract(
+    tmp_path: Path,
+    before: str,
+    after: str,
+    declaration: str,
+    kept: str,
+    error_line: int | None,
+    missing: str,
+) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": f"export {before}\n",
+            "paid.ts": f'import {{ Order }} from "./order";\nexport {declaration} {{\n  {kept}\n  id = 1;\n}}\n',
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text(f"export {after}\n", encoding="utf-8")
+    git(root, "commit", "-qam", "change the contract")
+    report = review(root, "HEAD~1..HEAD")
+
+    errors = {
+        site.line: f"{finding.title} {site.note}"
+        for finding in report.findings
+        if finding.severity == "error"
+        for site in finding.places
+        if site.path == "paid.ts"
+    }
+    if error_line is None:
+        assert not errors
+    else:
+        assert set(errors) == {error_line}
+        assert f"`{missing}`" in errors[error_line]
+
+
+@pytest.mark.parametrize(
+    ("contract_base", "merged_interface", "expected"),
+    [
+        ("import { Base } from 'lib';\n", "", True),
+        ("", "interface Has { sum(): number }\nexport interface Paid extends Has {}\n", False),
+    ],
+    ids=("unknown-parent-of-contract", "inherited-from-merged-interface"),
+)
+def test_required_member_is_checked_against_the_full_class_type(
+    tmp_path: Path,
+    contract_base: str,
+    merged_interface: str,
+    expected: bool,
+) -> None:
+    contract = contract_base + "export interface Order" + (" extends Base" if contract_base else "")
+    paid = f'import {{ Order }} from "./order";\n{merged_interface}export class Paid implements Order {{ total() {{ return 2; }} }}\n'
+    root = write_repo(tmp_path / "repo", {"order.ts": contract + " { total(): number }\n", "paid.ts": paid})
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text(contract + " { sum(): number }\n", encoding="utf-8")
+    git(root, "commit", "-qam", "rename the required member")
+
+    report = review(root, "HEAD~1..HEAD")
+    errors = [f for f in report.findings if f.severity == "error" and f.rule == "removed-still-referenced"]
+    if expected:
+        [error] = errors
+        assert error.path == "paid.ts"
+        assert "`sum`" in error.title
+    else:
+        assert errors == []
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "heritage", "expected"),
+    [
+        (
+            "export interface Order { total(): number }",
+            "interface Need { sum(): number }\nexport interface Order extends Need {}",
+            "implements Order",
+            True,
+        ),
+        (
+            "interface Need {}\nexport interface Order extends Need { total(): number }",
+            "interface Need { sum(): number }\nexport interface Order extends Need {}",
+            "implements Order",
+            True,
+        ),
+        (
+            "interface Need { sum(): number; other: number }\nexport interface Order { total(): number }",
+            "interface Need { sum(): number; other: number }\nexport interface Order extends Pick<Need, 'sum'> {}",
+            "implements Order",
+            True,
+        ),
+        (
+            "export type Order = { id?: number } & { total(): number }",
+            "export type Order = { id?: number; sum(): number }",
+            "implements Order",
+            True,
+        ),
+        (
+            "abstract class Need {}\nexport abstract class Order extends Need { abstract total(): number }",
+            "abstract class Need { abstract sum(): number }\nexport abstract class Order extends Need {}",
+            "extends Order",
+            True,
+        ),
+        (
+            "interface Need { total(): number }\nexport interface Order extends Need {}",
+            "interface Need {}\nexport interface Order extends Need { sum(): number }",
+            "implements Order",
+            True,
+        ),
+        (
+            "abstract class Need {}\nexport abstract class Order extends Need { abstract total(): number }",
+            "abstract class Need { abstract sum(): number }\nexport abstract class Order extends Need { sum() { return 2; } }",
+            "extends Order",
+            False,
+        ),
+        (
+            "interface Need { sum?: number }\nexport interface Order extends Need { total(): number }",
+            "interface Need { sum: number }\nexport interface Order extends Need {}",
+            "implements Order",
+            True,
+        ),
+        (
+            "interface Need { sum(): number }\nexport interface Order extends Need { total(): number }",
+            "interface Need { sum(): number }\nexport interface Order extends Need {}",
+            "implements Order",
+            False,
+        ),
+        (
+            "export interface Order { total(): number }",
+            "interface Need { sum?(): number }\nexport interface Order extends Need {}",
+            "implements Order",
+            False,
+        ),
+        (
+            "export interface Order { total(): number }",
+            "interface Need { sum(): number }\nexport interface Order extends Partial<Need> {}",
+            "implements Order",
+            False,
+        ),
+    ],
+    ids=(
+        "new-parent",
+        "existing-parent",
+        "picked-parent-member",
+        "old-member-declared-in-an-intersection",
+        "abstract-parent",
+        "new-requirement-on-implemented-type",
+        "inherited-abstract-member-already-implemented",
+        "option-became-required",
+        "already-required",
+        "still-optional",
+        "made-optional-by-parent",
+    ),
+)
+def test_inherited_requirements_are_compared_on_both_sides(
+    tmp_path: Path,
+    before: str,
+    after: str,
+    heritage: str,
+    expected: bool,
+) -> None:
+    paid = f'import {{ Order }} from "./order";\nexport class Paid {heritage} {{ total() {{ return 2; }} }}\n'
+    root = write_repo(tmp_path / "repo", {"order.ts": before + "\n", "paid.ts": paid})
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text(after + "\n", encoding="utf-8")
+    git(root, "commit", "-qam", "change inherited requirements")
+
+    report = review(root, "HEAD~1..HEAD")
+    errors = [f for f in report.findings if f.severity == "error" and f.rule == "removed-still-referenced"]
+    if expected:
+        [error] = errors
+        assert error.path == "paid.ts"
+        assert "`sum`" in error.title
+    else:
+        assert errors == []
+
+
+def test_a_new_parent_outside_the_snapshot_keeps_the_old_declaration_check(tmp_path: Path) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": "export interface Order { total(): number }\n",
+            "paid.ts": ('import { Order } from "./order";\nexport class Paid implements Order {\n  total() { return 2; }\n}\n'),
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text(
+        'import { Need } from "external";\nexport interface Order extends Need {}\n',
+        encoding="utf-8",
+    )
+    git(root, "commit", "-qam", "change the contract to an external parent")
+    report = review(root, "HEAD~1..HEAD")
+
+    [error] = [f for f in report.findings if f.severity == "error" and f.rule == "removed-still-referenced"]
+    assert [(site.path, site.line) for site in error.places] == [("paid.ts", 3)]
+
+
+@pytest.mark.parametrize("through_alias", [False, True], ids=("stable-unread-parent", "intersection-alias"))
+def test_only_a_new_requirement_reaches_the_implementing_class(tmp_path: Path, through_alias: bool) -> None:
+    if through_alias:
+        base = "interface Order { total(): number }\nexport type Contract = Order & { extra?: number };\n"
+        head = base.replace("total", "sum")
+    else:
+        base = 'import { Need } from "external";\nexport interface Contract extends Need { total(): number }\n'
+        head = base.replace("total(): number", "extra?: number")
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": base,
+            "paid.ts": 'import { Contract } from "./order";\nexport class Paid implements Contract { total() { return 2; } }\n',
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text(head, encoding="utf-8")
+    git(root, "commit", "-qam", "change what the contract requires")
+
+    errors = [f for f in review(root, "HEAD~1..HEAD").findings if f.severity == "error" and f.rule == "removed-still-referenced"]
+    if through_alias:
+        [error] = errors
+        assert error.path == "paid.ts"
+        assert "`sum`" in error.title
+    else:
+        assert errors == []
+
+
+@pytest.mark.parametrize(
+    ("keeps_replacement", "reformatted", "argument_gains_member"),
+    [(False, False, False), (True, False, False), (False, True, False), (False, False, True)],
+    ids=("member-removed", "class-has-replacement", "parent-reformatted", "library-argument-gains-member"),
+)
+def test_an_unread_parent_of_its_own_type_does_not_rearm_the_old_check(
+    tmp_path: Path,
+    keeps_replacement: bool,
+    reformatted: bool,
+    argument_gains_member: bool,
+) -> None:
+    contract = 'import { Box } from "external";\nexport interface Order extends Box<Order>'
+    if argument_gains_member:
+        contract = contract.replace("export interface Order", "export interface Item { a: number }\nexport interface Order")
+        contract = contract.replace("Box<Order>", "Box<Item>")
+    replacement = " sum() { return 1; }" if keeps_replacement else ""
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": contract + " { total(): number }\n",
+            "paid.ts": (
+                f'import {{ Order }} from "./order";\nexport class Paid implements Order {{ total() {{ return 2; }}{replacement} }}\n'
+            ),
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    requirement = "sum(): number" if keeps_replacement else "extra?: number"
+    head_contract = contract.replace("Box<Order>", "Box< Order >") if reformatted else contract
+    if argument_gains_member:
+        head_contract = head_contract.replace("a: number", "a: number; b: number")
+    (root / "order.ts").write_text(f"{head_contract} {{ {requirement} }}\n", encoding="utf-8")
+    git(root, "commit", "-qam", "change the contract with the same library parent")
+
+    report = review(root, "HEAD~1..HEAD")
+    assert not [f for f in report.findings if f.severity == "error" and f.rule == "removed-still-referenced"]

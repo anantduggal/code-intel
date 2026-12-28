@@ -1362,7 +1362,10 @@ def check_removed_references(ctx: Context) -> list[Finding]:
     their line and not which use on it is theirs (:func:`_led_elsewhere`). What a line means by the name is one question for the errors and for what
     a model is asked (:class:`code_intel.review.ways.meant.Meant`): where the code does not say it, the line may use it, and is no error."""
     from code_intel.review.removed_uses import Verdict, passed_on, uses_left  # here: that module reads this one
-    from code_intel.review.ts_member_uses import recheck_members  # uses the review snapshot and TypeScript call tracer
+    from code_intel.review.ts_member_uses import (  # uses the review snapshot and TypeScript call tracer
+        recheck_member_declarations,
+        recheck_members,
+    )
     from code_intel.review.ways.meant import Meant  # and that one, too
 
     findings: list[Finding] = []
@@ -1377,9 +1380,10 @@ def check_removed_references(ctx: Context) -> list[Finding]:
     parsed: dict[str, tuple[Tree | None, list[bytes]]] = {}
     looked_up = (".py", *ctx.names.ts.extensions)
     ts_members: dict[str, tuple[str, str]] = {}
+    contracts: dict[str, tuple[str, str]] = {}
     removed_fields = {
-        sid for sid in ctx.bix.other_in.keys() - ctx.hix.nodes.keys()
-        if (node := ctx.bix.nodes.get(sid)) is not None and node.kind == NodeKind.FIELD
+        sid for sid, node in ctx.bix.nodes.items()
+        if sid not in ctx.hix.nodes and node.kind == NodeKind.FIELD
         and ctx.changed_file(node.file_path) and is_ts(node)
         and ctx.diff.map_line(node.file_path, node.start_line or 1)[0] not in ctx.parsed.unread_head
     }
@@ -1391,7 +1395,9 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         if (owner := _defined_in(ctx.bix, node, (NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.TYPE_ALIAS))) is None:
             continue
         if (current := _now(ctx, ctx.bix.nodes[owner])) is not None:
-            ts_members[sid] = owner, current
+            contracts[sid] = owner, current
+            if sid in ctx.removed_ids or sid in ctx.bix.other_in:
+                ts_members[sid] = owner, current
     legacy: dict[str, dict[tuple[str, int], Evidence]] = {}
     for sid in ts_members:
         bn = ctx.bix.nodes[sid]
@@ -1403,6 +1409,8 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             if site.line is not None and names_it.at(site.path, site.line)
         }
     checked = recheck_members(ctx, ts_members, {sid: set(sites) for sid, sites in legacy.items()})
+    declaration_errors, uncertain_declarations = recheck_member_declarations(ctx, contracts)
+    findings.extend(declaration_errors)
     if checked:
         ctx.ts_member_breaks.clear()
     open_members: list[tuple[str, str, int]] = []
@@ -1443,7 +1451,9 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             if sid in ctx.moved and (e.source_id == sid or e.source_id.startswith(sid.rsplit(":", 1)[0] + ".")):
                 continue  # itself and its members: its name went along
             if member is not None and e.type == EdgeType.IMPLEMENTS:
-                continue  # the implementing declaration can keep its own member without using the removed one
+                src = ctx.bix.nodes.get(e.source_id)
+                if src is None or (sid, class_id_of(src)) not in uncertain_declarations:
+                    continue  # retained declarations are checked against the head contract above
             if (e.metadata or {}).get("by_shape"):
                 continue  # its type fits by the methods it has, without a word about the interface: it needs none
             src_b = ctx.bix.nodes.get(e.source_id)
