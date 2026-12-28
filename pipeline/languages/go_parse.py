@@ -243,6 +243,7 @@ def top_level(root: Node, source: bytes, *, types_only: bool = False) -> set[str
             out.update(text(name, source) for spec in specs for name in spec.children_by_field_name("name"))
         elif decl.type == "function_declaration" and not types_only:
             out.add(text(part(decl, "name"), source))
+    out.discard("_")
     return out
 
 
