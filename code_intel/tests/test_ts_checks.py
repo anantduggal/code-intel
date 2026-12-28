@@ -6,10 +6,12 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from tree_sitter import Parser
 
 from code_intel.constants import EdgeType
 from code_intel.tests.graph_fixture import build_graph
-from pipeline.ts_checks import Use
+from pipeline.ts_checks import Use, path_of
+from pipeline.ts_parser import TSX_LANGUAGE
 
 BOX = """export class Box { open() { return 1 } next(): Child { return null } }
 export class Jar extends Box { open() { return 2 } }
@@ -224,3 +226,19 @@ def test_a_base_of_the_checked_class_can_be_any_other_one(tmp_path: Path, writte
     graph = build_graph(tmp_path, {"errors.ts": ERRORS, "use.ts": f"{use}function f(e: {written}) {{ if (e instanceof {cls}) e.open() }}"})
     calls = [e for e in graph.get_edges(edge_type=EdgeType.CALLS) if e.source_id.startswith("use.ts:")]
     assert {e.target_id.split(":")[1].split(".")[0]: e.confidence >= 0.7 for e in calls} == opened
+
+
+@pytest.mark.parametrize(
+    ("code", "path"),
+    [
+        ("this.item!.box", ("this", "item", "box")),
+        ("(a.b).c", ("a", "b", "c")),
+        ("a().b", None),
+        ("a[b].c", None),
+        ("x" + ".y" * 3000, ("x", *["y"] * 3000)),
+    ],
+    ids=["this", "brackets", "a call", "a key", "3,000 members"],
+)
+def test_the_path_of_a_value(code: str, path: tuple[str, ...] | None) -> None:
+    statement = Parser(TSX_LANGUAGE).parse(code.encode()).root_node.named_children[0]
+    assert path_of(statement.named_children[0]) == path

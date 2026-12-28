@@ -33,16 +33,16 @@ class Check(NamedTuple):
 
 def path_of(expr: Node | None) -> tuple[str, ...] | None:
     """``("this", "item", "box")`` for ``this.item!.box``; None for what is not a name with members."""
-    while expr is not None and expr.type in ("parenthesized_expression", "non_null_expression") and expr.named_children:
-        expr = expr.named_children[0]
-    if expr is None:
-        return None
-    if expr.type in _NAMES or expr.type == "this":
-        return (_text(expr),)
-    if expr.type != "member_expression":
-        return None
-    of = path_of(expr.child_by_field_name("object"))
-    return (*of, _text(expr.child_by_field_name("property"))) if of is not None else None
+    members: list[Node] = []
+    while expr is not None and expr.type not in _NAMES and expr.type != "this":
+        if expr.type == "member_expression":
+            members.append(expr)
+            expr = expr.child_by_field_name("object")
+        elif expr.type in ("parenthesized_expression", "non_null_expression") and expr.named_children:
+            expr = expr.named_children[0]
+        else:
+            return None
+    return (_text(expr), *(_text(member.child_by_field_name("property")) for member in reversed(members))) if expr is not None else None
 
 
 def checks_of(found: list[Node], marks: Marks) -> dict[tuple[str, ...], list[Check]]:
