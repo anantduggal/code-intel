@@ -46,7 +46,7 @@ if TYPE_CHECKING:  # the call tracer asks this module
 PY_LANGUAGE = Language(tree_sitter_python.language())
 
 #: File node metadata: [the names that are used on a value, [[caller, method, line, arguments by place, names of the others, whether there is a
-#: ``*``, whether there is a ``**``], ...]] for each value whose type nothing says and on which a call has no link.
+#: ``*``, whether there is a ``**``], ...], optionally the classes ruled out] for each open value.
 OPEN_VALUES = "open_values"
 TIER = USED_ON_VALUE
 
@@ -60,26 +60,27 @@ _ON_A_VALUE = Query(PY_LANGUAGE, "(attribute object: [(identifier) (attribute)] 
 
 def open_values(linked: list[RawCall], unlinked: list[RawCall], classes: _ClassResolver) -> list[list[Any]]:
     """The values of one file on which a call has no link, and that a parameter without a type brings, for :data:`OPEN_VALUES`. Where
-    another call on the same value is linked, or known to lead outside, somebody knows what the value is: nothing is left to guess."""
-    asked = [call for call in unlinked if not call.text_methods and _value(call) is not None and not call.as_value]
+    another call on the same value has a type without a guard, it can answer for the whole value. A guard speaks only for its own sites."""
+    asked = [call for call in unlinked if _can_guess(call) and not call.text_methods and _value(call) is not None and not call.as_value]
     if not asked:
         return []
-    held: dict[tuple[str, str], list[RawCall]] = {}
+    held: dict[tuple[str, str, tuple[str, ...]], list[RawCall]] = {}
     origins = _Origins(classes)
     for call in asked:
         if (owner := origins.of(call)) is not None:
-            held.setdefault(owner, []).append(call)
+            held.setdefault((*owner, _excluded(call, classes)), []).append(call)
     owners: dict[str, list[str]] = {}
-    for owner, name in held:
+    for owner, name, _ in held:
         owners.setdefault(name, []).append(owner)
 
     def can_be_held(where: str, name: str) -> bool:
         return any(_is_in(where, owner) for owner in owners.get(name, ()))
 
-    known = {origins.of(call) for call in linked if (value := _value(call)) is not None and can_be_held(*value)}
-    used_in = functools.cache(lambda owner: _used_in(owner, classes))
+    known = {origins.of(call) for call in linked if not call.guarded and (value := _value(call)) is not None and can_be_held(*value)}
+    checked_sites = {call.at for calls in (linked, unlinked) for call in calls if call.guarded and call.at is not None}
+    used_in = functools.cache(lambda owner: _used_in(owner, classes, checked_sites))
     found = []
-    for (owner, name), open_calls in held.items():
+    for (owner, name, excluded), open_calls in held.items():
         if (owner, name) in known:
             continue
         names = used_in(owner).get(name, set()) | {call.call_name for call in open_calls}
@@ -90,18 +91,35 @@ def open_values(linked: list[RawCall], unlinked: list[RawCall], classes: _ClassR
                 for c, shape in zip(open_calls, shapes, strict=True)
                 if shape is not None
             ]
-            found.append([sorted(names), rows])
+            found.append([sorted(names), rows, list(excluded)] if excluded else [sorted(names), rows])
     return found
 
 
-def _used_in(owner: str, classes: _ClassResolver) -> dict[str, set[str]]:
+def _can_guess(call: RawCall) -> bool:
+    return not call.guarded or (call.receiver_hint is not None and call.receiver_hint[0] == "not_instance")
+
+
+def _excluded(call: RawCall, classes: _ClassResolver) -> tuple[str, ...]:
+    """Resolve the exclusions in the same scope that evaluated this call."""
+    hint = call.receiver_hint
+    if not call.guarded or hint is None or hint[0] != "not_instance":
+        return ()
+    names = hint[1].partition("|")[0].split(",")
+    with classes._read_with(classes.own_imports.seen_from(call.read_in or call.caller_node_id)):
+        excluded, _ = classes.ruled_out_classes(names, call.caller_file, call.scope_hints)
+    return tuple(sorted(set(excluded)))
+
+
+def _used_in(owner: str, classes: _ClassResolver, checked_sites: Container[tuple[int, int]]) -> dict[str, set[str]]:
     """What the source of a function or a class reads, sets or calls on each name, and on each ``self.x``. The call tracer does not say it: it
     leaves out what nothing of the repository is called."""
     node = classes.graph.get_node(owner)
     statement = classes.statement(node) if node is not None else None
     found: dict[str, set[str]] = {}
     for _, parts in QueryCursor(_ON_A_VALUE).matches(statement) if statement is not None else ():
-        found.setdefault(_text(parts["value"][0]), set()).add(_text(parts["name"][0]))
+        attr = parts["name"][0]
+        if (attr.start_point.row + 1, attr.start_point.column) not in checked_sites:
+            found.setdefault(_text(parts["value"][0]), set()).add(_text(attr))
     return found
 
 
@@ -314,22 +332,20 @@ def _text(node: SyntaxNode | None) -> str:
 
 def link_used_values(graph: KnowledgeGraph, classes: _ClassResolver) -> int:
     """The links of every open value, from the records of all files and the classes there are now. The old ones are gone from the graph."""
-    open_ = [
-        (names, calls)
-        for node in graph.iter_nodes()
-        if node.kind == NodeKind.FILE
-        for names, calls in (node.metadata or {}).get(OPEN_VALUES, ())
-    ]
+    open_ = [row for node in graph.iter_nodes() if node.kind == NodeKind.FILE for row in (node.metadata or {}).get(OPEN_VALUES, ())]
     if not open_:
         return 0
     has = _who_has(graph, classes)
     python = _PythonTypes(graph)
     of_tests = {node.id for node in graph.iter_nodes() if node.kind == NodeKind.CLASS and node.is_test}
     added: list[Edge] = []
-    for names, calls in open_:
+    for names, calls, *exclusions in open_:
         able = set.intersection(*(has.get(name, set()) for name in names))
         in_test = any((caller := graph.get_node(call[0])) is not None and caller.is_test for call in calls)
         able = {cls for cls in able if in_test or cls not in of_tests}
+        if exclusions:
+            removed = set(exclusions[0])
+            able = {cls for cls in able if classes._certain_bases(cls).isdisjoint(removed)}
         able = {cls for cls in able if all(_takes(classes, cls, method, *shape) for _, method, _, _, *shape in calls)}
         if not able or python.fits(names, calls):
             continue
@@ -362,11 +378,12 @@ def drop_known(graph: KnowledgeGraph, known: Container[tuple[str, int, int | str
         if not values:
             continue
         left = []
-        for names, calls in values:
+        for row in values:
+            calls = row[1]
             if any((node.file_path, at[0], use) in known for _, method, _, at, *_ in calls if at for use in (at[1], method)):
                 gone |= {(caller, line, tuple(at)) for caller, _, line, at, *_ in calls}
             else:
-                left.append([names, calls])
+                left.append(row)
         others = {k: v for k, v in (node.metadata or {}).items() if k != OPEN_VALUES}
         node.metadata = others | ({OPEN_VALUES: left} if left else {})
     guessed = (e for e in graph.get_edges(edge_type=EdgeType.CALLS) if (e.metadata or {}).get("resolution_tier") == TIER)

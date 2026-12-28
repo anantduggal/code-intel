@@ -36,7 +36,13 @@ _LEFT_TO_RIGHT = frozenset(
     }
 )
 #: What gives a name a value, and the field that holds the name.
-_BINDS = {"assignment": "left", "for_statement": "left", "named_expression": "name", "as_pattern": "alias"}
+_BINDS = {
+    "assignment": "left",
+    "augmented_assignment": "left",
+    "for_statement": "left",
+    "named_expression": "name",
+    "as_pattern": "alias",
+}
 
 
 @dataclass(frozen=True)
@@ -53,11 +59,18 @@ class Reach:
         return (self.binding.start_byte, self.binding.type, self.ruled_out) if self.binding is not None else (-1, "", self.ruled_out)
 
 
-def reaching(place: Node, name: bytes, tested: Callable[[Node], Iterable[str]] = lambda _condition: ()) -> list[Reach] | None:
+def reaching(
+    place: Node,
+    name: bytes,
+    tested: Callable[[Node], Iterable[str]] = lambda _condition: (),
+    *,
+    narrow_at: Node | None = None,
+) -> list[Reach] | None:
     """Every way that ``name`` can have come by the value it has at ``place``; None where the place runs at another time (a lambda).
     ``tested``: the classes that a condition asks the name for. One that asks for none is not kept: a way through a hundred of ``if y:`` would
-    carry them all, and be another way at each."""
-    back = _Back(name, tested)
+    carry them all, and be another way at each. With ``narrow_at``, the successful check is recorded as a binding when the
+    walk reaches it. A path with an intervening binding ends at that assignment instead."""
+    back = _Back(name, tested, narrow_at)
     child, around = place, place.parent
     while around is not None and (around.type not in _SCOPES or (around.type != "class_definition" and child != _body(around))):
         if back.before(around, child):
@@ -81,7 +94,7 @@ def binds(node: Node, name: bytes) -> bool:
     todo = [node.child_by_field_name(_BINDS[node.type])]
     while todo:
         target = todo.pop()
-        if target is not None and target.type == "identifier" and target.text == name:
+        if target is not None and target.type in ("identifier", "attribute") and target.text == name:
             return True
         if target is not None and target.type not in ("identifier", "attribute", "subscript"):
             todo.extend(target.named_children)
@@ -97,10 +110,16 @@ def _statements(block: Node | None) -> list[Node]:
 class _Back:
     """A walk against the order in which the code runs."""
 
-    def __init__(self, name: bytes, tested: Callable[[Node], Iterable[str]]) -> None:
-        self.name, self.tested = name, tested
+    def __init__(self, name: bytes, tested: Callable[[Node], Iterable[str]], narrow_at: Node | None) -> None:
+        self.name, self.tested, self.narrow_at = name, tested, narrow_at
+        self.head = name.split(b".", 1)[0]
         self.found: dict[tuple[int, str, tuple[str, ...]], Reach] = {}
         self.false: tuple[str, ...] = ()  # the classes of the conditions that were found false on the way
+
+    def binds(self, node: Node) -> bool:
+        if self.narrow_at is None and node.type == "augmented_assignment":
+            return False
+        return binds(node, self.name) or (self.head != self.name and binds(node, self.head))
 
     def add(self, binding: Node | None) -> None:
         way = Reach(binding, self.false)
@@ -115,16 +134,22 @@ class _Back:
         while todo:
             if (node := todo.pop()) is None or node.type in _SCOPES:
                 continue
-            if binds(node, self.name):
+            if self.binds(node):
                 self.add(node)
             todo.extend(node.named_children)
 
     def before(self, around: Node, child: Node) -> bool:
         """What ran in ``around`` before its part ``child``. Whether nothing from before ``around`` reaches it."""
+        if around == self.narrow_at:
+            guard = around.child_by_field_name("guard") if around.type == "case_clause" else None
+            if guard is not None and guard.named_children and self._ran(guard.named_children[-1]):
+                return True
+            self.add(around)
+            return True
         if around.type == "block":
             return self._run([c for c in around.named_children if c.end_byte <= child.start_byte])
         if around.type in _LOOPS:
-            if around.type == "for_statement" and child == around.child_by_field_name("body") and binds(around, self.name):
+            if around.type == "for_statement" and child == around.child_by_field_name("body") and self.binds(around):
                 self.add(around)
                 return True
             if (
@@ -133,8 +158,9 @@ class _Back:
                 and self._ran(around.child_by_field_name("condition"))
             ):
                 return True
-            if around.type == "while_statement" or child != around.child_by_field_name("right"):  # an earlier round
-                self.every(around)
+            if around.type == "while_statement" or child != around.child_by_field_name("right"):
+                if self.narrow_at is None or self._can_repeat(around):
+                    self.every(around)  # an earlier round can reach this one
         elif around.type == "with_statement":
             return child == around.child_by_field_name("body") and self._entered(around)
         elif around.type == "with_clause":
@@ -164,13 +190,27 @@ class _Back:
             return any(self._ran(c) for c in reversed(earlier))
         return False
 
+    @staticmethod
+    def _can_repeat(loop: Node) -> bool:
+        body = _statements(loop.child_by_field_name("body"))
+        if not body or body[-1].type not in ("break_statement", "return_statement", "raise_statement"):
+            return True
+        todo = body[:-1]
+        while todo:
+            node = todo.pop()
+            if node.type == "continue_statement":
+                return True
+            if node.type not in _SCOPES:
+                todo.extend(node.named_children)
+        return False
+
     def _ran(self, expression: Node | None) -> bool:
         """What an expression that ran whole did: ``(x := a) and b`` surely sets x, ``a and (x := b)`` may."""
-        if expression is None or self.name not in (expression.text or b""):
+        if expression is None or self.head not in (expression.text or b""):
             return False
         while expression.type == "parenthesized_expression" and expression.named_children:
             expression = expression.named_children[0]
-        if binds(expression, self.name):
+        if self.binds(expression):
             self.add(expression)
             return True
         left = expression.child_by_field_name("left") if expression.type == "boolean_operator" else None
@@ -203,12 +243,15 @@ class _Back:
 
     def _over(self, statement: Node) -> bool:
         """What a whole statement did. Whether the name surely has a value from it, so that nothing from before reaches the place."""
-        if self.name not in (statement.text or b""):
+        if statement == self.narrow_at:
+            self.add(statement)
+            return True
+        if self.head not in (statement.text or b""):
             return False
         if statement.type == "expression_statement":
             bound = statement.named_children[0] if statement.named_children else None
-            while bound is not None and bound.type == "assignment":  # ``a = b = 1``
-                if binds(bound, self.name):
+            while bound is not None and bound.type in ("assignment", "augmented_assignment"):
+                if self.binds(bound):
                     self.add(bound)
                     return True
                 bound = bound.child_by_field_name("right")
@@ -255,7 +298,7 @@ class _Back:
     def _items(self, items: list[Node]) -> bool:
         for item in reversed(items):
             value = item.child_by_field_name("value")
-            if value is not None and value.type == "as_pattern" and binds(value, self.name):
+            if value is not None and value.type == "as_pattern" and self.binds(value):
                 self.add(value)
                 return True
         return False
