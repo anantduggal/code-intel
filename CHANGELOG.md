@@ -2182,6 +2182,8 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **When a change gives a type a new field, a review by Codex can hear sooner in a large project what the change touches.** The types that others name
+  are looked up once, and no longer for every type again.
 - Graph-backed reviews return their answer without waiting for Python to tear down the graph.
 - **The agent's review of a large project asks its first question sooner.** While the two kept code graphs were loaded and indexed, Python's garbage
   collector went through them again and again, though nothing of them could go before the review ended. It rests meanwhile now.
