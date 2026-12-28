@@ -512,6 +512,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Review reports when a TypeScript class lacks a newly required member after the old member is removed, or keeps an explicit override after every base loses the member. The finding names the missing member and points to the class or override.
 - Large projects spend less time checking which symbols settings files and Next.js keep alive and finding Next.js routes.
 - Python reviews stop reporting a newly written raise as a new exception. Inlining a helper's raise no longer produces that claim in findings or model context.
 - **In a very large project an agent of a review by Codex gets each answer that it asked for, also one that takes long.** After 50 seconds it heard
