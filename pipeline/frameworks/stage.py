@@ -24,6 +24,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.frameworks import EndpointHit, FrameworkPlugin, load_frameworks
+from pipeline.frameworks.click_parameters import link_click_parameters
 from pipeline.frameworks.context import FileCache, FrameworkCtx
 from pipeline.frameworks.test_clients import link_test_clients
 from pipeline.frameworks.wrapped_calls import link_wrapped_calls
@@ -144,10 +145,11 @@ def detect_framework_endpoints(
     t0 = time.perf_counter()
     linked = link_test_clients(graph, ctx)  # tests that request a route reach its handler
     linked += link_wrapped_calls(graph, ctx)  # and those that call it past its decorators
+    linked += link_click_parameters(graph, ctx)
     ctx.keep_notes()
     _LAST_TIMINGS["test_links"] = time.perf_counter() - t0
     _LAST_TIMINGS["endpoints"] = time.perf_counter() - t_start
-    logger.info("Framework endpoints: %d routes from %d plug-ins, %d test-client and unwrap links, in %.3fs", len(hits),
+    logger.info("Framework endpoints: %d routes from %d plug-ins, %d framework call links, in %.3fs", len(hits),
                 len(plugins), linked, _LAST_TIMINGS["endpoints"])
     return len(hits)
 

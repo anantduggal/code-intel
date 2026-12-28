@@ -1,0 +1,2 @@
+Rebuild Python call edges for Click parameter converters.
+Resolve command and subgroup decorators to their Click group.
