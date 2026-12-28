@@ -16,13 +16,12 @@ import json
 import posixpath
 import re
 from collections.abc import Collection
-from pathlib import Path
 from typing import Any
 
 import yaml
 from tree_sitter import Node
 
-from pipeline import repo_files
+from pipeline.repo_files import RepositoryFiles
 from pipeline.ts_settings import ENDINGS, Settings, Unread, given_to, read_settings, tree_of
 
 _NOT_MOVED = re.compile(r"spa-loading-template\.html|router\.options\b.*")  # what ``app/`` can hold in a project of the older layout
@@ -30,29 +29,35 @@ _OLD_LAYOUT = ("app.vue", "App.vue", "assets", "layouts", "middleware", "pages",
 _ONE_MAJOR = re.compile(r"[\^~=v]*(\d{1,9})(?:\.[\dx*]+)*(?:-[\w.]+)?\Z")  # ``^2.5.0``, ``~2.1``, ``2.x``
 
 
-def project_of(root: Path, home: str, folder: str) -> str:
+def project_of(repository: RepositoryFiles, home: str, folder: str) -> str:
     """The project of a folder in the package *home*: the nearest folder around it that has a configuration of its own, as a layer of Nuxt, else
     the package."""
     while folder != home and len(folder) > len(home):
         if any(
-            repo_files.is_file(root, root / folder / f"{name}.{ending}") for name in ("nuxt.config", "svelte.config") for ending in ENDINGS
+            repository.is_file(repository.root / folder / f"{name}.{ending}")
+            for name in ("nuxt.config", "svelte.config")
+            for ending in ENDINGS
         ):
             return folder
         folder = posixpath.dirname(folder)
     return home
 
 
-def options_of(root: Path, home: str, project: str, package: dict[str, Any], sources: Collection[str]) -> dict[str, Any] | None:
+def options_of(
+    repository: RepositoryFiles, home: str, project: str, package: dict[str, Any], sources: Collection[str]
+) -> dict[str, Any] | None:
     """The ``paths`` that a framework gives a project in the package of the folder *home*, as options of a tsconfig; None where it has none, or
     where the file that says them is there."""
     asks = frameworks_of(package)
     found: dict[str, str] = {}
-    if "@sveltejs/kit" in asks and not _is_there(root, project, ".svelte-kit/tsconfig.json"):
-        found = _sveltekit(root, project, _major(root, home, "@sveltejs/kit", asks["@sveltejs/kit"]), sources)
-    elif "nuxt" in asks and not any(_is_there(root, at, f".nuxt/tsconfig{part}.json") for at in {home, project} for part in ("", ".app")):
-        found = _nuxt(root, home, project, _major(root, home, "nuxt", asks["nuxt"]), sources)
+    if "@sveltejs/kit" in asks and not _is_there(repository, project, ".svelte-kit/tsconfig.json"):
+        found = _sveltekit(repository, project, _major(repository, home, "@sveltejs/kit", asks["@sveltejs/kit"]), sources)
+    elif "nuxt" in asks and not any(
+        _is_there(repository, at, f".nuxt/tsconfig{part}.json") for at in {home, project} for part in ("", ".app")
+    ):
+        found = _nuxt(repository, home, project, _major(repository, home, "nuxt", asks["nuxt"]), sources)
     paths = {name + star: [folder + star] for name, folder in found.items() for star in ("", "/*")}
-    return {"paths": paths, "pathsBase": str(root)} if paths else None
+    return {"paths": paths, "pathsBase": str(repository.root)} if paths else None
 
 
 def frameworks_of(package: dict[str, Any]) -> dict[str, str]:
@@ -61,8 +66,8 @@ def frameworks_of(package: dict[str, Any]) -> dict[str, str]:
     return {name: held[name] for held in fields for name in ("@sveltejs/kit", "nuxt") if isinstance(held.get(name), str)}
 
 
-def _is_there(root: Path, home: str, name: str) -> bool:
-    return repo_files.is_file(root, root / home / name)
+def _is_there(repository: RepositoryFiles, home: str, name: str) -> bool:
+    return repository.is_file(repository.root / home / name)
 
 
 def _below(home: str, name: str) -> str:
@@ -73,9 +78,9 @@ def _below(home: str, name: str) -> str:
 # Each gives the names with their folders in the repository. A name whose setting cannot be read is left out: it may stand for another folder.
 
 
-def _sveltekit(root: Path, home: str, major: int | None, sources: Collection[str]) -> dict[str, str]:
-    kit = read_settings(root, home, "svelte.config").inside("kit")
-    kit = _given_to_sveltekit(root, home) if kit.value is None else kit
+def _sveltekit(repository: RepositoryFiles, home: str, major: int | None, sources: Collection[str]) -> dict[str, str]:
+    kit = read_settings(repository, home, "svelte.config").inside("kit")
+    kit = _given_to_sveltekit(repository, home) if kit.value is None else kit
     files = kit.inside("files")
     lib = files.path("lib")
     if lib is None:
@@ -89,9 +94,9 @@ def _sveltekit(root: Path, home: str, major: int | None, sources: Collection[str
     return _in_the_repository(home, _with_alias(found, kit.inside("alias")))
 
 
-def _given_to_sveltekit(root: Path, home: str) -> Settings:
+def _given_to_sveltekit(repository: RepositoryFiles, home: str) -> Settings:
     """The object of ``sveltekit({...})`` in vite.config, where version 3 has its configuration."""
-    tree = tree_of(root, home, "vite.config")
+    tree = tree_of(repository, home, "vite.config")
     todo = [tree] if tree is not None else []
     while todo:
         node = todo.pop()
@@ -106,12 +111,12 @@ def _given_to_sveltekit(root: Path, home: str) -> Settings:
 _OF_A_LAYER = ("~", "@", "~~", "@@")
 
 
-def _nuxt(root: Path, home: str, project: str, major: int | None, sources: Collection[str]) -> dict[str, str]:
-    config = read_settings(root, project, "nuxt.config")
+def _nuxt(repository: RepositoryFiles, home: str, project: str, major: int | None, sources: Collection[str]) -> dict[str, str]:
+    config = read_settings(repository, project, "nuxt.config")
     own = _in_the_repository(project, _of_nuxt(config, project, major, sources))
     if project == home:
         return own
-    around = read_settings(root, home, "nuxt.config")
+    around = read_settings(repository, home, "nuxt.config")
     if not _is_layer(around, home, project):
         return own
     main = _in_the_repository(home, _of_nuxt(around, home, major, sources))
@@ -183,24 +188,24 @@ def _text(node: Node | None) -> str:
 # -- which version ---------------------------------------------------------------------------------------------------
 
 
-def _major(root: Path, home: str, name: str, wanted: str) -> int | None:
+def _major(repository: RepositoryFiles, home: str, name: str, wanted: str) -> int | None:
     """The major version of a package that the project in *home* asks for: what its range says if that allows one alone, else what is
     installed by the lock file, else the lowest that the range names. None where nothing says it."""
     around = [home, *(posixpath.dirname(home[: m.end()]) for m in reversed(list(re.finditer("/", home)))), ""] if home else [""]
     if wanted.startswith("catalog:"):
-        wanted = _from_catalog(root, around, name, wanted.removeprefix("catalog:")) or wanted
+        wanted = _from_catalog(repository, around, name, wanted.removeprefix("catalog:")) or wanted
     if (one := _ONE_MAJOR.fullmatch(wanted.rpartition("@")[2] if wanted.startswith("npm:") else wanted)) is not None:
         return int(one[1])
-    version = next((v for folder in around if (v := _locked(root, folder, home, name, wanted)) is not None), None)
+    version = next((v for folder in around if (v := _locked(repository, folder, home, name, wanted)) is not None), None)
     said = re.search(r"(?<!\d)\d{1,9}(?!\d)", version or ("" if ":" in wanted else wanted))
     return int(said[0]) if said is not None else None
 
 
-def _from_catalog(root: Path, around: list[str], name: str, catalog: str) -> str | None:
+def _from_catalog(repository: RepositoryFiles, around: list[str], name: str, catalog: str) -> str | None:
     """pnpm: the range that ``catalog:`` or ``catalog:old`` stands for (https://pnpm.io/catalogs)."""
     for folder in around:
         try:
-            said = yaml.safe_load(repo_files.read_text(root, root / folder / "pnpm-workspace.yaml"))
+            said = yaml.safe_load(repository.read_text(repository.root / folder / "pnpm-workspace.yaml"))
         except (OSError, yaml.YAMLError):
             continue
         said = said if isinstance(said, dict) else {}
@@ -210,12 +215,12 @@ def _from_catalog(root: Path, around: list[str], name: str, catalog: str) -> str
     return None
 
 
-def _locked(root: Path, folder: str, home: str, name: str, wanted: str) -> str | None:
+def _locked(repository: RepositoryFiles, folder: str, home: str, name: str, wanted: str) -> str | None:
     """The version that the lock file in *folder* gives the project in *home*."""
     member, package = posixpath.relpath(home or ".", folder or "."), re.escape(name)
     for lock in ("pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lock"):
         try:
-            text = repo_files.read_text(root, root / folder / lock, errors="replace")
+            text = repository.read_text(repository.root / folder / lock, errors="replace")
         except OSError:
             continue
         if lock == "package-lock.json":

@@ -13,6 +13,8 @@ import pytest
 from code_intel.review import snapshot, sources, ts_member_uses
 from code_intel.review.engine import review
 from code_intel.review.snapshot import SnapshotBuilder, _load, laid_out, parsed_languages
+from code_intel.review.sources import SnapshotFiles
+from pipeline import ts_import_resolver, ts_parser, ts_real_paths
 
 #: a type that has a method of its own and the same one through a type of another module: only who reads that module knows that it stays
 ORDER = """package shop
@@ -113,6 +115,108 @@ def test_what_is_in_the_cache_is_not_written_out_and_the_review_is_the_same(git_
     again = _said(repo, base, head, tmp_path / "cache")
     assert again == first
     assert written == []
+
+
+@pytest.mark.parametrize(
+    ("changes_alias", "case_variant"),
+    [(False, False), (True, False), (False, True)],
+    ids=("extends", "reference-changes", "case-insensitive-extends"),
+)
+def test_cached_member_recheck_reads_the_pinned_sides(git_repo, tmp_path, written, monkeypatch, changes_alias, case_variant):
+    repo = git_repo("shop")
+    config = "jsconfig.json"
+    if case_variant:
+        parent = tmp_path.parent
+        alternative = parent.with_name(parent.name.swapcase())
+        if not alternative.exists() or not alternative.samefile(parent):
+            pytest.skip("requires a case-insensitive snapshot volume")
+        config = "JSConfig.json"
+    if changes_alias:
+        repo.write(config, '{"references": [{"path": "./settings"}]}')
+        settings = "settings/tsconfig.json"
+    else:
+        repo.write(config, '{"extends": "./settings/base.json"}')
+        settings = "Settings/Base.json" if case_variant else "settings/base.json"
+    (repo.path / "tsconfig.json").symlink_to('{"compilerOptions":{"paths":{"@order":["./other.ts"]}}}')
+    repo.write(settings, '{"compilerOptions":{"paths":{"@order":["../order.ts"]}}}')
+    repo.write("order.ts", "export class Order { total() { return 1 } }\n")
+    repo.write("other.ts", "class Backup { total() { return 2 } }\nexport { Backup as Order };\n")
+    repo.write("one.ts", 'import { Order } from "@order";\nexport const one = (order: Order) => order.total();\n')
+    repo.write("frontend/two.ts", 'import { Order } from "@order";\nexport const two = (order: Order) => order.total();\n')
+    repo.write("paid.ts", 'import { Order } from "./order";\nexport class Paid extends Order { override total() { return 3 } }\n')
+    base = repo.commit("before")
+    repo.write("order.ts", "export class Order { amount() { return 1 } }\n")
+    if changes_alias:
+        repo.write(settings, '{"compilerOptions":{"paths":{"@order":["../other.ts"]}}}')
+    head = repo.commit("after")
+    cache = tmp_path / "cache"
+    first = review(repo.path, f"{base}...{head}", cache_dir=cache)
+    errors = [f for f in first.findings if f.rule == "removed-still-referenced" and f.severity == "error"]
+    sites = {(site.path, site.line) for f in errors for site in f.evidence}
+    assert ("paid.ts", 2) in sites
+    assert {site for site in sites if site[0] in {"one.ts", "frontend/two.ts"}} == (
+        set() if changes_alias else {("one.ts", 2), ("frontend/two.ts", 2)}
+    )
+
+    copies = _record_ts_graph_copies(monkeypatch)
+    written.clear()
+    expected = first.to_dict()
+    expected.pop("stats")
+    assert _said(repo, base, head, cache) == expected
+    if case_variant:
+        with SnapshotBuilder(repo.path, cache) as builder:
+            side = builder.at(base)
+            files = SnapshotFiles(side)
+            resolver = ts_import_resolver.ModuleResolver(side.root, ["order.ts", "one.ts"], repository=files, source=files.source)
+            assert not side.root.exists()
+            resolved = resolver.resolve("@order", "one.ts")
+            assert resolved is not None and resolved.path == "order.ts"
+    assert (written, copies) == ([], [])
+
+
+def test_cached_review_leaves_the_typescript_build_handover_intact(git_repo, tmp_path, monkeypatch):
+    repo, base, head = _project(git_repo, "python")
+    cache = tmp_path / "cache"
+    _said(repo, base, head, cache)
+    parsed = ts_parser.parse_file("unrelated.ts", b"export const one = 1")
+    other_build = tmp_path / "other-build"
+    resolver = ts_import_resolver.ModuleResolver(other_build, ())
+    monkeypatch.setitem(ts_parser.PARSED, "unrelated.ts", parsed)
+    monkeypatch.setitem(ts_import_resolver.LOADED, other_build, resolver)
+
+    _said(repo, base, head, cache)
+
+    assert ts_parser.PARSED["unrelated.ts"] is parsed
+    assert ts_import_resolver.LOADED[other_build] is resolver
+
+
+def test_an_alias_file_edit_without_member_loss_does_not_copy_the_graph(git_repo, tmp_path, written, monkeypatch):
+    repo = git_repo("shop")
+    repo.write("order.ts", "export type Contract = { total(): number };\nexport const version = 1;\n")
+    repo.write("paid.ts", 'import { Contract } from "./order";\nexport class Paid implements Contract { total() { return 3 } }\n')
+    base = repo.commit("before")
+    repo.write("order.ts", "export type Contract = { total(): number; currency?: string };\nexport const version = 2;\n")
+    head = repo.commit("after")
+    cache = tmp_path / "cache"
+    first = _said(repo, base, head, cache)
+
+    copies = _record_ts_graph_copies(monkeypatch)
+    written.clear()
+    assert _said(repo, base, head, cache) == first
+    assert (written, copies) == ([], [])
+
+
+def _record_ts_graph_copies(monkeypatch):
+    copies = []
+    original = ts_real_paths.ts_alone
+
+    def copy(graph, *args, **kwargs):
+        copies.append(id(graph))
+        return original(graph, *args, **kwargs)
+
+    monkeypatch.setattr(ts_member_uses, "ts_alone", copy, raising=False)
+    monkeypatch.setattr(ts_real_paths, "ts_alone", copy)
+    return copies
 
 
 @pytest.mark.parametrize("language", [name for name in PROJECTS if "vendor" in name])
@@ -329,7 +433,7 @@ def test_a_warm_review_writes_just_its_converted_files(git_repo, tmp_path, archi
     assert _said(repo, base, head, cache) == cold_report
 
 
-def test_warm_typescript_member_recheck_lays_out_each_whole_tree_once(git_repo, tmp_path, archives, monkeypatch):
+def test_warm_typescript_member_recheck_keeps_the_selective_archives(git_repo, tmp_path, archives):
     repo = git_repo("shop")
     repo.write("order.ts", "export interface Order { id: string; total: number }\n")
     repo.write("pay.ts", 'import type { Order } from "./order";\nexport function price(order: Order) { return order.total; }\n')
@@ -343,20 +447,18 @@ def test_warm_typescript_member_recheck_lays_out_each_whole_tree_once(git_repo, 
     assert isinstance(findings, list) and any("total" in finding["title"] for finding in findings)
     archives.clear()
 
-    first = set()
+    assert _said(repo, base, head, cache) == cold
+    assert len(archives) == 2
+    assert all(set(paths) == set(CONVERTED) and literal for paths, literal in archives)
+    archives.clear()
 
-    def asked_for_whole(side):
-        if side.sha not in first:
+    with SnapshotBuilder(repo.path, cache_dir=cache) as builds:
+        for side in builds.pair(base, head)[:2]:
             assert not side.root.exists()
             assert side.source(CONVERTED[0]) == b"@echo off\r\nrem a quoted line\r\n"
-            first.add(side.sha)
-        root = laid_out(side)
-        assert (root / "pay.ts").is_file() and (root / "order.ts").is_file()
-        return root
-
-    monkeypatch.setattr(ts_member_uses, "laid_out", asked_for_whole)
-    assert _said(repo, base, head, cache) == cold
-    assert first == {base, head}
+            root = laid_out(side)
+            assert laid_out(side) == root
+            assert (root / "pay.ts").is_file() and (root / "order.ts").is_file()
     assert sum(not paths for paths, _ in archives) == 2
     assert len(archives) == 4
     assert all(set(paths) == set(CONVERTED) and literal for paths, literal in archives if paths)
@@ -390,4 +492,40 @@ def test_a_cache_entry_without_the_conversion_list_is_rebuilt(git_repo, tmp_path
     with SnapshotBuilder(repo.path, cache_dir=cache) as builds:
         assert builds.at(base).root.is_dir()
     assert written == [base]
+
+
+@pytest.mark.parametrize("layout_requested", [False, True])
+def test_finishing_an_unjudged_graph_keeps_its_converted_paths(git_repo, tmp_path, archives, layout_requested):
+    repo = git_repo("shop")
+    repo.write(".gitattributes", "*.bat text eol=crlf\n")
+    repo.write("run.bat", "@echo off\n")
+    repo.write("order.py", "def total():\n    return 3\n")
+    sha = repo.commit("order")
+    cache = tmp_path / "cache"
+    with SnapshotBuilder(repo.path, cache_dir=cache) as builds:
+        builds.at(sha, judged=False)
+    (saved,) = cache.glob("*.pickle")
+    unjudged = _load(saved, repo.path)
+    assert unjudged is not None and not unjudged.judged and unjudged.converted == ["run.bat"]
+
+    archives.clear()
+    with SnapshotBuilder(repo.path, cache_dir=cache) as builds:
+        if layout_requested:
+            warm = builds.at(sha, judged=False)
+            assert archives == [(("run.bat",), True)]
+            laid_out(warm)
+        finished = builds.at(sha)
+        assert finished.root.is_dir() and finished.converted is None
+        assert sum(not paths for paths, _ in archives) == 1
+    judged = _load(saved, repo.path)
+    assert judged is not None and judged.judged and judged.converted == ["run.bat"]
+    assert judged.files == unjudged.files
+
+    archives.clear()
+    with SnapshotBuilder(repo.path, cache_dir=cache) as builds:
+        warm = builds.at(sha)
+        assert not warm.root.exists()
+        assert warm.source("run.bat") == b"@echo off\r\n"
+        assert warm.source("order.py") == b"def total():\n    return 3\n"
+    assert archives == [(("run.bat",), True)]
     assert _load(saved, repo.path) is not None

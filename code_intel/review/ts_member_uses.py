@@ -9,18 +9,16 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from functools import cached_property, lru_cache, partial
-from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 from tree_sitter import Language, Node, Query, QueryCursor
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph, places_of
+from code_intel.graph import places_of
 from code_intel.review.model import Evidence, Finding
-from code_intel.review.snapshot import laid_out
+from code_intel.review.sources import WORKTREE, Snapshot, SnapshotFiles
 from code_intel.review.ts_types import _is_optional
 from code_intel.review.word_search import lines_with
-from pipeline import ts_import_resolver
 from pipeline.languages.ts_calls import (
     _TAKEN_NAMES,
     ClassInfo,
@@ -46,20 +44,16 @@ from pipeline.languages.ts_calls import (
     names_from_react,
 )
 from pipeline.languages.ts_field_uses import FieldUses
-from pipeline.ts_parser import PARSED, parse_file, unwrap_expression
-from pipeline.ts_real_paths import ts_alone
+from pipeline.ts_parser import parse_file, unwrap_expression
 from pipeline.ts_scopes import member_key
-from pipeline.workspace_graph import FRONTEND
 
 if TYPE_CHECKING:
     from code_intel.review.checks import Context, Index
     from code_intel.review.linemap import FileDiff
-    from code_intel.review.sources import Snapshot
 
 _TYPES = frozenset({NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.TYPE_ALIAS})
 _LINKS = frozenset({EdgeType.READS, EdgeType.WRITES, EdgeType.CALLS, EdgeType.REFERENCES})
 _SUPPRESSED = re.compile(r"^\s*(?://|/\*+|\*)\s*@ts-(?:ignore|expect-error)\b")
-_FRONT = FRONTEND + "/"
 _CASTS = frozenset({"as_expression", "satisfies_expression", "type_assertion"})
 _WRAPPED = frozenset({"parenthesized_expression", "non_null_expression"})
 _NOCHECK = re.compile(r"^\s*(?://|/\*+)\s*@ts-nocheck\b")
@@ -185,8 +179,15 @@ class _MemberFields(FieldUses):
 
 
 class _MemberTracer(TsCallTracer):
-    def __init__(self, graph: KnowledgeGraph, root: Path, type_sources: Callable[[], set[str]]) -> None:
-        super().__init__(graph, root)
+    def __init__(self, snapshot: Snapshot, type_sources: Callable[[], set[str]]) -> None:
+        repository = _source_files(snapshot)
+        super().__init__(
+            snapshot.graph,
+            snapshot.root,
+            real_paths=True,
+            repository=repository,
+            source=repository.source if repository is not None else None,
+        )
         self.type_sources = type_sources
 
     @cached_property
@@ -431,39 +432,62 @@ class _MemberWalker(_Walker):
         super().visit(node, depth)
 
 
+def _source_files(snapshot: Snapshot) -> SnapshotFiles | None:
+    return SnapshotFiles(snapshot) if snapshot.repo is not None and snapshot.sha != WORKTREE else None
+
+
+class MemberRecheck:
+    """Lazy lookup of each side, shared by the use and declaration checks."""
+
+    def __init__(self, ctx: Context) -> None:
+        self.ctx = ctx
+
+    @cached_property
+    def base(self) -> TsCallTracer:
+        snap = self.ctx.base
+        repository = _source_files(snap)
+        return TsCallTracer(
+            snap.graph,
+            snap.root,
+            real_paths=True,
+            repository=repository,
+            source=repository.source if repository is not None else None,
+        )
+
+    @cached_property
+    def head(self) -> TsCallTracer:
+        return _MemberTracer(self.ctx.head, lambda: _additional_type_sources(self.ctx))
+
+
+@contextmanager
+def member_recheck(ctx: Context) -> Iterator[MemberRecheck]:
+    read = MemberRecheck(ctx)
+    try:
+        yield read
+    finally:
+        if "base" in vars(read) or "head" in vars(read):
+            TsCallTracer.is_shadowed.cache_clear()
+            for cache in (_parameters, _type_parameter, _type_parameters_in, _types_declared_in, names_from_react):
+                cache.cache_clear()
+
+
 def observe_members(
-    graph: KnowledgeGraph,
-    root: Path,
+    tracer: TsCallTracer,
     wanted: Mapping[str, Mapping[str, set[str]]],
     observer: MemberObserver,
     *,
     sites: Mapping[str, Collection[tuple[int, int | None, str]]],
     narrow: bool = True,
-    type_sources: Callable[[], set[str]] | None = None,
 ) -> None:
-    tracer = _MemberTracer(graph, root, type_sources) if type_sources is not None else TsCallTracer(graph, root)
-    with _type_lookup(tracer):
-        for path, names in sorted(wanted.items()):
-            owners: dict[str, dict[str, ClassInfo]] = {name: {} for name in names}
-            for name, ids in names.items():
-                for id_ in ids:
-                    if (node := graph.get_node(id_)) is not None and (module := tracer.module(node.file_path)) is not None:
-                        if (info := module.classes.get(node.name) or tracer.class_of(id_)) is not None:
-                            owners[name][id_] = info
-            if (module := tracer.module(path)) is not None:
-                _MemberWalker(tracer, module).observe(owners, sites[path], observer, narrow)
-
-
-@contextmanager
-def _type_lookup(tracer: TsCallTracer) -> Iterator[TsCallTracer]:
-    try:
-        yield tracer
-    finally:
-        PARSED.clear()
-        TsCallTracer.is_shadowed.cache_clear()
-        for cache in (_parameters, _type_parameter, _type_parameters_in, _types_declared_in, names_from_react):
-            cache.cache_clear()
-        ts_import_resolver.LOADED.clear()
+    for path, names in sorted(wanted.items()):
+        owners: dict[str, dict[str, ClassInfo]] = {name: {} for name in names}
+        for name, ids in names.items():
+            for id_ in ids:
+                if (node := tracer.graph.get_node(id_)) is not None and (module := tracer.module(node.file_path)) is not None:
+                    if (info := module.classes.get(node.name) or tracer.class_of(id_)) is not None:
+                        owners[name][id_] = info
+        if (module := tracer.module(path)) is not None:
+            _MemberWalker(tracer, module).observe(owners, sites[path], observer, narrow)
 
 
 def _snapshots_available(ctx: Context) -> bool:
@@ -512,7 +536,7 @@ def _intersection_aliases(tracer: TsCallTracer, index: Index, aliases: set[str])
     links: dict[str, set[str]] = defaultdict(set)
     for alias in sorted(aliases):
         node = index.nodes[alias]
-        module = tracer.module(_FRONT + node.file_path)
+        module = tracer.module(node.file_path)
         value = module.types.get(node.name) if module is not None else None
         if module is None or value is None or value.type != "intersection_type":
             continue
@@ -525,12 +549,12 @@ def _intersection_aliases(tracer: TsCallTracer, index: Index, aliases: set[str])
             types = _options(tracer.ty_from_annotation(module, part))
             for option in types:
                 if option[0] == "class" and (owner := _owner(tracer, option[1])) is not None:
-                    links[owner.removeprefix(_FRONT)].add(alias)
+                    links[owner].add(alias)
     return links
 
 
 def _type_at(tracer: TsCallTracer, id_: str) -> ClassInfo | None:
-    node = tracer.graph.get_node(_FRONT + id_)
+    node = tracer.graph.get_node(id_)
     module = tracer.module(node.file_path) if node is not None else None
     if node is None or module is None:
         return None
@@ -816,7 +840,9 @@ def _supplies_requirement(owner: ClassInfo, name: str, abstract: bool, implement
     return member is None or (not _is_optional(member) and (abstract or not _is_abstract(member)))
 
 
-def recheck_member_declarations(ctx: Context, owners: Mapping[str, tuple[str, str]]) -> tuple[list[Finding], set[tuple[str, str]]]:
+def recheck_member_declarations(
+    ctx: Context, owners: Mapping[str, tuple[str, str]], read: MemberRecheck
+) -> tuple[list[Finding], set[tuple[str, str]]]:
     """A retained declaration can fail a class contract without referring to the removed member."""
     from code_intel.review.checks import _now  # the existing snapshot correspondence for moved types
 
@@ -838,75 +864,73 @@ def recheck_member_declarations(ctx: Context, owners: Mapping[str, tuple[str, st
         return [], set()
     findings: dict[tuple[str, int], Finding] = {}
     uncertain: set[tuple[str, str]] = set()
-    with (
-        _type_lookup(TsCallTracer(ts_alone(ctx.base.graph), laid_out(ctx.base))) as base,
-        _type_lookup(TsCallTracer(ts_alone(ctx.head.graph), laid_out(ctx.head))) as head,
-    ):
-        if base_aliases:
-            links = _intersection_aliases(base, ctx.bix, base_aliases)
-            base_paths = {owner: _class_paths(ctx.bix, owner, links) for owner in base_owners}
-        if not any(base_paths.values()):
-            return [], set()
-        head_owners = {current for _, current in owners.values()} | set(aliases.values())
-        links = _intersection_aliases(head, ctx.hix, _heritage_aliases(ctx.hix))
-        head_paths = {owner: _class_paths(ctx.hix, owner, links) for owner in head_owners}
-        candidates = [(sid, ctx.bix.nodes[sid].name, old, current) for sid, (old, current) in owners.items()]
-        known = {(old, name) for _, name, old, _ in candidates}
-        for old, current in sorted(aliases.items()):
-            if base_paths[old] and head_paths[current]:
-                before = _public_members(base, _type_at(base, old))
-                after = _public_members(head, _type_at(head, current))
-                if after.complete:
-                    candidates.extend(
-                        (old, name, old, current) for name in sorted(before.names.keys() - after.names.keys()) if (old, name) not in known
-                    )
-        for sid, name, old, current in candidates:
-            if not base_paths[old] or not head_paths[current]:
+    base = read.base
+    if base_aliases:
+        links = _intersection_aliases(base, ctx.bix, base_aliases)
+        base_paths = {owner: _class_paths(ctx.bix, owner, links) for owner in base_owners}
+    if not any(base_paths.values()):
+        return [], set()
+    head = read.head
+    head_owners = {current for _, current in owners.values()} | set(aliases.values())
+    links = _intersection_aliases(head, ctx.hix, _heritage_aliases(ctx.hix))
+    head_paths = {owner: _class_paths(ctx.hix, owner, links) for owner in head_owners}
+    candidates = [(sid, ctx.bix.nodes[sid].name, old, current) for sid, (old, current) in owners.items()]
+    known = {(old, name) for _, name, old, _ in candidates}
+    for old, current in sorted(aliases.items()):
+        if base_paths[old] and head_paths[current]:
+            before = _public_members(base, _type_at(base, old))
+            after = _public_members(head, _type_at(head, current))
+            if after.complete:
+                candidates.extend(
+                    (old, name, old, current) for name in sorted(before.names.keys() - after.names.keys()) if (old, name) not in known
+                )
+    for sid, name, old, current in candidates:
+        if not base_paths[old] or not head_paths[current]:
+            continue
+        for old_class in sorted(base_paths[old]):
+            if (new_class := _now(ctx, ctx.bix.nodes[old_class])) is None:
                 continue
-            for old_class in sorted(base_paths[old]):
-                if (new_class := _now(ctx, ctx.bix.nodes[old_class])) is None:
-                    continue
-                direct = head_paths[current].get(new_class)
-                if not direct or (cls := _type_at(head, new_class)) is None or (previous := _type_at(base, old_class)) is None:
-                    continue
-                if cls.declaration is None or not _module_is_checked(cls.module):
-                    continue
-                path = ctx.hix.nodes[new_class].file_path
-                extends = None in direct
-                if extends and cls.body is not None:
-                    for kept in cls.body.named_children:
-                        if _member_name(kept) != name or not any(child.type == "override_modifier" for child in kept.children):
-                            continue
-                        side = "static" if _is_static(kept) else "class"
-                        parent = head.base_of(cls.side(side))
-                        inherited = _class_member_ways(head, parent, name) if parent is not None else None
-                        if inherited is None:
-                            uncertain.add((sid, old_class))
-                        elif not inherited:
-                            base_parent = base.base_of(previous.side(side))
-                            if base_parent is not None and _class_member_ways(base, base_parent, name):
-                                _declaration_error(
-                                    ctx,
-                                    findings,
-                                    sid,
-                                    name,
-                                    path,
-                                    cls.module,
-                                    kept,
-                                    f"`{cls.name}` has no inherited member `{name}` to override",
-                                )
-                if not _class_member_ways(base, previous, name) or not _class_member_ways(head, cls, name):
-                    continue
-                before_implemented = _implemented_contracts(base, ctx.bix, old_class, previous, base_paths[old][old_class])
-                implemented = _implemented_contracts(head, ctx.hix, new_class, cls, direct)
-                missing, unknown = _missing_requirements(base, head, previous, cls, before_implemented, implemented, extends)
-                if unknown:
-                    uncertain.add((sid, old_class))
-                if missing:
-                    names = ", ".join(f"`{missing_name}`" for missing_name in missing)
-                    _declaration_error(
-                        ctx, findings, sid, name, path, cls.module, cls.declaration, f"`{cls.name}` lacks required member {names}"
-                    )
+            direct = head_paths[current].get(new_class)
+            if not direct or (cls := _type_at(head, new_class)) is None or (previous := _type_at(base, old_class)) is None:
+                continue
+            if cls.declaration is None or not _module_is_checked(cls.module):
+                continue
+            path = ctx.hix.nodes[new_class].file_path
+            extends = None in direct
+            if extends and cls.body is not None:
+                for kept in cls.body.named_children:
+                    if _member_name(kept) != name or not any(child.type == "override_modifier" for child in kept.children):
+                        continue
+                    side = "static" if _is_static(kept) else "class"
+                    parent = head.base_of(cls.side(side))
+                    inherited = _class_member_ways(head, parent, name) if parent is not None else None
+                    if inherited is None:
+                        uncertain.add((sid, old_class))
+                    elif not inherited:
+                        base_parent = base.base_of(previous.side(side))
+                        if base_parent is not None and _class_member_ways(base, base_parent, name):
+                            _declaration_error(
+                                ctx,
+                                findings,
+                                sid,
+                                name,
+                                path,
+                                cls.module,
+                                kept,
+                                f"`{cls.name}` has no inherited member `{name}` to override",
+                            )
+            if not _class_member_ways(base, previous, name) or not _class_member_ways(head, cls, name):
+                continue
+            before_implemented = _implemented_contracts(base, ctx.bix, old_class, previous, base_paths[old][old_class])
+            implemented = _implemented_contracts(head, ctx.hix, new_class, cls, direct)
+            missing, unknown = _missing_requirements(base, head, previous, cls, before_implemented, implemented, extends)
+            if unknown:
+                uncertain.add((sid, old_class))
+            if missing:
+                names = ", ".join(f"`{missing_name}`" for missing_name in missing)
+                _declaration_error(
+                    ctx, findings, sid, name, path, cls.module, cls.declaration, f"`{cls.name}` lacks required member {names}"
+                )
     return list(findings.values()), uncertain
 
 
@@ -984,7 +1008,7 @@ class MemberUses:
 def _additional_type_sources(ctx: Context) -> set[str]:
     folder, ref = ctx.head.where_git_looks
     paths = (set(ctx.head.files) - ctx.hix.walked) | {path for path, _, _ in lines_with(folder, ref, ("is",))}
-    return {_FRONT + path for path in paths if ctx.names.ts.reads(path)}
+    return {path for path in paths if ctx.names.ts.reads(path)}
 
 
 def _edited_place(change: FileDiff, line: int, column: int, name: str) -> tuple[int, int] | None:
@@ -1007,6 +1031,7 @@ def recheck_members(
     ctx: Context,
     owners: Mapping[str, tuple[str, str]],
     legacy: Mapping[str, set[tuple[str, int]]],
+    read: MemberRecheck,
 ) -> dict[str, MemberUses]:
     """Ask again at the mapped head sites of named base uses, grouped by source file."""
     if not owners or not _snapshots_available(ctx):
@@ -1032,13 +1057,13 @@ def recheck_members(
             )
             != 1
         ):
-            unplaced[_FRONT + source][old_line, None, member.name].add(sid)
+            unplaced[source][old_line, None, member.name].add(sid)
             return
         if line is None and changed and path and column is not None:
             if fixed := _edited_place(changed, old_line, column, member.name):
                 line, column = fixed
         if path in ctx.hix.walked and line is not None:
-            sites[_FRONT + path][line, column, member.name].add(_Use(sid, _FRONT + source, old_line, old_column))
+            sites[path][line, column, member.name].add(_Use(sid, source, old_line, old_column))
 
     for sid in owners:
         member = ctx.bix.nodes[sid]
@@ -1053,22 +1078,22 @@ def recheck_members(
                 keep(sid, source.file_path, old_line, column)
         for path, line in legacy.get(sid, ()):
             if path in ctx.hix.walked:
-                sites[_FRONT + path][line, None, member.name].add(_Use(sid, "", 0, None))
+                sites[path][line, None, member.name].add(_Use(sid, "", 0, None))
     if unplaced:
         wanted_base: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
         for path, places in unplaced.items():
             for (_, _, name), members in places.items():
-                wanted_base[path][name].update(_FRONT + owners[sid][0] for sid in members)
+                wanted_base[path][name].update(owners[sid][0] for sid in members)
 
         def recover(path: str, line: int, column: int | None, name: str, answers: list[MemberType] | None, _: bool) -> None:
             if column is None or not answers:
                 return
             supplied = set().union(*(answer.supplied_by for answer in answers))
             for sid in unplaced[path].get((line, None, name), ()):
-                if _FRONT + owners[sid][0] in supplied:
-                    keep(sid, path.removeprefix(_FRONT), line, column)
+                if owners[sid][0] in supplied:
+                    keep(sid, path, line, column)
 
-        observe_members(ts_alone(ctx.base.graph), laid_out(ctx.base), wanted_base, recover, sites=unplaced, narrow=False)
+        observe_members(read.base, wanted_base, recover, sites=unplaced, narrow=False)
 
     if not sites:
         return result
@@ -1077,42 +1102,39 @@ def recheck_members(
     pending: dict[str, dict[tuple[int, int | None, str], set[tuple[str, str, int, frozenset[str]]]]] = defaultdict(lambda: defaultdict(set))
 
     def observe(path: str, line: int, column: int | None, name: str, answers: list[MemberType] | None, proven_site: bool) -> None:
-        local = path.removeprefix(_FRONT)
         for use in sites[path].get((line, column, name), set()) | sites[path].get((line, None, name), set()):
             sid = use.member
-            if answers is None or _SUPPRESSED.match(ctx.head.line(local, line - 1)):
-                result[sid].settled.add((local, line))
+            if answers is None or _SUPPRESSED.match(ctx.head.line(path, line - 1)):
+                result[sid].settled.add((path, line))
                 continue
-            owner = _FRONT + owners[sid][1]
+            owner = owners[sid][1]
             related = [answer for answer in answers if answer.owner == owner or owner in answer.bases]
             absent = frozenset(answer.owner for answer in related if answer.owner is not None and answer.has is False)
             if absent:
                 if use.path and proven_site and len(set(answers)) == 1 and owner in absent:
-                    pending[use.path][use.line, use.column, name].add((sid, local, line, absent))
+                    pending[use.path][use.line, use.column, name].add((sid, path, line, absent))
                 else:
-                    result[sid].open.add((local, line))
+                    result[sid].open.add((path, line))
             elif (
                 not answers
                 or all(answer.owner is None and answer.has is None for answer in answers)
                 or any(answer.has is None for answer in related)
             ):
-                result[sid].open.add((local, line))
+                result[sid].open.add((path, line))
             else:
-                result[sid].settled.add((local, line))
+                result[sid].settled.add((path, line))
 
     for path, targets in sites.items():
         for (_, _, name), uses in targets.items():
-            wanted[path][name].update(_FRONT + owners[use.member][1] for use in uses)
-    observe_members(
-        ts_alone(ctx.head.graph), laid_out(ctx.head), wanted, observe, sites=sites, type_sources=lambda: _additional_type_sources(ctx)
-    )
+            wanted[path][name].update(owners[use.member][1] for use in uses)
+    observe_members(read.head, wanted, observe, sites=sites)
     if pending:
         competing = _competing_names(
             ctx.head,
             {ctx.hix.nodes[owners[sid][1]].name for targets in pending.values() for hits in targets.values() for sid, *_ in hits},
             ctx.names.ts.reads,
         )
-        _confirm_receivers(ctx, owners, pending, result, competing)
+        _confirm_receivers(ctx, owners, pending, result, competing, read.base)
     return result
 
 
@@ -1122,6 +1144,7 @@ def _confirm_receivers(
     pending: Mapping[str, Mapping[tuple[int, int | None, str], set[tuple[str, str, int, frozenset[str]]]]],
     result: Mapping[str, MemberUses],
     competing: set[str],
+    base: TsCallTracer,
 ) -> None:
     """A former reference only proves a break if its actual receiver remains the same declaration."""
     from code_intel.review.checks import _now  # checks uses this module to ask about removed members
@@ -1134,13 +1157,13 @@ def _confirm_receivers(
             return
         for candidate in pending[path].get((line, column, name), set()) | pending[path].get((line, None, name), set()):
             sid, local, at, absent = candidate
-            owner = _FRONT + owners[sid][0]
+            owner = owners[sid][0]
             previous = {
-                _FRONT + current
+                current
                 for answer in answers
                 if answer.owner is not None
                 and owner in answer.supplied_by
-                and (node := ctx.bix.nodes.get(answer.owner.removeprefix(_FRONT))) is not None
+                and (node := ctx.bix.nodes.get(answer.owner)) is not None
                 and (current := _now(ctx, node)) is not None
             }
             if previous:
@@ -1155,7 +1178,7 @@ def _confirm_receivers(
 
     for path, sites in pending.items():
         for (_, _, name), hits in sites.items():
-            wanted[path][name].update(_FRONT + owners[sid][0] for sid, *_ in hits)
-    observe_members(ts_alone(ctx.base.graph), laid_out(ctx.base), wanted, observe, sites=pending, narrow=False)
+            wanted[path][name].update(owners[sid][0] for sid, *_ in hits)
+    observe_members(base, wanted, observe, sites=pending, narrow=False)
     for sid, path, line, _ in unresolved:
         result[sid].open.add((path, line))

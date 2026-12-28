@@ -493,6 +493,29 @@ def test_one_selector_answers_every_target_as_select_tests_does(shop_both) -> No
             assert _key(selector.select([t])) == _key(select_tests(mem, [t], roots=roots, read_text=read_text)), (t.id, roots)
 
 
+def test_one_target_does_not_track_origins_for_the_walk(shop_both, monkeypatch: pytest.MonkeyPatch) -> None:
+    from code_intel.advanced import tests_for as tf
+
+    _, view, graph, repo = shop_both
+    targets = _shop_targets(view, graph)
+    cart = next(target for target in targets if target.kind == "Class" and target.name == "Cart")
+    origins = tf._note_origins
+    calls = 0
+
+    def counted(*args, **kwargs) -> None:
+        nonlocal calls
+        calls += 1
+        origins(*args, **kwargs)
+
+    monkeypatch.setattr(tf, "_note_origins", counted)
+    selector = Selector(view, roots={"": repo})
+    hits = selector.select([cart])
+    assert hits and {hit.target for hit in hits} == {cart.id}
+    assert calls == 0
+    assert selector.select(targets)
+    assert calls > 0
+
+
 def test_a_selector_normalizes_each_test_name_once_across_targets(shop_both, monkeypatch) -> None:
     from code_intel.advanced import tests_for
 
@@ -891,6 +914,56 @@ def test_a_review_of_several_changed_symbols_reads_each_link_once(git_repo, monk
         repo.write("tests/test_total.py", "from shop import total\n\n\ndef test_total():\n    assert total()\n")
         later = Index.of(sides.at(repo.commit("a test of the total")))
         assert later.tests_reaching("shop.py:price0:Function") == ["tests/test_total.py::test_total", "tests/test_shop.py::test_bill"]
+
+
+def test_mention_groups_scan_the_words_of_a_file_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    graph = KnowledgeGraph()
+    path = "client.ts"
+    file = Node(f"{path}:{path}:File", path, NodeKind.FILE, path)
+    caller = Node(f"{path}:update:Function", "update", NodeKind.FUNCTION, path, start_line=1, end_line=8)
+    graph.add_node(file)
+    graph.add_node(caller)
+    classes = [Node(f"{name}.ts:{name}:Class", name, NodeKind.CLASS, f"{name}.ts") for name in ("Counter", "Café", "$Counter")]
+    for cls in classes:
+        graph.add_node(cls)
+        graph.add_edge(Edge(file.id, cls.id, EdgeType.IMPORTS))
+    text = "\nfunction update() {\n  // Café\n  from Counter\n  const value = $Counter;\n  Café(); Café();\n}"
+    source = Source(read_text=lambda requested: text if requested == path else None)
+    scans: Counter[str] = Counter()
+    lines = source.lines
+
+    def counted(requested: str) -> list[str]:
+        scans[requested] += 1
+        return lines(requested)
+
+    monkeypatch.setattr(source, "lines", counted)
+    view = MemoryView(graph)
+    counter, cafe, dollar = view.infos(cls.id for cls in classes).values()
+    mentions = _Mentions(view, source)
+    assert mentions.referrers_of([counter]) == [(caller.id, counter.id)]
+    assert mentions.referrers_of([cafe]) == [(caller.id, cafe.id)]
+    assert scans[path] == 1
+    assert set(mentions._words[path]) == {"Counter", "Café"}
+    # The longer signed name consumes the shorter ordinary name when both are in the same group.
+    assert _Mentions(view, source).referrers([counter, dollar]) == [(caller.id, dollar.id)]
+
+
+def test_memory_view_constructs_each_node_info_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    graph = KnowledgeGraph()
+    root = Node("shop.py:shop.py:File", "shop.py", NodeKind.FILE, "shop.py")
+    graph.add_node(root)
+    constructed: Counter[str] = Counter()
+
+    def counted(**fields) -> NodeInfo:
+        constructed[fields["id"]] += 1
+        return NodeInfo(**fields)
+
+    monkeypatch.setattr(graphview, "NodeInfo", counted)
+    view = MemoryView(graph)
+    saved = view.infos([root.id])
+    expected = saved.pop(root.id)
+    assert view.infos([root.id, "missing", root.id]) == {root.id: expected}
+    assert constructed == {root.id: 1}
 
 
 def test_links_that_are_kept_are_given_as_they_were_found(shop_both) -> None:

@@ -512,6 +512,16 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Agent review JSON still reports deleted Go constants and variables that other files use, even after the same finding has appeared in the agent’s leads.
+- Reviews that recheck removed TypeScript members reuse cached graphs and read files directly from each revision, reducing the wait before the agent starts.
+- **After an edit, calls through a Python name that several files hand on lead where a full build has them.** With `try: from a import x`,
+  `except ImportError: from b import x`, where `a` itself takes `x` from another module, calls through `x` could be gone after an edit of a file near
+  it. They could also stay at the old place: when the edit was made several files away, or when `a` was edited together with the file that it takes `x`
+  from. And files that saw nothing new were read again. Each graph is built anew once.
+- **A review by Codex that you read in the terminal ends when the model is through.** Since the JSON has what code-intel's own checks find, every such
+  review ran them beside the model and waited for them to their end, though the text shows nothing of them. They run for `--format json` and `--out` alone now.
+- Large reviews count common removed names without keeping every matching line, so they can report exact counts with less work.
+- Large reviews search settings faster by looking for names the review uses, counting family evidence by block, and batching related-type searches.
 - Review reports when a TypeScript class lacks a newly required member after the old member is removed, or keeps an explicit override after every base loses the member. The finding names the missing member and points to the class or override.
 - Large projects spend less time checking which symbols settings files and Next.js keep alive and finding Next.js routes.
 - Python reviews stop reporting a newly written raise as a new exception. Inlining a helper's raise no longer produces that claim in findings or model context.
@@ -2164,6 +2174,10 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **In a large project a review by Codex that you read in the terminal asks the model sooner.** Before, it first worked out which code of the whole
+  project is not used, and only `--format json` and `--out` say that. Now it does so for these alone. A graph that is kept without it is finished
+  when somebody asks for more, and need not be built again.
+- Reviews select tests faster when many changed symbols reach the same code.
 - Builds and updates reuse route matches for repeated requests and compare shared route text once, so projects with many API routes spend less time linking client calls to server handlers.
 - **The code of the review by Codex in two steps is gone.** A review by Codex with the code graph is one agent that searches it, and `code-intel review` did not start the two steps any more. Two sentences read differently: a review that ended because it had
   used up what it may cost said "were used up", and says "was used up" now; and where the code graph could not be built, the note says why, also in a review of more than two minutes, where it could say that the graph was not ready in time. `python -m code_intel.review.flows`, which made the review in two steps, names the program that makes it now.

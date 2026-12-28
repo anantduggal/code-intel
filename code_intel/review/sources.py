@@ -10,8 +10,11 @@ import atexit
 import os
 import subprocess
 import threading
+from collections import defaultdict
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
+from functools import cached_property
 from pathlib import Path
 from typing import Self
 from weakref import WeakKeyDictionary
@@ -20,8 +23,8 @@ from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.review.children import Children, current, run_git, start_git
 from pipeline.languages.of_file import LANGUAGE
-from pipeline.repo_files import RepoReads
-from pipeline.scan import read_file
+from pipeline.repo_files import RepoReads, RepositoryFiles, folded
+from pipeline.scan import _same_file, read_file
 from pipeline.source import source_utf8
 
 WORKTREE = "WORKTREE"
@@ -177,6 +180,72 @@ class Snapshot:
         if lineno is None or not (1 <= lineno <= len(ls)):
             return ""
         return ls[lineno - 1]
+
+
+class SnapshotFiles(RepositoryFiles):
+    """The side's file names and contents, even if its graph came from the cache."""
+
+    def __init__(self, snapshot: Snapshot) -> None:
+        super().__init__(snapshot.root)
+        self.snapshot = snapshot
+        self.files = frozenset(snapshot.files)
+
+    def _relative(self, path: Path) -> str:
+        return os.path.relpath(path, self.root)
+
+    @cached_property
+    def _folds_names(self) -> bool:
+        # Use the archive's volume semantics without consulting the working tree.
+        parent = self.root.parent
+        alternative = parent.with_name(parent.name.swapcase())
+        return alternative != parent and _same_file(str(parent), str(alternative))
+
+    @cached_property
+    def _file_spellings(self) -> dict[str, str]:
+        return {folded(name): name for name in sorted(self.files)} if self._folds_names else {}
+
+    @cached_property
+    def _folder_spellings(self) -> dict[str, str]:
+        return {folded(name): name for name in sorted(self._children)} if self._folds_names else {}
+
+    def _file_name(self, name: str) -> str | None:
+        return name if name in self.files else self._file_spellings.get(folded(name))
+
+    def _folder_name(self, name: str) -> str | None:
+        return name if name == "." or name in self._children else self._folder_spellings.get(folded(name))
+
+    @cached_property
+    def _children(self) -> dict[str, list[str]]:
+        children: dict[str, list[str]] = defaultdict(list)
+        for path in self.files:
+            folder, name = os.path.split(path)
+            children[folder or "."].append(name)
+            while folder:
+                folder = os.path.dirname(folder)
+                key = folder or "."
+                if key in children:
+                    break
+                children[key] = []
+        return children
+
+    def is_file(self, path: Path) -> bool:
+        return self._file_name(self._relative(path)) is not None
+
+    def is_dir(self, path: Path) -> bool:
+        return self._folder_name(self._relative(path)) is not None
+
+    def glob(self, folder: Path, pattern: str) -> Iterable[Path]:
+        name = self._folder_name(self._relative(folder))
+        return () if name is None else (folder / child for child in self._children.get(name, ()) if fnmatchcase(child, pattern))
+
+    def source(self, name: str) -> bytes | None:
+        actual = self._file_name(name)
+        return self.snapshot.source(actual) if actual is not None else None
+
+    def read_text(self, path: Path, errors: str = "strict") -> str:
+        if (raw := self.source(self._relative(path))) is None:
+            raise FileNotFoundError(path)
+        return raw.decode("utf-8", errors=errors).replace("\r\n", "\n").replace("\r", "\n")
 
 
 #: blob readers kept open, one per (repository, commit): a review reads two sides, a gate a few reviews at once. Past

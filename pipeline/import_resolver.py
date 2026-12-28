@@ -11,10 +11,11 @@ import functools
 import hashlib
 import logging
 import sys
-from collections.abc import Collection, Generator, Iterable, Iterator
+from collections import defaultdict
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import tree_sitter_python
 from tree_sitter import Language, Parser
@@ -34,6 +35,9 @@ from pipeline.source import read_source, written_at
 from pipeline.symbol_table import SymbolTable
 
 logger = logging.getLogger(__name__)
+
+#: In a file's digest by name (``KnowledgeGraph.import_digests``): its star imports, which bind names that nobody lists.
+STAR = "*"
 
 PY_LANGUAGE = Language(tree_sitter_python.language())
 _MODULE_PARSER = Parser(PY_LANGUAGE)
@@ -146,7 +150,7 @@ def resolve_imports(
     # Pass 1b: extract raw imports from all files
     # Prefer pre-cached metadata from parser (no file re-read); fall back to disk
     all_imports: list[RawImport] = []
-    # file -> the __init__.py files its imports were looked up in, and the folders of which it matters whether they are packages
+    # file -> the files its imports were looked up in and followed through, and the folders of which it matters whether they are packages
     sources: dict[str, set[str]] = {}
     cache_hits = 0
     for node in graph.iter_nodes():
@@ -158,12 +162,8 @@ def resolve_imports(
             for key in ("unbound_imports", "import_choices", "imported_twice", OWN_IMPORTS):  # this resolution finds them again
                 node.metadata.pop(key, None)
         sources[node.file_path] = set()
-        if node.metadata and "py_imports" in node.metadata:
-            imports = _build_raw_imports_from_metadata(node.file_path, node.metadata["py_imports"])
-            cache_hits += 1
-        else:
-            imports = _extract_imports_from_file(node.file_path, repo_path)
-        all_imports.extend(imports)
+        cache_hits += bool(node.metadata and "py_imports" in node.metadata)
+        all_imports.extend(_imports_of(node, repo_path))
     logger.info(
         "Import extraction: %d files from metadata cache, %d from disk, %d total imports",
         cache_hits, len(all_imports) - cache_hits, len(all_imports),
@@ -176,17 +176,9 @@ def resolve_imports(
     # ``_C``: its edge stays (storage keeps one edge per pair; the tracer reads both).
     external_modules: dict[str, Node] = {}
     module_scope_pairs: dict[tuple[str, str, str | None], Edge] = {}
-    choices = _ImportChoices(graph)
-    bound: dict[str, list[str]] = {path: [] for path in sources}  # file -> all that a reader of its imports can see
-    ways: dict[tuple[str, str], list[dict[str, object]]] = {}  # (file, target) -> how the file imports it
-    in_order = _with_star_names(sorted(all_imports, key=lambda i: i.deferred), modules, repo_path, sources)
-    for imp in (single for each in in_order for single in modules.name_by_name(each)):
-        if imp.is_star:
-            found_in = modules.find(imp.source_file, imp.dot_count, imp.module_path)
-            bound[imp.source_file].append(repr(("*", imp.dot_count, imp.module_path, found_in)))  # what a reader's lookup follows
-        if imp.is_star and not imp.imported_names:
-            continue
-        edges = []
+
+    def leads_of(imp: RawImport) -> Iterator[_Lead]:
+        """What an import leads to, in each module that it may be."""
         options, certain = modules.options(imp.source_file, imp.dot_count, imp.module_path, _only_name(imp))
         for nth, module in enumerate(options):
             here = module in modules.files or not imp.is_star
@@ -196,8 +188,40 @@ def resolve_imports(
                 found = [
                     replace(edge, confidence=min(edge.confidence, MAY_RUN)) for edge in found if "name_without_node" not in edge.metadata
                 ]
-            choices.add(imp if nth == 0 else replace(imp, branch=True), found, modules.files.get(module), certain)
-            edges += found
+            yield _Lead(imp if nth == 0 else replace(imp, branch=True), found, modules.files.get(module), certain)
+
+    by_stars: _ByStars = defaultdict(dict)
+
+    def of_another(node: Node) -> list[_Lead]:
+        """What the imports of a file lead to that is not resolved now."""
+        read, reexports.read = reexports.read, set()  # this is no reading of the file that asks
+        own = sorted(_imports_of(node, repo_path), key=lambda i: i.deferred)
+        in_order = _with_star_names(own, modules, repo_path, by_stars)
+        found = [
+            lead
+            for each in in_order
+            for imp in modules.name_by_name(each)
+            if imp.imported_names or not imp.is_star
+            for lead in leads_of(imp)
+        ]
+        reexports.read = read
+        return found
+
+    choices = _ImportChoices(graph, sources, of_another, by_stars)
+    # file -> all that a reader of its imports can see, by the name that he sees it by
+    bound: dict[str, dict[str, list[str]]] = {path: defaultdict(list) for path in sources}
+    ways: dict[tuple[str, str], list[dict[str, object]]] = {}  # (file, target) -> how the file imports it
+    in_order = _with_star_names(sorted(all_imports, key=lambda i: i.deferred), modules, repo_path, by_stars)
+    for imp in (single for each in in_order for single in modules.name_by_name(each)):
+        if imp.is_star:
+            found_in = modules.find(imp.source_file, imp.dot_count, imp.module_path)
+            bound[imp.source_file][STAR].append(repr((imp.dot_count, imp.module_path, found_in)))  # what a reader's lookup follows
+        if imp.is_star and not imp.imported_names:
+            continue
+        edges = []
+        for lead in leads_of(imp):
+            choices.add(lead)
+            edges += lead.edges
         sources[imp.source_file] |= reexports.take() | modules.deciding(imp.source_file, imp.dot_count, imp.module_path)
         if imp.is_star:  # the names it binds are looked up when one is used (``_ClassResolver.star_member``)
             continue
@@ -218,29 +242,36 @@ def resolve_imports(
             graph.add_edge(edge)
             leads = {key: value for key, value in edge.metadata.items() if key not in ("call_at", "places")}  # where it leads, not where it stands
             named = edge.metadata.get("name_without_node")
+            told = [repr((edge.target_id, edge.confidence, sorted(leads.items())))]
             if named and graph.get_node(variable_id(edge.target_id.rsplit(":", 2)[0], named)) is not None:
-                bound[imp.source_file].append(named)  # no link leads to a variable, but who reads this import finds it
-            bound[imp.source_file].append(repr((edge.target_id, edge.confidence, sorted(leads.items()))))
+                told.append(named)  # no link leads to a variable, but who reads this import finds it
+            names = {name.partition(".")[0] for name, _ in import_bindings(edge, choices.files)}
+            for name in names or {edge.metadata.get("alias") or named or imp.module_path.partition(".")[0]}:
+                bound[imp.source_file][name] += told
             way = {key: value for key, value in leads.items() if key != "name_without_node"}
             if "name_without_node" not in edge.metadata and way not in (known := ways.setdefault(pair[:2], [])):
                 known.append(way)
-    for path, names in choices.record().items():
-        bound[path].append(repr(sorted(names.items())))
+    for path, several in choices.record().items():
+        for name, found in several.items():
+            bound[path][name].append(repr(found))
     for (file_id, target), known in ways.items():
         file_node = graph.get_node(file_id)
         if len(known) > 1 and file_node is not None:  # storage keeps one edge per (file, target)
             file_node.metadata = file_node.metadata or {}
             file_node.metadata.setdefault("imported_twice", []).extend([target, way] for way in known)
     for path, own in choices.record_own().items():  # without their lines: a line more above them changes nothing for a reader
-        bound[path].append(repr([rest for _, *rest in own]))
+        for _, name, *rest in own:
+            bound[path][name.partition(".")[0]].append(repr((name, rest)))
+    for path, read in sources.items():
+        read.update(*by_stars.get(path, {}).values())
     _keep_import_sources(graph, sources)
     for path, seen in bound.items():
-        graph.set_import_digest(path, hashlib.sha256("\n".join(sorted(seen)).encode()).hexdigest()[:16])
+        graph.set_import_digest(path, {name: hashlib.sha256("\n".join(sorted(told)).encode()).hexdigest()[:16] for name, told in sorted(seen.items())})
 
     return graph
 
 
-def _with_star_names(imports: list[RawImport], modules: ModuleFiles, repo_path: Path, sources: dict[str, set[str]]) -> Iterator[RawImport]:
+def _with_star_names(imports: list[RawImport], modules: ModuleFiles, repo_path: Path, by_stars: _ByStars) -> Iterator[RawImport]:
     """The imports, a star import at module scope with the names it binds, so that it is a choice for each like a named
     import. One whose module cannot be read may bind any name that another star import of the file does. Where every
     import on the way runs there is no choice: the names are looked up when one is used."""
@@ -249,8 +280,9 @@ def _with_star_names(imports: list[RawImport], modules: ModuleFiles, repo_path: 
     unsure: set[str] = set()  # the files in which one of them may not bind what its text says
     for imp in imports:
         if imp.is_star and not imp.deferred:
-            given = star_names.of(modules.find(imp.source_file, imp.dot_count, imp.module_path))
-            sources[imp.source_file] |= given.read
+            given = star_names.of(module := modules.find(imp.source_file, imp.dot_count, imp.module_path))
+            if module is not None:
+                by_stars[imp.source_file][module] = given.read
             _, certain = modules.options(imp.source_file, imp.dot_count, imp.module_path)
             if imp.branch or given.branched or not given.all_known or not certain:
                 unsure.add(imp.source_file)
@@ -324,25 +356,51 @@ class _StarNames:
         return _Given(frozenset(n for n in names if scope.gives(n)), all_known, read, branched)
 
 
+class _Lead(NamedTuple):
+    """An import, the edges it resolved to in one module that it may be, the file of that module, and whether it is certain that it is this one."""
+
+    imp: RawImport
+    edges: list[Edge]
+    module_file: str | None
+    certain: bool
+
+
+#: File -> each module that it has a star import of -> that and all those that give it names by star imports of their own.
+_ByStars = dict[str, dict[str, frozenset[str]]]
+#: What an import binds a name to, and the (file, name) it takes there when that is in the repository.
+_Taken = tuple[ImportChoice, tuple[str, str] | None]
+
+
 class _ImportChoices:
     """What a module-level name may be when imports in branches bind it too (``try`` / ``except ImportError``, ``if`` /
     ``else``). Which of them runs last is not told by the source, so none is picked: each is a choice. An import outside
     any branch settles the name again, but one of a name that has choices in its own module takes them all. A name that is
-    only possibly from a file has choices too, if only one."""
+    only possibly from a file has choices too, if only one.
 
-    def __init__(self, graph: KnowledgeGraph) -> None:
-        self._graph = graph
-        self._files = {n.file_path: n.id for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
-        # (file, name) -> each import that may bind it, with the (file, name) it takes when that is in the repository
-        self._bound: dict[tuple[str, str], list[tuple[ImportChoice, tuple[str, str] | None]]] = {}
+    What is noted of a file is the same whichever files are resolved with it (the keys of *read*): of the imports of all others that a name is
+    followed into, *of_another* says where they lead. *read* gets, for each file, those that its names are followed through, and those that one
+    of these has a star import of (*by_stars*), which can give the name after an edit: else nobody behind them is asked about it."""
+
+    def __init__(
+        self, graph: KnowledgeGraph, read: dict[str, set[str]], of_another: Callable[[Node], list[_Lead]], by_stars: _ByStars
+    ) -> None:
+        self._graph, self._here, self._read, self._of_another, self._by_stars = graph, read.keys(), read, of_another, by_stars
+        self._looked_into = set(read)
+        self.files = {n.file_path: n.id for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
+        # (file, name) -> each import at module scope that may bind it, with the (file, name) it takes when that is in the repository
+        self._bound: dict[tuple[str, str], list[_Taken]] = {}
         self._unsure: set[tuple[str, str]] = set()
+        # file -> each import in a function or a class body: the name, what it binds, whether it is certain, and whether it stands in a branch
+        self._deferred: dict[str, list[tuple[str, _Taken, bool, bool]]] = {}
+        # (file, name) -> what the module hands on under the name, in source order, and whether one of it is only possibly the module
+        self._handed_on: dict[tuple[str, str], tuple[list[_Taken], bool]] = {}
         # file -> (line, name) of each import in a function or a class body, what it binds, and whether it is certain
         self._late: dict[str, list[tuple[int, str, ImportChoice, tuple[str, str] | None, bool]]] = {}
 
-    def add(self, imp: RawImport, edges: list[Edge], module_file: str | None, certain: bool) -> None:
-        """Take in one import of a file, in source order: the edges it resolved to, and the file of its module. *certain*:
-        that it is this module."""
-        targets = {name: target for edge in edges for name, target in import_bindings(edge, self._files)}
+    def add(self, lead: _Lead) -> None:
+        """Take in one import of a file, in source order."""
+        imp, edges, module_file, certain = lead
+        targets = {name: target for edge in edges for name, target in import_bindings(edge, self.files)}
         if imp.deferred and imp.import_style == "import":  # ``import shop.a`` binds ``shop``, and ``shop.a`` is known by it
             for name in {imp.module_path.split(".", 1)[0]: None, **targets} if not imp.imported_names else ():
                 choice = ImportChoice(target=targets.get(name), module=imp.module_path)
@@ -355,8 +413,9 @@ class _ImportChoices:
             key = (imp.source_file, alias or name)
             if imp.deferred and (imp.imported_names or imp.import_style != "import"):
                 self._late.setdefault(imp.source_file, []).append((imp.line, alias or name, choice, taken, certain))
-            if imp.deferred and ((key in self._bound and key not in self._unsure) or (certain and not self._open(choice, taken))):
-                continue  # the module's own import of the name is the one, or the edge says it all
+            if imp.deferred:
+                self._deferred.setdefault(imp.source_file, []).append((alias or name, (choice, taken), certain, imp.branch))
+                continue
             found = self._bound.setdefault(key, [])
             if not imp.branch:
                 found.clear()
@@ -368,13 +427,17 @@ class _ImportChoices:
     def record(self) -> dict[str, dict[str, list[ImportChoice]]]:
         """Keep on each File the names with several choices, and return them by file."""
         several: dict[str, dict[str, list[ImportChoice]]] = {}
-        for (path, name), bound in self._bound.items():
-            followed = [self._followed(choice, taken) for choice, taken in reversed(bound)]
+        in_functions = ((path, each[0]) for path in self._here for each in self._deferred.get(path, ()))
+        here = [*dict.fromkeys([*self._bound, *in_functions])]
+        self._settle(here)
+        for path, name in here:
+            bound, unsure = self._last((path, name))
+            followed = [self._followed(*taken, self._read[path]) for taken in bound]
             distinct = {choice["target"] or choice["module"]: choice for found, _ in reversed(followed) for choice in reversed(found)}
-            if len(distinct) > 1 or (path, name) in self._unsure or any(unsure for _, unsure in followed):
+            if len(distinct) > 1 or unsure or any(maybe for _, maybe in followed):
                 several.setdefault(path, {})[name] = list(reversed(distinct.values()))
         for path, names in several.items():
-            node = self._graph.get_node(self._files.get(path, ""))
+            node = self._graph.get_node(self.files.get(path, ""))
             if node is not None:
                 node.metadata = {**(node.metadata or {}), "import_choices": names}
         return several
@@ -383,46 +446,75 @@ class _ImportChoices:
         """Keep on each File what the imports in its functions and class bodies bind (``OWN_IMPORTS``), and return it by file: [line, name,
         all that the name may be, whether it is that for certain]."""
         own: dict[str, list[Any]] = {}
-        for path, late in self._late.items():
-            for line, name, choice, taken, certain in late:
-                found, unsure = self._followed(choice, taken)
+        for path in [path for path in self._here if path in self._late]:
+            for line, name, choice, taken, certain in self._late[path]:
+                found, unsure = self._followed(choice, taken, self._read[path])
                 is_open = unsure or len(found) > 1
                 own.setdefault(path, []).append([line, name, found if is_open else [choice], certain and not is_open])
-            node = self._graph.get_node(self._files.get(path, ""))
+            node = self._graph.get_node(self.files.get(path, ""))
             if node is not None:
                 node.metadata = {**(node.metadata or {}), OWN_IMPORTS: own[path]}
         return own
 
     def _open(self, choice: ImportChoice, taken: tuple[str, str] | None) -> bool:
-        found, unsure = self._followed(choice, taken)
+        found, unsure = self._followed(choice, taken, set())
         return unsure or len(found) > 1
 
-    def _followed(self, choice: ImportChoice, taken: tuple[str, str] | None) -> tuple[list[ImportChoice], bool]:
+    def _followed(self, choice: ImportChoice, taken: tuple[str, str] | None, through: set[str]) -> tuple[list[ImportChoice], bool]:
         """What an import of ``taken`` may bind, followed from module to module, each looked at once; and whether one on the
-        way is only possibly the module."""
+        way is only possibly the module. *through* gets the files on the way."""
         found: dict[str, ImportChoice] = {}
         unsure = False
-        todo, seen = [(choice["target"], taken)], {taken}
+        todo, seen = [(choice["target"], taken)], {taken: None}
         while todo:
             target, key = todo.pop()
-            further = self._last(key) if key is not None else []
-            unsure = unsure or key in self._unsure or (len(further) == 1 and key not in self._bound)
+            further, maybe = self._last(key) if key is not None else ([], False)
+            unsure = unsure or maybe
             if not further:
                 found.setdefault(target or choice["module"], ImportChoice(target=target, module=choice["module"]))
             for there, after in reversed(further):
                 if after is None or after not in seen:
-                    seen.add(after)
+                    seen[after] = None
                     todo.append((there["target"] or (target if len(further) == 1 else None), after))
+        by_stars = set[str]()
+        for path in (key[0] for key in seen if key is not None):
+            through.add(path)
+            for module, read in self._by_stars.get(path, {}).items():
+                if module not in by_stars:  # else all behind it came with it
+                    by_stars |= read
+        through |= by_stars
         return list(found.values()) or [choice], unsure
 
-    def _last(self, key: tuple[str, str]) -> list[tuple[ImportChoice, tuple[str, str] | None]]:
-        """The choices of a name in its module, the last in the source first, and the (file, name) each takes."""
-        if key in self._bound:
-            return self._bound[key][::-1]
-        # no import binds it, or an update that did not resolve this file again
-        node = self._graph.get_node(self._files.get(key[0], ""))
-        choices = ((node.metadata or {}).get("import_choices") or {}).get(key[1]) if node is not None else None
-        return [(choice, None) for choice in choices or ()]
+    def _last(self, key: tuple[str, str]) -> tuple[list[_Taken], bool]:
+        """What a module hands on under a name, the last in the source first, and whether one of it is only possibly the module."""
+        handed_on, unsure = self._handed_on[key]
+        return handed_on[::-1], unsure
+
+    def _settle(self, todo: list[tuple[str, str]]) -> None:
+        """Find out what is handed on under these names, and under all those that they can lead to. What a function imports counts if it can be
+        several things, and that depends on what the others hand on. So those of all of them are gone through file by file, as a whole build does it: each
+        sees what the functions of the files before it import, and of the files after it only what stands outside of functions."""
+        todo = [*todo]
+        while todo:
+            if (one := todo.pop()) in self._handed_on:
+                continue
+            path, name = one
+            if path not in self._looked_into:
+                self._looked_into.add(path)
+                if (node := self._graph.get_node(self.files.get(path, ""))) is not None:
+                    for lead in self._of_another(node):
+                        self.add(lead)
+            self._handed_on[one] = self._bound.get(one, []), one in self._unsure
+            late = (taken for each, taken, _, _ in self._deferred.get(path, ()) if each == name)
+            todo += [after for _, after in (*self._bound.get(one, ()), *late) if after is not None]
+        for path in sorted({path for path, _ in self._handed_on}):
+            for name, taken, certain, branch in self._deferred.get(path, ()):
+                if (one := (path, name)) not in self._handed_on:
+                    continue
+                found, unsure = self._handed_on[one]
+                if (found and not unsure) or (certain and not self._open(*taken)):
+                    continue  # the module's own import of the name is the one, or the edge says it all
+                self._handed_on[one] = [*(found if branch else ()), taken], (unsure and branch) or not certain
 
 
 def _record_unbound(graph: KnowledgeGraph, edge: Edge, imp: RawImport) -> None:
@@ -880,6 +972,12 @@ def _directory_distance(file_a: str, file_b: str) -> int:
 # ---------------------------------------------------------------------------
 # Import metadata deserialization (from parser cache)
 # ---------------------------------------------------------------------------
+
+
+def _imports_of(node: Node, repo_path: Path) -> list[RawImport]:
+    if node.metadata and "py_imports" in node.metadata:
+        return _build_raw_imports_from_metadata(node.file_path, node.metadata["py_imports"])
+    return _extract_imports_from_file(node.file_path, repo_path)
 
 
 def _build_raw_imports_from_metadata(file_path: str, py_imports: list[dict]) -> list[RawImport]:

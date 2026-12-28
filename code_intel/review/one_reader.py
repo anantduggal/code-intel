@@ -300,9 +300,12 @@ def review(
     strict: bool = False,
     source: str | None = None,
     rules_off: Collection[str] = (),
+    with_checks: bool = True,
 ) -> Flows:
     """The review. Where the graph cannot be built, the model has the pull request alone, and that is told. *source*: where what the author *says* stands,
-    if it is to be checked against the change. *rules_off*: the rules whose findings the agent does not get to check."""
+    if it is to be checked against the change. *rules_off*: the rules whose findings the agent does not get to check. *with_checks*: somebody reads what
+    code-intel's own checks say of the change, so they run beside the agent and are waited for. They alone ask who is dead in the project: without them
+    nobody looks for that, and the agent begins sooner."""
     begun, stopped, failed = time.perf_counter(), Children(), list[str]()
     known: dict[str, Any] = {}
     with (
@@ -321,7 +324,7 @@ def review(
 
         why = ""
         try:
-            report, _ = end.enter_context(graphs(repo, base, head, cache, at_once))
+            report, _ = end.enter_context(graphs(repo, base, head, cache, at_once, judged=with_checks))
         except NothingToRead:  # nobody is asked, so nobody waits for the graphs
             report = known["report"]
         except Exception as exc:
@@ -356,7 +359,7 @@ def review(
         def checks() -> dict[str, Any]:
             return examined(report, parse(says, source) if source is not None else None, rules_off)
 
-        checked = seen.submit(checks) if ctx is not None else None  # the last: no answer to the agent waits for it
+        checked = seen.submit(checks) if with_checks and ctx is not None else None  # the last: no answer to the agent waits for it
 
         def checks_say(seconds: float) -> dict[str, Any] | None:
             """The end of what is looked up beside the agents, which has some *seconds* more. The checks are waited for to their end, as in every other review:

@@ -85,11 +85,17 @@ def left_after(question: int) -> int:
 
 @contextmanager
 def graphs(
-    repo: Path, base: str, head: str, cache: Path | None = None, at_once: Callable[[Report, str], None] = lambda _report, _change: None
+    repo: Path,
+    base: str,
+    head: str,
+    cache: Path | None = None,
+    at_once: Callable[[Report, str], None] = lambda _report, _change: None,
+    judged: bool = True,
 ) -> Iterator[tuple[Report, str]]:
     """Both sides of the change, and its text. They stay as they are now while they are asked, also where somebody goes on writing in the open
     files. No check of the review is run: the agent looks for itself. Both graphs live until it ends, so Python's collector does not walk
-    them again and again, in the middle of an answer. *at_once* hears of the change before they are built."""
+    them again and again, in the middle of an answer. *at_once* hears of the change before they are built. *judged*: see
+    :meth:`code_intel.review.snapshot.SnapshotBuilder.at`; the checks need it (:func:`code_intel.review.engine.examined`)."""
     repo = repo.resolve()
     with build_collection_interval(), SnapshotBuilder(repo, cache_dir=cache, log=say) as builder:
         if head == WORKTREE:
@@ -100,9 +106,9 @@ def graphs(
         at_once(report, text)
         if diff.files:
             say("the graphs of both sides")
-            before = builder.at(shas[0])
+            before = builder.at(shas[0], judged=judged)
             say("the graph of the base is there")
-            after = builder.at(shas[1], seed=before)
+            after = builder.at(shas[1], seed=before, judged=judged)
             say("the graph of the head is there")
             was, now = index_for(before, shas[0]), index_for(after, shas[1])
             parsed = coverage(diff, was, now)
@@ -172,7 +178,7 @@ class Flows:
     repeated_code: list[Candidate] = field(default_factory=list)
     ruled_out: list[dict[str, str]] = field(default_factory=list)  # what the agent took for a bug and dropped
     examined: dict[str, Any] | None = (
-        None  # what the checks and the graph say of the change (Report.examined); None: there was no graph, or a check broke
+        None  # what the checks and the graph say of the change (Report.examined); None: there was no graph, a check broke, or nobody reads it
     )
     unanswered: list[Issue] = field(default_factory=list)  # what the program is certain of and the agent said nothing of
 
@@ -682,6 +688,9 @@ def main(argv: list[str] | None, run: Callable[..., Flows], ask: Callable[..., l
     ap.add_argument("--question-only", action="store_true", help="print the questions and ask nobody")
     ap.add_argument("--checks-only", action="store_true", help="print what code-intel's own checks say of the change and ask nobody")
     ap.add_argument(
+        "--no-checks", action="store_true", help="leave out what code-intel's own checks say of the change, and do not wait for them"
+    )
+    ap.add_argument(
         "--rules-off",
         action="append",
         default=[],
@@ -712,6 +721,7 @@ def main(argv: list[str] | None, run: Callable[..., Flows], ask: Callable[..., l
                     )
                 return
             more = {"seconds": args.seconds, "out": args.out, "strict": args.strict, "source": args.source, "rules_off": args.rules_off}
+            more["with_checks"] = not args.no_checks
             found = run(repo, base, head, model, says=says, cache=args.cache, **more)
     except Exception as exc:
         why = str(exc) if isinstance(exc, Unread) else f"{type(exc).__name__}: {exc}"[:600]

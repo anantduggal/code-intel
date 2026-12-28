@@ -22,7 +22,7 @@ from pipeline.repo_files import RepoReads
 from pipeline.scan import build_scan_context, disabled_languages
 from pipeline.ts_real_paths import ts_source
 
-Loaded = tuple[KnowledgeGraph, RepoReads]
+Loaded = tuple[KnowledgeGraph, RepoReads, bool]  # and whether it says who is dead, as a review finds it out: no build does
 
 
 def kept_builds(
@@ -68,7 +68,7 @@ def kept_builds(
                 refuse(path.name)
                 return None
             graph = _read(path / DATABASE)
-            return (graph, notes) if graph is not None else None
+            return (graph, notes, False) if graph is not None else None
 
         yield path.name, differ, load
 

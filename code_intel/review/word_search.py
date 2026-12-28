@@ -54,14 +54,86 @@ def spelled(name: str) -> tuple[str, ...]:
 _WORDS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 
 
-def lines_spelled(folder: Path, head: str | None, names: Iterable[str], *paths: str) -> list[tuple[str, int, str]]:
-    """:func:`lines_with`, for *names* in whatever way their words are joined, and in capitals or not."""
+def spelled_groups(folder: Path, head: str | None, names: Iterable[str], *paths: str) -> Iterator[tuple[str, Iterator[tuple[int, bytes]]]]:
+    """Grouped raw rows for names with any casing or word separators."""
     wanted = sorted({"[-_]?".join(words) for name in names if (words := spelled(name))})
     if not wanted:
-        return []
+        return
     kind, before, after = ("-P", r"(?<!\w)", r"(?!\w)") if _knows_perl() else ("-E", "(^|[^[:alnum:]_])", "($|[^[:alnum:]_])")
     patterns = (arg for group in _fitting(wanted) for arg in ("-e", f"{before}({'|'.join(group)}){after}"))
-    return lines_matching(folder, head, ["-i", kind, *patterns], *paths)
+    yield from matching_groups(folder, head, ["-i", kind, *patterns], *paths)
+
+
+def groups_with(folder: Path, head: str | None, names: Iterable[str], *paths: str) -> Iterator[tuple[str, Iterator[tuple[int, bytes]]]]:
+    """:func:`lines_with` with the rows grouped by file and their text left as bytes."""
+    wanted = sorted(set(names))
+    if wanted:
+        yield from matching_groups(folder, head, _perl(wanted) if _knows_perl() else _extended(wanted), *paths)
+
+
+_GROUP_LINE = re.compile(rb"(\d+)\0([^\n]*)\n")
+
+
+def _group_lines(data: bytes, start: int, end: int) -> Iterator[tuple[int, bytes]]:
+    for row in _GROUP_LINE.finditer(data, start, end):
+        yield int(row[1]), row[2].removesuffix(b"\r")
+
+
+def _grep_groups(folder: Path, *args: str) -> Iterator[tuple[bytes, Iterator[tuple[int, bytes]]]]:
+    """One path per file. Read the first row's NUL before splitting its header so LF in a path still belongs to the path."""
+    data = git(folder, *args, ok=(0, 1), env=_ASCII_WORDS, binary=True, timeout=120)
+    assert isinstance(data, bytes)
+    start = 0
+    while start < len(data):
+        zero = data.index(b"\0", start)
+        name_end = data.rindex(b"\n", start, zero)
+        separator = data.find(b"\n\n", zero)
+        end = len(data) if separator == -1 else separator + 1
+        yield data[start:name_end], _group_lines(data, name_end + 1, end)
+        start = end + 1
+
+
+def matching_groups(
+    folder: Path, head: str | None, patterns: Iterable[str], *paths: str
+) -> Iterator[tuple[str, Iterator[tuple[int, bytes]]]]:
+    """Read a Git match by file. Callers can skip a file or consume its rows without decoding text."""
+    at = ["--no-index"] if head is None else ["--untracked"] if head == WORKTREE else []
+    rev = [head] if head is not None and head != WORKTREE else []
+    args = ("grep", "-z", "-n", "-I", "--heading", "--break", *patterns)
+    hidden = {os.fsencode(name) for name in hidden_files(folder)} if head == WORKTREE else set[bytes]()
+    before = f"{head}:".encode() if rev else b""
+    for path, rows in _grep_groups(folder, *args, *at, *rev, "--", *paths):
+        if path not in hidden:
+            yield path.removeprefix(before).decode(errors="replace"), rows
+    if hidden:
+        for path, rows in _grep_groups(folder, *args, "--cached", "--", *paths):
+            if path in hidden:
+                yield path.decode(errors="replace"), rows
+
+
+def locations_with(folder: Path, head: str | None, names: Iterable[str], *paths: str) -> dict[str, list[tuple[str, int]]]:
+    """One project search for the per-name locations of the requested names."""
+    wanted = sorted(set(names))
+    out: defaultdict[str, list[tuple[str, int]]] = defaultdict(list)
+    if not wanted:
+        return out
+    if all(re.fullmatch(r"[A-Za-z0-9_]+", name) for name in wanted):
+        patterns = _perl(wanted) if _knows_perl() else _extended(wanted)
+        for path, rows in matching_groups(folder, head, ("-o", *patterns), *paths):
+            seen: dict[str, int] = {}
+            for line, text in rows:
+                name = text.decode("ascii")
+                if seen.get(name) != line:
+                    seen[name] = line
+                    out[name].append((path, line))
+        return out
+    patterns_by_name = {name: re.compile(rb"(?<!\w)" + re.escape(os.fsencode(name)) + rb"(?!\w)") for name in wanted}
+    for path, rows in groups_with(folder, head, wanted, *paths):
+        for line, text in rows:
+            for name, pattern in patterns_by_name.items():
+                if pattern.search(text):
+                    out[name].append((path, line))
+    return out
 
 
 def lines_matching(folder: Path, head: str | None, patterns: Iterable[str], *paths: str) -> list[tuple[str, int, str]]:

@@ -9,7 +9,6 @@ from __future__ import annotations
 import posixpath
 from collections.abc import Iterator
 from enum import Enum
-from pathlib import Path
 
 from tree_sitter import Node
 
@@ -126,9 +125,9 @@ class Settings:
         return _imported(self.tree, name) in (("resolve", "join") if step is None else ("*",))
 
 
-def read_settings(root: Path, home: str, name: str) -> Settings:
+def read_settings(repository: repo_files.RepositoryFiles, home: str, name: str) -> Settings:
     """What the configuration file *name* in a folder exports."""
-    tree = tree_of(root, home, name)
+    tree = tree_of(repository, home, name)
     for statement in tree.named_children if tree is not None else ():
         value = None
         if statement.type == "export_statement" and any(c.type == "default" for c in statement.children):
@@ -154,11 +153,11 @@ def given_to(tree: Node | None, value: Node | None) -> Settings:
     return here._object(value) if value is not None else here
 
 
-def tree_of(root: Path, home: str, name: str) -> Node | None:
+def tree_of(repository: repo_files.RepositoryFiles, home: str, name: str) -> Node | None:
     for ending in ENDINGS:
-        path = root / home / f"{name}.{ending}"
-        if repo_files.is_file(root, path):
-            return parse_file(path.name, repo_files.read_text(root, path, errors="replace").encode()).tree.root_node
+        path = repository.root / home / f"{name}.{ending}"
+        if repository.is_file(path):
+            return parse_file(path.name, repository.read_text(path, errors="replace").encode()).tree.root_node
     return None
 
 

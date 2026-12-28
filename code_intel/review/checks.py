@@ -89,14 +89,23 @@ _COMMON_NAMES = frozenset({"get", "set", "run", "main", "call", "init", "load", 
                            "handle", "execute", "start", "stop", "reset", "clear", "copy", "value", "name", "data",
                            "items", "keys", "values", "append", "extend", "pop", "join", "split", "send", "emit"})
 _RECEIVER_TIERS = {"receiver_method"}
+_TEST_FOLDERS = ("tests", "test", "testing")
+_TEST_PREFIX = "test_"
+_TEST_SUFFIXES = ("_test.py", "_test.go", ".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx")
+_TEST_SUPPORT = "conftest.py"
+TEST_SEARCH_EXCLUDES = (
+    *(f":(exclude,glob)**/{folder}/**" for folder in _TEST_FOLDERS),
+    f":(exclude,glob)**/{_TEST_PREFIX}*",
+    *(f":(exclude,glob)**/*{ending}" for ending in _TEST_SUFFIXES),
+    f":(exclude,glob)**/{_TEST_SUPPORT}",
+)
 
 
 @lru_cache(maxsize=1 << 16)  # asked of each line that a search finds, and thousands of them stand in one file
 def is_test_path(path: str) -> bool:
     p = PurePosixPath(path)
-    return (any(part in ("tests", "test", "testing") for part in p.parts[:-1]) or p.name.startswith("test_")
-            or p.name.endswith(("_test.py", "_test.go", ".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx"))
-            or p.name == "conftest.py")
+    return (any(part in _TEST_FOLDERS for part in p.parts[:-1]) or p.name.startswith(_TEST_PREFIX)
+            or p.name.endswith(_TEST_SUFFIXES) or p.name == _TEST_SUPPORT)
 
 
 #: Decorators that make a function an entry point, by what calls it: a framework, not code the graph can see.
@@ -1363,6 +1372,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
     a model is asked (:class:`code_intel.review.ways.meant.Meant`): where the code does not say it, the line may use it, and is no error."""
     from code_intel.review.removed_uses import Verdict, passed_on, uses_left  # here: that module reads this one
     from code_intel.review.ts_member_uses import (  # uses the review snapshot and TypeScript call tracer
+        member_recheck,
         recheck_member_declarations,
         recheck_members,
     )
@@ -1408,8 +1418,9 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             (site.path, site.line): site for site in _text_references(ctx, bn, set(), limit=None)
             if site.line is not None and names_it.at(site.path, site.line)
         }
-    checked = recheck_members(ctx, ts_members, {sid: set(sites) for sid, sites in legacy.items()})
-    declaration_errors, uncertain_declarations = recheck_member_declarations(ctx, contracts)
+    with member_recheck(ctx) as read:
+        checked = recheck_members(ctx, ts_members, {sid: set(sites) for sid, sites in legacy.items()}, read)
+        declaration_errors, uncertain_declarations = recheck_member_declarations(ctx, contracts, read)
     findings.extend(declaration_errors)
     if checked:
         ctx.ts_member_breaks.clear()

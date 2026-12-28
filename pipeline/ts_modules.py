@@ -15,7 +15,7 @@ import os
 import posixpath
 import re
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -24,7 +24,7 @@ from typing import Any, NamedTuple
 import yaml
 
 from pipeline import repo_files
-from pipeline.languages.of_file import as_file_says, suffix
+from pipeline.languages.of_file import as_file_says, as_text_says, suffix
 from pipeline.ts_framework_paths import frameworks_of, options_of, project_of
 from pipeline.tsconfig import config_at, read_tsconfig, source_layout
 
@@ -78,8 +78,17 @@ def is_node_module(specifier: str) -> bool:
 class ModuleResolver:
     """Paths are relative to ``root``, in and out; ``files`` are the source files an import can lead to."""
 
-    def __init__(self, root: Path, files: Iterable[str]) -> None:
+    def __init__(
+        self,
+        root: Path,
+        files: Iterable[str],
+        *,
+        repository: repo_files.RepositoryFiles | None = None,
+        source: Callable[[str], bytes | None] | None = None,
+    ) -> None:
         self.root = Path(os.path.abspath(root))  # links kept: one may lead out
+        self.repository = repository or repo_files.RepositoryFiles(self.root)
+        self._source = source
         self.files = frozenset(files)
         self._programs = frozenset(f for f in self.files if not suffix(f))  # bin/www, whose first line names node
         self.folders = {folder for f in self.files for folder in _parents(f)}
@@ -109,7 +118,7 @@ class ModuleResolver:
         """*loaded_by* is ``require`` for a call of it, ``import`` for ``import()``, None for an import statement."""
         folder = posixpath.dirname(importing)
         if self._programs and specifier.startswith(".") and (path := _join(folder, specifier)) in self._programs:
-            if not _names_folder(specifier) and by_whole_name(as_file_says(self.root, importing)):
+            if not _names_folder(specifier) and by_whole_name(self._as_written(importing)):
                 return Resolved(path, "relative")
         if loaded_by is None and not specifier.startswith("."):
             loaded_by = self._statement_loads(importing)
@@ -191,10 +200,15 @@ class ModuleResolver:
                 return Resolved(hit.path, "cross_package", hit.guess) if hit is not None else None
         return Resolved(found, how) if found is not None else None
 
+    def _as_written(self, path: str) -> str:
+        if self._source is None:
+            return as_file_says(self.root, path)
+        return path if suffix(path) else as_text_says(path, self._source(path) or b"")
+
     def _statement_loads(self, importing: str) -> str | None:
         """How an import statement loads: as ``import``, or as the ``require`` it is compiled to; None when nothing says it
         (the tsconfig reference, ``module``: node16 and later follow the file's extension and the package's ``type``)."""
-        ending = suffix(as_file_says(self.root, importing))
+        ending = suffix(self._as_written(importing))
         if ending in (".mts", ".mjs", ".cts", ".cjs"):
             return "import" if ending.startswith(".m") else "require"
         folder = posixpath.dirname(importing)
@@ -245,10 +259,10 @@ class ModuleResolver:
         if folder not in self._projects:
             home, package = next(self._around(folder), ("", None))
             self._projects[folder] = project = (
-                project_of(self.root, home, folder) if package is not None and frameworks_of(package) else None
+                project_of(self.repository, home, folder) if package is not None and frameworks_of(package) else None
             )
             if package is not None and project is not None and project not in self._generated:
-                self._generated[project] = options_of(self.root, home, project, package, self.files)
+                self._generated[project] = options_of(self.repository, home, project, package, self.files)
         project = self._projects[folder]
         return self._generated[project] if project is not None else None
 
@@ -257,13 +271,14 @@ class ModuleResolver:
         if folder not in self._configs:
             found: list[dict[str, Any]] = []
             here = self.root / folder
-            nearest = next((here / n for n in ("tsconfig.json", "jsconfig.json") if repo_files.is_file(self.root, here / n)), None)
+            nearest = next((here / n for n in ("tsconfig.json", "jsconfig.json") if self.repository.is_file(here / n)), None)
             if nearest is not None:
-                config = read_tsconfig(self.root, nearest) or {}
+                config = read_tsconfig(self.root, nearest, repository=self.repository) or {}
                 found = [_options(config)]
                 for reference in config.get("references") or []:
                     path = nearest.parent / str(reference.get("path", "")) if isinstance(reference, dict) else nearest
-                    found.append(_options(read_tsconfig(self.root, config_at(path)) or {}))
+                    config_path = config_at(path, repository=self.repository)
+                    found.append(_options(read_tsconfig(self.root, config_path, repository=self.repository) or {}))
             elif folder:
                 found = self._written(posixpath.dirname(folder))
             self._configs[folder] = found
@@ -295,7 +310,7 @@ class ModuleResolver:
     def _package(self, folder: str) -> dict[str, Any] | None:
         if folder not in self._packages:
             try:
-                data = json.loads(repo_files.read_text(self.root, self.root / folder / "package.json").removeprefix("\ufeff"))
+                data = json.loads(self.repository.read_text(self.root / folder / "package.json").removeprefix("\ufeff"))
             except (OSError, ValueError):
                 data = None
             self._packages[folder] = data if isinstance(data, dict) else None
@@ -393,9 +408,7 @@ class ModuleResolver:
         if folder not in self._workspaces:
             declared: Any = None
             try:
-                declared = (yaml.safe_load(repo_files.read_text(self.root, self.root / folder / "pnpm-workspace.yaml")) or {}).get(
-                    "packages"
-                )
+                declared = (yaml.safe_load(self.repository.read_text(self.root / folder / "pnpm-workspace.yaml")) or {}).get("packages")
             except (OSError, yaml.YAMLError, AttributeError):
                 declared = (self._package(folder) or {}).get("workspaces")
             if isinstance(declared, dict):
@@ -572,8 +585,8 @@ class ModuleResolver:
             outputs, sources = [], set()
             for mount in ("", "frontend/"):  # a build may read this repository beside another one
                 repo_files.look_for_module(mount + (f"{home}/tsconfig" if home else "tsconfig"))
-            for path in sorted((self.root / home).glob("tsconfig.*json")):
-                pairs, common = source_layout(self.root, path.relative_to(self.root).as_posix(), self._in_order)
+            for path in sorted(self.repository.glob(self.root / home, "tsconfig.*json")):
+                pairs, common = source_layout(self.root, path.relative_to(self.root).as_posix(), self._in_order, repository=self.repository)
                 sources |= {inside for inside in [self._inside(common) if common is not None else None] if inside is not None}
                 for out, source in pairs:
                     folder, inside = self._inside(out), self._inside(source)

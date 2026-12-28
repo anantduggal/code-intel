@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-from code_intel.review import flows
+from code_intel.review import flows, word_search
 from code_intel.review.ways import settings
 from code_intel.review.ways.links import Around
 
@@ -78,6 +78,24 @@ def test_only_code_that_has_to_do_with_the_type_is_asked_about_its_new_field(pla
     assert [line for path, line, question in found if path == "scan.py" and "of Edges" in question] == lines, found
 
 
+def test_family_links_are_looked_up_only_for_blocks_with_two_neighbours(places_of, monkeypatch):
+    seen = set()
+    shares_type = settings._has_to_do_with
+
+    def checked(ix, links, family, block):
+        if block.path == "scan.py":
+            seen.add(block.of)
+        return shares_type(ix, links, family, block)
+
+    monkeypatch.setattr(settings, "_has_to_do_with", checked)
+    use = "from edges import Edges\n\n"
+    use += "".join(f"def read_{n}():\n    return dict({word}=1)\n\n" for n, word in enumerate(["leads", "target"] * 8))
+    use += "def both():\n    return dict(leads=1, target=2), Edges\n"
+    found = places_of({"edges.py": EDGES, "scan.py": use}, {"edges.py": EDGES + "        self.sure = 3\n"})
+    assert len(found) == 1 and "of Edges" in found[0][2]
+    assert seen == {"both"}
+
+
 def test_a_setting_is_found_in_every_spelling(places_of):
     cli = "import argparse\n\n\ndef parser():\n    p = argparse.ArgumentParser()\n    p.add_argument('--max-items')\n    return p\n"
     run = "import os\n\n\ndef run(args):\n    return args.no_capture or os.environ.get('NO_CAPTURE')\n"
@@ -86,6 +104,68 @@ def test_a_setting_is_found_in_every_spelling(places_of):
         {"cli.py": cli},
     )
     assert [row[:2] for row in found] == [("run.py", 5)] and "`--no-capture`, which the change takes away at cli.py:6" in found[0][2], found
+
+
+def test_each_setting_needs_its_own_search_match(places_of):
+    cli = "def parse(parser):\n    parser.add_argument('--timeout')\n    parser.add_argument('--max-tries')\n    parser.add_argument('--___')\n"
+    uses = "def run():\n    return _timeout or max_tries or ___\n\ndef actual():\n    return timeout\n"
+    found = places_of({"cli.py": cli, "run.py": uses}, {"cli.py": "def parse(parser):\n    pass\n"})
+    assert [line for path, line, question in found if path == "run.py" and "`--timeout`" in question] == [5]
+    assert [line for path, line, question in found if path == "run.py" and "`--max-tries`" in question] == [2]
+    assert all("`--___`" not in question for _, _, question in found)
+
+
+def test_the_same_setting_can_match_git_later_on_the_line(places_of):
+    cli = "def parse(parser):\n    parser.add_argument('--timeout')\n"
+    uses = "def run():\n    return _timeout" + " " * 2_001 + "# timeout\n"
+    found = places_of({"cli.py": cli, "run.py": uses}, {"cli.py": "def parse(parser):\n    pass\n"})
+    assert [(path, line) for path, line, question in found if "`--timeout`" in question] == [("run.py", 2)]
+
+
+def test_option_limit_counts_unchanged_blocks_instead_of_lines(places_of):
+    cli = "def parse(parser):\n    parser.add_argument('--timeout')\n"
+    readers = "def many():\n" + "    read('TIMEOUT')\n" * 20
+    readers += "\n".join(f"\ndef read_{index}():\n    read('TIMEOUT')\n" for index in range(11))
+    found = places_of(
+        {"cli.py": cli, "readers.py": readers},
+        {"cli.py": "def parse(parser):\n    pass\n", "readers.py": readers + "\ndef added():\n    read('TIMEOUT')\n"},
+    )
+    assert len([question for path, _, question in found if path == "readers.py" and "`--timeout`" in question]) == 12
+
+
+def test_settings_search_leaves_tests_and_text_at_git(places_of, monkeypatch):
+    kept = {
+        "contest.py",
+        "testing.py",
+        "src/latest/x.py",
+        "src/attesting/x.py",
+        "src/Testing/x.py",
+        "a/test_x/y.py",
+        "docs.py",
+        "mydocs/x.py",
+        "x.test.js",
+        "x_test.rs",
+    }
+    omitted = {"src/testing/x.py", "tests/x.py", "test_x.py", "x.test.ts", "conftest.py", "docs/x.py", "Docs/x.py"}
+    omitted |= {f"tests/{idx}/case.py" for idx in range(16)} | {f"notes/part{idx}.md" for idx in range(16)}
+    cli = "def parse(parser):\n    parser.add_argument('--no-capture')\n"
+    lines = "read('NO_CAPTURE')\n"
+    searched = []
+    real_git = word_search.git
+
+    def raw(folder, *args, **kwargs):
+        found = real_git(folder, *args, **kwargs)
+        if args[:1] == ("grep",) and isinstance(found, bytes) and b"NO_CAPTURE" in found:
+            searched.append(found)
+        return found
+
+    monkeypatch.setattr(word_search, "git", raw)
+    ordinary = places_of({"cli.py": cli, **dict.fromkeys(kept, lines)}, {"cli.py": cli.replace("no-capture", "limit")})
+    extra = places_of({"cli.py": cli, **dict.fromkeys(kept | omitted, lines)}, {"cli.py": cli.replace("no-capture", "limit")})
+    assert extra == ordinary and {path for path, _, _ in extra} == kept
+    assert len(searched) == 2
+    assert all(b":" + path.encode() + suffix not in searched[1] for path in omitted for suffix in (b"\0", b"\n"))
+    assert searched[0].count(b"NO_CAPTURE") == searched[1].count(b"NO_CAPTURE") == len(kept)
 
 
 def test_who_takes_a_type_that_is_made_of_the_one_with_the_new_field_is_asked(places_of):

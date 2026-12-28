@@ -3,7 +3,8 @@
 `code-intel review` reviews a change with the code graph. It builds the graph of both sides of the diff in memory
 (cached by git tree) and compares them, so every finding is a fact about the code with `path:line` evidence,
 including the call sites in files the change never touched. It needs no graph database: it reads both commits from
-git. An exact cache hit reuses that tree. For a missing base, review starts from the graph that the fewest files differ
+git. An exact cache hit reuses that tree. A review by Codex in the terminal shows nothing of what code is unused, so it leaves that
+out of the graphs that it keeps, and the next review that needs it adds it once. For a missing base, review starts from the graph that the fewest files differ
 from, of all that are kept for the repository: those of earlier reviews, and those of `code-intel build` and of the
 questions since, on any branch and with uncommitted edits, too. Only the files that differ are read again.
 For a missing head, it applies the diff to a private copy of the base, even with `--no-cache`.
@@ -525,7 +526,7 @@ language.
   warnings) above the dependency sections. A removed definition the checks already report is not listed twice.
 - **Terminal** (`code-intel prepush`): the findings first, then the dependency tables.
 - **JSON**: `code-intel review --format json` is the full report (`findings[]`, `changed_symbols[]`, `units[]`,
-  `tests_to_run`, `stats`). Where there is no graph, as with `--quick` and `--plain`, or a check or the agent's program breaks off, these lists and the verdict in `summary` (but for `incomplete`) are absent: then it is not known what the checks would find, and a note says so. An empty list means that the checks found nothing. `notes` names what they left out or could not compare, and `not_in_graph` a changed file that the graph lacks. `code-intel pr --json` / `prepush --json` add `findings[]`, `checks` (schema, verdict,
+  `tests_to_run`, `stats`). In a review by Codex the checks run for it and for the file of `--out` alone, beside the model, and it waits for them; the text and the markdown show nothing of them, so there they do not run. Where there is no graph, as with `--quick` and `--plain`, or a check or the agent's program breaks off, these lists and the verdict in `summary` (but for `incomplete`) are absent: then it is not known what the checks would find, and a note says so. An empty list means that the checks found nothing. `notes` names what they left out or could not compare, and `not_in_graph` a changed file that the graph lacks. `code-intel pr --json` / `prepush --json` add `findings[]`, `checks` (schema, verdict,
   counts, `tests_to_run`, seconds) and `counts.check_errors` / `counts.check_warnings` to the diff report. Each
   finding has a stable `id`, `rule`, `severity`, `confidence`, an anchor `path:line` on the changed side when one
   exists, `evidence[]` (with `path:line`, the code on the line, the graph fact and whether the site is in the diff),

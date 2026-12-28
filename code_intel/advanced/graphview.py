@@ -63,6 +63,10 @@ class GraphView(Protocol):
         """Ids of the nodes of ``kinds`` in the files ``paths``."""
         ...
 
+    def names(self, kinds: Iterable[str]) -> set[str]:
+        """Distinct, nonempty names of nodes of ``kinds``."""
+        ...
+
     def test_candidates(self) -> list[str]:
         """Functions and methods marked as tests or named ``test*`` / ``Test*``."""
         ...
@@ -140,6 +144,11 @@ class StoreView:
             f"SELECT id FROM CodeNode WHERE file_path {among('files')} AND kind {among('kinds')}", {"files": paths, "kinds": list(kinds)}
         )
         return [r[0] for r in rows]
+
+    def names(self, kinds: Iterable[str]) -> set[str]:
+        """See :meth:`GraphView.names`."""
+        rows = self.adapter.query(f"SELECT DISTINCT name FROM CodeNode WHERE kind {among('kinds')}", {"kinds": list(kinds)})
+        return {name for (name,) in rows if name}
 
     def test_candidates(self) -> list[str]:
         """See :meth:`GraphView.test_candidates`."""
@@ -242,6 +251,7 @@ class MemoryView:
 
     def __init__(self, graph: KnowledgeGraph) -> None:
         self._nodes: dict[str, Node] = {n.id: n for n in graph.iter_nodes()}
+        self._infos: dict[str, NodeInfo] = {}
         best: dict[tuple[str, str, str], Edge] = {}
         for e in graph.iter_edges():
             if e.source_id not in self._nodes or e.target_id not in self._nodes:
@@ -268,9 +278,11 @@ class MemoryView:
         """See :meth:`GraphView.infos`."""
         out = {}
         for i in ids:
-            n = self._nodes.get(i)
-            if n is not None:
-                out[i] = NodeInfo(
+            if (info := self._infos.get(i)) is None:
+                n = self._nodes.get(i)
+                if n is None:
+                    continue
+                info = self._infos[i] = NodeInfo(
                     id=n.id,
                     name=n.name or "",
                     kind=_value(n.kind) or "",
@@ -279,6 +291,7 @@ class MemoryView:
                     end_line=n.end_line,
                     is_test=bool(n.is_test),
                 )
+            out[i] = info
         return out
 
     def _field(self, n: Node, name: str) -> Any:
@@ -302,6 +315,11 @@ class MemoryView:
         """See :meth:`GraphView.in_files`."""
         kinds = set(kinds)
         return [n.id for p in dict.fromkeys(paths) for n in self._by_file.get(p, ()) if _value(n.kind) in kinds]
+
+    def names(self, kinds: Iterable[str]) -> set[str]:
+        """See :meth:`GraphView.names`."""
+        kinds = set(kinds)
+        return {n.name for n in self._nodes.values() if n.name and _value(n.kind) in kinds}
 
     def _callables(self) -> Iterable[Node]:
         return (n for n in self._nodes.values() if _value(n.kind) in _CALLABLES)
