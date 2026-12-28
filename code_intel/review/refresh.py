@@ -146,7 +146,13 @@ def _naming(graph: KnowledgeGraph, root: Path, names: frozenset[str]) -> set[str
 @noting_reads
 @with_parse_session
 def update(
-    paths: Set[str], base: KnowledgeGraph, notes: RepoReads, root: Path, files: list[str], log: Callable[[str], None]
+    paths: Set[str],
+    base: KnowledgeGraph,
+    notes: RepoReads,
+    root: Path,
+    files: list[str],
+    log: Callable[[str], None],
+    judged: bool = True,
 ) -> KnowledgeGraph | Fallback:
     """The graph of the *files* under *root*, from *base*, of which the *paths* differ. Use the CLI's source invalidation, never its
     storage normalization or search stages."""
@@ -169,4 +175,4 @@ def update(
     _drop_unused_modules(graph)
     in_order(graph)
     graph.clear_layer2()
-    return detect_dead_code(graph, root)
+    return detect_dead_code(graph, root, judged=judged)

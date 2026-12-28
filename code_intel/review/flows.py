@@ -85,11 +85,17 @@ def left_after(question: int) -> int:
 
 @contextmanager
 def graphs(
-    repo: Path, base: str, head: str, cache: Path | None = None, at_once: Callable[[Report, str], None] = lambda _report, _change: None
+    repo: Path,
+    base: str,
+    head: str,
+    cache: Path | None = None,
+    at_once: Callable[[Report, str], None] = lambda _report, _change: None,
+    judged: bool = True,
 ) -> Iterator[tuple[Report, str]]:
     """Both sides of the change, and its text. They stay as they are now while they are asked, also where somebody goes on writing in the open
     files. No check of the review is run: the agent looks for itself. Both graphs live until it ends, so Python's collector does not walk
-    them again and again, in the middle of an answer. *at_once* hears of the change before they are built."""
+    them again and again, in the middle of an answer. *at_once* hears of the change before they are built. *judged*: see
+    :meth:`code_intel.review.snapshot.SnapshotBuilder.at`; the checks need it (:func:`code_intel.review.engine.examined`)."""
     repo = repo.resolve()
     with build_collection_interval(), SnapshotBuilder(repo, cache_dir=cache, log=say) as builder:
         if head == WORKTREE:
@@ -100,9 +106,9 @@ def graphs(
         at_once(report, text)
         if diff.files:
             say("the graphs of both sides")
-            before = builder.at(shas[0])
+            before = builder.at(shas[0], judged=judged)
             say("the graph of the base is there")
-            after = builder.at(shas[1], seed=before)
+            after = builder.at(shas[1], seed=before, judged=judged)
             say("the graph of the head is there")
             was, now = index_for(before, shas[0]), index_for(after, shas[1])
             parsed = coverage(diff, was, now)

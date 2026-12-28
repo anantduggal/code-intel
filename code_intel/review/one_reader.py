@@ -304,7 +304,8 @@ def review(
 ) -> Flows:
     """The review. Where the graph cannot be built, the model has the pull request alone, and that is told. *source*: where what the author *says* stands,
     if it is to be checked against the change. *rules_off*: the rules whose findings the agent does not get to check. *with_checks*: somebody reads what
-    code-intel's own checks say of the change, so they run beside the agent and are waited for."""
+    code-intel's own checks say of the change, so they run beside the agent and are waited for. They alone ask who is dead in the project: without them
+    nobody looks for that, and the agent begins sooner."""
     begun, stopped, failed = time.perf_counter(), Children(), list[str]()
     known: dict[str, Any] = {}
     with (
@@ -323,7 +324,7 @@ def review(
 
         why = ""
         try:
-            report, _ = end.enter_context(graphs(repo, base, head, cache, at_once))
+            report, _ = end.enter_context(graphs(repo, base, head, cache, at_once, judged=with_checks))
         except NothingToRead:  # nobody is asked, so nobody waits for the graphs
             report = known["report"]
         except Exception as exc:

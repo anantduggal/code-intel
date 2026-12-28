@@ -326,7 +326,7 @@ def laid_out(snap: Snapshot) -> Path:
 @build_collection_interval()
 @noting_reads
 @with_parse_session
-def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] = lambda _m: None) -> KnowledgeGraph:
+def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] = lambda _m: None, judged: bool = True) -> KnowledgeGraph:
     """The review stages over the files under *root* (``files`` = tracked list; None lists them with git), with its
     TS/JS at its real paths, as ``code-intel build --repo`` builds it."""
     from code_intel.review.link_order import in_order
@@ -345,8 +345,7 @@ def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] 
     graph = analyze_types(graph, symtab, root)
     release_build_trees()
     in_order(graph)  # as an update ends, so that both name the same first users
-    graph = detect_dead_code(graph, root)
-    return graph
+    return detect_dead_code(graph, root, judged=judged)
 
 
 def _scan_of(root: Path, files: list[str] | None) -> ScanContext:
@@ -463,12 +462,13 @@ _Built = tuple[KnowledgeGraph, RepoReads]
 
 class _Kept(NamedTuple):
     """What the cache holds of a commit. ``files``: the paths of its folder, None where one of them is not as git holds it, so that
-    a line of it can only be read from the folder. ``languages``: see :func:`parsed_languages`."""
+    a line of it can only be read from the folder. ``languages``: see :func:`parsed_languages`. ``judged``: see :meth:`SnapshotBuilder.at`."""
 
     graph: KnowledgeGraph
     asked: dict[str, dict[str, list[str]]]
     files: list[str] | None
     languages: list[str]
+    judged: bool = True
 
 
 @dataclass(frozen=True)
@@ -515,20 +515,22 @@ class SnapshotBuilder:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
-    def at(self, ref: str, *, seed: Snapshot | None = None) -> Snapshot:
+    def at(self, ref: str, *, seed: Snapshot | None = None, judged: bool = True) -> Snapshot:
+        """A side of the review, from *seed* where that is the other one. *judged*: whether the graph has to say who is dead, which takes seconds in a
+        large project. One that does not say it is kept with that word, and who needs it finds it out once and keeps that."""
         if ref == WORKTREE:
             files, hidden, root = self._open or self._open_files()
             # what differs is asked last: what somebody saves meanwhile differs, too
             kept = root if self._open else None
             starts = _starts(self._start(seed, WORKTREE, kept), self.repo, WORKTREE, self.cache_dir, self._version, root, files,
                              _notes_for(self.repo, self.cache_dir), _refusing(self.log), kept)
-            graph, asked = _derive(self.repo, WORKTREE, root, files, starts, self.log)
+            graph, asked = _derive(self.repo, WORKTREE, root, files, starts, self.log, judged)
             if self._open:  # the copy has of each file what is to be read, also of those that the user hides
                 return Snapshot(ref, WORKTREE, root, graph, files, asked=asked, kept=True)
             return Snapshot(ref, WORKTREE, root, graph, files, copied=self.repo if root != self.repo else None, hidden=hidden, asked=asked)
         sha = resolve_ref(self.repo, ref)
         root = self._scratch.path / sha
-        side = commit_side(self.repo, sha, root, self.cache_dir, self._version, self.log, self._start(seed, sha))
+        side = commit_side(self.repo, sha, root, self.cache_dir, self._version, self.log, self._start(seed, sha), judged)
         self._end_old_graphs(side)
         return self._snapshot(ref, sha, side)
 
@@ -631,9 +633,10 @@ def _refusing(log: Callable[[str], None]) -> Callable[[str], None]:
 
 
 def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, version: str,
-                log: Callable[[str], None] = _quiet, seed: _Seed | None = None) -> Side:
+                log: Callable[[str], None] = _quiet, seed: _Seed | None = None, judged: bool = True) -> Side:
     """One commit of *repo*: its files, its graph (read from *cache_dir*, or built from its files, which are extracted into *root*
-    then) and the seconds that took. A module function, so a worker process can run it for one side of a review."""
+    then) and the seconds that took. A module function, so a worker process can run it for one side of a review. *judged*: see
+    :meth:`SnapshotBuilder.at`."""
     t = time.perf_counter()
     path = cache_dir / f"{tree_id(repo, sha)}-{version}.pickle" if cache_dir is not None else None
     notes, refuse = _notes_for(repo, cache_dir), _refusing(log)
@@ -648,7 +651,7 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
                 kept = None
     if kept is not None:
         log(f"Review graph cache hit for {sha[:12]}")
-        if kept.files is not None:
+        if kept.files is not None and (kept.judged or not judged):
             there = set(kept.files)  # the cache lies in the repository, which may bring one of its own: nothing but what git holds
             return Side(kept.graph, [f for f in held if f in there], round(time.perf_counter() - t, 3), kept.asked, kept.languages, path.name if path is not None else "")
     written: dict[str, str] = {}
@@ -656,10 +659,14 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
         root.mkdir(parents=True)
         written = extract(repo, sha, root)
     files = [f for f in held if (root / f).is_file()]  # no link, and no commit of another repository
-    if kept is None:
-        graph, asked = _derive(repo, sha, root, files, _starts(seed, repo, sha, cache_dir, version, root, files, notes, refuse), log)
+    if kept is None or (judged and not kept.judged):
+        if kept is not None:  # it has all but that
+            starts: Iterable[_Seed] = [_Seed("the cache", kept.graph, RepoReads.from_json(kept.asked), frozenset(), judged=False)]
+        else:
+            starts = _starts(seed, repo, sha, cache_dir, version, root, files, notes, refuse)
+        graph, asked = _derive(repo, sha, root, files, starts, log, judged)
         as_held = files if all(written.get(f) == held[f] for f in files) else None
-        kept = _Kept(graph, asked.to_json(), as_held, sorted(_languages(root, files)))
+        kept = _Kept(graph, asked.to_json(), as_held, sorted(_languages(root, files)), judged)
         if path is not None and not graph.unanswered and all(written.values()):  # else the next review asks again
             _keep(kept, path, notes)
     refused = [path for path, content in written.items() if not content]
@@ -726,27 +733,28 @@ def _nearest(repo: Path, sha: str, cache: Path, version: str, root: Path, files:
     of: an update goes in any direction."""
     from code_intel.review.built import kept_builds
 
-    found: list[tuple[str, set[str], Callable[[], tuple[KnowledgeGraph, RepoReads] | None], bool]] = []
+    found: list[tuple[str, set[str], Callable[[], tuple[KnowledgeGraph, RepoReads, bool] | None]]] = []
     for path in sorted(cache.glob(f"*-{version}.pickle"), key=_last_used, reverse=True):  # of two that are as near, the one used last
         tree = path.name.split("-", 1)[0]
         with contextlib.suppress(RuntimeError, subprocess.CalledProcessError):  # git holds that commit no more
-            found.append((f"tree {tree[:12]}", differing(repo, tree, sha, kept), functools.partial(_loaded, path, repo, notes, refuse), True))
+            found.append((f"tree {tree[:12]}", differing(repo, tree, sha, kept), functools.partial(_loaded, path, repo, notes, refuse)))
     if notes is not None and _has_a_limit(repo, cache):
-        found += ((*each, False) for each in kept_builds(cache.parent, root, files, notes, refuse))
-    for name, differ, load, judged in sorted(found, key=lambda each: len(each[1])):
+        found += kept_builds(cache.parent, root, files, notes, refuse)
+    for name, differ, load in sorted(found, key=lambda each: len(each[1])):
         if (start := load()) is not None:
-            return _Seed(name, *start, differ, judged)
+            graph, asked, judged = start
+            return _Seed(name, graph, asked, differ, judged)
     return None
 
 
-def _loaded(path: Path, repo: Path, notes: MadeHere | None, refuse: Callable[[str], None]) -> tuple[KnowledgeGraph, RepoReads] | None:
+def _loaded(path: Path, repo: Path, notes: MadeHere | None, refuse: Callable[[str], None]) -> tuple[KnowledgeGraph, RepoReads, bool] | None:
     kept = _load(path, repo, notes, refuse)
-    return (kept.graph, RepoReads.from_json(kept.asked)) if kept is not None else None
+    return (kept.graph, RepoReads.from_json(kept.asked), kept.judged) if kept is not None else None
 
 
 @noting_reads
 def _derive(repo: Path, sha: str, root: Path, files: list[str], seeds: Iterable[_Seed],
-            log: Callable[[str], None]) -> _Built:
+            log: Callable[[str], None], judged: bool = True) -> _Built:
     reason = "no kept graph to start from"
     for seed in seeds:
         if not seed.differ and not seed.asked.changed_folders(root):
@@ -756,10 +764,10 @@ def _derive(repo: Path, sha: str, root: Path, files: list[str], seeds: Iterable[
             from pipeline.dead_code import detect_dead_code
 
             _scan_of(root, files)
-            return detect_dead_code(seed.graph, root), seed.asked
+            return detect_dead_code(seed.graph, root, judged=judged), noted().notes().merge(seed.asked)
         from code_intel.review.refresh import update
 
-        result = update(seed.differ, seed.graph, seed.asked, root, files, log)
+        result = update(seed.differ, seed.graph, seed.asked, root, files, log, judged)
         if isinstance(result, KnowledgeGraph):
             log(f"Review graph refreshed from {seed.name} to {sha[:12]}")
             return result, noted().notes().merge(seed.asked)
@@ -767,7 +775,7 @@ def _derive(repo: Path, sha: str, root: Path, files: list[str], seeds: Iterable[
     message = f"Full review build for {sha[:12]} ({reason})"
     logger.info(message)
     log(message)
-    return build_graph(root, files, log), noted().notes()
+    return build_graph(root, files, log, judged), noted().notes()
 
 
 def _keep(kept: _Kept, path: Path, notes: MadeHere | None = None) -> None:

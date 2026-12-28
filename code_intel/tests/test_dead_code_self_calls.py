@@ -65,3 +65,11 @@ def test_what_only_a_dead_circle_calls_is_dead_too(tmp_path: Path) -> None:
     for number, (last, expected) in enumerate((("", "dead"), ("\n\nping()\n", "alive"))):
         graph = build_python_graph(tmp_path / str(number), {"app/rec.py": source + last})
         assert {name: _status(graph, f"app/rec.py:{name}:Function") for name in calls} == dict.fromkeys(calls, expected)
+
+
+def test_a_class_that_only_its_own_special_method_names_is_dead(tmp_path: Path) -> None:
+    """Python calls ``__eq__`` on an object of the class, so somebody else must have made one."""
+    pair = "class Pair:\n    def __eq__(self, other):\n        return isinstance(other, Pair)\n"
+    for number, (last, expected) in enumerate((("", "dead"), ("\n\nprint(Pair())\n", "alive"))):
+        graph = build_python_graph(tmp_path / str(number), {"app/pair.py": pair + last})
+        assert _status(graph, "app/pair.py:Pair:Class") == expected
