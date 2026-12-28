@@ -19,6 +19,7 @@ from pipeline.file_walker import walk_repo
 from pipeline.languages import rust_calls
 from pipeline.languages.base import RepoCtx
 from pipeline.languages.rust import RustPlugin
+from pipeline.languages.rust_own_methods import _std_aliases, _std_types
 from pipeline.symbol_table import SymbolTable
 
 pytest.importorskip("tree_sitter_rust")
@@ -313,6 +314,10 @@ def _of_one_name(size: int) -> str:
 
 @pytest.mark.parametrize("program", [_apart, _together, _in_a_row, _of_one_type, _of_lists, _of_one_name], ids=lambda f: f.__name__[1:])
 def test_twice_as_many_impls_and_types_take_twice_the_steps(tmp_path: Path, program) -> None:
+    # Loading the bundled std tables has a fixed cost. Start both sizes with the same tables loaded.
+    _std_types()
+    _std_aliases()
+
     def steps(size: int) -> int:
         root = tmp_path / str(size)
         write_repo(root, {"Cargo.toml": MANIFEST, "src/main.rs": program(size) + "fn main() {}\n"})

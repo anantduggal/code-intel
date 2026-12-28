@@ -53,6 +53,10 @@ def note_names_given_out(graph: KnowledgeGraph, st: _RepoState, resolver: Resolv
                 **(node.metadata or {}),
                 GIVES_OUT: {to: dict(sorted(by_module.items())) for to, by_module in sorted(names.items())},
             }
+    note_variants(graph, st)
+
+
+def note_variants(graph: KnowledgeGraph, st: _RepoState) -> None:
     for item in st.items.values():
         enum = graph.get_node(item.node_id) if item.kind == "enum" and item.variants else None
         if enum is not None:

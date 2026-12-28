@@ -12,15 +12,18 @@ Only what comes with Python is used, and no feature newer than SQLite 3.9 (2015)
 from __future__ import annotations
 
 import gc
+import io
 import json
 import logging
 import os
+import pickle
 import resource
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import zlib
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -32,7 +35,7 @@ from code_intel import question
 from code_intel.constants import GIVES_OUT, EdgeType, NodeKind
 from code_intel.freshness.delta import RowChanges
 from code_intel.freshness.revisions import resolve_graph
-from code_intel.graph import KnowledgeGraph, one_for_each_pair
+from code_intel.graph import GraphReader, KnowledgeGraph, one_for_each_pair
 from code_intel.models import Edge, Node
 
 if TYPE_CHECKING:
@@ -94,6 +97,21 @@ _UPDATE_NODE = f"UPDATE CodeNode SET {', '.join(f'{name} = ?' for name in _COLUM
 _INSERT_LINK = "INSERT INTO Link VALUES (?, ?, ?, ?, ?)"
 _DELETE_LINK = "DELETE FROM Link WHERE source = ? AND target = ? AND type = ?"
 _KEEP = "INSERT OR REPLACE INTO Kept VALUES (?, ?)"
+_KEEP_CHANGED = "INSERT INTO Kept VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value WHERE Kept.value != excluded.value"
+_RUST_HEADER = "rust:0"
+_RUST_FILE = "rust:file:"
+_RUST_FILE_FIELDS = ("records", "reads", "uses", "unplaced")
+_DAMAGED_RUST = (
+    pickle.UnpicklingError,
+    EOFError,
+    ArithmeticError,
+    AttributeError,
+    ImportError,
+    LookupError,
+    TypeError,
+    ValueError,
+    zlib.error,
+)
 _BLOCK = 256
 
 _KINDS = {kind.value: kind for kind in NodeKind}
@@ -211,8 +229,94 @@ def _link_rows(edges: Iterable[Edge], number: Mapping[str, int]) -> list[tuple[A
     return sorted(rows, key=lambda row: row[:3])
 
 
-def _kept(graph: KnowledgeGraph) -> dict[str, str]:
-    return {name: json.dumps(value) for name, value in graph.kept_for_updates().items()}
+def _rust_row(value: dict) -> bytes:
+    declaration = b""
+    if (record := value.get("records")) and isinstance(record[1], bytes):
+        key, declaration, modules = record
+        value = {**value, "records": [key, zlib.crc32(declaration), modules]}
+    fields = zlib.compress(pickle.dumps(value, protocol=5), level=1)
+    # The declaration is already compressed. Keep its bytes beside the fields, with its checksum inside them.
+    return len(fields).to_bytes(4, "big") + fields + declaration
+
+
+def _read_rust_row(value: bytes) -> dict:
+    split = 4 + int.from_bytes(value[:4], "big")
+    row = GraphReader(io.BytesIO(zlib.decompress(value[4:split]))).load()
+    if not isinstance(row, dict):
+        raise TypeError("Rust cache row is not a mapping")
+    if (record := row.get("records")) and isinstance(record[1], int):
+        declaration = value[split:]
+        if record[1] != zlib.crc32(declaration):
+            raise ValueError("Rust declaration row failed its checksum")
+        record[1] = declaration
+    elif len(value) != split:
+        raise ValueError("Rust cache row has unexpected declaration bytes")
+    return row
+
+
+def _kept(graph: KnowledgeGraph) -> Iterator[tuple[str, str | bytes]]:
+    """Encode one row at a time so the serialized Rust files never need to coexist."""
+    for name, value in graph.kept_for_updates().items():
+        rust = value.get("rust") if name == "kept" else None
+        if not isinstance(rust, dict) or not all(isinstance(rust.get(field), dict) for field in _RUST_FILE_FIELDS):
+            yield name, json.dumps(value)
+            continue
+        files = {field: rust[field] for field in _RUST_FILE_FIELDS}
+        header = {field: data for field, data in rust.items() if field not in files}
+        yield name, json.dumps({field: data for field, data in value.items() if field != "rust"})
+        yield _RUST_HEADER, _rust_row(header)
+        for path in sorted(set().union(*files.values())):
+            row = {field: data[path] for field, data in files.items() if path in data}
+            if "reads" in row:
+                # Positions in the shared list can move after any file changes. Store the names so unrelated rows stay equal.
+                row["reads"] = [rust["entries"][at] for at in row["reads"]]
+            yield _RUST_FILE + path, _rust_row(row)
+
+
+def _read_kept(rows: Iterable[tuple[str, str | bytes]]) -> tuple[dict[str, Any], set[str]]:
+    """Restore one logical Rust value from rows ordered by name, including the old single-row format."""
+    kept: dict[str, Any] = {}
+    keys = set()
+    files: dict[str, dict] | None = None
+    positions: dict[tuple, int] = {}
+    for name, text in rows:
+        keys.add(name)
+        if name == _RUST_HEADER:
+            try:
+                if not isinstance(text, bytes):
+                    continue
+                rust = _read_rust_row(text)
+                positions = {tuple(entry): at for at, entry in enumerate(rust["entries"])}
+            except _DAMAGED_RUST:
+                continue
+            files = {field: {} for field in _RUST_FILE_FIELDS}
+            kept["kept"]["rust"] = {**rust, **files}
+            continue
+        if name.startswith(_RUST_FILE):
+            if files is None:
+                continue
+            try:
+                value = _read_rust_row(text) if isinstance(text, bytes) else json.loads(text)
+                if not value or value.keys() - files.keys():
+                    continue
+                if "reads" in value:
+                    value["reads"] = [positions[tuple(entry)] for entry in value["reads"]]
+            except _DAMAGED_RUST:
+                continue
+            path = name.removeprefix(_RUST_FILE)
+            for field, data in value.items():
+                files[field][path] = data
+        else:
+            kept[name] = value = json.loads(text)
+            if name == "kept":
+                if not isinstance(value, dict):
+                    raise TypeError("Kept graph state is not an object")
+                rust = value.get("rust")
+                if isinstance(rust, dict) and "records" in rust and rust["records"] is None:
+                    positions = {tuple(entry): at for at, entry in enumerate(rust["entries"])}
+                    files = {field: {} for field in _RUST_FILE_FIELDS}
+                    rust.update(files)
+    return kept, keys
 
 
 def _values(texts: Iterable[str | None]) -> list[Any]:
@@ -248,7 +352,7 @@ class _Held(NamedTuple):
 
     nodes: dict[str, tuple[Any, ...]]  # by id: the number, then the columns
     links: dict[tuple[str, str, EdgeType], tuple[Any, ...]]  # by the ids of the ends and the type
-    kept: dict[str, str]
+    kept: set[str]  # row names only: SQLite can compare values without holding a second copy
 
 
 class GraphStore:
@@ -444,7 +548,7 @@ class GraphStore:
             number = {node.id: num for num, node in enumerate(graph.iter_nodes(), 1)}
             conn.executemany(_INSERT_NODE, ((number[node.id], *_node_row(node)) for node in graph.iter_nodes()))
             conn.executemany(_INSERT_LINK, _link_rows(kept_edges(graph.iter_edges(), graph.node_ids()).values(), number))
-            conn.executemany(_KEEP, _kept(graph).items())
+            conn.executemany(_KEEP, _kept(graph))
             for index in _INDEXES:
                 conn.execute(index)
 
@@ -498,9 +602,9 @@ class GraphStore:
             edges = [
                 Edge(*key, link[3], values) for (key, link), values in zip(by_key.items(), _values(link[4] for link in links), strict=True)
             ]
-            kept = dict(conn.execute("SELECT name, value FROM Kept"))
-            self._held = _Held({row[1]: row for row in rows}, by_key, kept)
-            return KnowledgeGraph.as_stored(nodes, edges, {name: json.loads(value) for name, value in kept.items()})
+            kept, kept_names = _read_kept(conn.execute("SELECT name, value FROM Kept ORDER BY name"))
+            self._held = _Held({row[1]: row for row in rows}, by_key, kept_names)
+            return KnowledgeGraph.as_stored(nodes, edges, kept)
 
     def update(self, graph: KnowledgeGraph) -> RowChanges:
         """Store what became of the graph that :meth:`read` gave, by changing only the rows that differ. An edge without both
@@ -535,7 +639,15 @@ class GraphStore:
                 else:
                     number[node.id] = conn.execute(_INSERT_NODE, (None, *_node_row(node))).lastrowid or 0
             conn.executemany(_INSERT_LINK, _link_rows(new, number))
-            conn.executemany(_KEEP, ((name, value) for name, value in _kept(graph).items() if held.kept.get(name) != value))
+            gone_kept = {name for name in held.kept if name == _RUST_HEADER or name.startswith(_RUST_FILE)}
+
+            def kept_rows() -> Iterator[tuple[str, str | bytes]]:
+                for name, value in _kept(graph):
+                    gone_kept.discard(name)
+                    yield name, value
+
+            conn.executemany(_KEEP_CHANGED, kept_rows())
+            conn.executemany("DELETE FROM Kept WHERE name = ?", ((name,) for name in gone_kept))
         return RowChanges(
             nodes=tuple(changed),
             renamed=frozenset(node.id for node in changed if node.id in held.nodes and held.nodes[node.id][2] != node.name),

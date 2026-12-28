@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Never
 
 import pytest
 
 from code_intel.constants import EdgeType
 from code_intel.tests.graph_fixture import build_graph
 from pipeline.languages.rust import Resolver
+from pipeline.what_was_read import Answers, Reads
 
 pytest.importorskip("tree_sitter_rust")
 
@@ -46,12 +48,31 @@ def test_a_type_with_two_meanings_in_the_head_of_an_impl(tmp_path: Path) -> None
 
 def test_an_answer_is_kept_for_the_name_that_was_chosen() -> None:
     """In `impl Eat<Self> for Join` and `impl Bite<Self> for Join` two names have one `Join` as their second meaning."""
-    res, answers, said = Resolver.__new__(Resolver), {}, []
-    res.met = {}
+    res, reads = Resolver.__new__(Resolver), Reads()
+    answers: Answers[tuple, tuple[str, dict[tuple[int, str], set[int]]]] = Answers(reads)
     for name in ("Eat", "Bite"):
         res.choice = {(1, name): 500}
-        said.append(res.kept(answers, (), lambda name=name: name))
-    assert said == ["Eat", "Bite"]
+        res.met = {}
+
+        def ask(name: str = name) -> str:
+            res.met[(1, name)] = {501}
+            reads.now.add(("t", "Join"))
+            return name
+
+        def note_choices(name: str = name) -> None:
+            reads.now.add(("choice", name))
+
+        assert res.kept(answers, (), ask, note_choices) == name
+        reads.now.clear()
+        res.met = {}
+
+        def unexpected() -> Never:
+            pytest.fail("the lookup should have been kept for this choice")
+
+        assert res.kept(answers, (), unexpected, unexpected) == name
+        assert reads.now == {("t", "Join"), ("choice", name)}
+        assert res.met == {(1, name): {501}}
+        reads.now.clear()
 
 
 def test_what_a_head_means_under_one_cfg_is_not_kept_for_the_next(tmp_path: Path) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import json
 import random
 from collections.abc import Iterator
 from dataclasses import fields, replace
@@ -10,8 +11,9 @@ from pathlib import Path
 
 import pytest
 
+from code_intel import db
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import GraphStore
+from code_intel.db import GraphStore, UnreadableDatabase
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from code_intel.tests.differential import INITIAL_FILES, Repo, build, load, stored_db_diff, stored_db_rows
@@ -146,6 +148,83 @@ def test_an_update_writes_the_rows_that_differ_and_no_others(store: GraphStore) 
     store._conn.set_trace_callback(ran.append)
     store.update(graph)
     assert store._conn.total_changes - before == 3, ran  # a symbol, and a link that goes and comes
+
+
+def _with_rust_files() -> KnowledgeGraph:
+    graph = _graph(1)
+    graph.kept = {
+        "go": {"unchanged": ["keep"]},
+        "rust": {
+            "version": 4,
+            "records": {path: ["place", "record", []] for path in ("a.rs", "b.rs", "old.rs")},
+            "reads": {"a.rs": [0], "b.rs": [0]},
+            "uses": {"b.rs": []},
+            "unplaced": {"old.rs": [["method"]]},
+            "entries": [["scope", "name"]],
+        },
+    }
+    return graph
+
+
+def test_rust_kept_files_migrate_and_only_changed_rows_are_written(store: GraphStore) -> None:
+    graph = _with_rust_files()
+    store.bulk_load(graph)
+    assert store._conn is not None
+    store._conn.execute("DELETE FROM Kept WHERE name LIKE 'rust:file:%' OR name = 'rust:0'")
+    store._conn.execute("UPDATE Kept SET value = ? WHERE name = 'kept'", (json.dumps(graph.kept),))
+    assert store.read().kept == graph.kept  # the legacy row contains everything
+    store.update(store.read())
+    assert store.read().kept == graph.kept
+
+    loaded = store.read()
+    rust = loaded.kept["rust"]
+    rust["records"]["a.rs"][1] = "changed record"
+    rust["records"]["new.rs"] = rust["records"].pop("old.rs")
+    rust["unplaced"].pop("old.rs")
+    rust["entries"].insert(0, ["scope", "earlier"])
+    rust["reads"] = {"a.rs": [0, 1], "b.rs": [1]}
+    untouched = store.query("SELECT value FROM Kept WHERE name = 'rust:file:b.rs'")
+    before = store._conn.total_changes
+    store.update(loaded)
+    assert store._conn.total_changes - before == 4  # the header, the edited file, the new file and the removed file
+    assert store.query("SELECT value FROM Kept WHERE name = 'rust:file:b.rs'") == untouched
+    assert store.query("SELECT name FROM Kept WHERE name LIKE 'rust:file:%' ORDER BY name") == [
+        ("rust:file:a.rs",),
+        ("rust:file:b.rs",),
+        ("rust:file:new.rs",),
+    ]
+    assert store.read().kept == loaded.kept
+
+
+@pytest.mark.parametrize("write", ["bulk_load", "update"])
+def test_rust_kept_files_roll_back_if_writing_stops_partway(store: GraphStore, monkeypatch: pytest.MonkeyPatch, write: str) -> None:
+    graph = _with_rust_files()
+    store.bulk_load(graph)
+    original_rows = store.query("SELECT * FROM Kept ORDER BY name")
+    changed = store.read()
+    changed.kept["rust"]["records"]["a.rs"][1] = "would be changed"
+    changed.kept["rust"]["records"].pop("b.rs")
+    original = db._kept
+
+    def interrupted(at: KnowledgeGraph) -> Iterator[tuple[str, str | bytes]]:
+        for name, value in original(at):
+            yield name, value
+            if name == "rust:file:a.rs":
+                raise RuntimeError("interrupted after writing a file")
+
+    monkeypatch.setattr(db, "_kept", interrupted)
+    with pytest.raises(RuntimeError, match="interrupted after writing a file"):
+        getattr(store, write)(changed)
+    assert store.query("SELECT * FROM Kept ORDER BY name") == original_rows
+    assert store.read().kept == graph.kept
+
+
+def test_a_malformed_kept_header_is_an_unreadable_graph(store: GraphStore) -> None:
+    store.bulk_load(_with_rust_files())
+    assert store._conn is not None
+    store._conn.execute("UPDATE Kept SET value = 'null' WHERE name = 'kept'")
+    with pytest.raises(UnreadableDatabase):
+        store.read()
 
 
 @pytest.mark.parametrize("seed", range(3))

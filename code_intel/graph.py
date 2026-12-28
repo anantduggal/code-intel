@@ -231,7 +231,7 @@ class KnowledgeGraph:
         return {name: held for name, held in vars(self).items() if name != "_by_kind"}
 
     def kept_for_updates(self) -> dict[str, Any]:
-        """All that this object holds beside its symbols and links, as values that JSON knows, by the field's name."""
+        """All that this object holds beside its symbols and links, by the field's name."""
         read = {name: {path: sorted(of) for path, of in getattr(self, name).items()} for name in ("_import_sources", "_type_sources")}
         return {
             **read,
@@ -586,7 +586,7 @@ class GraphReader(pickle.Unpickler):
 
     _ours = frozenset((cls.__module__, cls.__qualname__) for cls in (KnowledgeGraph, Node, Edge, NodeKind, EdgeType, SymbolTable))
 
-    def find_class(self, module: str, name: str) -> type:
+    def find_class(self, module: str, name: str) -> Callable[..., object]:
         if (module, name) not in self._ours:
             raise pickle.UnpicklingError(f"it names {module}.{name}, which is no part of a graph")
         return super().find_class(module, name)

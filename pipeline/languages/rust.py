@@ -31,21 +31,30 @@ from collections import defaultdict
 from collections.abc import Callable, Container, Generator, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 
 from code_intel.constants import MAKES_SELF, EdgeType, NodeKind
 from code_intel.dispatch import DISPATCHES, OTHERS_FIT
 from code_intel.graph import nth_base
-from code_intel.models import Edge, Node
+from code_intel.models import Edge, Node, Sealed
 from pipeline import repo_files
 from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.engine import Grammar, LanguageSpec, text
 from pipeline.languages.rust_cfg import Gates, can_hold_together, features_of
 from pipeline.languages.rust_fields import field_id, one_line
-from pipeline.languages.rust_unfold import Blank, InCall, Unfolder, without
+from pipeline.languages.rust_unfold import Blank, InCall, Unfolder, definitions_in, without
+from pipeline.languages.rust_update import Kept, named_paths, rules_in
 from pipeline.source import read_source
 from pipeline.symbol_names import DefinitionIds
+from pipeline.what_was_read import Answers, Entry, Reads, Watched
+
+if TYPE_CHECKING:
+    from tree_sitter import Node as SyntaxNode
+    from tree_sitter import Tree
+
+    from pipeline.languages.rust_records import Declared, Head
 
 logger = logging.getLogger(__name__)
 
@@ -99,10 +108,11 @@ class Crate:
     macro_exports: dict[str, Item] = field(default_factory=dict)
     std_prelude: bool = True
     features: dict[str, frozenset[str]] = field(default_factory=dict)  # each feature of the package -> those that it turns on
+    reads: Reads = field(default_factory=Reads, repr=False)  # what is looked up of its declarations, one for all crates of the project
 
 
-@dataclass
-class Module:
+@dataclass(eq=False)
+class Module(metaclass=Sealed):
     crate: Crate
     path: tuple[str, ...]  # segments below the crate root
     file: str  # graph path of the file holding the module (its own file, or the file of an inline block)
@@ -144,8 +154,8 @@ class Module:
         return requester.crate is self.crate and requester.path[:len(scope)] == scope
 
 
-@dataclass
-class Use:
+@dataclass(eq=False)
+class Use(metaclass=Sealed):
     """One binding of a ``use`` tree: ``use a::{b::C as D, e::*}`` -> (D, a::b::C), (*, a::e)."""
 
     name: str  # the local name ("*" for a glob, "_" for an anonymous import)
@@ -154,8 +164,8 @@ class Use:
     module: Module  # the scope it is resolved in
     file: str  # graph path of the file it is written in
     line: int
-    target: tuple | None = None  # resolved: ("module", Module) | ("item", Item) | ("variant", Item, name) | ("external", segs)
-    targets: list[tuple] = field(default_factory=list)  # that one, and what else it is under another `cfg`
+    #: ("module", Module) | ("item", Item) | ("variant", Item, name) | ("external", segs), and what else it is under another `cfg`: `Resolver.targets_of`
+    targets: list[tuple] | None = None
     public: bool = False  # `pub use`: a re-export (a library's public API, dead-code roots)
     scope: tuple[str, ...] | None = None  # restricted visibility, relative to the crate root
     block: tuple[int, int] | None = None  # in a function: the bytes of the block it is written in, where it holds
@@ -177,8 +187,8 @@ def said_twice(given: Iterable[tuple[Module, str | None] | None]) -> bool:
 Borrows = tuple[bool, ...]
 
 
-@dataclass
-class Item:
+@dataclass(eq=False)  # one is no other, however alike
+class Item(metaclass=Sealed):
     name: str
     kind: str  # fn | struct | union | enum | trait | alias | const | static | macro | method | assoc_const
     node_id: str
@@ -220,6 +230,33 @@ class Item:
     holds: tuple[int, int] | None = None  # what a function declares: the bytes of the block it stands in, where its name holds
     behind: int = 0  # and a macro there: only behind its own end (Rust Reference, textual scope)
     inner_attributes: list[tuple[str, int]] = field(default_factory=list)  # types: (attribute, line) of each on a field or a variant
+
+
+def _noted(name: str) -> property:
+    """What other declarations put into an item, its members, its traits, or what it belongs to: who reads it has asked for all that its type says (`of_a_type`)."""
+
+    def get(item: Item) -> object:
+        item.module.crate.reads.now.add(("", item.owner or item.name))  # `of_a_type`: it is asked very often
+        return item.__dict__[name]
+
+    def put(item: Item, value: object) -> None:
+        vars(item)[name] = value
+
+    return property(get, put)
+
+
+def of_a_type(name: str) -> Entry:
+    """The entry of the types and traits with this last name, of the project or of another crate: their members and impls."""
+    return "", name
+
+
+def of_a_module(module: Module) -> str:
+    """The first part of the entry of a name in a module."""
+    return f"{module.crate.root} {'::'.join(module.path)}"
+
+
+for _link in ("members", "traits", "owner_item", "other_owners", "deref", "either", "assoc", "impl_trait", "trait_impls", "await_output", "for_outside"):
+    setattr(Item, _link, _noted(_link))
 
 
 Resolved = (tuple[Literal["module"], Module] | tuple[Literal["item"], Item]
@@ -368,7 +405,7 @@ def discover_crates(manifests: dict[str, dict], files: set[str]) -> list[Crate]:
 
 
 @dataclass
-class MacroAttribute:
+class MacroAttribute(metaclass=Sealed):
     """A name in `#[name]` or `#[derive(name)]`, and what the attribute stands on: a node, or the type of an `impl` by its path."""
 
     on: str | tuple[str, ...]
@@ -379,7 +416,7 @@ class MacroAttribute:
 
 
 @dataclass(frozen=True)
-class _Block:
+class _Block(metaclass=Sealed):
     """An `impl` block, or the body of a trait. Of the things that a name in its head means under several `cfg`s, those count that some
     build has together with it."""
 
@@ -395,7 +432,7 @@ class _Block:
 
 
 @dataclass(frozen=True)
-class ForAParameter:
+class ForAParameter(metaclass=Sealed):
     """`impl<T: Named> Tag for T`, or `for &T`: the trait's path, the bounds of T, and the methods that stand in it."""
 
     module: Module
@@ -407,6 +444,8 @@ class ForAParameter:
 @dataclass
 class _RepoState:
     files: dict[str, RustFile] = field(default_factory=dict)  # graph path -> file
+    reads: Reads = field(default_factory=Reads)  # what is looked up of the declarations
+    heads: dict[str, Head] = field(default_factory=dict)  # graph path -> what the text of the file says alone
     crates: list[Crate] = field(default_factory=list)
     modules: dict[str, Module] = field(default_factory=dict)  # graph path of a module's own file -> module
     items: dict[str, Item] = field(default_factory=dict)  # node id -> item
@@ -417,6 +456,7 @@ class _RepoState:
     uses: list[Use] = field(default_factory=list)  # every binding, module- and function-level
     bodies: dict[str, list[tuple[str, int, int]]] = field(default_factory=lambda: defaultdict(list))  # path -> callers
     derefs: list[tuple[_Block, tuple[str, ...] | None, str, str]] = field(default_factory=list)
+    update: Kept | None = None  # what this update leaves as it was
     unsure_methods: dict[str, str] = field(default_factory=dict)  # methods that a call without a link may mean: why (rust_unplaced.py)
     fn_items: dict[str, list[Item]] = field(default_factory=lambda: defaultdict(list))  # fn node id -> what its body declares
     resolver: Resolver | None = None
@@ -430,6 +470,45 @@ class _RepoState:
     macro_defs: list[tuple[str, int]] = field(default_factory=list)  # (macro node id, start byte): bodies walked in L3
     item_macros: dict[tuple[str, int], tuple[str, Module, bool]] = field(default_factory=dict)  # macro call in no function -> file, module, is a test
     in_item_macros: set[str] = field(default_factory=set)  # their words, `deref_to!(Id, Cart)`, and those of a macro with `Deref` in it: an impl
+
+
+class _Texts:
+    """The files that are read, each when it is asked for: its tree and text with the items of its macro calls in the open. ``at_once``: those that
+    changed; ``definitions``: of the macros that the others write, which say how such a call is read."""
+
+    def __init__(self, parse: Callable[[bytes], Tree], places: dict[str, Path], at_once: list[str], definitions: dict[str, list]) -> None:
+        self._parse, self._places = parse, places
+        self.written: dict[str, bytes] = {}
+        self._trees: dict[str, Tree] = {}
+        for path in at_once:
+            self._read(path)
+        self.definitions = {path: definitions_in(self._trees[path].root_node) if path in self._trees else definitions.get(path, []) for path in places}
+        self._unfolder = Unfolder(parse, self.definitions)
+        self._open: dict[str, tuple[SyntaxNode, bytes]] = {}
+
+    def _read(self, path: str) -> None:
+        try:
+            self.written[path] = read_source(self._places[path])
+        except OSError:
+            return
+        self._trees[path] = self._parse(self.written[path])
+
+    def of(self, path: str, rf: RustFile | None = None) -> tuple[SyntaxNode, bytes]:
+        """``rf``: to be told what is taken out of the text."""
+        if path not in self._open:
+            if path not in self._trees:
+                self._read(path)
+            source, tree, blanks, in_calls = self._unfolder.unfold(path, self.written[path], self._trees.pop(path))
+            self._open[path] = tree.root_node, source
+            if rf is not None:
+                rf.blanks, rf.in_calls = blanks, in_calls
+        return self._open[path]
+
+    def take(self, path: str) -> tuple[SyntaxNode, bytes]:
+        """The last reader gets the opened file. Earlier passes no longer need either text."""
+        opened = self.of(path)
+        del self._open[path], self.written[path]
+        return opened
 
 
 class RustPlugin(BaseLanguagePlugin):
@@ -476,27 +555,30 @@ class RustPlugin(BaseLanguagePlugin):
                 ctx.log(f"Skipping unreadable manifest {rel}: {exc}")
         crates = discover_crates(manifests, {p[len(mount):] for p in rs})
         for c in crates:
-            c.root = mount + c.root
+            c.root, c.reads = mount + c.root, st.reads
         st.crates = crates
-        sources: dict[str, bytes] = {}
-        trees = {}
-        for path in rs:
-            rel = path[len(mount):]
-            try:
-                sources[path] = read_source(ctx.root / rel)
-            except OSError:
-                continue
-            trees[path] = self._grammar.parse(sources[path])
-            st.files[path] = RustFile(path, ctx.root / rel, rel)
-        unfolder = Unfolder(self._grammar.parse, trees)
-        for path, rf in st.files.items():
-            sources[path], trees[path], rf.blanks, rf.in_calls = unfolder.unfold(path, sources[path], trees[path])
-        self._place_files(st, trees, sources, mount)
-        self._collect_fn_macros(st, trees, sources)
+        from pipeline.languages.rust_records import digest_of  # a cycle: it holds the classes of this module
+
+        st.update = Kept(ctx, [crate.root for crate in crates if crate.kind == "build"])
+        texts = self._read_files(st, ctx, rs, mount)
+        self._place_files(st, mount)
+        macros = digest_of(repr([(path, head.rules, rf.module.crate.root) for path, head in st.heads.items() if head.rules and (rf := st.files[path]).module]))
+        if (kept := st.update.fn_macros(macros)) is not None:
+            st.fn_macros = kept
+        else:
+            self._collect_fn_macros(st, texts)
         for path in sorted(st.files):
             rf = st.files[path]
-            self._emit_file(graph, symtab, st, rf, file_nodes[path], trees[path].root_node, sources[path])
+            declared = st.update.declared(rf, st, macros)
+            if declared is None:
+                root, source = texts.take(path)
+                emit = partial(self._emit_file, rf=rf, fnode=file_nodes[path], root=root, source=source)
+                declared = st.update.records.written(rf, st, macros, emit)
+                del emit, root, source
+            declared.put_into(graph, symtab, st)
         self._link_impls(graph, st)
+        st.update.settle(st.heads, st)
+        st.ext_impls = Watched(st.ext_impls, st.reads, of_a_type)
         orphans = sum(1 for f in st.files.values() if f.orphan)
         ctx.log(f"Parsed {len(st.files)} Rust files: {len(crates)} crates, {len(st.items)} definitions"
                 + (f", {orphans} files outside every crate's module tree" if orphans else ""))
@@ -505,17 +587,20 @@ class RustPlugin(BaseLanguagePlugin):
     # -- calls ---------------------------------------------------------------------------------------------------
     def trace_calls(self, graph, symtab, ctx):
         """CALLS from every recorded body (pipeline/languages/rust_calls.py)."""
-        st = self.state(ctx)
-        if not st.files or st.resolver is None:
+        st = self._repos.pop(f"{ctx.name}\0{ctx.root}", None)
+        if st is None or not st.files or st.resolver is None:
             return graph
         from pipeline.languages.rust_calls import trace_calls
 
-        stats = trace_calls(self, graph, st, ctx)
-        ctx.log("Rust calls: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
-        from pipeline.languages.rust_roots import mark_roots
+        try:
+            stats = trace_calls(self, graph, st, ctx)
+            ctx.log("Rust calls: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
+            from pipeline.languages.rust_roots import mark_roots
 
-        roots = mark_roots(graph, st, ctx.root)  # after the calls: functions and methods join dead code (decision 0060)
-        ctx.log("Rust dead-code roots: " + ", ".join(f"{k} {v}" for k, v in sorted(roots.items())))
+            roots = mark_roots(graph, st, ctx.root)  # after the calls: functions and methods join dead code (decision 0060)
+            ctx.log("Rust dead-code roots: " + ", ".join(f"{k} {v}" for k, v in sorted(roots.items())))
+        finally:
+            st.resolver = None  # the resolver points back to this state
         return graph
 
     # -- imports -------------------------------------------------------------------------------------------------
@@ -529,16 +614,18 @@ class RustPlugin(BaseLanguagePlugin):
         seen_edges: set[tuple[str, str]] = set()
         externals: set[str] = set()
         stats: dict[str, int] = defaultdict(int)
+        read = st.update.changed if st.update is not None and st.update.says_the_same else None
         for use in st.uses:
-            use.targets = res.every(use.module, use.path)
-            use.target = use.targets[0] if use.targets else None
+            if read is not None and use.file not in read:
+                continue
+            targets = res.targets_of(use)
             src_id = f"{use.file}:{use.file.rsplit('/', 1)[-1]}:File"
             meta = {"language": "rust", "path": "::".join(use.path), "name": use.name, "line": use.line}
             if use.glob:
                 meta["glob"] = True
-            if use.target is None:
+            if not targets:
                 stats["unresolved"] += 1
-            for target in use.targets:
+            for target in targets:
                 if target[0] == "external":
                     crate = next((s for s in target[1] if s), "")
                     if not crate:
@@ -559,15 +646,49 @@ class RustPlugin(BaseLanguagePlugin):
                 if key not in seen_edges:
                     seen_edges.add(key)
                     graph.add_edge(Edge(source_id=key[0], target_id=key[1], type=EdgeType.IMPORTS, metadata=meta))
-        from pipeline.languages.rust_given_out import note_names_given_out  # it takes the module tree from here
+        from pipeline.languages.rust_given_out import note_names_given_out, note_variants  # it takes the module tree from here
 
-        note_names_given_out(graph, st, res)
+        if read is None or st.update is None:
+            note_names_given_out(graph, st, res)
+        else:
+            st.update.take_over_imports(graph)
+            note_variants(graph, st)
         ctx.log("Rust imports: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items()))
                 + f"; {len(seen_edges)} edges, {len(externals)} external crates")
         return graph
 
+    # files ------------------------------------------------------------------------------------------------------
+    def _read_files(self, st: _RepoState, ctx, paths: list[str], mount: str) -> _Texts:
+        """The files and their heads: of those that did not change the kept ones, as long as the macros of the project are what they were."""
+        from pipeline.languages.rust_records import Head  # a cycle: it holds the classes of this module
+
+        assert st.update is not None
+        kept, st.files, st.heads = st.update.kept_heads, {}, {}
+        texts = _Texts(self._grammar.parse, {path: ctx.root / path[len(mount):] for path in paths}, [path for path in paths if path not in kept], {path: head.definitions for path, head in kept.items()})
+        for path in paths:
+            if path not in kept and path not in texts.written:  # it cannot be read
+                continue
+            rf = st.files[path] = RustFile(path, ctx.root / path[len(mount):], path[len(mount):])
+            if path in kept:
+                rf.blanks, rf.in_calls = [Blank(*each) for each in kept[path].blanks], [InCall(*each) for each in kept[path].in_calls]
+                st.heads[path] = kept[path]
+                continue
+            root, source = texts.of(path, rf)
+            st.heads[path] = Head(
+                rules_in(source, root),
+                texts.definitions[path],
+                self._mod_decls(rf, root, source),
+                [tuple(each) for each in rf.blanks],
+                [tuple(each) for each in rf.in_calls],
+                list(named_paths(texts.written[path])),
+            )
+        if kept and st.update.has_other_macros(st.heads):
+            st.update.forget()
+            return self._read_files(st, ctx, paths, mount)
+        return texts
+
     # module tree ------------------------------------------------------------------------------------------------
-    def _place_files(self, st: _RepoState, trees, sources, mount: str) -> None:
+    def _place_files(self, st: _RepoState, mount: str) -> None:
         for crate in st.crates:
             rf = st.files.get(crate.root)
             if rf is None or rf.module is not None:
@@ -578,8 +699,7 @@ class RustPlugin(BaseLanguagePlugin):
             queue = [rf]
             while queue:
                 cur = queue.pop(0)
-                for name, path_attr, inline, cfg_test, cfgs, macro_use in self._mod_decls(cur, trees[cur.path].root_node,
-                                                                                          sources[cur.path]):
+                for name, path_attr, inline, cfg_test, cfgs, macro_use in st.heads[cur.path].modules:
                     child = self._child_file(st, cur, name, path_attr, inline)
                     if child is None:
                         continue
@@ -661,15 +781,14 @@ class RustPlugin(BaseLanguagePlugin):
         scan(root, (), False)
         return out
 
-    def _collect_fn_macros(self, st: _RepoState, trees, sources) -> None:
+    def _collect_fn_macros(self, st: _RepoState, texts: _Texts) -> None:
         """``macro_rules!`` whose rule expands to ``fn $x`` with ``$x:ident`` as one comma-separated argument."""
         defs = []
-        for path, tree in trees.items():
-            rf = st.files.get(path)
-            if rf is None or rf.module is None:
+        for path, rf in st.files.items():
+            if rf.module is None or not st.heads[path].rules:
                 continue
-            src = sources[path]
-            stack = [tree.root_node]
+            root, src = texts.of(path)
+            stack = [root]
             while stack:
                 n = stack.pop()
                 if n.type == "macro_definition":
@@ -727,9 +846,9 @@ class RustPlugin(BaseLanguagePlugin):
         return module
 
     # definitions ------------------------------------------------------------------------------------------------
-    def _emit_file(self, graph, symtab, st: _RepoState, rf: RustFile, fnode: Node, root, source: bytes) -> None:
+    def _emit_file(self, into: Declared, rf: RustFile, fnode: Node, root, source: bytes) -> None:
         assert rf.module is not None  # _place_files assigns even orphans a module
-        emitter = _Emitter(self, graph, symtab, st, rf, fnode, source)
+        emitter = _Emitter(self, into, into, into.st, rf, fnode, source)
         if rf.path == rf.module.crate.root:
             rf.module.crate.std_prelude = not any(
                 re.fullmatch(r"#!\[\s*no_implicit_prelude\s*\]", text(c, source))
@@ -1179,6 +1298,8 @@ _T = TypeVar("_T")
 _Steps = Generator[_Lookup, tuple | None, tuple | None]
 _Name = tuple[int, str]  # a name of one module, or of one block of `use`s in a function
 _Answer = tuple[tuple | None, dict[_Name, set[int]]]  # what a lookup gave, and the names with several meanings that it met
+
+
 _Asker = tuple[str | None, tuple]  # the crate whose test asks, and the package and the `cfg`s of the code that does
 
 
@@ -1259,6 +1380,9 @@ class Resolver:
         self._is_looking = False  # `_look_behind` asks
         self.cfgs = 0  # goes up with each answer that has a `cfg` on the way to it
         self._behind_a_cfg: set[tuple] = set()  # the questions with such an answer
+        self.reads = st.reads
+        self._read_for: dict[object, set[Entry]] = {}  # the path of a type in a module, or the id of a `use` -> the names that were asked for it
+        self._modules: dict[int, str] = {}  # a module -> the first part of its entries
         self._always: dict[tuple, tuple | None] = {}  # the answers that met no name with several meanings
         self._of_asker: dict[_Asker, dict[tuple, _Answer]] = defaultdict(dict)  # the others, with no choice made
         self._answers = self._of_asker[self.asked_by]
@@ -1314,6 +1438,20 @@ class Resolver:
         self.asked_by = tests_of.root if tests_of is not None else None, (package, gates)
         self._answers = {} if self.choice else self._of_asker[self.asked_by]
 
+    def targets_of(self, use: Use) -> list[tuple]:
+        """What a `use` leads to, whoever asks."""
+        if use.targets is None:
+            with self.aside(), self.reads.apart() as read:
+                use.targets = self.every(use.module, use.path)
+            self._read_for[id(use)] = read
+        self.reads.now |= self._read_for[id(use)]
+        return use.targets
+
+    def stands_on(self, use: Use) -> set[Entry]:
+        """The entries that say where a `use` leads."""
+        self.targets_of(use)
+        return self._read_for[id(use)]
+
     def every(self, module: Module, segs: tuple[str, ...]) -> list[tuple]:
         """What a path is, under each `cfg`."""
         found: list[tuple] = []
@@ -1365,16 +1503,24 @@ class Resolver:
         else:
             self._always[key] = answer
 
-    def kept(self, answers: dict[tuple, tuple[_T, dict[_Name, set[int]]]], key: tuple, ask: Callable[[], _T]) -> _T:
-        """An answer that is worked out once under each choice, and the names with several meanings that were met for it are met each time: who asks later is
-        read again under each choice, too."""
+    def kept(
+        self, answers: Answers[tuple, tuple[_T, dict[_Name, set[int]]]], key: tuple, ask: Callable[[], _T], note_choices: Callable[[], None],
+    ) -> _T:
+        """Reuse an answer under the same choices, replaying both its reads and the alternatives it encountered."""
         if self.choice:
             key = *key, frozenset(self.choice.items())  # one declaration can be what two names mean
-        if key not in answers:
+
+        def work() -> tuple[_T, dict[_Name, set[int]]]:
             outer, self.met = self.met, {}
-            answers[key] = ask(), self.met
-            self.met = outer
-        answer, met = answers[key]
+            try:
+                answer = ask()
+                if any(self.met.values()):
+                    note_choices()
+                return answer, self.met
+            finally:
+                self.met = outer
+
+        answer, met = answers.of(key, work)
         self._meet(met)
         return answer
 
@@ -1388,11 +1534,15 @@ class Resolver:
         known = self.recall(key)
         if known is None:
             outer, self.met = self.met, {}
-            answer = self.resolve(module, segs, ns="type")
+            with self.reads.apart() as read:
+                answer = self.resolve(module, segs, ns="type")
+            self._read_for[key] = self._read_for.get(key, set()) | read
+            self.reads.now |= read
             self._keep(key, answer)
             found_on_the_way, self.met = self.met, outer
             self._meet(found_on_the_way)
             return answer
+        self.reads.now |= self._read_for[key]
         return known[0]
 
     def owner_of(self, item: Item) -> Item | None:
@@ -1447,6 +1597,8 @@ class Resolver:
         visited: dict[tuple, tuple | None] = {}
         stack: list[tuple[tuple | None, _Steps, int]] = [(None, path, self.cfgs)]
         answer = None
+        # who asks notes the names of the path; what a `use` makes of a name in its module is no question of who asks (`rust_update.Kept._along_uses`)
+        reads, around = self.reads, self.reads.now
         while stack:
             key, steps, cfgs = stack[-1]
             try:
@@ -1454,6 +1606,8 @@ class Resolver:
             except StopIteration as done:
                 answer = done.value
                 stack.pop()
+                if len(stack) == 1:
+                    reads.now = around
                 if answer is None:
                     self.cfgs = cfgs
                 elif key is not None and (self.cfgs != cfgs or _gates_of(answer)):
@@ -1467,6 +1621,10 @@ class Resolver:
                         visited[key] = answer
                 continue
             key = (id(module), name, id(requester), macro, ns)
+            if len(stack) == 1:
+                if id(module) not in self._modules:
+                    self._modules[id(module)] = of_a_module(module.real)
+                around.add((self._modules[id(module)], name))
             known = self.recall(key)
             if known is not None:
                 answer = known[0]
@@ -1475,8 +1633,11 @@ class Resolver:
             else:
                 visited[key] = answer = None
                 stack.append((key, self._in_module(module, name, requester, macro=macro, ns=ns), self.cfgs))
+                if len(stack) == 2:
+                    reads.now = set()
                 continue
             self.cfgs += key in self._behind_a_cfg
+        reads.now = around
         found_on_the_way, self.met = self.met, outer
         self._meet(found_on_the_way)
         return answer
