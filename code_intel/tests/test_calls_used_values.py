@@ -105,6 +105,45 @@ class Queue:
     assert _built(tmp_path, ways, queue) == {operation: {"declare": {"Queue.bind", "Queue.declare"}} for operation in ways}
 
 
+def test_a_checked_use_does_not_hide_other_possible_receivers(tmp_path):
+    shop = """\
+class A:
+    def left(self): pass
+    def go(self): pass
+
+class B:
+    def go(self): pass
+"""
+    guard_blocks = {
+        "if": "    if isinstance(value, A):\n        value.left()\n",
+        "while": "    while isinstance(value, A):\n        value.left()\n        break\n",
+        "match": "    match value:\n        case A():\n            value.left()\n",
+    }
+    ways = {name: "from shop import A\n\ndef use(value):\n" + body + "    value.go()\n" for name, body in guard_blocks.items()}
+    assert _built(tmp_path, ways, shop) == {name: {"use": {"A.go", "B.go"}} for name in guard_blocks}
+
+
+def test_shape_guess_keeps_the_receivers_a_negative_check_does_not_exclude(tmp_path):
+    shop = """\
+class A:
+    def left(self): pass
+    def go(self): pass
+
+class Child(A):
+    def go(self): pass
+
+class B:
+    def go(self): pass
+"""
+    head = "from shop import A\n\ndef use(value):\n"
+    ways = {
+        "else": head + "    if isinstance(value, A):\n        value.left()\n    else:\n        value.go()\n",
+        "return": head + "    if isinstance(value, A):\n        return None\n    value.go()\n",
+        "continue": head + "    while True:\n        if isinstance(value, A):\n            continue\n        value.go()\n        break\n",
+    }
+    assert _built(tmp_path, ways, shop) == {name: {"use": {"B.go"}} for name in ways}
+
+
 NOT_LINKED = {
     "no class has all the names": "def pay(cart):\n    cart.wrap()\n    cart.refund()\n",
     "too many arguments": "def pay(cart):\n    return cart.wrap(1, 2)\n",

@@ -94,8 +94,8 @@ def test_what_a_later_guard_rules_out_counts_beside_an_earlier_one(tmp_path: Pat
     assert called_by(graph, "app.py:show:Function") == {"shop/text.py:Label.copy:Method": [0.8]}
 
 
-def test_no_statement_is_walked_for_a_value_that_nothing_tests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    walked, real = [], call_tracer._rebinds
-    monkeypatch.setattr(call_tracer, "_rebinds", lambda *asked: walked.append(asked) or real(*asked))
+def test_no_reaching_walk_for_an_unguarded_receiver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    walked, real = [], call_tracer.reaching
+    monkeypatch.setattr(call_tracer, "reaching", lambda *asked, **options: walked.append(asked) or real(*asked, **options))
     _callees(tmp_path, "    value.copy()\n" * 20)
     assert walked == []

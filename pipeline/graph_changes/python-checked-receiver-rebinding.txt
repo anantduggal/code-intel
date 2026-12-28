@@ -1,0 +1,1 @@
+A Python receiver check now contributes its type until an assignment reaches the call. Class patterns and loops provide the same narrowing, and multiple reachable types contribute possible CALLS edges.

@@ -21,6 +21,7 @@ import collections.abc
 import enum
 import functools
 import itertools
+import json
 import logging
 import re
 import sys
@@ -66,6 +67,7 @@ from pipeline.py_declared_types import (
     name_text,
     of_python,
     out_of_a_table,
+    param_annotations,
     place_of,
     read_at,
     scope_statements,
@@ -89,6 +91,7 @@ from pipeline.py_imports import (
     typing_name,
 )
 from pipeline.py_reaching import Reach, reaching
+from pipeline.py_reaching import binds as reaching_binds
 from pipeline.py_subclass_hooks import link_subclass_hooks
 from pipeline.py_text import TEXT_NODES, text_uses
 from pipeline.py_variables import variable_id
@@ -164,6 +167,9 @@ class RawCall:
     as_base: bool = False  # The name is read as what a class is based on
     read_in: str | None = None  # For a name in the decorators or the header of the caller, or in the value of a constant: whose names it is read with
     guarded: bool = False  # ``receiver_hint`` is what a guard around the call says (``isinstance``)
+    ordinary_hint: tuple[str, str] | None = None  # what the receiver expression says without the check
+    ordinary_guard_at: tuple[SyntaxNode, bytes] | None = None
+    ordinary_guard_steps: tuple[tuple[str, str], ...] = ()
     text_methods: tuple[str, ...] = ()  # the hooks an implicit text conversion can fall back through
     sets_own: bool = False  # A bare name is set (``global LIMIT; LIMIT = 4``): that of the file itself, whatever an import gave it before
 
@@ -263,8 +269,7 @@ def trace_calls(
                     return _as_reference(edge, graph, only_sets=call.only_sets, on_class=functools.partial(_on_class_object, call, classes), as_base=call.as_base)
                 return edge
 
-            classes.beside = set()
-            found, unsure = classes.ways.each(link) if not call.unread else ([], False)
+            found, unsure, ordinary, ordinary_found = _resolve_guarded(call, classes, link)
             names = {edge.target_id for edge in found if edge is not None and edge.target_id.endswith(f":{NodeKind.CONSTANT}")}
             behind, may_be = classes.ways.each(functools.partial(link, behind=True)) if names else ([], False)
             undecided = _NOBODY_KNOWS in classes.beside
@@ -309,7 +314,10 @@ def trace_calls(
                 if call.for_def is not None and call.for_def != edge.target_id:
                     built = {"call_line": call.call_line, **_place(call), "built_by": True}
                     graph.add_edge(replace(edge, source_id=call.for_def, type=EdgeType.REFERENCES, metadata=built))
-            (unlinked if not links and said is None else linked).append(call)
+            if ordinary is not None and said is None:
+                (linked if ordinary_found else unlinked).append(ordinary)
+            else:
+                (unlinked if not links and said is None else linked).append(call)
             if is_open:  # a subclass that comes later can answer, too, whatever a checker says now
                 made = open_calls.setdefault((call.caller_node_id, call.enclosing_class_id), [])
                 made.append([call.call_name, call.call_line, call.arg_count, call.call_at and [*call.call_at], *sorted((said or {}).keys() - {call.caller_node_id})])
@@ -319,7 +327,6 @@ def trace_calls(
         for edge in classes.fixtures_of(path, asking.get(path, ())):
             graph.add_edge(edge)
         # Even a file that lost its last call must forget its old dependencies.
-        graph.set_type_sources(path, reads)
         kept = {k: v for k, v in (file_node.metadata or {}).items() if k not in (_OPEN_SELF_CALLS, _OPEN_TEXT_CALLS, _MADE_UNLESS, OPEN_VALUES)}
         if open_calls:  # these two last, as in a full build: the entries are stored in their order
             kept[_OPEN_SELF_CALLS] = [[*who, made] for who, made in open_calls.items()]
@@ -329,6 +336,7 @@ def trace_calls(
             kept[_MADE_UNLESS] = made_unless
         if values := open_values(linked, unlinked, classes):
             kept[OPEN_VALUES] = values
+        graph.set_type_sources(path, reads)
         if file_node.metadata or kept:
             file_node.metadata = kept
     classes.reads = None
@@ -455,7 +463,9 @@ class _FieldUses:
     def note(self, call: RawCall) -> None:
         if call.call_name not in self._names or call.call_type in ("simple", "path", "named") or call.unread or call.postponed:
             return
-        key = (call.caller_node_id, call.read_in, call.call_type, call.receiver, *(call.attr_chain or ()), call.receiver_hint, call.one_of, call.call_name)
+        key = (call.caller_node_id, call.read_in, call.call_type, call.receiver, *(call.attr_chain or ()),
+               call.receiver_hint, call.ordinary_hint, call.ordinary_guard_at, call.ordinary_guard_steps,
+               call.guarded, call.one_of, call.call_name)
         if key not in self._seen:
             self._seen[key] = self._fields_of(call)
         at = _place_of_use(call)
@@ -470,9 +480,8 @@ class _FieldUses:
         name = f"{_FIELD}{call.call_name}"
         classes, asked = self._classes, replace(call, call_name=name, attr_chain=[*call.attr_chain[:-1], name] if call.attr_chain else None)
         classes.imports.own = classes.own_imports.seen_from(call.read_in or call.caller_node_id)
-        classes.beside = set()
-        found, unsure = classes.ways.each(
-            lambda: _resolve_tier3(asked, classes.methods, classes.imports, classes.same_file, self._graph, classes))
+        found, unsure, _, _ = _resolve_guarded(asked, classes, lambda raw: _resolve_tier3(
+            raw, classes.methods, classes.imports, classes.same_file, self._graph, classes))
         others = classes.beside - {_NOBODY_KNOWS}
         unsure = unsure or call.one_of or any(_has_method(each, call.call_name) for each in others)
         return [(edge.target_id, edge.confidence > MAY_RUN) for edge in _links(found, unsure)]
@@ -1310,6 +1319,64 @@ def _links(answers: Sequence[Edge | None], unsure: bool) -> list[Edge]:
             found[edge.target_id] = edge
     unsure = unsure or len(found) > 1 or None in answers
     return [replace(edge, confidence=min(edge.confidence, MAY_RUN)) if unsure else edge for edge in found.values()]
+
+
+def _resolve_guarded(
+    call: RawCall, classes: _ClassResolver, resolve: Callable[[RawCall], Edge | None],
+) -> tuple[list[Edge | None], bool, RawCall | None, bool]:
+    """When reaching values are incomplete, keep the ordinary analysis at the same call site."""
+    classes.beside = set()
+    if call.unread:
+        return [], False, None, False
+    found, uncertain = classes.ways.each(lambda: resolve(call))
+    protocol = _PROTOCOL_CHECK in classes.beside
+    classes.beside.discard(_PROTOCOL_CHECK)
+    unknown = _NOBODY_KNOWS in classes.beside
+    if not call.guarded or not (unknown or protocol):
+        return found, uncertain, None, False
+    negative = call.receiver_hint is not None and call.receiver_hint[0] == "not_instance"
+    base = call.ordinary_hint
+    guard, binds_receiver = _ordinary_guard_binding(*call.ordinary_guard_at) if call.ordinary_guard_at is not None else (None, False)
+    if guard is not None and guard[0] == "not_instance":
+        guard = _all_but_these(guard, base)
+    if guard is not None:
+        for kind, step in call.ordinary_guard_steps:
+            guard = kind, _pack(guard) if kind in ("elem", "item_of") else f"{step}|{_pack(guard)}"
+    ordinary_hint = guard or base
+    if negative and call.receiver_hint is not None:
+        exclusions = call.receiver_hint[1].partition("|")[0]
+        if ordinary_hint is not None and ordinary_hint[0] == "not_instance":
+            existing, _, value = ordinary_hint[1].partition("|")
+            exclusions = ",".join(dict.fromkeys((*exclusions.split(","), *existing.split(","))))
+            ordinary_hint = "not_instance", f"{exclusions}|{value}"
+        else:
+            ordinary_hint = _all_but_these(("not_instance", exclusions), ordinary_hint) or call.receiver_hint
+    ordinary = replace(call, receiver_hint=ordinary_hint, guarded=guard is not None or negative)
+    flow_types = classes.beside
+    classes.beside = set()
+    old, old_unsure = classes.ways.each(lambda: resolve(ordinary))
+    classes.beside.discard(_PROTOCOL_CHECK)
+    baseline = {edge.target_id for edge in old if edge is not None}
+    baseline_types = classes.beside
+    if not binds_receiver and not negative and guard is not None and guard[0] == "annotation":
+        # A type of the value itself can still name implementations of a dynamic class check.
+        # A check of a nominal builtin already determines the relevant class.
+        members = _union_members(guard[1])
+        if (protocol or not baseline or len(members) > 1) and any(
+            type(_library_type(classes._outside_type(member, call.caller_file))) is not type for member in members
+        ):
+            plain = replace(call, receiver_hint=base, guarded=False)
+            for edge in classes.ways.each(lambda: resolve(plain))[0]:
+                if edge is not None and edge.target_id not in baseline:
+                    found.append(edge)
+    if baseline and all(edge is None or edge.target_id in baseline for edge in found):
+        classes.beside = baseline_types
+        return old, old_unsure, ordinary, True
+    classes.beside |= flow_types
+    # An ordinary check that did not give the call a target still participated in
+    # the whole-value guesses. Only a proven exclusion narrows those guesses.
+    guessed = ordinary if negative else replace(ordinary, guarded=False)
+    return [*found, *old], True, guessed, bool(baseline)
 
 
 def _library_may_give(module: str, name: str) -> bool:
@@ -2582,18 +2649,22 @@ def _text_calls(node: SyntaxNode, caller: str, path: str, cls: str | None) -> It
             value, steps = value.named_children[0], (("elem", ""), *steps)
         name, line = use.methods[0], node.start_point.row + 1
         args = int(name == "__format__")
+        ordinary = _receiver_expr_hint(value)
         guarded = _narrowed_call(value, value, name, line, args, caller, path, cls)
-        hint = guarded.receiver_hint if guarded is not None else _receiver_expr_hint(value)
+        hint = guarded.receiver_hint if guarded is not None else ordinary
         if hint is None and name != "__format__":
             hint = _one_of(_alternative_hints(value, _receiver_expr_hint))
         if hint is None:
             continue
         for kind, step in steps:
             hint = kind, _pack(hint) if kind in ("elem", "item_of") else f"{step}|{_pack(hint)}"
+            if ordinary is not None:
+                ordinary = kind, _pack(ordinary) if kind in ("elem", "item_of") else f"{step}|{_pack(ordinary)}"
         yield RawCall(
             caller_node_id=caller, caller_file=path, call_name=name, call_line=line, call_type="attribute",
             arg_count=args, receiver="<expr>" if steps else _chain_receiver(value), attr_chain=None, enclosing_class_id=cls,
-            receiver_hint=hint, guarded=guarded is not None, text_methods=use.methods,
+            receiver_hint=hint, guarded=guarded is not None and guarded.guarded, ordinary_hint=ordinary, text_methods=use.methods,
+            ordinary_guard_at=guarded.ordinary_guard_at if guarded is not None else None, ordinary_guard_steps=tuple(steps),
             value_at=(value.start_point.row + 1, value.start_point.column),
         )
 
@@ -2921,7 +2992,7 @@ def _put_in(value: SyntaxNode) -> list[tuple[str, str] | None]:
     """The hint of each value that may be put into a container there; under a guard (``if isinstance(x, C)``) what that says."""
 
     def hint_of(node: SyntaxNode) -> tuple[str, str] | None:
-        guard = _guard_binding(node, node.text or b"") if node.type in ("identifier", "attribute") else None
+        guard, _ = _receiver_check(node, node)
         if guard is None or guard[0] != "not_instance":
             return guard or _value_hint(node)
         return _all_but_these(guard, _receiver_expr_hint(node))
@@ -3899,6 +3970,7 @@ _UNTYPED = ("unknown", "")  # among several values, one that nobody can type
 #: Among ``_ClassResolver.beside``: a value that nobody can type, or one of several imports of a name, had a part in the answer. A type
 #: checker cannot decide that either; between several types that are known it can.
 _NOBODY_KNOWS = "?"
+_PROTOCOL_CHECK = "protocol check"
 
 
 def _one_of(hints: Iterable[tuple[str, str] | None]) -> tuple[str, str] | None:
@@ -4223,6 +4295,11 @@ def _normalized_union(ann: str) -> str:
     ann = _unwrap_optional(ann)
     m = re.match(r"^(?:[\w.]*\.)?(?:ClassVar|Final)\[(.*)\]$", ann, re.DOTALL)
     return _unwrap_optional(m[1]) if m is not None else ann
+
+
+def _local_class_name(ann: str, local: Mapping[str, str] | None) -> bool:
+    name = _normalize_annotation(ann) if local else None
+    return name is not None and name.partition(".")[0] in (local or ())
 
 
 def _normalize_annotation(ann: str) -> str | None:
@@ -4692,21 +4769,25 @@ class _ClassResolver:
         """The one of ``classes`` that all others are below."""
         return next((cls for cls in classes if all(other == cls or cls in self._certain_bases(other) for other in classes)), None)
 
-    def class_ref(self, ann: str, file_path: str) -> str | None:
+    def class_ref(self, ann: str, file_path: str, scope: Mapping[str, tuple[str, str]] | None = None) -> str | None:
         """The project class type text ``ann`` names in ``file_path``'s scope: a class, or a union's project class
         (``Union[str, Text]``, ``Optional[TextType]``), of several each as possible; None for none."""
-        found = sorted(self.type_classes(ann, file_path))
+        found = sorted(self.type_classes(ann, file_path, scope))
         return self.ways.take(found, unsure=False) if found else None
 
-    def type_classes(self, ann: str, file_path: str) -> frozenset[str]:
+    def type_classes(self, ann: str, file_path: str, scope: Mapping[str, tuple[str, str]] | None = None) -> frozenset[str]:
         """Every project class a value of type ``ann`` may be: the class it names, or each union member's, a module
         type alias expanded (``str`` and other classes outside the repository add none). Cached as a whole: a
         member's answer cut short at the depth limit is never cached as its own."""
         text, line = place_of(ann)
         if line is not None:
             with self._read_from(file_path, line):
-                return self.type_classes(text, file_path)
-        return self._memo(self._type_cache, (text, file_path), frozenset(), self._type_classes, text, file_path, 0)
+                return self.type_classes(text, file_path, scope)
+        local = tuple(sorted({
+            (name, hint[1]) for name in re.findall(r"\b\w+\b", text)
+            if (hint := scope.get(name)) is not None and hint[0] == "local_class"
+        })) if scope else ()
+        return self._memo(self._type_cache, (text, file_path, local), frozenset(), self._type_classes, text, file_path, 0, dict(local))
 
     def _read_from(self, file_path: str, line: int) -> AbstractContextManager[None]:
         """Names are read as the function or class body that begins at ``line`` reads them, 0 for the module, whoever asks."""
@@ -4720,14 +4801,20 @@ class _ClassResolver:
         finally:
             self.imports.own = outer
 
-    def _type_classes(self, ann: str, file_path: str, depth: int) -> frozenset[str]:
+    def _type_classes(self, ann: str, file_path: str, depth: int, local: Mapping[str, str] | None = None) -> frozenset[str]:
         self._note(file_path)  # the names in ``ann`` are bound by its imports and definitions
         members = _union_members(ann)
         if depth > 4:
             return frozenset()
         if len(members) != 1:
-            parts = [part for m in members for part in self._bounds(m, file_path)]
-            found = [self.ways.answers(lambda m=m, at=at: self._type_classes(m, at, depth + 1)) for m, at, _ in parts]
+            parts = [
+                part for member in members
+                for part in ([(member, file_path, False)] if _local_class_name(member, local) else self._bounds(member, file_path))
+            ]
+            found = [
+                self.ways.answers(lambda m=m, at=at, bound=bound: self._type_classes(m, at, depth + 1, None if bound else local))
+                for m, at, bound in parts
+            ]
             named = {c for (*_, by_bound), (values, _) in zip(parts, found, strict=True) if not by_bound for value in values for c in value}
             classes = dict.fromkeys(
                 c for values, _ in found for value in values for c in sorted(value) if c in named or named.isdisjoint(self._certain_bases(c)))
@@ -4735,7 +4822,7 @@ class _ClassResolver:
             if any(unsure for _, unsure in found):  # any of them may be the only one
                 return self.ways.take([*(frozenset({c}) for c in classes), frozenset()], unsure=True)
             return frozenset(classes)
-        cls = self._named_class(members[0], file_path)
+        cls = self._named_class(members[0], file_path, local)
         if cls is not None:
             return frozenset({cls})
         if (bounds := [(text, at) for text, at, by_bound in self._bounds(members[0], file_path) if by_bound]):  # ``T``: what it is bound to
@@ -5296,11 +5383,15 @@ class _ClassResolver:
         members = [m for text in texts for m in (_union_members(_unwrap_optional(text)) if text else [""]) if m != "None"]
         return bool(members) and all(map(_is_type_of, members))
 
-    def _named_class(self, ann: str, file_path: str) -> str | None:
+    def _named_class(self, ann: str, file_path: str, local: Mapping[str, str] | None = None) -> str | None:
         """The class one (non-union) type text names: ``C``, ``mod.C``, ``Optional[C]``, ``C[X]``."""
         name = _normalize_annotation(ann)
         if name is None:
             return None
+        if local is not None:
+            head, dot, tail = name.partition(".")
+            if (owner := local.get(head)) is not None:
+                return _existing(self.graph, f"{owner.rsplit(':', 1)[0]}.{tail}:{NodeKind.CLASS}") if dot else owner
         if "." in name:
             own = f"{file_path}:{name}:{NodeKind.CLASS}"  # ``Cart.Item``, a class nested in one of the file's
             if (file_path, name.split(".", 1)[0]) not in self.imports and self.graph.get_node(own) is not None:
@@ -5544,11 +5635,49 @@ class _ClassResolver:
         """``result`` <node id>: what a property without a written type returns, asked on ``ctx_class``."""
         return self._returns(self.graph.get_node(hint[1]), ctx_class)
 
-    def _annotation_rule(self, hint: tuple[str, str], file_path: str, ctx_class: str | None, *_: Any) -> str | None:
+    def _annotation_rule(
+        self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, _depth: int,
+    ) -> str | None:
         """``x: T``: T, the enclosing class for ``Self``."""
         if ctx_class is not None and hint[1].strip("'\"") in _SELF_TYPES:
             return ctx_class
-        return self.class_ref(hint[1], file_path)
+        return self.class_ref(hint[1], file_path, scope)
+
+    def _checked_class_rule(
+        self, hint: tuple[str, str], file_path: str, _ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, _depth: int,
+    ) -> str | None:
+        members = hint[1].split(" | ")
+        values = []
+        unknown = False
+        for member in members:
+            cls = self._checked_class(member, file_path, scope)
+            values.append(cls)
+            if cls is None:
+                outside = self._outside_type(member, file_path)
+                if type(_library_type(outside)) is type:
+                    self.beside.add(outside)
+                else:
+                    unknown = True
+        if unknown:
+            self._undecided()
+        return self.ways.take(list(dict.fromkeys(values)), unsure=unknown)
+
+    def _checked_class(
+        self, name: str, file_path: str, scope: Mapping[str, tuple[str, str]] | None, *, nominal_only: bool = False,
+    ) -> str | None:
+        """A protocol declaration may explain the call without deciding whose implementation runs."""
+        cls = self.class_ref(name, file_path, scope) if name else None
+        node = self.graph.get_node(cls) if cls is not None else None
+        if node is None:
+            return None
+        bases = (node.metadata or {}).get("base_classes", ())
+        if any(self.typing_name(node.file_path, base.partition("[")[0]) == "Protocol" for base in bases):
+            if nominal_only:
+                return None
+            self.beside.add(_PROTOCOL_CHECK)
+        return cls
 
     def _classref_rule(self, hint: tuple[str, str], file_path: str, *_: Any) -> str | None:
         """The class object itself (``_Cart = Cart``)."""
@@ -5713,6 +5842,58 @@ class _ClassResolver:
                 classes += [each for each in made if each is not None and each not in classes]
                 unsure = unsure or doubt or None in made
         return self.ways.take(classes, unsure=unsure or len(classes) > 1) if classes else None
+
+    def _checked_flow_rule(
+        self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> str | None:
+        return self._step(self._checked_flow_class, None, hint, file_path, ctx_class, scope, depth)
+
+    def _checked_flow_class(
+        self, how: str, text: str, file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> str | None:
+        """Propagate each possible class once through each assignment that reads it."""
+        flow: list[_CheckedSlot] = json.loads(text)
+        following: dict[int, list[tuple[int, tuple[str, str] | None]]] = defaultdict(list)
+        known: list[set[str | None]] = [set() for _ in flow]
+        work: list[tuple[int, str | None]] = []
+        evaluated: dict[tuple[str, str], tuple[list[str | None], bool]] = {}
+
+        def hold(slot: int, cls: str | None) -> None:
+            if cls not in known[slot]:
+                known[slot].add(cls)
+                work.append((slot, cls))
+
+        def read(slot: int, value: tuple[str, str] | None) -> None:
+            if value is None:
+                hold(slot, None)
+                return
+            if value not in evaluated:
+                evaluated[value] = self.ways.each(lambda: self.from_hint(value, file_path, ctx_class, scope, depth))
+            values, unsure = evaluated[value]
+            for cls in values:
+                hold(slot, cls)
+            if unsure:
+                hold(slot, None)
+
+        for slot, (values, parents) in enumerate(flow):
+            for value in values:
+                read(slot, (value[0], value[1]) if value is not None else None)
+            for parent, step in parents:
+                following[parent].append((slot, (step[0], step[1]) if step is not None else None))
+        while work:
+            parent, cls = work.pop()
+            for slot, step in following[parent]:
+                if step is not None and cls is not None:
+                    read(slot, _bind_chain_names(step, lambda _, cls=cls: ("of_class", cls)))
+                else:
+                    hold(slot, cls)
+        classes = sorted(cls for cls in known[0] if cls is not None)
+        if None in known[0]:
+            self._undecided()
+            return self.ways.take([*classes, None], unsure=bool(classes))
+        return self.ways.take(classes, unsure=len(classes) > 1) if classes else None
 
     def _of_class_rule(self, hint: tuple[str, str], *_: Any) -> str | None:
         """An object of a class that is known already."""
@@ -6015,6 +6196,19 @@ class _ClassResolver:
             return owner
         return self.class_ref(item, fn.file_path)
 
+    def ruled_out_classes(
+        self, names: Iterable[str], file_path: str, scope: Mapping[str, tuple[str, str]] | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """Each checked name that certainly refers to a project class, and the remaining names."""
+        gone, unresolved = [], []
+        for name in names:
+            values, unsure = self.ways.answers(lambda name=name: self._checked_class(name, file_path, scope, nominal_only=True))
+            if not unsure and values[0] is not None:
+                gone.append(values[0])
+            else:
+                unresolved.append(name)
+        return gone, unresolved
+
     def _not_instance_rule(
         self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
         scope: dict[str, tuple[str, str]] | None, depth: int,
@@ -6022,12 +6216,15 @@ class _ClassResolver:
         """``not_instance`` ``C1,C2|<receiver>``: each class the receiver may be that is none of the Ci (nor a
         subclass of one): of its declared type's classes (``type_classes``), else of the class its hint names."""
         excluded, packed = hint[1].split("|", 1)
-        named = [self.ways.answers(lambda x=x: self.class_ref(x, file_path)) for x in excluded.split(",")]
-        gone = [values[0] for values, unsure in named if not unsure and values[0] is not None]
-        left, unsure = [], any(unsure for _, unsure in named)
+        gone, unresolved = self.ruled_out_classes(excluded.split(","), file_path, scope)
+        left = []
         outer, self.beside = self.beside, set()
         classes = self._hint_classes(_unpack(packed), file_path, ctx_class, scope, depth)
-        self.beside = outer | (self.beside - {self._outside_type(x, file_path) for x in excluded.split(",")})
+        outside = {self._outside_type(name, file_path) for name in unresolved}
+        self.beside = outer | (self.beside - outside)
+        if not classes:
+            self._undecided()
+        unsure = False
         for cls in sorted(classes):
             excludes, doubt = self.ways.answers(lambda cls=cls: any(self._is_subclass(cls, g) for g in gone))
             unsure = unsure or doubt
@@ -6041,8 +6238,11 @@ class _ClassResolver:
         scope: dict[str, tuple[str, str]] | None, depth: int,
     ) -> frozenset[str]:
         """Every class a hinted value may be: its declared type's (``type_classes``), else the one its hint names."""
+        if hint[0] == "checked_class":
+            found, _ = self.ways.each(lambda: self.from_hint(hint, file_path, ctx_class, scope, depth + 1))
+            return frozenset(cls for cls in found if cls is not None)
         ann, where = self._declared_text(hint, file_path, ctx_class, scope, depth + 1)
-        declared = self.type_classes(ann, where) if ann else frozenset()
+        declared = self.type_classes(ann, where, scope if where == file_path else None) if ann else frozenset()
         found = self.from_hint(hint, file_path, ctx_class, scope, depth + 1) if not declared else None
         return declared or (frozenset({found}) if found is not None else frozenset())
 
@@ -7288,6 +7488,7 @@ class _ClassResolver:
 
     _HINT_RULES: ClassVar[dict[str, Callable[..., str | None]]] = {
         "annotation": _annotation_rule,
+        "checked_class": _checked_class_rule,
         "fixture": _fixture_rule,
         "result": _result_rule,
         "classref": _classref_rule,
@@ -7299,6 +7500,7 @@ class _ClassResolver:
         "one_of": _one_of_rule,
         "given": _given_rule,
         "stepped": _stepped_rule,
+        "checked_flow": _checked_flow_rule,
         "of_class": _of_class_rule,
         "handed": _handed_rule,
         "elem": _elem_rule,
@@ -7713,25 +7915,32 @@ def _parse_call_node(
 _NO_TYPE = ("", "")  # a guard that decides the receiver has no known type here
 
 
-def _guard_binding(node: Any, expr: bytes) -> tuple[str, str] | None:
+
+# The ordinary guard lookup supplies the baseline for a checked receiver when its reaching values are incomplete.
+
+
+def _ordinary_guard_binding(node: Any, expr: bytes) -> tuple[tuple[str, str] | None, bool]:
     """The class ``expr`` (a name or ``a.b`` text) has at ``node``, from the innermost guard around it in the same
     function: ``except E as name``, or an ``isinstance(expr, C)`` that must hold for ``node`` to run (an if/elif
     body, the true side of ``a if g else b``, the right side of ``g and b``, after an ``assert`` of it in the block or an
     ``if`` that left it otherwise).
-    None when nothing guards it, or when expr is set again between the guard and ``node``."""
+    None when nothing guards it, or when expr is set again between the guard and ``node``.
+    The second answer says whether the guard binds a fresh value instead of testing an existing one."""
     child, cur = node, node.parent
     passed = []
     while cur is not None and cur.type not in _SCOPE_NODES:
-        rule = _GUARDS.get(cur.type)
+        rule = _ORDINARY_GUARDS.get(cur.type)
         found = rule(cur, child, expr) if rule is not None else None
         if found is not None:
-            return None if found == _NO_TYPE or any(_set_before(around, inner, expr) for around, inner in passed) else found
+            if found == _NO_TYPE or any(_ordinary_set_before(around, inner, expr) for around, inner in passed):
+                return None, False
+            return found, cur.type == "except_clause"
         passed.append((cur, child))
         child, cur = cur, cur.parent
-    return None
+    return None, False
 
 
-def _set_before(around: Any, child: Any, expr: bytes) -> bool:
+def _ordinary_set_before(around: Any, child: Any, expr: bytes) -> bool:
     """Whether ``around`` may set expr, or the name it starts from, before it runs its part ``child``: in a statement above, in a ``with``
     or a condition, and anywhere in a loop, as a round before may have done it. The other branches of an ``if`` or ``match`` do not run."""
     names = {expr, expr.split(b".", 1)[0]}
@@ -7741,116 +7950,28 @@ def _set_before(around: Any, child: Any, expr: bytes) -> bool:
         parts = [c for c in around.children_by_field_name("condition") if not _same_node(c, child)]
     else:
         parts = [c for c in around.children if c.start_byte < child.start_byte and c.type != "case_clause" and not _leaves(c)]
-    return any(_sets(part, name) for part in parts for name in names)
+    return any(_ordinary_sets(part, name) for part in parts for name in names)
 
 
-def _except_guard(clause: Any, child: Any, expr: bytes) -> tuple[str, str] | None:
-    """``except E as name:``: name is an E inside the block (a non-class E: no type)."""
-    pattern = next((c for c in clause.named_children if c.type == "as_pattern"), None)
-    alias = pattern.child_by_field_name("alias") if pattern is not None else None
-    if pattern is None or alias is None or not alias.named_children or alias.named_children[0].text != expr:
-        return None
-    value = pattern.named_children[0]
-    return ("annotation", name_text(value)) if value.type in ("identifier", "attribute") else _NO_TYPE
-
-
-def _branch_guard(stmt: Any, child: Any, expr: bytes) -> tuple[str, str] | None:
+def _ordinary_branch_guard(stmt: Any, child: Any, expr: bytes) -> tuple[str, str] | None:
     """``if``/``elif isinstance(expr, C):``: expr is a C in the body, unless the body rebinds it. In a later
     ``elif`` or the ``else``, expr is none of the classes the conditions before it tested (``_without``)."""
     body = stmt.child_by_field_name("consequence")
     if body is not None and _same_node(child, body):
-        tested = _isinstance_classes(stmt.child_by_field_name("condition"), expr)
-        return None if not tested else _NO_TYPE if _rebinds(body, expr) else _one_of_them(tested)
+        tested = _ordinary_isinstance_classes(stmt.child_by_field_name("condition"), expr)
+        return None if not tested else _NO_TYPE if _ordinary_rebinds(body, expr) else _one_of_them(tested, "annotation")
     if stmt.type == "if_statement" and child.type in ("elif_clause", "else_clause"):
-        return _alternative_guard(stmt, child, expr)
+        return _ordinary_alternative_guard(stmt, child, expr)
     return None
 
 
-def _alternative_guard(stmt: Any, clause: Any, expr: bytes) -> tuple[str, str] | None:
+def _ordinary_alternative_guard(stmt: Any, clause: Any, expr: bytes) -> tuple[str, str] | None:
     """In an ``elif``/``else`` clause, expr is none of the classes the conditions before it tested."""
-    excluded = [cls for cond in _conditions_before(stmt, clause) for cls in _isinstance_classes(cond, expr)]
-    return None if not excluded else _NO_TYPE if _rebinds(clause, expr) else _without(excluded)
+    excluded = [cls for cond in _conditions_before(stmt, clause) for cls in _ordinary_isinstance_classes(cond, expr)]
+    return None if not excluded else _NO_TYPE if _ordinary_rebinds(clause, expr) else _without(excluded)
 
 
-def _conditions_before(stmt: Any, clause: Any) -> list[Any]:
-    """The conditions an ``if`` statement tests, and found false, before it runs its ``elif``/``else`` ``clause``."""
-    tested = [stmt.child_by_field_name("condition")]
-    for alternative in stmt.children_by_field_name("alternative"):
-        if _same_node(alternative, clause):
-            break
-        tested.append(alternative.child_by_field_name("condition"))
-    return tested
-
-
-def _one_of_them(classes: list[str]) -> tuple[str, str]:
-    """A guard that says that it is one of ``classes``."""
-    return ("annotation", " | ".join(classes))
-
-
-def _all_but(classes: list[str], excluded: list[str]) -> tuple[str, str]:
-    """A guard that says that it is one of ``classes``, and that a later one rules ``excluded`` out."""
-    known = _one_of_them(classes)
-    return ("not_instance", f"{','.join(excluded)}|{_pack(known)}") if excluded else known
-
-
-def _without(classes: list[str]) -> tuple[str, str]:
-    """A guard that rules ``classes`` out: ``_narrowed_call`` adds the receiver (``not_instance``)."""
-    return ("not_instance", ",".join(classes))
-
-
-def _all_but_these(guard: tuple[str, str], receiver: tuple[str, str] | None) -> tuple[str, str] | None:
-    """A ``not_instance`` guard with what it is said of."""
-    return guard if "|" in guard[1] else ("not_instance", f"{guard[1]}|{_pack(receiver)}") if receiver is not None else None
-
-
-def _ternary_guard(cond: Any, child: Any, expr: bytes) -> tuple[str, str] | None:
-    """``a if isinstance(expr, C) else b``: expr is a C in ``a``, and not a C in ``b``."""
-    parts = cond.named_children
-    side = 0 if len(parts) == 3 and _same_node(child, parts[0]) else 2 if len(parts) == 3 and _same_node(child, parts[2]) else None
-    tested = _isinstance_classes(parts[1], expr) if side is not None else []
-    return None if not tested else _one_of_them(tested) if side == 0 else _without(tested)
-
-
-def _and_guard(op: Any, child: Any, expr: bytes) -> tuple[str, str] | None:
-    """``isinstance(expr, C) and b``: expr is a C in ``b``."""
-    right, operator = op.child_by_field_name("right"), op.child_by_field_name("operator")
-    if right is None or operator is None or operator.text != b"and" or not _same_node(child, right):
-        return None
-    tested = _isinstance_classes(op.child_by_field_name("left"), expr)
-    return _one_of_them(tested) if tested else None
-
-
-def _comprehension_guard(comp: SyntaxNode, child: SyntaxNode, expr: bytes) -> tuple[str, str] | None:
-    """``[... for x in it if isinstance(x, C)]``: x is a C in the element and in what comes after the ``if``. What is said of a name
-    outside is not said of the ``for`` variable of that name."""
-    clauses = [c for c in comp.named_children[1:] if c.type in ("for_in_clause", "if_clause")]
-    before = clauses if _same_node(child, comp.named_children[0]) else list(itertools.takewhile(lambda c: not _same_node(c, child), clauses))
-    excluded: list[str] = []
-    for clause in reversed(before):
-        if clause.type == "for_in_clause":
-            if any(name.text == expr.split(b".", 1)[0] for name, _ in _loop_bindings(clause)):
-                return _without(excluded) if excluded else _NO_TYPE
-            continue
-        for condition in _all_of(clause.named_children[0]):
-            if tested := _isinstance_classes(condition, expr):
-                return _all_but(tested, excluded)
-            if condition.type == "not_operator":
-                excluded += _isinstance_classes(condition.child_by_field_name("argument"), expr)
-    return _without(excluded) if excluded else None
-
-
-def _all_of(condition: SyntaxNode | None) -> list[SyntaxNode]:
-    """The conditions that all hold where this one does: both sides of ``a and b``."""
-    condition = _unparenthesized(condition)
-    if condition is None:
-        return []
-    operator = condition.child_by_field_name("operator") if condition.type == "boolean_operator" else None
-    if operator is None or operator.type != "and":
-        return [condition]
-    return [part for side in ("left", "right") for part in _all_of(condition.child_by_field_name(side))]
-
-
-def _earlier_guard(block: SyntaxNode, child: SyntaxNode, expr: bytes) -> tuple[str, str] | None:
+def _ordinary_earlier_guard(block: SyntaxNode, child: SyntaxNode, expr: bytes) -> tuple[str, str] | None:
     """What a statement before ``child`` in ``block`` says of expr, for as long as nothing rebinds expr or the name it starts
     from (``result`` in ``result.exception``): it is a C after ``assert isinstance(expr, C)`` and after an ``if not
     isinstance(expr, C):`` whose body leaves the block, and none after an ``if isinstance(expr, C):`` with such a body."""
@@ -7867,21 +7988,391 @@ def _earlier_guard(block: SyntaxNode, child: SyntaxNode, expr: bytes) -> tuple[s
         nonlocal rebound
         while between and not rebound:
             stmt = between.pop()
-            rebound = not _leaves(stmt) and any(_rebinds(stmt, name) for name in (expr, expr.split(b".", 1)[0]))
+            rebound = not _leaves(stmt) and any(_ordinary_rebinds(stmt, name) for name in (expr, expr.split(b".", 1)[0]))
         return rebound
 
     for stmt in reversed(before):
         between.append(stmt)
-        if stmt.type == "assert_statement" and (tested := _isinstance_classes(stmt.named_children[0], expr)):
-            return _NO_TYPE if is_rebound() else _all_but(tested, excluded)
+        if stmt.type == "assert_statement" and (tested := _ordinary_isinstance_classes(stmt.named_children[0], expr)):
+            return _NO_TYPE if is_rebound() else _all_but(tested, excluded, "annotation")
         if stmt.type == "if_statement" and _leaves(stmt):
             condition = _unparenthesized(stmt.child_by_field_name("condition"))
             if condition is not None and condition.type == "not_operator":
-                if (tested := _isinstance_classes(condition.child_by_field_name("argument"), expr)) and not is_rebound():
-                    return _all_but(tested, excluded)
-            elif (tested := _isinstance_classes(condition, expr)) and not is_rebound():
+                if (tested := _ordinary_isinstance_classes(condition.child_by_field_name("argument"), expr)) and not is_rebound():
+                    return _all_but(tested, excluded, "annotation")
+            elif (tested := _ordinary_isinstance_classes(condition, expr)) and not is_rebound():
                 excluded += tested
     return _without(excluded) if excluded else None
+
+
+def _ordinary_isinstance_classes(cond: SyntaxNode | None, expr: bytes) -> list[str]:
+    """The classes (names or ``mod.C``) of ``cond`` when it is ``isinstance(<expr>, C)``, ``(C, D)`` or ``C | D``; else none."""
+    cond = _unparenthesized(cond)
+    if cond is None or cond.type != "call":
+        return []
+    func, args = cond.child_by_field_name("function"), cond.child_by_field_name("arguments")
+    if func is None or args is None or func.text != b"isinstance" or len(args.named_children) != 2 or args.named_children[0].text != expr:
+        return []
+    classes, todo = [], [args.named_children[1]]
+    while todo:
+        cls = todo.pop()
+        if cls.type in ("tuple", "binary_operator"):
+            todo.extend(reversed(cls.named_children))
+        elif cls.type in ("identifier", "attribute"):
+            classes.append(name_text(cls))
+        else:
+            return []
+    return classes
+
+
+def _ordinary_rebinds(block: Any, expr: bytes) -> bool:
+    """Whether ``block`` (not its nested scopes) assigns ``expr``: ``=``, ``+=``, ``for expr in``, ``:=``, ``as``."""
+    return any(_ordinary_sets(part, expr) for part in block.children)
+
+
+def _ordinary_sets(part: Any, expr: bytes) -> bool:
+    """The same of a statement or an expression, itself included."""
+    stack = [part]
+    while stack:
+        node = stack.pop()
+        if node.type in _SCOPE_NODES:
+            continue
+        target = (node.child_by_field_name("left") if node.type in ("assignment", "augmented_assignment", "for_statement")
+                  else node.child_by_field_name("name") if node.type == "named_expression"
+                  else node.child_by_field_name("alias") if node.type == "as_pattern" else None)
+        if target is not None and any(each.text == expr for each in _targets(target)):
+            return True
+        stack.extend(node.children)
+    return False
+
+
+def _receiver_check(
+    place: SyntaxNode, receiver: SyntaxNode,
+) -> tuple[tuple[str, str] | None, tuple[SyntaxNode, bytes] | None]:
+    """Use reaching bindings only for a plain name. Attribute receivers keep the ordinary guard analysis."""
+    expr = receiver.text
+    if expr is None:
+        return None, None
+    if receiver.type == "identifier":
+        hint = _guard_binding(place, expr)
+        return hint, (place, expr) if hint is not None else None
+    if receiver.type == "attribute":
+        return _ordinary_guard_binding(place, expr)[0], None
+    return None, None
+
+
+def _guard_binding(node: SyntaxNode, expr: bytes) -> tuple[str, str] | None:
+    """A receiver's type at the use, from a successful check and assignments that can reach it."""
+    child, cur = node, node.parent
+    while cur is not None and cur.type not in _SCOPE_NODES:
+        rule = _GUARDS.get(cur.type)
+        if cur.type == "block":
+            origin = _earlier_guard(cur, child, expr)
+        else:
+            found = rule(cur, child, expr) if rule is not None else None
+            origin = (found, cur) if found is not None else None
+        if origin is not None:
+            guard, at = origin
+            if guard == _NO_TYPE:
+                return None
+            if guard[0] == "not_instance":
+                # A reaching path may put the guard inside a join before the hint is resolved.
+                receiver = node if node.text == expr else node.child_by_field_name("object")
+                guard = _all_but_these(guard, _receiver_expr_hint(receiver))
+            return _checked_at(node, expr, at, guard) if guard is not None else None
+        child, cur = cur, cur.parent
+    return None
+
+
+_CheckedSlot = tuple[list[tuple[str, str] | None], list[tuple[int, tuple[str, str] | None]]]
+
+
+def _checked_at(
+    node: SyntaxNode, expr: bytes, origin: SyntaxNode, guard: tuple[str, str],
+) -> tuple[str, str] | None:
+    """Read each reaching assignment once, keeping its dependencies where paths meet again."""
+    name = expr.decode("utf-8", errors="replace")
+    places, index = [node], {node: 0}
+    flow: list[_CheckedSlot] = []
+    shared = False
+    classes, _, held = guard[1].partition("|")
+    written = _checked_annotation(origin, name)
+    prior = None
+    for place in places:
+        ways = reaching(place, expr, narrow_at=origin) or ()
+        values: list[tuple[str, str] | None] = []
+        parents: list[tuple[int, tuple[str, str] | None]] = []
+        for way in ways:
+            binding = way.binding
+            if binding == origin:
+                if len(ways) > 1 and guard[0] == "not_instance" and _unpack(held) == ("name", name):
+                    # What reached the check is independent of the later writes on the other paths.
+                    if prior is None:
+                        prior = [_all_but_these(("not_instance", classes), value) for value in _checked_before(origin, expr, name, written)]
+                    values.extend(prior)
+                else:
+                    values.append(guard)
+            elif binding is None:
+                values.append(None)
+            else:
+                for hint in _checked_hints(binding, expr, name):
+                    chain = _rebinding(name, hint) if hint is not None else None
+                    if hint not in _itself(name) and chain is None:
+                        values.append(_checked_value(hint))
+                    else:
+                        if binding in index:
+                            shared = True
+                        else:
+                            index[binding] = len(places)
+                            places.append(binding)
+                        step = _bind_chain_names(chain, lambda _: ("name", _HELD)) if chain is not None else None
+                        parents.append((index[binding], step))
+        flow.append((values, parents))
+    if shared:
+        return "checked_flow", json.dumps(flow, separators=(",", ":"))
+    # A tree can be written as ordinary hints without repeating any shared subexpression.
+    hints: list[tuple[str, str] | None] = [None] * len(flow)
+    for slot in range(len(flow) - 1, -1, -1):
+        values, parents = flow[slot]
+        for parent, step in parents:
+            before = hints[parent]
+            if before is not None and step is not None:
+                before = _bind_chain_names(step, lambda _, before=before: before)
+            values.append(before)
+        hints[slot] = _one_of(values)
+    return hints[0]
+
+
+def _checked_annotation(node: SyntaxNode, name: str) -> tuple[str, str] | None:
+    scope = node.parent
+    while scope is not None and scope.type not in _SCOPE_NODES:
+        scope = scope.parent
+    annotation = param_annotations(scope)[1].get(name) if scope is not None and scope.type == "function_definition" else None
+    return ("annotation", annotation) if annotation is not None else None
+
+
+def _checked_value(hint: tuple[str, str] | None) -> tuple[str, str] | None:
+    if hint is not None and hint[0] == "alias":
+        hint = "name", hint[1]
+    return hint
+
+
+def _checked_before(
+    origin: SyntaxNode, expr: bytes, name: str, written: tuple[str, str] | None,
+) -> Iterator[tuple[str, str] | None]:
+    """Values already present when a negative check ran, before subsequent assignments."""
+    for way in reaching(origin, expr) or [Reach(None)]:
+        if way.binding is None:
+            yield written
+        else:
+            for hint in _checked_hints(way.binding, expr, name):
+                yield _checked_value(hint)
+
+
+def _checked_hints(binding: SyntaxNode, expr: bytes, name: str) -> list[tuple[str, str] | None]:
+    """An unpack, loop target, or another binding without one RHS still contributes an unknown value."""
+    given = _given_to(binding, name) if reaching_binds(binding, expr) else None
+    return _alternative_hints(given, _checked_assignment_value) if given is not None else [None]
+
+
+def _checked_assignment_value(value: SyntaxNode | None) -> tuple[str, str] | None:
+    """An exception alias gets its type in the handler where the assignment reads it."""
+    if value is not None and value.type == "identifier" and (alias := value.text) is not None:
+        child, clause = value, value.parent
+        while clause is not None and clause.type not in _SCOPE_NODES:
+            if clause.type == "except_clause" and (hint := _except_guard(clause, child, alias)):
+                ways = reaching(value, alias, narrow_at=clause)
+                if ways and all(way.binding == clause for way in ways):
+                    return None if hint == _NO_TYPE else hint
+                break
+            child, clause = clause, clause.parent
+    return _value_hint(value)
+
+
+def _except_guard(clause: Any, child: Any, expr: bytes) -> tuple[str, str] | None:
+    """``except E as name:``: name is an E inside the block (a non-class E: no type)."""
+    pattern = next((c for c in clause.named_children if c.type == "as_pattern"), None)
+    alias = pattern.child_by_field_name("alias") if pattern is not None else None
+    if pattern is None or alias is None or not alias.named_children or alias.named_children[0].text != expr:
+        return None
+    value = pattern.named_children[0]
+    return ("annotation", name_text(value)) if value.type in ("identifier", "attribute") else _NO_TYPE
+
+
+def _condition_guard(cond: SyntaxNode | None, expr: bytes, truth: bool) -> tuple[str, str] | None:
+    """What an isinstance check establishes on the side that ran."""
+    cond = _unparenthesized(cond)
+    while cond is not None and cond.type == "not_operator":
+        cond = _unparenthesized(cond.child_by_field_name("argument"))
+        truth = not truth
+    tested = _isinstance_classes(cond, expr)
+    return (_one_of_them(tested) if truth else _without(tested)) if tested else None
+
+
+def _branch_guard(stmt: SyntaxNode, child: SyntaxNode, expr: bytes) -> tuple[str, str] | None:
+    """The branch reached after an if, elif or while condition."""
+    body = stmt.child_by_field_name("body" if stmt.type == "while_statement" else "consequence")
+    if body == child:
+        tested = _isinstance_classes(stmt.child_by_field_name("condition"), expr)
+        if not tested:
+            return None
+        if stmt.type == "elif_clause" and stmt.parent is not None:
+            preceding = _conditions_before(stmt.parent, stmt)
+            if all(
+                not _ordinary_sets(condition, name) for condition in (*preceding, stmt.child_by_field_name("condition"))
+                if condition is not None for name in (expr, expr.split(b".", 1)[0])
+            ):
+                excluded = [name for condition in preceding for name in _ordinary_isinstance_classes(condition, expr)]
+                return _all_but(tested, excluded)
+        return _one_of_them(tested)
+    if stmt.type == "if_statement" and child.type in ("elif_clause", "else_clause"):
+        return _alternative_guard(stmt, child, expr)
+    return None
+
+
+def _alternative_guard(stmt: SyntaxNode, clause: SyntaxNode, expr: bytes) -> tuple[str, str] | None:
+    """An elif or else runs after the preceding checks failed."""
+    excluded = []
+    for condition in reversed(_conditions_before(stmt, clause)):
+        hint = _condition_guard(condition, expr, False)
+        if hint is None:
+            continue
+        if hint[0] == "checked_class":
+            return _all_but(hint[1].split(" | "), excluded)
+        excluded.extend(hint[1].split(","))
+    return _without(excluded) if excluded else None
+
+
+def _match_guard(case: SyntaxNode, child: SyntaxNode, expr: bytes) -> tuple[str, str] | None:
+    """A simple class pattern checks the subject and any name it binds with as."""
+    if child != case.child_by_field_name("consequence"):
+        return None
+    match = case.parent.parent if case.parent is not None else None
+    subject = match.child_by_field_name("subject") if match is not None and match.type == "match_statement" else None
+    pattern = next((n for n in case.named_children if n.type == "case_pattern"), None)
+    if subject is None or pattern is None or not pattern.named_children:
+        return None
+    pattern = pattern.named_children[0]
+    matches = subject.text == expr
+    if pattern.type == "as_pattern":
+        parts = [part for part in pattern.named_children if part.type != "comment"]
+        if len(parts) != 2 or not parts[0].named_children:
+            return None
+        candidate, alias = parts
+        matches |= alias.text == expr
+        pattern = candidate.named_children[0]
+    if pattern.type == "class_pattern" and matches and pattern.named_children:
+        return _one_of_them([name_text(pattern.named_children[0])])
+    return None
+
+
+def _conditions_before(stmt: Any, clause: Any) -> list[Any]:
+    """The conditions an ``if`` statement tests, and found false, before it runs its ``elif``/``else`` ``clause``."""
+    tested = [stmt.child_by_field_name("condition")]
+    for alternative in stmt.children_by_field_name("alternative"):
+        if _same_node(alternative, clause):
+            break
+        tested.append(alternative.child_by_field_name("condition"))
+    return tested
+
+
+def _one_of_them(classes: list[str], kind: str = "checked_class") -> tuple[str, str]:
+    """A guard that says that it is one of ``classes``."""
+    return (kind, " | ".join(classes))
+
+
+def _all_but(classes: list[str], excluded: list[str], kind: str = "checked_class") -> tuple[str, str]:
+    """A guard that says that it is one of ``classes``, and that a later one rules ``excluded`` out."""
+    known = _one_of_them(classes, kind)
+    return ("not_instance", f"{','.join(excluded)}|{_pack(known)}") if excluded else known
+
+
+def _without(classes: list[str]) -> tuple[str, str]:
+    """A guard that rules ``classes`` out: ``_narrowed_call`` adds the receiver (``not_instance``)."""
+    return ("not_instance", ",".join(classes))
+
+
+def _all_but_these(guard: tuple[str, str], receiver: tuple[str, str] | None) -> tuple[str, str] | None:
+    """A ``not_instance`` guard with what it is said of."""
+    return guard if "|" in guard[1] else ("not_instance", f"{guard[1]}|{_pack(receiver)}") if receiver is not None else None
+
+
+def _ternary_guard(
+    cond: Any, child: Any, expr: bytes, *,
+    read_classes: Callable[[SyntaxNode | None, bytes], list[str]], kind: str,
+) -> tuple[str, str] | None:
+    """``a if isinstance(expr, C) else b``: expr is a C in ``a``, and not a C in ``b``."""
+    parts = cond.named_children
+    side = 0 if len(parts) == 3 and _same_node(child, parts[0]) else 2 if len(parts) == 3 and _same_node(child, parts[2]) else None
+    tested = read_classes(parts[1], expr) if side is not None else []
+    return None if not tested else _one_of_them(tested, kind) if side == 0 else _without(tested)
+
+
+def _and_guard(
+    op: Any, child: Any, expr: bytes, *,
+    read_classes: Callable[[SyntaxNode | None, bytes], list[str]], kind: str,
+) -> tuple[str, str] | None:
+    """``isinstance(expr, C) and b``: expr is a C in ``b``."""
+    right, operator = op.child_by_field_name("right"), op.child_by_field_name("operator")
+    if right is None or operator is None or operator.text != b"and" or not _same_node(child, right):
+        return None
+    tested = read_classes(op.child_by_field_name("left"), expr)
+    return _one_of_them(tested, kind) if tested else None
+
+
+def _comprehension_guard(
+    comp: SyntaxNode, child: SyntaxNode, expr: bytes, *,
+    read_classes: Callable[[SyntaxNode | None, bytes], list[str]], kind: str,
+) -> tuple[str, str] | None:
+    """``[... for x in it if isinstance(x, C)]``: x is a C in the element and in what comes after the ``if``. What is said of a name
+    outside is not said of the ``for`` variable of that name."""
+    clauses = [c for c in comp.named_children[1:] if c.type in ("for_in_clause", "if_clause")]
+    before = clauses if _same_node(child, comp.named_children[0]) else list(itertools.takewhile(lambda c: not _same_node(c, child), clauses))
+    excluded: list[str] = []
+    for clause in reversed(before):
+        if clause.type == "for_in_clause":
+            if any(name.text == expr.split(b".", 1)[0] for name, _ in _loop_bindings(clause)):
+                return _without(excluded) if excluded else _NO_TYPE
+            continue
+        for condition in _all_of(clause.named_children[0]):
+            if tested := read_classes(condition, expr):
+                return _all_but(tested, excluded, kind)
+            if condition.type == "not_operator":
+                excluded += read_classes(condition.child_by_field_name("argument"), expr)
+    return _without(excluded) if excluded else None
+
+
+def _all_of(condition: SyntaxNode | None) -> list[SyntaxNode]:
+    """The conditions that all hold where this one does: both sides of ``a and b``."""
+    condition = _unparenthesized(condition)
+    if condition is None:
+        return []
+    operator = condition.child_by_field_name("operator") if condition.type == "boolean_operator" else None
+    if operator is None or operator.type != "and":
+        return [condition]
+    return [part for side in ("left", "right") for part in _all_of(condition.child_by_field_name(side))]
+
+
+def _earlier_guard(block: SyntaxNode, child: SyntaxNode, expr: bytes) -> tuple[tuple[str, str], SyntaxNode] | None:
+    """Find the assert or exiting condition that checked a value earlier in this block."""
+    excluded: list[str] = []
+    negative: SyntaxNode | None = None
+    for stmt in reversed([s for s in block.named_children if s.end_byte <= child.start_byte]):
+        if stmt.type == "assert_statement" and stmt.named_children:
+            guard = _condition_guard(stmt.named_children[0], expr, True)
+        elif _leaves(stmt):
+            guard = _condition_guard(stmt.child_by_field_name("condition"), expr, False)
+        else:
+            continue
+        if guard is None:
+            continue
+        if negative is not None and any(way.binding != stmt for way in reaching(negative, expr, narrow_at=stmt) or ()):
+            break  # The older check may describe a different value.
+        if guard[0] == "checked_class":
+            return _all_but(guard[1].split(" | "), excluded), stmt
+        excluded.extend(guard[1].split(","))
+        negative = negative or stmt
+    return (_without(excluded), negative) if negative is not None else None
 
 
 def _leaves(stmt: SyntaxNode) -> bool:
@@ -7893,17 +8384,6 @@ def _leaves(stmt: SyntaxNode) -> bool:
     last = statements[-1].type if statements else ""
     return stmt.child_by_field_name("alternative") is None and last in (
         "return_statement", "raise_statement", "continue_statement", "break_statement")
-
-
-_GUARDS = {
-    "block": _earlier_guard,
-    "except_clause": _except_guard,
-    "if_statement": _branch_guard,
-    "elif_clause": _branch_guard,
-    "conditional_expression": _ternary_guard,
-    "boolean_operator": _and_guard,
-    **dict.fromkeys(_COMPREHENSIONS, _comprehension_guard),
-}
 
 
 def _same_node(a: Any, b: Any) -> bool:
@@ -7925,30 +8405,32 @@ def _isinstance_classes(cond: SyntaxNode | None, expr: bytes) -> list[str]:
             todo.extend(reversed(cls.named_children))
         elif cls.type in ("identifier", "attribute"):
             classes.append(name_text(cls))
-        else:
-            return []
+        elif cls.type != "comment":
+            classes.append("")
     return classes
 
 
-def _rebinds(block: Any, expr: bytes) -> bool:
-    """Whether ``block`` (not its nested scopes) assigns ``expr``: ``=``, ``+=``, ``for expr in``, ``:=``, ``as``."""
-    return any(_sets(part, expr) for part in block.children)
+_GUARDS = {
+    "except_clause": _except_guard,
+    "while_statement": _branch_guard,
+    "case_clause": _match_guard,
+    "if_statement": _branch_guard,
+    "elif_clause": _branch_guard,
+    "conditional_expression": functools.partial(_ternary_guard, read_classes=_isinstance_classes, kind="checked_class"),
+    "boolean_operator": functools.partial(_and_guard, read_classes=_isinstance_classes, kind="checked_class"),
+    **dict.fromkeys(_COMPREHENSIONS, functools.partial(_comprehension_guard, read_classes=_isinstance_classes, kind="checked_class")),
+}
 
 
-def _sets(part: Any, expr: bytes) -> bool:
-    """The same of a statement or an expression, itself included."""
-    stack = [part]
-    while stack:
-        node = stack.pop()
-        if node.type in _SCOPE_NODES:
-            continue
-        target = (node.child_by_field_name("left") if node.type in ("assignment", "augmented_assignment", "for_statement")
-                  else node.child_by_field_name("name") if node.type == "named_expression"
-                  else node.child_by_field_name("alias") if node.type == "as_pattern" else None)
-        if target is not None and any(each.text == expr for each in _targets(target)):
-            return True
-        stack.extend(node.children)
-    return False
+_ORDINARY_GUARDS = {
+    "block": _ordinary_earlier_guard,
+    "except_clause": _except_guard,
+    "if_statement": _ordinary_branch_guard,
+    "elif_clause": _ordinary_branch_guard,
+    "conditional_expression": functools.partial(_ternary_guard, read_classes=_ordinary_isinstance_classes, kind="annotation"),
+    "boolean_operator": functools.partial(_and_guard, read_classes=_ordinary_isinstance_classes, kind="annotation"),
+    **dict.fromkeys(_COMPREHENSIONS, functools.partial(_comprehension_guard, read_classes=_ordinary_isinstance_classes, kind="annotation")),
+}
 
 
 def _targets(target: Any) -> list[Any]:
@@ -8089,6 +8571,7 @@ def _parse_attribute_callee(
 
     # self.method()
     if obj.type == "identifier" and obj.text.decode("utf-8", errors="replace") == "self":
+        guard, checked_at = _receiver_check(func_node, obj)
         return RawCall(
             caller_node_id=source_node_id,
             caller_file=file_path,
@@ -8099,7 +8582,9 @@ def _parse_attribute_callee(
             receiver="self",
             attr_chain=None,
             enclosing_class_id=enclosing_class_id,
-            receiver_hint=guard if (guard := _guard_binding(func_node, obj.text)) is not None and guard[0] == "annotation" else None,
+            receiver_hint=guard if guard is not None and guard[0] == "checked_class" else None,
+            guarded=guard is not None and guard[0] == "checked_class",
+            ordinary_guard_at=checked_at,
         )
 
     # ``x.m()`` / ``self.x.m()`` under ``except E as x`` or ``if isinstance(x, C)``: x is that class here
@@ -8165,15 +8650,19 @@ def _narrowed_call(
 ) -> RawCall | None:
     """``x.m()`` / ``a.b.m()`` where a guard around the call names the receiver's class or rules classes out
     (``_guard_binding``)."""
-    hint = _guard_binding(func_node, obj.text) if obj.type in ("identifier", "attribute") else None
+    hint, checked_at = _receiver_check(func_node, obj)
     if hint is not None and hint[0] == "not_instance":
         hint = _all_but_these(hint, _receiver_expr_hint(obj))
     if hint is None:
         return None
     receiver = obj.text.decode("utf-8", errors="replace") if obj.type == "identifier" else "<expr>"
-    return _typed_receiver_call(
+    call = _typed_receiver_call(
         obj, receiver, method_name, call_line, arg_count, source_node_id, file_path, enclosing_class_id, hint,
     )
+    if call is not None:
+        call.guarded = checked_at is not None
+        call.ordinary_guard_at = checked_at
+    return call
 
 
 def _typed_receiver_call(
@@ -8189,6 +8678,7 @@ def _typed_receiver_call(
         caller_node_id=source_node_id, caller_file=file_path, call_name=method_name,
         call_line=call_line, call_type="attribute", arg_count=arg_count, receiver=receiver,
         attr_chain=None, enclosing_class_id=enclosing_class_id, receiver_hint=hint, guarded=guarded,
+        ordinary_hint=_receiver_expr_hint(obj) if guarded else None,
     )
 
 
@@ -8459,7 +8949,7 @@ def _resolve_tier3(
     is_cls = call.call_type == "attribute" and call.receiver == "cls" and call.receiver_hint is None
     if (call.call_type == "self_method" or is_cls) and call.enclosing_class_id:
         guarded = call.receiver_hint if call.call_type == "self_method" else None  # ``isinstance(self, C)``: C's method first
-        named = classes.from_hint(guarded, call.caller_file) if guarded is not None else None
+        named = classes.from_hint(guarded, call.caller_file, call.enclosing_class_id, call.scope_hints) if guarded is not None else None
         named_first = named is not None and classes._is_subclass(named, call.enclosing_class_id)
         seen = [(owner, classes.lookup(owner, call.call_name)) for owner in (named, call.enclosing_class_id) if owner is not None]
         found = [(owner, method_id) for owner, method_id in seen if method_id is not None]
@@ -8677,10 +9167,15 @@ def _receiver_type(call: RawCall, classes: _ClassResolver, *, class_objects: boo
     if head is not None and head in call.defaults and head not in (call.scope_hints or {}):
         return _by_default(call, classes, _with_first(hint or _with_first(("name", ""), call.receiver or ""), call.defaults[head]))
     if hint and head in call.local_names - call.local_imports and head not in (call.scope_hints or {}) and head not in ("self", "cls"):
+        if call.guarded:
+            classes._undecided()
         return None  # ``views.View()`` where ``views`` is a parameter, not the module that the file imports
     cls = classes.from_hint(hint, call.caller_file, call.enclosing_class_id, call.scope_hints) if hint else None
     if cls is not None and hint is not None:
         return cls, classes.exact(hint, call.caller_file, call.enclosing_class_id, call.scope_hints)
+    if call.guarded and hint is not None and hint[0] not in ("not_instance", "checked_class"):
+        if classes._builtin_type(hint, call.caller_file, call.enclosing_class_id, call.scope_hints, 0) is None:
+            classes._undecided()
     receiver = call.receiver or ""
     if receiver.partition(".")[0] in call.local_names:
         return None

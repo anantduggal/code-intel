@@ -190,7 +190,7 @@ def call_hint(value: Any | None) -> list[str] | None:
     return None
 
 
-def _param_annotations(func_node: Any) -> tuple[str | None, dict[str, str]]:
+def param_annotations(func_node: Any) -> tuple[str | None, dict[str, str]]:
     """(first parameter name, {annotated parameter: type text})."""
     params = func_node.child_by_field_name("parameters")
     first = None
@@ -416,7 +416,7 @@ def class_attributes(cls_node: Any, qualified: str, *, methods: bool = True) -> 
             decorators = [name_text(c) for c in stmt.children if c.type == "decorator"] if stmt.type == "decorated_definition" else []
             if any(d.startswith(("@staticmethod", "@classmethod")) for d in decorators):
                 continue
-            self_name, params = _param_annotations(inner)
+            self_name, params = param_annotations(inner)
             if not self_name:
                 continue
             params = {name: seen([["annotation", ann]])[0][1] for name, ann in params.items()}
