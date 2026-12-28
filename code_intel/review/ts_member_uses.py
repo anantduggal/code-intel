@@ -605,9 +605,14 @@ def _class_member_ways(tracer: TsCallTracer, cls: ClassInfo, name: str) -> list[
 _MEMBER_MAPPERS = frozenset({"Omit", "Pick", "Partial", "Required"})
 
 
+class _UnreadParent(NamedTuple):
+    identity: tuple[tuple[str, ...], frozenset[tuple[str, ...]]]
+    required: frozenset[tuple[str, str, str]]
+
+
 class _ContractMembers(NamedTuple):
     names: dict[str, bool]
-    unread: frozenset[str | None] = frozenset()
+    unread: frozenset[_UnreadParent | None] = frozenset()
 
     @property
     def complete(self) -> bool:
@@ -617,22 +622,28 @@ class _ContractMembers(NamedTuple):
 _UNREAD_CONTRACT = _ContractMembers({}, frozenset({None}))
 
 
-def _unread_parent(tracer: TsCallTracer, module: Module, syntax: Node | None) -> frozenset[str | None]:
-    """Identify an unread parent by its syntax, bindings and named local declarations."""
+def _unread_parent(tracer: TsCallTracer, module: Module, syntax: Node | None) -> frozenset[_UnreadParent | None]:
+    """Keep the parent's identity separate from the requirements of its written type arguments."""
     if syntax is None:
         return _UNREAD_CONTRACT.unread
     bindings: set[tuple[str, ...]] = set()
-    seen: set[tuple[str, str]] = set()
-    pending = [(module, syntax)]
+    required: set[tuple[str, str, str]] = set()
+    tokens: list[str] = []
+    pending = [(syntax, False)]
     while pending:
-        at, part = pending.pop()
-        pending.extend((at, child) for child in part.named_children)
+        part, argument = pending.pop()
+        if part.type == "comment":
+            continue
+        if part.child_count:
+            pending.extend((child, argument or part.type == "type_arguments") for child in reversed(part.children))
+        else:
+            tokens.append(_text(part))
         if part.type not in ("identifier", "type_identifier", "nested_type_identifier", "member_expression"):
             continue
-        bound = tracer.bind_reference(at, part)
+        bound = tracer.bind_reference(module, part)
         if bound is None:
-            if (imported := at.imports.get(_text(part))) is not None:
-                bindings.add(("import", at.path, *imported))
+            if (imported := module.imports.get(_text(part))) is not None:
+                bindings.add(("import", *imported))
             continue
         if bound[0] == "package":
             bindings.add(("package", bound[1], bound[2]))
@@ -642,16 +653,14 @@ def _unread_parent(tracer: TsCallTracer, module: Module, syntax: Node | None) ->
             continue
         _, source, name = held
         key = source.path, name
-        if key in seen:
-            continue
-        seen.add(key)
-        info = source.classes.get(name)
-        alias = source.types.get(name)
-        declaration = info.declaration if info is not None else alias.parent if alias is not None else None
-        bindings.add((*key, _text(declaration)))
-        if declaration is not None:
-            pending.append((source, declaration))
-    return frozenset({repr((module.path, _text(syntax), sorted(bindings)))})
+        bindings.add(key)
+        if argument and (info := source.classes.get(name)) is not None:
+            required.update(
+                (*key, member)
+                for member, declaration in _members_of(info).items()
+                if not _is_optional(declaration) and not info.hides(member)
+            )
+    return frozenset({_UnreadParent((tuple(tokens), frozenset(bindings)), frozenset(required))})
 
 
 def _public_members(tracer: TsCallTracer, info: ClassInfo | None) -> _ContractMembers:
@@ -749,6 +758,26 @@ def _abstract_members(tracer: TsCallTracer, parent: ClassInfo | None) -> set[str
     return {name for name, declaration in known.items() if _is_abstract(declaration) and not _is_optional(declaration)}
 
 
+def _unread_requirements_changed(
+    tracer: TsCallTracer,
+    cls: ClassInfo,
+    abstract: bool,
+    before: dict[str, _ContractMembers],
+    after: dict[str, _ContractMembers],
+) -> bool:
+    for type_id, contract in after.items():
+        previous = before.get(type_id, _UNREAD_CONTRACT)
+        parents = {parent.identity: parent.required for parent in previous.unread if parent is not None}
+        for parent in contract.unread:
+            if parent is None or parent.identity not in parents:
+                return True
+            for _, _, name in sorted(parent.required - parents[parent.identity]):
+                ways = _class_member_ways(tracer, cls, name)
+                if ways is None or not any(_supplies_requirement(way[-1], name, abstract, True) for way in ways):
+                    return True
+    return False
+
+
 def _missing_requirements(
     base: TsCallTracer,
     tracer: TsCallTracer,
@@ -768,17 +797,14 @@ def _missing_requirements(
         else set()
     )
     missing = []
-    unknown = any(
-        None in contract.unread or contract.unread - (prior.unread if (prior := before_implemented.get(type_id)) else frozenset())
-        for type_id, contract in implemented.items()
-    )
+    unknown = False
     for name in sorted(new_public | new_abstract):
         ways = _class_member_ways(tracer, cls, name)
         if ways is None:
             unknown = True
         elif not any(_supplies_requirement(way[-1], name, abstract, name in new_public) for way in ways):
             missing.append(name)
-    return missing, unknown and not missing
+    return missing, not missing and (unknown or _unread_requirements_changed(tracer, cls, abstract, before_implemented, implemented))
 
 
 def _supplies_requirement(owner: ClassInfo, name: str, abstract: bool, implements: bool) -> bool:

@@ -772,3 +772,34 @@ def test_only_a_new_requirement_reaches_the_implementing_class(tmp_path: Path, t
         assert "`sum`" in error.title
     else:
         assert errors == []
+
+
+@pytest.mark.parametrize(
+    ("keeps_replacement", "reformatted"),
+    [(False, False), (True, False), (False, True)],
+    ids=("member-removed", "class-has-replacement", "parent-reformatted"),
+)
+def test_an_unread_parent_of_its_own_type_does_not_rearm_the_old_check(
+    tmp_path: Path,
+    keeps_replacement: bool,
+    reformatted: bool,
+) -> None:
+    contract = 'import { Box } from "external";\nexport interface Order extends Box<Order>'
+    replacement = " sum() { return 1; }" if keeps_replacement else ""
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": contract + " { total(): number }\n",
+            "paid.ts": (
+                f'import {{ Order }} from "./order";\nexport class Paid implements Order {{ total() {{ return 2; }}{replacement} }}\n'
+            ),
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    requirement = "sum(): number" if keeps_replacement else "extra?: number"
+    head_contract = contract.replace("Box<Order>", "Box< Order >") if reformatted else contract
+    (root / "order.ts").write_text(f"{head_contract} {{ {requirement} }}\n", encoding="utf-8")
+    git(root, "commit", "-qam", "change the contract with the same library parent")
+
+    report = review(root, "HEAD~1..HEAD")
+    assert not [f for f in report.findings if f.severity == "error" and f.rule == "removed-still-referenced"]
