@@ -10,7 +10,7 @@ from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, TypeAlias
 
 from code_intel.review.snapshot import tracked_at, working_files
 from code_intel.review.sources import WORKTREE, as_lines, read_blob, read_listed
@@ -43,6 +43,9 @@ class SideFiles:
         return as_lines(self.source(path).decode("utf-8", errors="replace"))
 
 
+ValueName: TypeAlias = tuple[str, str, str]  # folder, package, declared name
+
+
 class Judge(Protocol):
     """Made of the two sides of a change, and kept for all that it took away."""
 
@@ -50,9 +53,10 @@ class Judge(Protocol):
         """Whether it can say so of this definition. Of any other each line that has the name as code is told as unclear."""
         ...
 
-    def values_gone(self, path: str, home: str) -> Iterator[Node]:
+    def values_gone(self, path: str, home: str) -> Iterator[tuple[ValueName, Node]]:
         """The constants and variables that a changed file declared and that nobody has under that name any more, in some build or in all: which of
-        its lines the change touches is not looked at. ``path``: the file as it was; ``home``: the path that it has now."""
+        its lines the change touches is not looked at. ``path``: the file as it was; ``home``: the path that it has now.
+        Each value comes with its package key so a search can tell it once across changed files."""
         ...
 
     def lines(self, gone: Node, home: str, path: str) -> dict[int, str | None]:
