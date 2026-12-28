@@ -54,6 +54,21 @@ out by `[languages]` or `--no-language` is not built.
   graph too. Leave them out with an `exclude` pattern.
   ([decision 0053](decisions/0053-ts-js-at-its-real-paths.md))
 
+## Another checkout of the same repository
+
+Ask a question in a new clone or worktree, or run `code-intel build --incremental`. If you have built the same
+project here with matching settings, code-intel can start from that build. You can leave the original graph in
+place. Each checkout gets its own revision, with its own source paths and Git history. The first question checks
+local edits in every language, including uncommitted changes.
+
+If you move the project with its Git folder, code-intel checks its own build records there first. Your saved
+settings, including exclusions, travel with the project even when your home directory changes.
+
+The build saves the location and file digests of a published revision in your private cache under
+`$XDG_CACHE_HOME/code-intel/builds` (normally `~/.cache/code-intel/builds`). The Git folder and remote help find
+candidates. The new checkout verifies the copied files against the private record before opening them. If the
+original build is unavailable or the settings differ, code-intel can build from the new checkout alone.
+
 ## Several repositories
 
 List each repository as its own `[[repos]]` entry, and `build` puts them all in one graph:

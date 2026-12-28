@@ -53,10 +53,17 @@ class BuildOptions:
         decides alone."""
         try:
             kept = json.loads((graph / _FILE).read_text())
-            return cls(
+            options = cls(
                 kept["frontend"], tuple(kept["exclude"]), kept["exclude_file"], kept["config"], tuple(kept["no_language"]), kept["repo"]
             )
-        except (OSError, ValueError, KeyError):
+            if options.repo or not (options.frontend or options.exclude_file or options.config):
+                return options
+            own = _own_project(state_dir_of(graph.absolute() / DATABASE))
+            manifest = BuildManifest.load(graph)
+            if own and manifest and manifest.repo_root and str(own) != manifest.repo_root:
+                return options._moved(Path(manifest.repo_root), own)
+            return options
+        except (OSError, ValueError, KeyError, TypeError):
             manifest = BuildManifest.load(graph)
         if manifest is None:
             return cls()
@@ -67,6 +74,14 @@ class BuildOptions:
             return cls(manifest.frontend_root or "", repo=repo)
         patterns = (pattern for pattern in manifest.excluded.get("be", {}) if pattern != "<not included>")
         return cls(manifest.frontend_root or "", tuple(patterns), no_language=tuple(manifest.languages_off or ()), repo=repo)
+
+    def _moved(self, old: Path, new: Path) -> BuildOptions:
+        """Only paths inside the copied tree move with it. An external frontend stays external."""
+
+        def here(path: str) -> str:
+            return str(new / Path(path).relative_to(old)) if path and Path(path).is_relative_to(old) else path
+
+        return BuildOptions(here(self.frontend), self.exclude, here(self.exclude_file), here(self.config), self.no_language)
 
     def save(self, graph: Path) -> None:
         (graph / _FILE).write_text(json.dumps(asdict(self)))

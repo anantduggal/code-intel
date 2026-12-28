@@ -517,10 +517,18 @@ def _update(home: Path, root: Path, options: BuildOptions, last: Path | None, fi
             raise UpdateFailed(f"The graph could not be brought up to date:\n{(done.stderr or done.stdout).strip()}")
         return True
     from code_intel.cli import build  # the build's libraries: a question that finds its graph up to date does without
+    from code_intel.commands import ends_with
+    from pipeline.build_memory import set_aside_to_the_end
+    from pipeline.fingerprint import BuildManifest
 
     said = sys.stderr if whole else io.StringIO()
+    # build.main starts a new Click context. Only the outer question knows whether this process ends with it.
+    ctx = click.get_current_context(silent=True)
+    first = last is None or ((previous := BuildManifest.load(last)) is not None and previous.repo_root != str(root))
+    once = first and ctx is not None and ends_with(ctx) and getattr(ctx.command.callback, ASKS, False)
+    held = set_aside_to_the_end() if once else contextlib.nullcontext()
     try:
-        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said), with_variables(NO_NET):
+        with held, contextlib.redirect_stdout(said), contextlib.redirect_stderr(said), with_variables(NO_NET):
             build.main([*arguments, "--verbose"] if whole else arguments, standalone_mode=False, obj=files)
     except BaseException as ended:
         if isinstance(ended, SystemExit) and ended.code == OVERTAKEN:

@@ -9,20 +9,27 @@ import os
 import pickle
 import shutil
 import sqlite3
+import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
+from code_intel import cli as commands
 from code_intel.commands import cli
 from code_intel.constants import EdgeType
-from code_intel.freshness import made_here
+from code_intel.db import GraphStore
+from code_intel.freshness import copies, made_here
 from code_intel.freshness.ask import up_to_date
 from code_intel.freshness.made_here import MadeHere
 from code_intel.freshness.revisions import resolve_graph
 from code_intel.graph import GraphReader
 from code_intel.review.snapshot import WORKTREE, SnapshotBuilder, review_cache
+from code_intel.skills import words
+from code_intel.tests.differential import load_search, stored_db_diff
+from pipeline import file_state
 
 QUESTION, UPDATE = ("--incremental", "--for-a-question"), ("--incremental",)
 BEFORE, AFTER = "def rate(a):\n    return a\n", "def rate(a, b):\n    return a * b\n"
@@ -409,6 +416,328 @@ def test_a_graph_of_another_project_in_the_repository_is_not_taken(git_repo) -> 
     shutil.copyfile(other, mine)
     with SnapshotBuilder(repo.path / "one", caches["one"]) as builder, SnapshotBuilder(repo.path / "one") as alone:
         assert [*builder.at("HEAD").graph.iter_nodes()] == [*alone.at("HEAD").graph.iter_nodes()]
+
+
+@pytest.mark.parametrize("kind", ["clone", "linked", "shallow", "folder"])
+def test_first_question_in_a_second_checkout(shop, tmp_path, monkeypatch, kind):
+    """An identical config moves with the checkout. An uncommitted caller belongs only to the new one."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    shop.write(".code-intel.toml", '[exclude]\npatterns = ["omit/"]\n')
+    shop.commit("same settings")
+    assert _build(shop.path) == "full"
+    original = _published(shop.path)
+    old = made_here.digests_of(original)
+    shop.write("pad/p1.py", "def changed(): pass\n")
+    shop.commit("change one file")
+    dest = tmp_path / "second"
+    if kind == "linked":
+        shop.git("worktree", "add", "-q", "--detach", str(dest), "HEAD")
+    elif kind == "folder":
+        shutil.copytree(shop.path, dest)
+    else:
+        flags = ["--depth=1"] if kind == "shallow" else []
+        shop.git("clone", "-q", *flags, shop.path.as_uri(), str(dest))
+    (dest / "cart.py").write_text(FILES["cart.py"].replace("total", "checkout"))
+    publish, modes = commands._publish_build, []
+
+    def record(*args, **kwargs):
+        mode, revision = publish(*args, **kwargs)
+        modes.append(mode)
+        return mode, revision
+
+    monkeypatch.setattr(commands, "_publish_build", record)
+    result = CliRunner().invoke(cli, ["callers", "rate", "--repo", str(dest), "--json"])
+    assert result.exit_code == 0, result.output
+    assert "checkout" in json.dumps(json.loads(result.stdout)["callers"])
+    assert modes == ["incremental"]
+    assert made_here.digests_of(original) == old
+
+
+@pytest.mark.parametrize("how", ["rename", "alternate", "copy", "sandbox"])
+@pytest.mark.parametrize("exclude", [False, True])
+def test_a_project_keeps_its_graph_under_another_path(shop, tmp_path, monkeypatch, how, exclude):
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    if how == "sandbox":  # no build can leave a note in the Git folder
+        monkeypatch.setattr(MadeHere, "can_note", lambda self: False)
+        monkeypatch.setattr(MadeHere, "note_build", lambda self, revision, digests: None)
+    for name in ("first", "second"):
+        shop.write(f"{name}.py", FILES["cart.py"].replace("total", name))
+    options = ("--exclude", "first.py", "--exclude", "second.py") if exclude else ()
+    _build(shop.path, *options)
+    publish, modes = commands._publish_build, []
+
+    def record(*args, **kwargs):
+        mode, revision = publish(*args, **kwargs)
+        modes.append(mode)
+        return mode, revision
+
+    monkeypatch.setattr(commands, "_publish_build", record)
+    other = tmp_path / "other"
+    other.mkdir()
+    previous = shop.path
+    for turn in range(4 if how == "alternate" else 1):
+        dest = shop.path if turn % 2 else tmp_path / "moved"
+        monkeypatch.setenv("HOME", str(home if turn % 2 else other))
+        if how == "copy":
+            shutil.copytree(previous, dest)
+        else:
+            previous.rename(dest)
+        (dest / "cart.py").write_text(FILES["cart.py"].replace("total", f"edit{turn}"))
+        result = CliRunner().invoke(cli, ["callers", "rate", "--repo", str(dest), "--json"])
+        assert result.exit_code == 0, result.output
+        expected = {f"edit{turn}"} if exclude else {f"edit{turn}", "first", "second"}
+        assert {row["name"] for row in json.loads(result.stdout)["callers"]} == expected
+        assert modes == ["incremental"] * (turn + 1)
+        assert json.loads((_published(dest) / "manifest.json").read_text())["repo_root"] == str(dest)
+        previous = dest
+
+
+@pytest.mark.parametrize("reason", ["settings", "database", "sidecar", "options", "copied notes", "private record", "project cache"])
+def test_a_second_checkout_needs_its_own_proof(shop, tmp_path, monkeypatch, reason):
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    _build(shop.path)
+    original = _published(shop.path)
+    dest = tmp_path / "second"
+    if reason == "copied notes":
+        shutil.copytree(shop.path, dest)
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "another"))
+    else:
+        shop.git("clone", "-q", str(shop.path), str(dest))
+    if reason == "settings":
+        (dest / ".code-intel.toml").write_text('[exclude]\npatterns = ["pad/"]\n')
+    elif reason in ("database", "copied notes"):
+        graph = original if reason == "database" else _published(dest)
+        with sqlite3.connect(graph / "graph.db") as db:
+            db.execute("DELETE FROM Link WHERE type='CALLS'")
+        db.close()
+    elif reason == "sidecar":
+        (original / "search_manifest.json").write_text("{}")
+    elif reason == "options":
+        options = original / "build_options.json"
+        options.write_text(json.dumps({**json.loads(options.read_text()), "exclude": ["cart.py"]}))
+    elif reason == "private record":
+        for note in (cache / "code-intel/builds").iterdir():
+            note.write_text("{}")
+    elif reason == "project cache":
+        shutil.copytree(cache, dest / "cache")
+        monkeypatch.setenv("XDG_CACHE_HOME", str(dest / "cache"))
+    assert _build(dest, *QUESTION) == "full"
+    result = CliRunner().invoke(cli, ["callers", "rate", "--repo", str(dest), "--json"])
+    assert [row["name"] for row in json.loads(result.stdout)["callers"]] == ["total"]
+
+
+def test_the_first_answer_in_a_copy_includes_a_rust_edit(shop, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    shop.write("Cargo.toml", '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n')
+    shop.write("src/lib.rs", "pub fn fee() -> u32 { 1 }\npub fn order() -> u32 { fee() }\n")
+    shop.commit("rust")
+    _build(shop.path)
+    dest = tmp_path / "second"
+    shop.git("clone", "-q", str(shop.path), str(dest))
+    (dest / "src/lib.rs").write_text("pub fn fee() -> u32 { 1 }\npub fn bill() -> u32 { fee() }\n")
+    assert _build(dest, *QUESTION) == "incremental"
+    result = CliRunner().invoke(cli, ["callers", "fee", "--repo", str(dest), "--json"])
+    assert [row["name"] for row in json.loads(result.stdout)["callers"]] == ["bill"]
+    actual = _published(dest) / "graph.db"
+    assert _build(dest) == "full"
+    fresh = _published(dest) / "graph.db"
+    assert not stored_db_diff(actual, fresh)
+    assert not any(load_search(actual).diff(load_search(fresh)).values())
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_one_file_changed_in_a_one_file_project(git_repo, tmp_path, monkeypatch, local):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    repo = git_repo("tiny")
+    repo.write("cart.py", FILES["cart.py"])
+    repo.commit("tiny")
+    _build(repo.path)
+    dest = tmp_path / "second"
+    if local:
+        repo.path.rename(dest)
+    else:
+        repo.git("clone", "-q", str(repo.path), str(dest))
+    (dest / "cart.py").write_text(FILES["cart.py"].replace("total", "checkout"))
+    # A local graph keeps the ordinary threshold for a broad change, even after a move.
+    assert _build(dest, *QUESTION) == ("full" if local else "incremental")
+
+
+def test_a_copied_graph_uses_the_config_in_its_new_folder(shop, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    shop.write("specific.toml", '[exclude]\npatterns = ["pad/"]\n')
+    shop.commit("settings")
+    _build(shop.path, "--config", str(shop.path / "specific.toml"))
+    dest = tmp_path / "second"
+    shutil.copytree(shop.path, dest)
+    (shop.path / "specific.toml").write_text('[exclude]\npatterns = ["cart.py"]\n')
+    result = CliRunner().invoke(cli, ["callers", "rate", "--repo", str(dest), "--json"])
+    assert [row["name"] for row in json.loads(result.stdout)["callers"]] == ["total"]
+    assert json.loads((_published(dest) / "build_options.json").read_text())["config"] == str(dest / "specific.toml")
+
+
+def test_only_history_changed_in_the_second_checkout(shop, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    for n in range(4):
+        for f in ("pad/p1.py", "pad/p2.py"):
+            shop.write(f, FILES[f] + f"# {n}\n")
+        shop.commit("together")
+    _build(shop.path)
+    shop.write("README.md", "notes\n")
+    shop.commit("notes")
+    dest = tmp_path / "second"
+    shop.git("clone", "-q", "--depth=1", shop.path.as_uri(), str(dest))
+    with monkeypatch.context() as check:
+        check.setattr(GraphStore, "read", lambda _: pytest.fail("no source changed"))
+        assert _build(dest, *QUESTION) == "incremental"
+    actual = _published(dest) / "graph.db"
+    assert json.loads((actual.parent / "search_manifest.json").read_text())["source_roots"] == {"": str(dest)}
+    assert _build(dest) == "full"
+    fresh = _published(dest) / "graph.db"
+    assert not stored_db_diff(actual, fresh)
+    assert not any(load_search(actual).diff(load_search(fresh)).values())
+
+
+def test_only_words_of_changed_files_are_read_again(shop, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setattr(file_state, "CLOCK_TICK_NS", 0)  # old enough for both builds to trust a stamp
+    _build(shop.path)
+    dest = tmp_path / "second"
+    shop.git("clone", "-q", str(shop.path), str(dest))
+    (dest / "cart.py").write_text(FILES["cart.py"].replace("total", "checkout"))
+    read, original = [], words.words_of
+
+    def count(data, path):
+        read.append(path)
+        return original(data, path)
+
+    monkeypatch.setattr(words, "words_of", count)
+    assert _build(dest, *QUESTION) == "incremental"
+    assert "cart.py" in read and "rate.py" not in read
+
+
+def test_a_copy_has_the_permissions_of_a_plain_build(shop, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    _build(shop.path)
+    dest = tmp_path / "second"
+    shop.git("clone", "-q", str(shop.path), str(dest))
+    assert _build(dest, *QUESTION) == "incremental"
+    assert _published(dest).stat().st_mode == _published(shop.path).stat().st_mode
+
+
+def test_the_next_build_clears_a_copy_left_by_a_dead_process(shop, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    _build(shop.path)
+    dest = tmp_path / "second"
+    shop.git("clone", "-q", str(shop.path), str(dest))
+    script = """
+import os
+from code_intel.cli import cli
+from code_intel.freshness import copies
+copy = copies.clone_or_copy
+def stop(source, target):
+    copy(source, target)
+    os._exit(7)
+copies.clone_or_copy = stop
+cli()
+"""
+    args = ["build", "--repo", str(dest), "--db", str(dest / ".code-intel/graph.db"), "--incremental"]
+    stopped = subprocess.run([sys.executable, "-c", script, *args], timeout=60)
+    assert stopped.returncode == 7
+    assert _build(dest, *QUESTION) == "incremental"
+    published = _published(dest)
+    assert list(published.parent.iterdir()) == [published]
+
+
+def test_an_interrupted_copy_never_replaces_the_published_graph(shop, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    _build(shop.path)
+    dest = tmp_path / "second"
+    shop.git("clone", "-q", str(shop.path), str(dest))
+    shutil.copytree(shop.path / ".code-intel", dest / ".code-intel")
+    before = _published(dest)
+    original = made_here.digests_of(before)
+    copy = copies.clone_or_copy
+
+    def interrupt(source, target):
+        copy(source, target)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(copies, "clone_or_copy", interrupt)
+        result = CliRunner().invoke(cli, ["build", "--repo", str(dest), "--db", str(dest / ".code-intel/graph.db"), "--incremental"])
+        assert result.exit_code != 0
+    assert _published(dest) == before and made_here.digests_of(before) == original
+    assert list(before.parent.iterdir()) == [before]
+    assert _build(dest, *QUESTION) == "incremental"
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_a_frontend_moves_only_inside_the_project(shop, tmp_path, monkeypatch, external):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    web = shop.path / "web"
+    web.mkdir()
+    shop.git("-C", str(web), "init", "-q")
+    (web / "price.ts").write_text("export const price = 1\n")
+    shop.git("-C", str(web), "add", "price.ts")
+    shop.git("-C", str(web), "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "web")
+    _build(shop.path, "--frontend", str(web))
+    dest = tmp_path / "second"
+    shutil.copytree(shop.path, dest)
+    frontend = web if external else dest / "web"
+    assert _build(dest, *QUESTION, "--frontend", str(frontend)) == "incremental"
+    actual = _published(dest) / "graph.db"
+    assert json.loads((actual.parent / "search_manifest.json").read_text())["source_roots"]["frontend/"] == str(frontend)
+    assert _build(dest, "--frontend", str(frontend)) == "full"
+    fresh = _published(dest) / "graph.db"
+    assert not stored_db_diff(actual, fresh)
+    assert not any(load_search(actual).diff(load_search(fresh)).values())
+
+
+@pytest.mark.parametrize("where", ["local", "included", "conditional", "worktree"])
+def test_two_clones_find_the_latest_build_after_a_change_of_origin(shop, tmp_path, monkeypatch, where):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    origin = tmp_path / "origin"
+    shop.git("clone", "-q", "--bare", str(shop.path), str(origin))
+    scope = ["--local"]
+    if where == "worktree":
+        shop.git("config", "extensions.worktreeConfig", "true")
+        scope = ["--worktree"]
+    elif where in ("included", "conditional"):
+        included = str(tmp_path / "remote.cfg")
+        key = "include.path" if where == "included" else f"includeIf.gitdir:{shop.path}/.git.path"
+        shop.git("config", key, included)
+        scope = ["--file", included]
+    shop.git("config", *scope, "remote.origin.url", str(tmp_path / "first"))
+    _build(shop.path)
+    shop.git("config", *scope, "remote.origin.url", str(origin))
+    assert shop.git("config", "--get", "remote.origin.url").strip() == str(origin)
+    shop.write("cart.py", FILES["cart.py"].replace("total", "checkout"))
+    shop.commit("changed")
+    assert _build(shop.path, *UPDATE) == "incremental"
+    dest = tmp_path / "second"
+    shop.git("clone", "-q", str(origin), str(dest))
+    assert _build(dest, *QUESTION) == "incremental"
+    result = CliRunner().invoke(cli, ["callers", "rate", "--repo", str(dest), "--json"])
+    assert [row["name"] for row in json.loads(result.stdout)["callers"]] == ["total"]
+
+
+def test_a_diverged_clone_without_the_original_commit(shop, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    dest = tmp_path / "second"
+    shop.git("clone", "-q", str(shop.path), str(dest))
+    shop.write("pad/p1.py", "def first(): pass\n")
+    shop.commit("only in the first")
+    _build(shop.path)
+    (dest / "pad/p2.py").write_text("def second(): pass\n")
+    shop.git("-C", str(dest), "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qam", "only in the second")
+    assert _build(dest, *QUESTION) == "incremental"
+    actual = _published(dest) / "graph.db"
+    assert _build(dest) == "full"
+    assert not stored_db_diff(actual, _published(dest) / "graph.db")
 
 
 def test_the_notes_have_an_end(shop, monkeypatch: pytest.MonkeyPatch) -> None:

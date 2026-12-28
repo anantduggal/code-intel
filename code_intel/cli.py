@@ -38,6 +38,7 @@ from code_intel.commands import cli, ends_with
 from code_intel.db import UnreadableDatabase
 from code_intel.extras import LOCAL_SEARCH, how_to_add
 from code_intel.for_others import for_others
+from code_intel.freshness import copies
 from code_intel.freshness.ask import OVERTAKEN, leaving_a_note, up_to_date
 from code_intel.freshness.current import inputs_digest, matching_revision, mounts
 from code_intel.freshness.made_here import MadeHere, digests_of
@@ -383,7 +384,7 @@ def _publish_build(
                 if before is not None and start is not before:  # it is not of our own, and these say nothing of the code
                     _hand_on_what_costs(before, staging)
                 texts_before = _written_at(staging / TEXTS_FILE)
-                went_incremental, history = _build_into(
+                went_incremental, history, settings = _build_into(
                     repo, str(staging / DATABASE), verbose, enrich, full_enrichment, incremental, frontend,
                     exclude, exclude_file, config, no_language, for_a_question,
                     files if before == looked_at else None,  # else another build was waited for
@@ -395,6 +396,7 @@ def _publish_build(
                 written = digests_of(staging) if of_our_own is not None else {}
                 revision = store.publish(staging, sha)
                 made_here.note_build(revision.rev, written)
+                copies.remember(repo_path, settings, revision, written)
             except BaseException:
                 store.discard(staging)
                 raise
@@ -505,8 +507,8 @@ def _build_into(
     no_language: tuple[str, ...] = (),
     for_a_question: bool = False,
     files: Scanner | None = None,
-) -> tuple[bool, BuildHistory | None]:
-    """Build in staging. Return whether the build was incremental and the history it observed."""
+) -> tuple[bool, BuildHistory | None, str]:
+    """Build in staging. Return the mode, observed history and settings key for other checkouts."""
     repo_path = Path(repo).resolve()
     from code_intel.repo_config import ConfigError
     from pipeline.languages import load_plugins
@@ -529,7 +531,7 @@ def _build_into(
         build_workspace(scan, repo_path, Path(db), disabled=disabled, frontend=frontend,
                         incremental=incremental, enrich=enrich, verbose=verbose,
                         digest=inputs_digest(scan, None, no_language))
-        return False, None  # several repositories always build in full
+        return False, None, ""  # several repositories always build in full
     status = _require_git_repo(repo_path)
     if not status or not status.head:
         require_files(repo_path)
@@ -551,6 +553,7 @@ def _build_into(
 
     # ── Incremental build (Phase 46) ──
     digest = inputs_digest(scan, frontend_root, no_language) if status else None  # None where git gives no answer: never reused
+    settings = inputs_digest(scan, frontend_root, no_language, relative_to=repo_path) if digest else ""
 
     incremental_succeeded = False
     said: Mapping[str, checker.Answers] = {}
@@ -565,9 +568,11 @@ def _build_into(
                 elapsed = time.time() - start_inc
                 click.echo(printable(f"  [{elapsed:5.1f}s] {msg}"))
 
+        # take leaves a seeded staging directory alone, even when the project has moved.
+        relocated = copies.take(repo_path, settings, output_dir)
         try:
             fallback = refresh(repo_path, db_path, frontend_root, _log_inc, scan, digest, disabled, ts=ts, history=history,
-                               for_a_question=for_a_question)
+                               for_a_question=for_a_question, relocated=relocated)
             if fallback is not None:
                 _log_inc(f"{fallback.reason} -- falling back to full build")
                 said = fallback.said
@@ -577,7 +582,7 @@ def _build_into(
 
     if incremental_succeeded:
         _say_what_was_left_out()
-        return True, history
+        return True, history, settings
 
     if incremental:
         full_fallback()
@@ -833,7 +838,7 @@ def _build_into(
     manifest_out.save(output_dir)
     _log(f"Manifest saved: {output_dir / 'manifest.json'}")
     _say_what_was_left_out()
-    return False, history
+    return False, history, settings
 
 
 @click.command()

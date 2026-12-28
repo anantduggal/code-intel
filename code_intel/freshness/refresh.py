@@ -31,7 +31,7 @@ from code_intel.freshness.unreadable import as_noted, as_read_here, keep_texts, 
 from code_intel.graph import KnowledgeGraph, is_derived
 from code_intel.models import Edge, Node
 from code_intel.profiling import no_op, stage
-from code_intel.skills.words import Directory, renew
+from code_intel.skills.words import Directory, move_words, renew
 from pipeline import checker, py_shown, ts_shown
 from pipeline.api_client_mapper import match_api_calls, unlink_requests
 from pipeline.build import RepoPlan, language_phases, legacy_plans
@@ -98,7 +98,7 @@ from pipeline.ts_real_paths import put_ts_back, ts_alone
 from pipeline.type_analyzer import analyze_types
 from pipeline.workspace_graph import FRONTEND
 from search.bm25 import build_bm25_index
-from search.build import default_source_roots, write_search_indexes
+from search.build import default_source_roots, write_search_indexes, write_source_roots
 from search.text_repr import generate_text_representations
 
 if TYPE_CHECKING:
@@ -230,6 +230,7 @@ def refresh(
     ts: TsSource | None = None,
     history: BuildHistory | None = None,
     for_a_question: bool = False,
+    relocated: bool = False,
 ) -> Fallback | None:
     """Bring the graph stored next to ``db_path`` up to date with the working tree; None when it is.
     ``for_a_question``: as far as a question waits for it (:func:`~code_intel.freshness.current.waited_for`).
@@ -242,10 +243,10 @@ def refresh(
     stage("read_cache")
     scan = scan or ScanContext()
     noted().scanner, noted().root = scan.scanner, repo_path
-    manifest = _usable_manifest(output_dir, repo_path, frontend_root, scan, disabled, history)
+    manifest = _usable_manifest(output_dir, repo_path, frontend_root, scan, disabled, history, relocated=relocated)
     if isinstance(manifest, Fallback):
         return manifest
-    if manifest.inputs_digest != digest:
+    if relocated or manifest.inputs_digest != digest:
         for_a_question = False  # it waits for a graph of other settings, which is to have every edit
     left: dict[str, str] | None = {} if for_a_question else None
     head = history.head if history else None
@@ -261,15 +262,46 @@ def refresh(
     ts_real_paths = ts is not None and ts.real_paths
     if manifest.ts_at_real_paths != ts_real_paths:
         return Fallback("The repository's own TS/JS was built or left out last time, and is not now")
+    from code_intel.skills.sites import Mounts  # here: a review updates without a store, and needs no search
+
+    now = seen.now
+    if relocated and manifest.read_files and not manifest.unanswered and not manifest.looked_for.changed_folders(repo_path):
+        # Compare every file before opening the full graph. Even identical files can have a different history here.
+        now = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, manifest.read_files)
+        if changed_sources(manifest.read_files, now).is_empty and changed_beside(manifest.read_files, now).is_empty:
+            noted().at_start = now
+            roots = default_source_roots(repo_path, frontend_root)
+            with GraphStore(db_path) as store:
+                store.init_db()
+                links = store.renew_coupling(lambda graph: detect_coupling(graph, repo_path, history=history))
+                move_words(store, manifest.read_files, now)
+                renew(store, Mounts.by_root(roots))
+            write_source_roots(output_dir, roots)
+            current = create_manifest(repo_path, frontend_root, manifest.node_count, links, be_head=head)
+            current.checkers = manifest.checkers
+            current.read_files = dict(now)
+            current.looked_for = manifest.looked_for
+            _finish_manifest(current, manifest, output_dir, repo_path, frontend_root, scan, digest, disabled, ts_real_paths, None)
+            return None
     work = _load_stored_graph(db_path, manifest)
     if isinstance(work, Fallback):
         return work
-    from code_intel.skills.sites import Mounts  # here: a review updates without a store, and needs no search
-
     with closing(work.store):
+        if relocated and now and manifest.read_files:
+            move_words(work.store, manifest.read_files, now)
         work.words = Directory(db_path)
         changes = _find_changes(
-            repo_path, frontend_root, work, scan, log, disabled, ts_real_paths, history, seen.now, for_a_question=for_a_question
+            repo_path,
+            frontend_root,
+            work,
+            scan,
+            log,
+            disabled,
+            ts_real_paths,
+            history,
+            now,
+            for_a_question=for_a_question,
+            relocated=relocated,
         )
         if isinstance(changes, Fallback):
             return changes
@@ -280,11 +312,12 @@ def refresh(
             answers = ask_ahead(work.graph, repo_path, changes.be_paths, changes.be_gone)
             if answers is not None:
                 return Fallback("The type checker answers now, and its links are missing", {"python": answers})
-        coupled = work.graph.get_edges(EdgeType.COUPLED_WITH)
+        # A shallow copy can have a different history window even at the same commit.
+        coupled = [] if relocated else work.graph.get_edges(EdgeType.COUPLED_WITH)
         changes = _update_sources(work, changes, repo_path, frontend_root, scan, log, disabled, ts_real_paths)
         if isinstance(changes, Fallback):
             return changes
-        _recompute_global(work, changes, repo_path, frontend_root, log, history, coupled)
+        _recompute_global(work, changes, repo_path, frontend_root, log, history, coupled, relocated=relocated)
         rows = _write_graph(work, log)
         renew(work.store, Mounts.by_root(default_source_roots(repo_path, frontend_root)))
     _write_search_and_manifest(
@@ -300,6 +333,7 @@ def refresh(
         ts_real_paths,
         be_head=history.head if history else None,
         changes=changes,
+        relocated=relocated,
     )
     log("Incremental build complete")
     return None
@@ -366,6 +400,8 @@ def _usable_manifest(
     scan: ScanContext,
     disabled: AbstractSet[str],
     history: BuildHistory | None,
+    *,
+    relocated: bool = False,
 ) -> BuildManifest | Fallback:
     """The stored build's manifest, if a refresh can start from it."""
     from pipeline import GRAPH_FORMAT  # read at call time, as inputs_digest does
@@ -383,11 +419,12 @@ def _usable_manifest(
         return Fallback("The stored build had other languages, or did not record them")
     if sorted([*manifest.checkers, *manifest.unanswered]) != checker.asked():  # an update asks about changed files only
         return Fallback("The stored build has the answers of other type checkers")
-    distance = history.distance_from(repo_path, manifest.be_commit_sha) if history else None
-    if distance is None and not _git_sha_exists(repo_path, manifest.be_commit_sha):
-        return Fallback(f"BE SHA {manifest.be_commit_sha} not found")
+    if not relocated:
+        distance = history.distance_from(repo_path, manifest.be_commit_sha) if history else None
+        if distance is None and not _git_sha_exists(repo_path, manifest.be_commit_sha):
+            return Fallback(f"BE SHA {manifest.be_commit_sha} not found")
     if frontend_root and frontend_root.exists():
-        if not _git_sha_exists(frontend_root, manifest.fe_commit_sha):  # empty: a tree without a commit, or none was read
+        if not relocated and not _git_sha_exists(frontend_root, manifest.fe_commit_sha):
             return Fallback(f"FE SHA {manifest.fe_commit_sha} not found")
     elif manifest.frontend_root:
         return Fallback("The stored graph holds a frontend, and none is given now")
@@ -421,6 +458,7 @@ def _find_changes(
     now: Mapping[str, FileState] | None = None,
     *,
     for_a_question: bool = False,
+    relocated: bool = False,
 ) -> _Changes | Fallback:
     """Source files that differ from what the stored build read, committed or not. ``now``: what is on the disk, where it is known."""
     stage("find_changes")
@@ -473,7 +511,9 @@ def _find_changes(
         taken=frozenset(chain(changed.added, changed.modified, beside.added, beside.modified)),
     )
     if waits is None:  # else a build of the whole graph is what nobody should wait for
-        too_much = _too_far_behind(repo_path, frontend_root, manifest, be_head, fe_head, history) or _too_broad(changes, work.graph)
+        distance = None if relocated else _too_far_behind(repo_path, frontend_root, manifest, be_head, fe_head, history)
+        # One changed source in a new checkout is still one parse, even in a one-file project.
+        too_much = distance or (None if relocated and _changed_alone(changes) == 1 else _too_broad(changes, work.graph))
         if too_much is not None:
             return too_much
     log(f"Incremental: {_changed_alone(changes)} files changed (BE={be.total_count}, FE={fe.total_count})")
@@ -1261,7 +1301,15 @@ def _forget_routes(graph: KnowledgeGraph) -> None:
 
 
 def _recompute_global(
-    work: _Work, changes: _Changes, repo_path: Path, frontend_root: Path | None, log: Log, history: BuildHistory | None, coupled: list[Edge]
+    work: _Work,
+    changes: _Changes,
+    repo_path: Path,
+    frontend_root: Path | None,
+    log: Log,
+    history: BuildHistory | None,
+    coupled: list[Edge],
+    *,
+    relocated: bool = False,
 ) -> None:
     """Coupling and Layer 2, recomputed over the whole graph exactly as a full build computes them. ``coupled``: what the stored graph says
     of files that change together, which stays where git has not got the history (``NO_NET``)."""
@@ -1269,7 +1317,7 @@ def _recompute_global(
     # file, can change any pair (and cascade files lost their coupling edges). Recompute it over the whole window
     # (one `git log`) whenever HEAD moved; with HEAD unchanged the window and the result are the same.
     manifest = work.manifest
-    if changes.count > 0 or changes.be_head != manifest.be_commit_sha:
+    if relocated or changes.count > 0 or changes.be_head != manifest.be_commit_sha:
         stage("coupling")
         work.graph.remove_edges_of_type(EdgeType.COUPLED_WITH)
         work.graph = detect_coupling(work.graph, repo_path, history=history)
@@ -1324,6 +1372,7 @@ def _write_search_and_manifest(
     *,
     be_head: str | None,
     changes: _Changes,
+    relocated: bool = False,
 ) -> None:
     """Search indexes and the build manifest, in the order a full build writes them."""
     # Text representations come from the final graph, as a full build makes them. Merging only changed files'
@@ -1352,23 +1401,51 @@ def _write_search_and_manifest(
         graph_edge_count=work.graph.edge_count,
         be_head=be_head,
     )
-    manifest.path_filter = scan.fingerprint()
-    manifest.languages_off = sorted(disabled)
     manifest.checkers, manifest.unanswered = checker.answered(work.graph), checker.unanswered(work.graph)
     manifest.silent = [each for each in manifest.unanswered if each in work.manifest.unanswered]
-    manifest.inputs_digest = digest
     manifest.looked_for = noted().merge(work.manifest.looked_for)
     manifest.read_files = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, work.manifest.read_files)
     if changes.waits is not None:
         manifest.read_files = without_what_is_left(work.manifest, manifest.read_files, changes.waits, {}, moves=changes.moves)
-    manifest.read_files = as_noted(manifest.read_files, {"": repo_path})
+    _finish_manifest(
+        manifest,
+        work.manifest,
+        output_dir,
+        repo_path,
+        frontend_root,
+        scan,
+        digest,
+        disabled,
+        ts_real_paths,
+        None if relocated else changes.taken,
+    )
+
+
+def _finish_manifest(
+    manifest: BuildManifest,
+    previous: BuildManifest,
+    output_dir: Path,
+    repo_path: Path,
+    frontend_root: Path | None,
+    scan: ScanContext,
+    digest: str | None,
+    disabled: AbstractSet[str],
+    ts_real_paths: bool,
+    taken: AbstractSet[str] | None,
+) -> None:
+    """A new checkout records its own stamps, hidden files and texts. The other commit may not exist here."""
+    manifest.path_filter = scan.fingerprint()
+    manifest.languages_off = sorted(disabled)
+    manifest.inputs_digest = digest
+    manifest.read_files = as_noted(manifest.read_files or {}, {"": repo_path})
     manifest.as_before = sorted(noted().as_before)
     folders = {"": (repo_path, scan.scanner)}
-    manifest.read_hidden = read_hidden(manifest.read_files, folders, work.manifest, update=True)
-    keep_texts(output_dir, manifest, folders, changes.taken)
-    manifest.texts_of = work.manifest.texts_of or work.manifest.be_commit_sha
+    manifest.read_hidden = read_hidden(manifest.read_files, folders, previous, update=taken is not None)
+    keep_texts(output_dir, manifest, folders, taken)
+    if taken is not None:
+        manifest.texts_of = previous.texts_of or previous.be_commit_sha
     manifest.ts_at_real_paths = ts_real_paths
-    manifest.laid_over = work.manifest.laid_over  # the files that did not change have it still
-    manifest.excluded = work.manifest.excluded
+    manifest.laid_over = previous.laid_over  # the files that did not change have it still
+    manifest.excluded = previous.excluded
     manifest.listed = listed(scan.scanner, [repo_path, *([frontend_root] if frontend_root else [])])
     manifest.save(output_dir)

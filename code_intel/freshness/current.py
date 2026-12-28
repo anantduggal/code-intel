@@ -38,7 +38,9 @@ from pipeline.scan import ScanContext, Scanner, build_scan_context, disabled_lan
 from pipeline.ts_file_walker import reads_its_own
 
 
-def inputs_digest(scan: ScanContext, frontend_root: Path | None, no_language: tuple[str, ...] = ()) -> str:
+def inputs_digest(
+    scan: ScanContext, frontend_root: Path | None, no_language: tuple[str, ...] = (), *, relative_to: Path | None = None
+) -> str:
     """Digest of what a build reads besides the repo's commit: tool version, config file, patterns, options."""
     # a change in graph shape (pipeline.GRAPH_FORMAT) is a change of input, like a new tool version
     import code_intel
@@ -49,16 +51,23 @@ def inputs_digest(scan: ScanContext, frontend_root: Path | None, no_language: tu
         config_bytes = Path(source).read_bytes() if source else b""
     except OSError:
         config_bytes = b"unreadable"
+
     # Without --frontend a build looks for the repository's own TS/JS (pipeline.ts_real_paths), known before any file
     # is read: what it finds is fixed by the commit, and a language switched off changes --no-language or the config.
     # A graph from before builds looked has no "ts:own", so it is never kept as current.
-    ts_part = str(frontend_root.resolve()) if frontend_root else "ts:own"
+    def location(path: Path) -> str:
+        if relative_to is None:
+            return str(path)
+        real = path.resolve()
+        return "project:" + real.relative_to(relative_to).as_posix() if real.is_relative_to(relative_to) else str(real)
+
+    ts_part = location(frontend_root.resolve()) if frontend_root else "ts:own"
     h = hashlib.sha256()
     for part in (
         code_intel.__version__,
         f"graph-format-{GRAPH_FORMAT}",
         scan.fingerprint() or "",
-        str(source or ""),
+        location(Path(source)) if source else "",
         ts_part,
         ",".join(sorted(no_language)),
         *checker.asked(),

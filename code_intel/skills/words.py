@@ -56,6 +56,15 @@ def _written(stamp: tuple[int, ...] | None) -> str:
     return str([*(stamp or ())])
 
 
+def move_words(store: GraphStore, before: Mapping[str, file_state.FileState], now: Mapping[str, file_state.FileState]) -> None:
+    """The update itself uses this index. Give identical files their new stamps before looking up any names."""
+    store.move_words(
+        (_written(state[:4]), path, _written(old[:4]))
+        for path, state in now.items()
+        if state.inode and (old := before.get(path)) and old.inode and old.sha256 == state.sha256 and file_state.is_source(state)
+    )
+
+
 def renew(store: GraphStore, places: Iterable[tuple[Path, Mounts]]) -> None:
     """Brings the rows in line with the files as they are now: only what is new or changed is read. ``places``: each folder that the graph is
     built from, with the names that its files have there (`Mounts.by_root`)."""
