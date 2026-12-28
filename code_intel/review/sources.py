@@ -27,6 +27,11 @@ from pipeline.source import source_utf8
 WORKTREE = "WORKTREE"
 
 
+def converted_root(root: Path) -> Path:
+    """Where a warm snapshot writes the files whose archive bytes differ from Git's blobs."""
+    return root.with_name(root.name + ".converted")
+
+
 class WorkingFiles(frozenset[str]):
     """The files of a working tree that a review reads. ``hidden``: those whose changes the user hides from git
     (:func:`code_intel.review.snapshot.hidden_files`)."""
@@ -114,6 +119,8 @@ class Snapshot:
     asked: RepoReads = field(default_factory=RepoReads, repr=False)  # the files besides its source that decided links
     languages: frozenset[str] | None = None  # the language plug-ins that read it, where the build has noted them
     refused: tuple[str, ...] = ()  # files that are not in it, for the disk cannot hold their names
+    # None means the regular root holds the files. A cached side writes these paths beside that root instead.
+    converted: frozenset[str] | None = None
     _lines: dict[str, list[str]] = field(default_factory=dict, repr=False)
     _known: frozenset[str] | None = field(default=None, repr=False, compare=False)  # self.files, to test membership
 
@@ -148,7 +155,10 @@ class Snapshot:
         """A file of this side in the same encoding as the parser (empty when it is absent or unreadable)."""
         if self.sha == WORKTREE:
             return read_listed(self.home, rel_path, self._held()) or b""
-        data = read_file(self.root, rel_path)
+        if self.converted is not None and rel_path not in self.converted:
+            return self._from_git(rel_path)
+        root = converted_root(self.root) if self.converted is not None else self.root
+        data = read_file(root, rel_path)
         return self._from_git(rel_path) if data is None else source_utf8(rel_path, data)
 
     def _held(self) -> frozenset[str]:

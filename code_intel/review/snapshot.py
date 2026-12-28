@@ -27,7 +27,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -40,7 +40,7 @@ from code_intel.gitref import unknown
 from code_intel.graph import GraphReader, KnowledgeGraph
 from code_intel.review.children import run_git
 from code_intel.review.scratch import PREFIX, STALE_AFTER_S, ScratchDir, stop_waits
-from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, one_line_end, read_listed, stored
+from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, converted_root, one_line_end, read_listed, stored
 from code_intel.review.sources import read_blob as read_blob
 from code_intel.review.sources import read_file as read_file
 from pipeline import checker
@@ -58,7 +58,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 OWN_DIR = ".code-intel/"  # code-intel's own output folder: never part of a reviewed tree
-_CACHE_VERSION = "review-snapshot-1"
+_CACHE_VERSION = "review-snapshot-2"
 
 
 #: Options that keep a user's git settings (colours, path prefixes, columns, hunk context, external tools, a search of
@@ -232,22 +232,32 @@ def _nothing_left_out(repo: Path, beside: Path) -> Iterator[Mapping[str, str]]:
         yield env | {"GIT_CONFIG_COUNT": str(len(settings))}
 
 
-def extract(repo: Path, sha: str, dest: Path, links: bool = False) -> dict[str, str]:
-    """Write every file of commit *sha* under *dest* (streamed ``git archive``; only regular files, no symlinks, or with
+def extract(repo: Path, sha: str, dest: Path, links: bool = False, *, paths: Collection[str] | None = None) -> dict[str, str]:
+    """Write the literal *paths* (all files if None) of commit *sha* under *dest* (streamed ``git archive``; only regular files, no symlinks, or with
     *links* those that stay inside; nothing outside *dest*; Git LFS files as their pointers). A failure raises with git's
     own reason. Gives the name that git would have for what was written, by path: another one than git holds it under where
     a filter, a line end or an encoding made another text of it. Git makes archives for releases, and leaves out what a project keeps from
     them (``export-ignore``: often its tests and scripts): that is written by a second one. A disk can refuse a name, as a Mac's does one
     that is no UTF-8: that file alone is left out, as by git's own checkout, and has "" for its content."""
-    names, seen = _extract(repo, sha, dest, links)
-    if left_out := _files_of(repo, sha) - seen:
+    selected = set(paths) if paths is not None else None
+    if selected is not None and not selected:
+        return {}
+    names, seen = _extract(repo, sha, dest, links, selected, paths=sorted(selected) if selected else ())
+    if left_out := (_files_of(repo, sha) if selected is None else selected) - seen:
         with _nothing_left_out(repo, dest.parent) as env:
-            names |= _extract(repo, sha, dest, links, left_out, env)[0]
+            names |= _extract(repo, sha, dest, links, left_out, env, paths=sorted(left_out) if selected is not None else ())[0]
     return names
 
 
 def _extract(
-    repo: Path, sha: str, dest: Path, links: bool, only: Set[str] | None = None, env: Mapping[str, str] = MappingProxyType({})
+    repo: Path,
+    sha: str,
+    dest: Path,
+    links: bool,
+    only: Set[str] | None = None,
+    env: Mapping[str, str] = MappingProxyType({}),
+    *,
+    paths: Sequence[str] = (),
 ) -> tuple[dict[str, str], set[str]]:
     """What one archive writes, of all files or *only* of these, and all names in it."""
     names: dict[str, str] = {}
@@ -256,62 +266,75 @@ def _extract(
     # the commit's tree: of the commit itself git also writes the id, and that alone, with no file behind it, is an archive that Python
     # calls broken; and it rewrites the files marked ``export-subst``
     tree = f"{sha}^{{tree}}"
-    errors = tempfile.TemporaryFile()  # not a pipe: git's stderr is read after the archive, so it can never block
-    proc = subprocess.Popen(["git", *LFS_AS_STORED, *_NO_TIDYING, "archive", "--format=tar", tree], cwd=repo, stdout=subprocess.PIPE,
-                            stderr=errors, env={**os.environ, "GIT_LFS_SKIP_SMUDGE": "1", **env})
-    assert proc.stdout is not None
-    root = os.path.realpath(dest)
-    inside: dict[str, bool] = {}  # by folder: whether it stands under the root, wherever links on the way lead
-    try:
-        with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
-            for m in tar:
-                seen.add(m.name)
-                if only is not None and m.name not in only:
-                    continue
-                try:
-                    if links and m.issym():
-                        tar.extract(m, root, filter=_inside)
-                    if not m.isfile():
+    # Git's stderr is read after its archive. A temporary file cannot fill a pipe while Git is writing.
+    with tempfile.TemporaryFile() as errors:
+        command = ["git", *LFS_AS_STORED, *_NO_TIDYING, "--literal-pathspecs", "archive", "--format=tar", tree]
+        if paths:
+            command.extend(("--", *paths))
+        try:
+            proc = subprocess.Popen(
+                command, cwd=repo, stdout=subprocess.PIPE, stderr=errors, env={**os.environ, "GIT_LFS_SKIP_SMUDGE": "1", **env}
+            )
+        except OSError as error:
+            if len(paths) < 2 or (error.errno != errno.E2BIG and getattr(error, "winerror", None) != 206):
+                raise
+            # A large repository can give every file another representation. Split the literal pathspecs to fit argv.
+            mid = len(paths) // 2
+            first, first_seen = _extract(repo, sha, dest, links, only, env, paths=paths[:mid])
+            last, last_seen = _extract(repo, sha, dest, links, only, env, paths=paths[mid:])
+            return first | last, first_seen | last_seen
+        assert proc.stdout is not None
+        root = os.path.realpath(dest)
+        inside: dict[str, bool] = {}  # by folder: whether it stands under the root, wherever links on the way lead
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
+                for m in tar:
+                    seen.add(m.name)
+                    if only is not None and m.name not in only:
                         continue
-                    target = os.path.normpath(os.path.join(root, m.name))
-                    folder = os.path.dirname(target)
-                    if folder not in inside:
-                        if stands_inside := Path(os.path.realpath(folder)).is_relative_to(root):
-                            os.makedirs(folder, exist_ok=True)  # refused for its name: the same for each file in it
-                        inside[folder] = stands_inside
-                    if not inside[folder] or os.path.islink(target):
-                        continue
-                    src = tar.extractfile(m)
-                    if src is None:
-                        continue
-                    name = hashlib.new(kind, b"blob %d\0" % m.size, usedforsecurity=False)
-                    with open(target, "wb") as out:
-                        while chunk := src.read(1 << 20):
-                            name.update(chunk)
-                            out.write(chunk)
-                    names[m.name] = name.hexdigest()
-                    if m.mode & 0o100:  # git holds of a file's mode only whether it can be run
-                        os.chmod(target, 0o755)
-                except OSError as refusal:
-                    if refusal.errno != errno.EILSEQ:
-                        raise
-                    names[m.name] = ""
-        while proc.stdout.read(1 << 16):  # git pads past tar's end marker; closing early kills it with SIGPIPE
-            pass
-    except Exception as exc:  # noqa: BLE001 -- held, then re-raised as it is unless git's own reason says why
-        read_error: Exception | None = exc
-    else:
-        read_error = None
-    finally:  # a stop (SIGTERM's SystemExit, Ctrl-C) passes through: nothing raised here may replace it
-        proc.stdout.close()
-        failed = proc.wait(timeout=300) != 0
-        errors.seek(0)
-        why = " ".join(errors.read().decode(errors="replace").split())[-300:]  # one line
-        errors.close()
-    if failed:
-        raise RuntimeError(f"git archive {sha[:12]} failed: {why or 'no reason given'}") from read_error
-    if read_error is not None:
-        raise read_error
+                    try:
+                        if links and m.issym():
+                            tar.extract(m, root, filter=_inside)
+                        if not m.isfile():
+                            continue
+                        target = os.path.normpath(os.path.join(root, m.name))
+                        folder = os.path.dirname(target)
+                        if folder not in inside:
+                            if stands_inside := Path(os.path.realpath(folder)).is_relative_to(root):
+                                os.makedirs(folder, exist_ok=True)  # refused for its name: the same for each file in it
+                            inside[folder] = stands_inside
+                        if not inside[folder] or os.path.islink(target):
+                            continue
+                        src = tar.extractfile(m)
+                        if src is None:
+                            continue
+                        name = hashlib.new(kind, b"blob %d\0" % m.size, usedforsecurity=False)
+                        with open(target, "wb") as out:
+                            while chunk := src.read(1 << 20):
+                                name.update(chunk)
+                                out.write(chunk)
+                        names[m.name] = name.hexdigest()
+                        if m.mode & 0o100:  # git holds of a file's mode only whether it can be run
+                            os.chmod(target, 0o755)
+                    except OSError as refusal:
+                        if refusal.errno != errno.EILSEQ:
+                            raise
+                        names[m.name] = ""
+            while proc.stdout.read(1 << 16):  # git pads past tar's end marker; closing early kills it with SIGPIPE
+                pass
+        except Exception as exc:  # noqa: BLE001 -- held, then re-raised as it is unless git's own reason says why
+            read_error: Exception | None = exc
+        else:
+            read_error = None
+        finally:  # a stop (SIGTERM's SystemExit, Ctrl-C) passes through: nothing raised here may replace it
+            proc.stdout.close()
+            failed = proc.wait(timeout=300) != 0
+            errors.seek(0)
+            why = " ".join(errors.read().decode(errors="replace").split())[-300:]  # one line
+        if failed:
+            raise RuntimeError(f"git archive {sha[:12]} failed: {why or 'no reason given'}") from read_error
+        if read_error is not None:
+            raise read_error
     return names, seen
 
 
@@ -462,13 +485,14 @@ _Built = tuple[KnowledgeGraph, RepoReads]
 
 
 class _Kept(NamedTuple):
-    """What the cache holds of a commit. ``files``: the paths of its folder, None where one of them is not as git holds it, so that
-    a line of it can only be read from the folder. ``languages``: see :func:`parsed_languages`."""
+    """What the cache holds of a commit. ``files`` are all paths written for it. ``converted`` are the ones whose
+    archive bytes differ from their blobs. ``languages``: see :func:`parsed_languages`."""
 
     graph: KnowledgeGraph
     asked: dict[str, dict[str, list[str]]]
-    files: list[str] | None
+    files: list[str]
     languages: list[str]
+    converted: list[str]
 
 
 @dataclass(frozen=True)
@@ -492,6 +516,7 @@ class Side(NamedTuple):
     languages: list[str] | None = None
     kept_as: str = ""  # the name of its file in the cache
     refused: Sequence[str] = ()  # files that it lacks, for this disk cannot hold their names
+    converted: tuple[str, ...] | None = None  # files in the partial archive, None when root holds the complete tree
 
 
 class SnapshotBuilder:
@@ -555,7 +580,8 @@ class SnapshotBuilder:
     def _snapshot(self, ref: str, sha: str, side: Side) -> Snapshot:
         languages = frozenset(side.languages) if side.languages is not None else None
         return Snapshot(ref, sha, self._scratch.path / sha, side.graph, side.files, repo=self.repo, asked=RepoReads.from_json(side.asked),
-                        languages=languages, refused=tuple(side.refused))
+                        languages=languages, refused=tuple(side.refused),
+                        converted=frozenset(side.converted) if side.converted is not None else None)
 
     def pair(self, base: str, head: str) -> tuple[Snapshot, Snapshot, dict[str, float]]:
         """Both sides of a review, and each side's build seconds (``graphs_at_once`` 1 when they built in parallel).
@@ -648,20 +674,39 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
                 kept = None
     if kept is not None:
         log(f"Review graph cache hit for {sha[:12]}")
-        if kept.files is not None:
-            there = set(kept.files)  # the cache lies in the repository, which may bring one of its own: nothing but what git holds
-            return Side(kept.graph, [f for f in held if f in there], round(time.perf_counter() - t, 3), kept.asked, kept.languages, path.name if path is not None else "")
+        there = set(kept.files) & held.keys()  # what was laid out, and what this commit still holds
+        converted: tuple[str, ...] | None = None
+        refused: tuple[str, ...] = ()
+        if not root.exists():
+            changed = there.intersection(kept.converted)
+            converted = ()
+            if changed:
+                dest = converted_root(root)
+                dest.mkdir(exist_ok=True)
+                materialized = extract(repo, sha, dest, paths=changed)
+                converted = tuple(file for file, digest in materialized.items() if digest)
+                refused = tuple(sorted(changed - set(converted)))
+                there.difference_update(refused)
+        return Side(
+            kept.graph,
+            [f for f in held if f in there],
+            round(time.perf_counter() - t, 3),
+            kept.asked,
+            kept.languages,
+            path.name if path is not None else "",
+            refused,
+            converted,
+        )
     written: dict[str, str] = {}
     if not root.exists():
         root.mkdir(parents=True)
         written = extract(repo, sha, root)
     files = [f for f in held if (root / f).is_file()]  # no link, and no commit of another repository
-    if kept is None:
-        graph, asked = _derive(repo, sha, root, files, _starts(seed, repo, sha, cache_dir, version, root, files, notes, refuse), log)
-        as_held = files if all(written.get(f) == held[f] for f in files) else None
-        kept = _Kept(graph, asked.to_json(), as_held, sorted(_languages(root, files)))
-        if path is not None and not graph.unanswered and all(written.values()):  # else the next review asks again
-            _keep(kept, path, notes)
+    graph, asked = _derive(repo, sha, root, files, _starts(seed, repo, sha, cache_dir, version, root, files, notes, refuse), log)
+    different = [f for f in files if written.get(f) != held[f]]
+    kept = _Kept(graph, asked.to_json(), files, sorted(_languages(root, files)), different)
+    if path is not None and not graph.unanswered and all(written.values()):  # else the next review asks again
+        _keep(kept, path, notes)
     refused = [path for path, content in written.items() if not content]
     return Side(
         kept.graph, files, round(time.perf_counter() - t, 3), kept.asked, kept.languages, path.name if path is not None else "", refused
@@ -680,8 +725,9 @@ def _load(path: Path, repo: Path, notes: MadeHere | None = None, refuse: Callabl
             kept = _Kept(*GraphReader(f).load())
         # one of another form ends here; notes that do not come back as they are would say that nothing was asked for
         as_we_write_them = RepoReads.from_json(kept.asked).to_json() == kept.asked
-        frozenset(kept.files or ()), frozenset(kept.languages)
-        if isinstance(kept.graph, KnowledgeGraph) and as_we_write_them:
+        frozenset(kept.languages)
+        files_are_known = isinstance(kept.files, list) and isinstance(kept.converted, list) and set(kept.converted) <= set(kept.files)
+        if isinstance(kept.graph, KnowledgeGraph) and as_we_write_them and files_are_known:
             if _has_a_limit(repo, path.parent):
                 with contextlib.suppress(OSError):  # a folder that can only be read
                     os.utime(path)  # by which the graphs used last are known
