@@ -41,7 +41,7 @@ from code_intel.review.describe import parse
 from code_intel.review.engine import examined
 from code_intel.review.graph_tools import COST, ROOM, asked_as, shortly, unheard
 from code_intel.review.issues import SAME_PLACE, Issue, as_said
-from code_intel.review.linemap import git_diff, parse_unified
+from code_intel.review.linemap import git_diff
 from code_intel.review.llm import _answer_object, _exact_answer_object, as_json, diff_text
 from code_intel.review.model import IN_A_REPORT, Report
 from code_intel.review.price import Reply, Use
@@ -52,7 +52,7 @@ from code_intel.review.snapshot import WORKTREE, SnapshotBuilder, resolve_ref
 from code_intel.review.start import PLACES, Lead
 from code_intel.review.too_large import Read
 from code_intel.review.ways.links import one_line
-from code_intel.review.whole import Whole, unread_notices, written_by_tools
+from code_intel.review.whole import Whole, unread_notices
 from pipeline.build_memory import Loading, build_collection_interval
 
 #: The net under a run that hangs, a quarter of an hour: so long the questions to the graph are answered, and so much more the answer may take. One end for
@@ -582,10 +582,6 @@ def _leave_out(found: Flows, new: Sequence[Issue], meant: Mapping[int, on_purpos
     found.issues = [issue for issue in found.issues if id(issue) not in gone]
 
 
-def _by_tools(repo: Path, report: Report, change: str) -> dict[str, str]:
-    return written_by_tools(repo, report.head_sha, [path for f in parse_unified(change).files if (path := f.new_path or f.old_path)])
-
-
 def _joined(
     read: Read,
     whole: Whole,
@@ -625,7 +621,7 @@ def _joined(
         ]
         out.issues = severity.worst_first([*(one for one in second.issues if not one.older), *(one for one in second.issues if one.older)])
         out.calls, out.left, out.looked, open_ = second.calls, second.left, second.looked, [*open_, *second.open]
-    out.notes = [*notes, *_apart(out.dropped, out.leads, ctx, report.change)]
+    out.notes = [*read.scope_notes(), *notes, *_apart(out.dropped, out.leads, ctx, report.change)]
     if ctx is not None:
         _Around(ctx, report.change).fill_places([*out.issues, *out.certain])
     not_whole = unread_notices(whole.unread)

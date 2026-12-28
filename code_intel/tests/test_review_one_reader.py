@@ -16,7 +16,7 @@ import pytest
 
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.pr import breaking
-from code_intel.review import alone, around, flows, one_reader, scratch
+from code_intel.review import alone, around, flows, one_reader, scratch, whole
 from code_intel.review import graph_tools as gt
 from code_intel.review.alone import near_the_change, numbered
 from code_intel.review.children import current
@@ -25,10 +25,12 @@ from code_intel.review.coverage import READ_BY_A_MODEL, UNREAD
 from code_intel.review.describe import check_description, parse
 from code_intel.review.engine import review
 from code_intel.review.issues import Issue
+from code_intel.review.kept_answer import _complete
 from code_intel.review.model import EXAMINED
 from code_intel.review.price import Reply, Use
 from code_intel.review.start import altered, front
 from code_intel.review.ways.links import Around
+from code_intel.review.whole import patches
 from code_intel.tests.test_review_flows import EMPTY, HOW, ISSUE, change, unfit  # noqa: F401  (their made project)
 from code_intel.tests.test_review_graph_tools import _forwarded
 
@@ -191,9 +193,12 @@ def test_a_change_of_which_no_file_can_be_read_ends_before_a_graph_is_built(git_
     ask, seen = _model(EMPTY)
     said = _run(repo, monkeypatch, capsys, ask)
     assert (len(built), len(seen["prompts"]), said["steps"]) == ((2, 1, 1) if beside else (0, 0, 0)), said
-    assert ["client.py" in line for line in (*said["notes"], *said["open"])] == [True, True] and said["issues"] == said["problems"] == [], (
-        said
-    )
+    assert said["issues"] == said["problems"] == [], said
+    if beside:
+        assert "The review skipped 1 generated file." in said["notes"] and not said["open"]
+        assert "client.py" not in seen["prompts"][0]
+    else:
+        assert ["client.py" in line for line in (*said["notes"], *said["open"])] == [True, True], said
 
 
 def test_a_large_change_is_read_in_parts_side_by_side_each_with_the_room_of_a_whole_review(git_repo, monkeypatch, capsys):
@@ -233,7 +238,11 @@ def test_a_large_change_is_read_in_parts_side_by_side_each_with_the_room_of_a_wh
         return EMPTY
 
     whole = one_reader.questions(repo.path, "HEAD~1", "HEAD", "m")
-    monkeypatch.setattr(alone, "ONE_READER", estimate_tokens(whole[0]) // 2 + 1)
+    assert len(whole) == 1 and "tests/test_pay.py" not in whole[0]
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (_, diff):
+        filtered, _ = alone.scoped_patches(patches(diff), {}, {})
+        diff_tokens = estimate_tokens(filtered)
+    monkeypatch.setattr(alone, "ONE_READER", (diff_tokens + 1) // 2)
     assert len(whole) == 1 and len(one_reader.questions(repo.path, "HEAD~1", "HEAD", "m")) == 2
     told, say = list[str](), flows.say
     monkeypatch.setattr(flows, "say", lambda line: (told.append(line), say(line))[1])
@@ -250,7 +259,8 @@ def test_a_large_change_is_read_in_parts_side_by_side_each_with_the_room_of_a_wh
         assert f"- shop/{other}.py (+60 -60)" in prompt and f"+++ b/shop/{other}.py" not in prompt
         assert f"{mine}_1 (shop/{mine}.py:5)" in changes and "relied on at shop/desk.py:6" in changes and f"{other}_1 (" not in changes
         assert room(prompt) - len(prompt) // 4 > room(whole[0]) - len(whole[0]) // 4 > 60_000  # what is left to look around with
-    assert "+++ b/tests/test_pay.py" in parts["pay"][0] and "+++ b/tests/test_pay.py" not in parts["cart"][0]
+    assert all("tests/test_pay.py" not in prompt for prompt, _ in parts.values())
+    assert "The review skipped 1 test file." in said["notes"]
     assert not said["left"]
     is_late = True
     late = _run(repo, monkeypatch, capsys, ask)
@@ -261,6 +271,265 @@ def test_a_large_change_is_read_in_parts_side_by_side_each_with_the_room_of_a_wh
     silent = _run(repo, monkeypatch, capsys, ask)
     # both were asked, and one gave an answer
     assert silent["steps"] == 2 and len(silent["issues"]) == 2 and "shop/cart.py" in silent["problems"][0], silent
+
+
+def test_the_review_filters_before_the_changed_lines_limit(git_repo, monkeypatch, capsys, tmp_path):
+    repo = git_repo("scope")
+    repo.write(".gitattributes", "generated.py linguist-generated\n")
+    repo.write("shop/cart.py", "def cart():\n    return 1\n")
+    repo.commit("before")
+    repo.write("shop/cart.py", "def cart():\n    return 2\n" + "".join(f"# code line {n}\n" for n in range(1, 1200)))
+    repo.write("shop/cart.test.mjs", "".join(f"// test line {n}\n" for n in range(1200)))
+    repo.write("README.mdx", "# How to use the cart\n")
+    repo.write("uv.lock", "version = 1\n")
+    repo.write("generated.py", "def generated_contract(value):\n    return value\n")
+    repo.write(".github/workflows/test_cart.yml", "name: Check the cart\n")
+    repo.write("requirements-dev.txt", "pytest==8.3.5\n")
+    repo.write("spec/openapi.yaml", "openapi: 3.1.0\n")
+    repo.write("web/__tests__/setup.json", '{"cart": 3}\n')
+    repo.write("pkg/testdata/want.golden", "do not show a golden file\n")
+    repo.write("shop/cart.snap", "a snapshot stored beside code\n")
+    repo.write("shop/__snapshots__/cart.txt", "an output stored in the snapshots folder\n")
+    repo.write("pkg/testing/helpers.py", "def public_helper():\n    return 'kept'\n")
+    repo.commit("mixed change")
+    ask, seen = _model(EMPTY, [(gt.CHANGES, {})])
+    said = _run(repo, monkeypatch, capsys, ask, "--no-checks", "--cache", str(tmp_path / "cache"))
+    [prompt] = seen["prompts"]
+    [changes] = seen["replies"]
+    assert "generated_contract" not in changes and "generated.py" not in changes
+    assert "# code line 1199" in prompt and ".github/workflows/test_cart.yml" in prompt and "requirements-dev.txt" in prompt
+    assert "spec/openapi.yaml" in prompt and "pkg/testing/helpers.py" in prompt
+    assert all(
+        path not in prompt
+        for path in (
+            "shop/cart.test.mjs",
+            "README.mdx",
+            "uv.lock",
+            "generated.py",
+            "web/__tests__/setup.json",
+            "pkg/testdata/want.golden",
+            "shop/cart.snap",
+            "shop/__snapshots__/cart.txt",
+        )
+    )
+    assert "Review the code and settings changes below" in prompt
+    assert not said["first"] and not said["problems"] and not said["open"]
+    assert said["notes"].count("The review skipped 1 documentation file, 1 generated file, 1 lock file, 5 test files.") == 1
+    assert _complete(said)
+
+    repo.write("shop/cart.test.mjs", "// test-only change\n")
+    repo.commit("only tests")
+    [test_only] = one_reader.questions(repo.path, "HEAD~1", "HEAD", "m")
+    assert "shop/cart.test.mjs" in test_only and "// test-only change" in test_only
+    assert "Review the code and settings changes below" not in test_only
+
+
+def test_layout_only_files_leave_the_diff_before_readers_are_counted(git_repo, monkeypatch, capsys):
+    repo = git_repo("layout")
+    repo.write(".code-intel.toml", "[review]\nmost_lines = 40\n")
+    names = [f"shop/layout_{number}.py" for number in range(12)]
+    for name in names:
+        repo.write(name, "VALUES = [" + ", ".join(map(str, range(18))) + "]\n")
+    repo.write("shop/cart.py", "def cart():\n    return 1\n")
+    repo.commit("before")
+    for name in names:
+        repo.write(name, "VALUES = [\n    " + ",\n    ".join(map(str, range(18))) + "\n]\n")
+    repo.write("shop/cart.py", "def cart():\n    return 2\n")
+    repo.commit("reflow the lists and change the total")
+    monkeypatch.setattr(alone, "ONE_READER", 120)
+    ask, seen = _model(EMPTY)
+    result = _run(repo, monkeypatch, capsys, ask, "--no-checks")
+    [prompt] = seen["prompts"]
+    assert "+++ b/shop/cart.py" in prompt and not any(name in prompt for name in names)
+    assert "The review skipped 12 layout-only files." in result["notes"]
+    assert not result["first"] and not result["open"]
+
+
+@pytest.mark.parametrize("kind", ["binary", "empty", "rename"])
+def test_a_scope_with_no_textual_hunk_keeps_the_original_change(git_repo, monkeypatch, capsys, kind):
+    repo = git_repo("no-hunk")
+    repo.write("README.md", "Before\n")
+    if kind == "rename":
+        repo.write("old.py", "def total():\n    return 1\n")
+    repo.commit("before")
+    repo.write("README.md", "After\n")
+    if kind == "binary":
+        (repo.path / "picture.png").write_bytes(b"\0\x01\x02")
+        marker = "picture.png"
+    elif kind == "empty":
+        repo.write("empty.py", "")
+        marker = "empty.py"
+    else:
+        repo.move("old.py", "new.py")
+        marker = "rename from old.py"
+    repo.commit("edit the page and file metadata")
+    ask, seen = _model(EMPTY)
+    result = _run(repo, monkeypatch, capsys, ask)
+    [prompt] = seen["prompts"]
+    assert "+++ b/README.md" in prompt and "+1 | After" in prompt and marker in prompt
+    assert "Review the code and settings changes below" not in prompt
+    assert not any(note.startswith("The review skipped") for note in result["notes"])
+
+
+def test_moves_remain_in_scope_when_either_name_is_in_scope(git_repo, monkeypatch, capsys):
+    repo = git_repo("move")
+    repo.write(".gitattributes", "*.auto.py linguist-generated\ngenerated.py linguist-generated\n")
+    repo.write("tests/fixture.py", "def fixture():\n    return 654\n")
+    repo.write("old.auto.py", "def implementation():\n    return 987\n")
+    repo.write("helpers.py", "def helper():\n    return 321\n")
+    repo.write("old.py", "def public_api():\n    return 456\n")
+    repo.write("config.py", "MODE = 'live'\n")
+    repo.write("docs/old.md", "Internal notes\n")
+    repo.write("shop/cart.py", "from helpers import helper\n\ndef cart():\n    return helper() + 1\n")
+    repo.commit("before")
+    repo.move("helpers.py", "tests/helpers.py")
+    repo.move("tests/fixture.py", "fixture.py")
+    repo.move("old.auto.py", "new.auto.py")
+    repo.move("old.py", "generated.py")
+    repo.move("config.py", "Pipfile.lock")
+    repo.move("docs/old.md", "docs/new.md")
+    repo.write("shop/cart.py", "from helpers import helper\n\ndef cart():\n    return helper() + 2\n")
+    repo.commit("move files and change the total")
+    ask, seen = _model(EMPTY, [(gt.CHANGES, {})])
+    result = _run(repo, monkeypatch, capsys, ask)
+    [prompt] = seen["prompts"]
+    [changes] = seen["replies"]
+    for old, new in (
+        ("helpers.py", "tests/helpers.py"),
+        ("old.py", "generated.py"),
+        ("config.py", "Pipfile.lock"),
+        ("tests/fixture.py", "fixture.py"),
+    ):
+        assert f"rename from {old}" in prompt and f"rename to {new}" in prompt
+    assert "helper (gone, too)" in changes
+    assert "docs/old.md" not in prompt and "docs/new.md" not in prompt
+    assert "old.auto.py" not in prompt and "new.auto.py" not in prompt
+    assert "The review skipped 1 documentation file, 1 generated file." in result["notes"]
+
+
+@pytest.mark.parametrize("second_edit", [False, True])
+def test_filtered_question_uses_historical_reader_count_without_rendering_it(git_repo, monkeypatch, second_edit):
+    repo = git_repo("reader-count")
+    repo.write("shop/cart.py", "def total():\n    return 1\n")
+    repo.write("shop/price.py", "def price():\n    return 5\n")
+    repo.write("shop/tests/test_cart.py", "CASES = []\n")
+    repo.commit("before")
+    repo.write("shop/cart.py", "def total():\n    return 2\n")
+    if second_edit:
+        repo.write("shop/price.py", "def price():\n    return 6\n")
+    repo.write("shop/tests/test_cart.py", "CASES = [\n" + "".join(f"    'test case number {n}',\n" for n in range(240)) + "]\n")
+    repo.commit("change the reviewable code and its tests")
+
+    monkeypatch.setattr(alone, "ONE_READER", 2500)
+
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, diff):
+        ctx = report.context
+        assert ctx is not None
+        paths = [patch.path for patch in patches(diff)]
+        plan = alone._near_plan(ctx, paths, alone.MOST_AROUND)
+        assert alone._numbered_size(diff) == len(alone.numbered(diff)) and plan.size == len(plan.render())
+        usual = len(alone.questions(repo.path, report, diff, "", "m").texts)
+        long_description = "How a cart runs through the checkout. " * 1000
+        assert usual >= 2 and alone.reader_count(repo.path, report, diff, long_description, "m", {}) == usual
+        renders = []
+        render = alone._questions
+
+        def remember(*args, **kwargs):
+            renders.append(args[2].parts)
+            return render(*args, **kwargs)
+
+        monkeypatch.setattr(alone, "_questions", remember)
+        read, _, _, asked, _ = one_reader._asked(repo.path, report, diff, "", "m", [])
+    assert len(renders) == 1
+    assert len(asked.texts) == (2 if second_edit else 1)
+    assert all("shop/tests/test_cart.py" not in text for text in asked.texts)
+    assert all(whole._has_textual_change(part) for part in asked.whole.parts)
+    [cart] = [text for text in asked.texts if "+++ b/shop/cart.py" in text]
+    assert "-b2 |     return 1" in cart and "+2 |     return 2" in cart
+    assert read.excluded == {"shop/tests/test_cart.py": "test"}
+
+
+def test_a_large_replacement_can_fill_the_historical_number_of_readers(git_repo, monkeypatch):
+    repo = git_repo("rewrite")
+    repo.write("shop/cart.py", "".join(f"old_item_{n} = {n}\n" for n in range(330)))
+    repo.write("shop/tests/test_cart.py", "CASES = []\n")
+    repo.commit("before")
+    repo.write("shop/cart.py", "".join(f"new_item_{n} = {n * 2}\n" for n in range(330)))
+    repo.write("shop/tests/test_cart.py", "CASES = [\n" + "".join(f"    ('cart {n}', {n}),\n" for n in range(700)) + "]\n")
+    repo.commit("rewrite the cart and extend its tests")
+    monkeypatch.setattr(alone, "ONE_READER", 3500)
+
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, diff):
+        assert len(alone.questions(repo.path, report, diff, "", "m").texts) == 3
+        read, _, _, asked, _ = one_reader._asked(repo.path, report, diff, "", "m", [])
+
+    assert len(asked.texts) == 3
+    assert all(whole._has_textual_change(part) and "tests/test_cart.py" not in part for part in asked.whole.parts)
+    rows = [row for part in asked.whole.parts for row in alone.numbered(part).splitlines() if re.match(r"[+-]b?\d+ \| ", row)]
+    wanted = [row for row in alone.numbered(read.text).splitlines() if re.match(r"[+-]b?\d+ \| ", row)]
+    assert len(wanted) == 660 and sorted(rows) == sorted(wanted)
+
+
+def test_review_keeps_markdown_used_by_tools_and_agents(git_repo):
+    repo = git_repo("markdown")
+    repo.write("app/triage.py", 'def prompt():\n    return open("app/prompts/triage.md").read()\n')
+    repo.write("main.py", "LIMIT = 4\n")
+    repo.write("docs/conf.py", "project = 'Cart'\n")
+    repo.write("app/examples/test_trial.py", "def test_trial(): pass\n")
+    repo.commit("before")
+    repo.write("app/triage.py", 'def prompt():\n    return open("app/prompts/triage.md", encoding="utf-8").read()\n')
+    for path in ("app/prompts/triage.md", "docs/guide.md", "app/examples/testdata/guide.md", "packages/x/README.md", "app/LICENSE.md"):
+        repo.write(path, "# Changed words\n")
+    repo.write("docs/triage/SKILL.md", "---\nname: triage\ndescription: Triage incoming work\n---\n# Instructions\n")
+    repo.commit("put a prompt and agent skill beside the deployment")
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, diff):
+        read, _, _, asked, _ = one_reader._asked(repo.path, report, diff, "", "m", [])
+
+    assert read.excluded == dict.fromkeys(
+        ("docs/guide.md", "app/examples/testdata/guide.md", "packages/x/README.md", "app/LICENSE.md"), "documentation"
+    )
+    shown = set().union(*map(set, asked.whole.paths))
+    assert shown == {"app/triage.py", "app/prompts/triage.md", "docs/triage/SKILL.md"}
+
+
+def test_code_around_the_change_can_require_a_second_reader(git_repo, monkeypatch):
+    repo = git_repo("count-around")
+    note = "    # " + "Check each item put into the cart. " * 6 + "\n"
+    body = "def cart():\n" + note * 40 + "    return 2\n"
+    repo.write("shop/cart.py", body)
+    repo.write("shop/price.py", "def price():\n    return 1\n")
+    repo.commit("before")
+    repo.write("shop/cart.py", body.replace("return 2", "return 3"))
+    repo.write("shop/price.py", "def price():\n    return 2\n")
+    repo.commit("review the cart and price")
+    monkeypatch.setattr(alone, "ONE_READER", 2000)
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, diff):
+        assert alone.reader_count(repo.path, report, diff, "", "m", {}) == 2
+        monkeypatch.setattr(alone, "_near_plan", lambda *_: alone.NearChange([], ""))
+        assert alone.reader_count(repo.path, report, diff, "", "m", {}) == 1
+
+
+def test_the_historical_count_uses_the_reads_chosen_by_callers(git_repo, monkeypatch):
+    repo = git_repo("ranked-count")
+    repo.write(".code-intel.toml", "[review]\nmost_lines = 2\n")
+    repo.write("testdata/__init__.py", "")
+    helper = "def example():\n    return 1\n"
+    repo.write("testdata/cart.py", helper)
+    repo.write("run_example.py", "from testdata.cart import example\n\ndef run_example():\n    return example()\n")
+    repo.commit("before")
+    repo.write("testdata/cart.py", helper.replace("return 1", "return 2"))
+    repo.write("cart.py", "CART_LABEL = " + repr("An item in the cart. " * 280) + "\n")
+    repo.write("price.py", "PRICE_LIMIT = 20\n")
+    repo.commit("update example and set a cart label and price limit")
+    monkeypatch.setattr(alone, "ONE_READER", 2500)
+
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, diff):
+        actual, _, _, ranked, _ = one_reader._asked(repo.path, report, diff, "", "m", [])
+        monkeypatch.setattr(one_reader, "reader_weights", lambda _ctx: {})
+        _, _, _, unranked, _ = one_reader._asked(repo.path, report, diff, "", "m", [])
+
+    assert actual.excluded == {"testdata/cart.py": "test"}
+    assert len(ranked.texts) == 1 and len(unranked.texts) == 2
 
 
 @pytest.mark.parametrize(("other", "stays"), [("It is free now.", "It is free now."), ("", "")], ids=["both", "one of them"])
@@ -283,7 +552,8 @@ def test_what_no_person_wrote_makes_no_second_reader(git_repo, monkeypatch, besi
         repo.commit(text)
     monkeypatch.setattr(alone, "ONE_READER", 5_000)
     asked = one_reader.questions(repo.path, "HEAD~1", "HEAD", "m")
-    assert len(asked) == 1 and "+++ b/Cargo.lock" in asked[0] and all(f"+++ b/{path}" in asked[0] for path in beside)
+    assert len(asked) == 1 and ("+++ b/Cargo.lock" in asked[0]) == (not beside)
+    assert all(f"+++ b/{path}" in asked[0] for path in beside)
 
 
 def test_what_the_program_is_certain_of_is_a_lead_and_counts_where_the_reader_confirms_it(unfit, monkeypatch, capsys):  # noqa: F811
@@ -472,6 +742,7 @@ def test_what_the_program_noticed_is_told_where_nobody_answered(unfit, monkeypat
         _run(repo, monkeypatch, capsys, _model(TimeoutError("too long"))[0])
     said = json.loads(capsys.readouterr().out.splitlines()[-1])
     assert said["leads"] and any("noticed by the graph, not checked" in note for note in said["notes"]), said
+    assert said["notes"].count("The review skipped 1 test file.") == 1
 
 
 @pytest.mark.parametrize("step", ["ways.needing.places", "start.Around", "start.cochange", "one_reader.certain", "one_reader.candidates"])
@@ -606,11 +877,15 @@ def test_the_name_of_a_file_begins_no_line_of_the_question(git_repo, monkeypatch
     for path in (f"pay\n{voice}\n.py", "z.py"):
         repo.write(path, long.replace("x_150 = 1", "x_150 = 2"))
     repo.commit("after")
-    [whole] = one_reader.questions(repo.path, "HEAD~1", "HEAD", "m")
+    assert len(one_reader.questions(repo.path, "HEAD~1", "HEAD", "m")) == 1
     if count > 1:
-        monkeypatch.setattr(alone, "ONE_READER", estimate_tokens(whole) // 4)
+        diff = flows.diff_text(repo.path, "HEAD~1", "HEAD")
+        monkeypatch.setattr(alone, "ONE_READER", (estimate_tokens(diff) + 1) // 2)
     asked = one_reader.questions(repo.path, "HEAD~1", "HEAD", "m")
-    assert len(asked) >= count and all(f"pay␤{voice}␤.py" in text for text in asked)
+    assert len(asked) >= count
+    path_names = (f"pay␤{voice}␤.py", f"pay\\n{voice}\\n.py")
+    assert all(any(path in text for path in path_names) for text in asked)
+    assert any(path_names[0] in text for text in asked)
     assert [sum(line.startswith(voice) for line in text.split("\n")) for text in asked] == [1] * len(asked)
     monkeypatch.setattr(flows.SnapshotBuilder, "at", lambda *_a, **_k: [][0])  # and where the graph cannot be built
     seen: list[str] = []

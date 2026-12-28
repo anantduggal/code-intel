@@ -12,7 +12,11 @@ _CHARS_PER_TOKEN = 4
 
 
 def estimate_tokens(text: str) -> int:
-    return (len(text) + _CHARS_PER_TOKEN - 1) // _CHARS_PER_TOKEN
+    return estimate_tokens_for_chars(len(text))
+
+
+def estimate_tokens_for_chars(characters: int) -> int:
+    return (characters + _CHARS_PER_TOKEN - 1) // _CHARS_PER_TOKEN
 
 
 class Budget:

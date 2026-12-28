@@ -48,7 +48,6 @@ from code_intel.review.flows import (
     Flows,
     Unread,
     _apart,
-    _by_tools,
     _checked,
     _effort,
     _finished,
@@ -76,9 +75,9 @@ from code_intel.review.scratch import scratch_folder, stop_is_heard, stop_waits
 from code_intel.review.snapshot import WORKTREE
 from code_intel.review.sources import close_process_readers
 from code_intel.review.start import MOST_LEADS, Lead, altered, front, tried
-from code_intel.review.too_large import Read, is_too_large, most_lines, read_of
+from code_intel.review.too_large import Read, _says_the_same, is_too_large, most_lines, read_of, reader_weights
 from code_intel.review.ways.links import Around, one_line
-from code_intel.review.whole import room, split, unread_notices
+from code_intel.review.whole import patch_attributes, patches, room, split, unread_notices
 from pipeline.build_memory import Loading, set_aside_to_the_end
 from pipeline.doc_paths import is_docs
 
@@ -327,7 +326,9 @@ def review(
                 report.tree = head_of(repo, WORKTREE, scratch)
             known.update(report=report, change=change)
             if change.strip() and not split(repo, report.head_sha, change, room(model)).parts:
-                raise NothingToRead
+                # A move to a generated name can still carry code that the base used.
+                if not any(file.old_path and file.new_path and file.old_path != file.new_path for file in patches(change)):
+                    raise NothingToRead
 
         why = ""
         try:
@@ -357,6 +358,7 @@ def review(
         def changes(own: list[str]) -> str:
             """What the change alters, but for what stands in the parts of the others alone."""
             others = {path for paths in asked.whole.paths for path in paths} - set(own)
+            others.update(read.excluded)
             others |= {old for path in others if (old := renamed.get(path))}
             return altered(ctx, there, without=others) if ctx is not None and (there := of.result()) is not None else ""
 
@@ -403,7 +405,7 @@ def review(
         done = [one for one in runs if isinstance(one, Run)]
         if runs and not done:
             rows = _checked(None, leads, None, sure)
-            notes = _apart([], rows, ctx, change)
+            notes = [*read.scope_notes(), *_apart([], rows, ctx, change)]
             raise Unread([one for one in runs if isinstance(one, Exception)], rows, notes, _spent(runs), checks_say(0))
         said_of_it = checks_say(LAST_LOOK)
         there = (
@@ -444,13 +446,43 @@ def _asked(
 ) -> tuple[Read, list[Issue], list[Lead], alone.Questions, Around | None]:
     """What is read of the *change*, what the program is certain of, that as leads, and the question; and the links of the change, where they
     choose what is read. What else the graph knows of it is looked up while the agent reads."""
-    ctx, how = report.context, (change, _by_tools(repo, report, change), most_lines(repo))
-    read, links = Read(change), None
-    if is_too_large(*how):
-        links = tried(failed, lambda: Around(ctx), None) if ctx is not None else None
-        read = read_of(*how, ctx, links)
+    ctx, most = report.context, most_lines(repo)
+    files = patches(change)
+    before, after = patch_attributes(repo, report.base_sha, report.head_sha, files)
+    sources = (
+        alone.scope_files(repo, report)
+        if any(path and path.endswith(".md") for file in files for path in (file.old_path, file.new_path))
+        else None
+    )
+    filtered, excluded = alone.scoped_patches(files, before, after, source=sources)
+    too_large = bool(filtered) and is_too_large(filtered, {}, most)
+    if too_large and ctx is not None:
+        layout = _says_the_same(ctx, excluded, same_path_only=True)
+        if layout:
+            filtered, excluded = alone.scoped_patches(files, before, after, layout, source=sources)
+            too_large = bool(filtered) and is_too_large(filtered, {}, most)
+    scope_filtered = bool(filtered)
+    if scope_filtered:
+        # Every retained patch has a human-authored side, including cross-scope moves.
+        tools = {}
+    else:
+        filtered, excluded = change, {}
+        tools = after
+        too_large = is_too_large(filtered, tools, most)
+    unfiltered_too_large = bool(excluded) and is_too_large(change, after, most)
+    links = tried(failed, lambda: Around(ctx), None) if ctx is not None and too_large else None
+    read = read_of(filtered, tools, most, ctx, links, scope_filtered=scope_filtered) if too_large else Read(filtered)
+    read.excluded = excluded
     sure = tried(failed, lambda: certain(ctx, rules_off), [])[:MOST_LEADS] if ctx is not None else []
-    return read, sure, [_lead(issue) for issue in sure], alone.questions(repo, report, read.text, says, model), links
+    readers = None
+    if excluded:
+        unfiltered = change
+        if unfiltered_too_large:
+            weights = tried(failed, lambda: reader_weights(ctx), {}) if ctx is not None and links is None else None
+            unfiltered = read_of(change, after, most, ctx, links, weights=weights).text
+        readers = alone.reader_count(repo, report, unfiltered, says, model, after) or None
+    asked = alone.questions(repo, report, read.text, says, model, filtered=bool(excluded), tools=tools, readers=readers)
+    return read, sure, [_lead(issue) for issue in sure], asked, links
 
 
 def _found(

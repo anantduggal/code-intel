@@ -22,7 +22,7 @@ from code_intel.review.llm import diff_text
 from code_intel.review.scratch import ScratchDir
 from code_intel.review.snapshot import KEPT_GRAPHS, WORKTREE, git, read_listed, review_cache, working_files
 from code_intel.review.too_large import most_lines
-from code_intel.review.whole import patches, unread_notices, written_by_tools
+from code_intel.review.whole import patch_attributes, patches, unread_notices
 from pipeline.repo_files import RepoReads
 
 if TYPE_CHECKING:
@@ -101,7 +101,7 @@ def key(
     """Identity of what the public agent can see. Nothing from provider config or source is stored in the answer filename."""
     try:
         text = diff_text(repo, report.base_sha, report.head_sha)
-        attributes = written_by_tools(repo, report.head_sha, [file.path for file in patches(text)])
+        attributes = patch_attributes(repo, report.base_sha, report.head_sha, patches(text))
         work = hashlib.sha256()
         modes = []
         if report.head_sha == WORKTREE:
