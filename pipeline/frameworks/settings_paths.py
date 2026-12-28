@@ -42,6 +42,7 @@ _COMMENTS = {
 }
 _MOST_BYTES = 256 * 1024
 _NAME = r"[A-Za-z_$][\w$]*"
+_FOLDER_WORD = re.compile(r"[\w-]+")
 _WHERE = r"(?:\.{0,2}/)?[\w./-]+"
 _WITH_COLON = re.compile(rf"(?<![\w./@-])(?P<where>{_WHERE}?):(?P<name>{_NAME}(?:\.{_NAME})*)(?![\w/:-])")
 # a quoted value (a key has a colon behind it), or one that ends its line
@@ -205,4 +206,24 @@ def _names(settings: _Settings, folder: str) -> bool:
 
 @repo_files.asks
 def _has_folder(text: str, folder: str) -> bool:
-    return re.search(rf"(?<![\w-]){re.escape(folder)}(?![\w-])", text) is not None
+    if not any(char.isalnum() for char in folder):
+        return re.search(rf"(?<![\w-]){re.escape(folder)}(?![\w-])", text) is not None
+
+    positions = _folder_positions(text)
+    word = min(_FOLDER_WORD.finditer(folder), key=lambda part: len(positions.get(part[0], ())))
+    for at in positions.get(word[0], ()):
+        start = at - word.start()
+        end = start + len(folder)
+        if start >= 0 and text.startswith(folder, start):
+            if (start == 0 or not _FOLDER_WORD.match(text, start - 1)) and (end == len(text) or not _FOLDER_WORD.match(text, end)):
+                return True
+    return False
+
+
+@functools.lru_cache(maxsize=1)
+def _folder_positions(text: str) -> dict[str, list[int]]:
+    """Index one settings text at a time, as its questions arrive together."""
+    positions: dict[str, list[int]] = defaultdict(list)
+    for word in _FOLDER_WORD.finditer(text):
+        positions[word[0]].append(word.start())
+    return positions
