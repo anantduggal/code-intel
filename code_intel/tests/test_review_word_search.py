@@ -52,6 +52,26 @@ def _each(folder: Path, name: str, options: list[str], commit: list[str]) -> set
     return {(path, int(line)) for path, line, _ in rows}
 
 
+@pytest.mark.parametrize("perl", [True, False])
+@pytest.mark.parametrize("names", [("Cart", "Runner"), ("Cart", "Cart.add", "Runner", "café")])
+def test_batched_locations_keep_exact_names_and_row_order(tmp_path, monkeypatch, perl, names):
+    write_repo(tmp_path, {"one\n\nfile.py": "éCart Cart$Runner Cart Cart.add\n", "two.py": "Cart.add_all()\ncafé\nRunner\n"})
+    git(tmp_path, "add", "-A")
+    git(tmp_path, "commit", "-qm", "one")
+    sha = git(tmp_path, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(word_search, "_knows_perl", lambda: perl)
+    expected = {name: [(path, line) for path, line, _ in lines_with(tmp_path, sha, [name])] for name in names}
+    searched, real_git = [], word_search.git
+
+    def look(*args, **kwargs):
+        searched.append(args)
+        return real_git(*args, **kwargs)
+
+    monkeypatch.setattr(word_search, "git", look)
+    assert word_search.locations_with(tmp_path, sha, names) == expected
+    assert len(searched) == 1
+
+
 @pytest.mark.parametrize(
     ("where", "perl"),
     [("a commit", True), ("a commit", False), ("the open folder", True), ("a folder that is no repository", False)],

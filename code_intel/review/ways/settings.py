@@ -10,19 +10,21 @@ from __future__ import annotations
 import math
 import re
 from bisect import bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from functools import cached_property
+from heapq import heappop, heappush
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Literal, TypeAlias
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.review.checks import is_test_path, qual_of, span
+from code_intel.review.checks import TEST_SEARCH_EXCLUDES, is_test_path, qual_of, span
+from code_intel.review.sources import WORKTREE
 from code_intel.review.ways import Place
 from code_intel.review.ways.links import VALUES, Around, owner_of
-from code_intel.review.ways.relying import NO_SETTINGS
-from code_intel.review.word_search import lines_spelled, lines_with, spelled
+from code_intel.review.ways.relying import NO_SETTINGS, SETTINGS_SEARCH_EXCLUDES
+from code_intel.review.word_search import locations_with, spelled, spelled_groups
 from pipeline.frameworks.context import language_for_path
 
 if TYPE_CHECKING:
@@ -40,6 +42,7 @@ _ENTRY = re.compile(r"""(?P<indent>\s*)(?P<q>["'`]?)(?P<name>[A-Za-z_][\w-]{2,60
 _READ_FROM_ENV = re.compile(r"\benv\.(?P<name>[A-Z][A-Z0-9_]{2,60})\b")
 _IS_ENV = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
 _NAME = re.compile(r"[A-Za-z_][\w-]*")
+_ASCII_NAME = re.compile(_NAME.pattern.encode())
 
 _TYPES = (NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.TYPE_ALIAS)
 
@@ -81,11 +84,16 @@ class _Block:
 
 def places(ctx: Context, links: Around) -> Iterator[Place]:
     altered, families = _altered(ctx, links)
-    asked = list(dict.fromkeys([one.name for one in altered] + [n for f in families for n in (*f.new, *sorted(f.others))]))[:_MOST]
-    said = _said(ctx, asked)
+    family_names = [n for family in families for n in (*family.new, *sorted(family.others))]
+    family_words = {spelled(name) for name in family_names}
+    options = {spelled(one.name) for one in altered if _is_said_alike(one)}
+    wanted = options | family_words
+    names = dict.fromkeys([one.name for one in altered] + family_names)
+    asked = [name for name in names if (words := spelled(name)) and words in wanted][:_MOST]
+    said, weights = _said(ctx, links, asked, families, options)
     yield from _in_another_spelling(ctx, altered, said)
     for family in families:
-        yield from _handled_without(ctx, links, family, said)
+        yield from _handled_without(ctx, links, family, said, weights)
     yield from _made_of_it(ctx, links)
 
 
@@ -226,52 +234,144 @@ def _beside(ctx: Context, lines: list[str], path: str, name: str, line: int) -> 
 # -- where that leads ------------------------------------------------------------------------------------------------------
 
 
-def _said(ctx: Context, names: list[str]) -> dict[Words, dict[_Block, list[int]]]:
-    """Each name, by its words -> the definitions that say it in any spelling -> the lines; tests apart."""
+def _said(
+    ctx: Context, links: Around, names: list[str], families: list[_Family], options: set[Words]
+) -> tuple[dict[Words, dict[_Block, list[int]]], Counter[Words]]:
+    """Keep lines for the places that can be shown, and count the other blocks that give a family its weights."""
     ix = ctx.hix
     folder, at = ix.snap.where_git_looks
-    asked, files, means = {spelled(name) for name in names}, dict[str, _Laid | None](), dict[str, Words | None]()
+    asked, means = {spelled(name) for name in names}, dict[str | bytes, Words | None]()
+    patterns = {key: rf"(?<!\w){'[-_]?'.join(key)}(?!\w)" for key in asked}
+    ascii_rules = {key: re.compile(pattern.encode(), re.I) for key, pattern in patterns.items()}
+    text_rules = {key: re.compile(pattern, re.ASCII | re.I) for key, pattern in patterns.items()}
+    old_words = [tuple(map(spelled, sorted(family.others))) for family in families]
+    new_words = [set(map(spelled, family.new)) for family in families]
+    other = {word for words in old_words for word in words}
+    new = {word for words in new_words for word in words}
+    option_only = options - other - new
+    saturated: set[Words] = set()
+    recorded_paths = set(ix.snap.files) if ix.snap.repo is not None and at != WORKTREE else set()
+    weights: Counter[Words] = Counter()
+    ambiguous: defaultdict[str, defaultdict[Words, set[_Block]]] = defaultdict(lambda: defaultdict(set))
     out: defaultdict[Words, defaultdict[_Block, dict[int, None]]] = defaultdict(lambda: defaultdict(dict))
-    for path, line, text in lines_spelled(folder, at, names):
-        if path not in files:
-            files[path] = None if is_test_path(path) or NO_SETTINGS.search(path) else _Laid(ix, path)
-        file = files[path]
-        if file is None or line > len(file.lines):  # no line of a file whose name is no UTF-8
+    for path, rows in spelled_groups(folder, at, names, *SETTINGS_SEARCH_EXCLUDES):
+        if is_test_path(path) or NO_SETTINGS.search(path):
             continue
-        where = None
-        for word in _NAME.findall(text[:2_000]):
-            if word not in means:
-                means[word] = name if (name := spelled(word)) in asked else None
-            if (name := means[word]) is not None:
-                where = where or file.around(line)
-                out[name][where][line] = None
-    return {name: {where: [*lines] for where, lines in found.items()} for name, found in out.items()}
+        added = ctx.added_by_file.get(path, ())
+        picked: list[tuple[int, set[Words]]] = []
+        before: set[Words] = set()
+        for line, text in rows:
+            prefix = text[:2_000]
+            if prefix.isascii():
+                words = _ASCII_NAME.findall(prefix)
+                source = None
+            else:
+                source = text.decode(errors="replace")
+                words = _NAME.findall(source[:2_000])
+            found = set()
+            for word in words:
+                if word not in means:
+                    means[word] = name if (name := spelled(word.decode("ascii") if isinstance(word, bytes) else word)) in asked else None
+                if (name := means[word]) is not None and name not in saturated and name not in found:
+                    match = ascii_rules[name].search(text) if source is None else text_rules[name].search(source)
+                    if match is not None:
+                        found.add(name)
+            if line in added:
+                found &= new
+            else:
+                before.update(found)
+            if found:
+                picked.append((line, found))
+        if not picked:
+            continue
+        # A path with replacement characters can represent two Git names. Keep their block counts together.
+        may_repeat = "\ufffd" in path
+        possible = [
+            (family, words, set(words) | introduced)
+            for family, words, introduced in zip(families, old_words, new_words, strict=True)
+            if may_repeat or sum(word in before for word in words) > 1
+        ]
+        possible_words = {word for _, _, words in possible for word in words}
+        file = _Laid(ix, path, path in recorded_paths and not may_repeat and "\n" not in path)
+        family_at: defaultdict[_Block, defaultdict[Words, list[int]]] = defaultdict(lambda: defaultdict(list))
+        blocks: defaultdict[Words, set[_Block]] = ambiguous[path] if may_repeat else defaultdict(set)
+        for line, found in picked:
+            if not (found := found - saturated) or (where := file.around(line)) is None:
+                continue
+            if line not in added:
+                for word in found & other:
+                    if where not in blocks[word]:
+                        blocks[word].add(where)
+                        weights[word] += 1
+            for word in found & possible_words:
+                family_at[where][word].append(line)
+            for word in found & options:
+                used = out[word]
+                if word in option_only and where not in used and len(used) == _SAID:
+                    saturated.add(word)
+                    del out[word]
+                else:
+                    used[where][line] = None
+        for where, matches in family_at.items():
+            before = {word for word, lines in matches.items() if any(line not in added for line in lines)}
+            shown = set()
+            for family, others, words in possible:
+                if (
+                    where.id not in family.types
+                    and (may_repeat or sum(word in before for word in others) > 1)
+                    and _has_to_do_with(ix, links, family, where)
+                ):
+                    shown.update(words)
+            for word in (shown - options) & matches.keys():
+                out[word][where].update(dict.fromkeys(matches[word]))
+    return {name: {where: [*lines] for where, lines in found.items()} for name, found in out.items()}, weights
 
 
 class _Laid:
     """A file and its definitions, laid out once for all its lines that somebody asks for."""
 
-    def __init__(self, ix: Index, path: str) -> None:
-        self.lines, self._path = ix.snap.lines(path), path
+    def __init__(self, ix: Index, path: str, committed: bool) -> None:
+        self._ix, self._path, self._committed = ix, path, committed
         self._is_code = language_for_path(path) is not None
         spans = ix.spans_in(path) if self._is_code else ()
-        self._blocks = sorted(
-            (last - first, _Block(path, first, last, qual_of(n.id), n.id))
-            for first, last, n in spans
-            if n.kind not in (NodeKind.FILE, *VALUES)
-        )
+        changes: defaultdict[int, list[_Block]] = defaultdict(list)
+        for first, last, node in spans:
+            if node.kind not in (NodeKind.FILE, *VALUES):
+                changes[first].append(_Block(path, first, last, qual_of(node.id), node.id))
+                changes.setdefault(last + 1, [])
+        self._starts: list[int] = []
+        self._owners: list[_Block | None] = []
+        active: list[tuple[int, _Block]] = []
+        for line, starting in sorted(changes.items()):
+            for block in starting:
+                heappush(active, (block.last - block.first, block))
+            while active and active[0][1].last < line:
+                heappop(active)
+            owner = active[0][1] if active else None
+            if not self._owners or self._owners[-1] != owner:
+                self._starts.append(line)
+                self._owners.append(owner)
+
+    @cached_property
+    def lines(self) -> list[str]:
+        return self._ix.snap.lines(self._path)
 
     @cached_property
     def _edges(self) -> list[int]:
         """The lines that begin at the edge."""
         return [n for n, text in enumerate(self.lines, 1) if text.strip() and not text[0].isspace()]
 
-    def around(self, line: int) -> _Block:
+    def around(self, line: int) -> _Block | None:
         """The smallest definition around it, else from the last line before it that begins at the edge to the next one, as ``register({`` to ``});``."""
+        if not self._committed and line > len(self.lines):
+            return None
+        start = bisect_right(self._starts, line)
+        if start and (found := self._owners[start - 1]) is not None:
+            return found
+        if line > len(self.lines):
+            return None
         if not self._is_code:
             return _Block(self._path, 1, len(self.lines), self._path)
-        if (found := next((block for _, block in self._blocks if block.first <= line <= block.last), None)) is not None:
-            return found
         at = bisect_right(self._edges, line)
         last = self._edges[at] if at < len(self._edges) else len(self.lines)
         return _Block(self._path, self._edges[at - 1] if at else 1, last, self._path)
@@ -324,15 +424,19 @@ def _in_another_spelling(ctx: Context, altered: list[_Altered], said: dict[Words
                 yield Place(where.path, tuple(lines[:6]), question, 1 if one.how == "takes away" else 2, f"setting {one.name}")
 
 
-def _handled_without(ctx: Context, links: Around, family: _Family, said: dict[Words, dict[_Block, list[int]]]) -> Iterator[Place]:
+def _handled_without(
+    ctx: Context, links: Around, family: _Family, said: dict[Words, dict[_Block, list[int]]], weights: Counter[Words]
+) -> Iterator[Place]:
     """Who handles several of the family and none of the new ones. A name says the more, the fewer say it."""
     knows = {where for name in family.new for where in said.get(spelled(name), {})}
     knows |= {where for path, line in family.home if (where := _block(ctx.hix, path, line)) is not None}
     shares: defaultdict[_Block, dict[str, list[int]]] = defaultdict(dict)
     weight = dict[str, float]()
     for name in sorted(family.others):
-        found = _as_before(ctx, said.get(spelled(name), {}))
-        weight[name] = max(math.log(max(len(ctx.hix.symbols), 1) / len(found)), 0.0) if found else 0.0
+        words = spelled(name)
+        found = _as_before(ctx, said.get(words, {}))
+        count = weights[words]
+        weight[name] = max(math.log(max(len(ctx.hix.symbols), 1) / count), 0.0) if count else 0.0
         for where, lines in found.items():
             shares[where][name] = lines
     # what the change touches is read anyway, and a file of settings or texts does nothing with them
@@ -399,28 +503,35 @@ def _made_of_it(ctx: Context, links: Around) -> Iterator[Place]:
         if node.kind in _TYPES and not ix.is_test(node):
             for base in _named_first(ix, node):
                 below[base.id].append(node)
-    for owner, names in new.items():
-        seen, queue, shown = {owner}, [*below[owner]], set[_Block]()
+    by_owner: dict[str, list[Node]] = {}
+    for owner in new:
+        seen, queue = {owner}, [*below[owner]]
+        subtypes = by_owner[owner] = []
         while queue:
             node = queue.pop(0)
             if node.id in seen:
                 continue
             seen.add(node.id)
             queue += below[node.id]
+            subtypes.append(node)
+    folder, at = ix.snap.where_git_looks
+    matches = locations_with(folder, at, {node.name for nodes in by_owner.values() for node in nodes}, *TEST_SEARCH_EXCLUDES)
+    for owner, names in new.items():
+        shown: set[_Block] = set()
+        for node in by_owner[owner]:
             question = f"takes a {node.name}, which has the new `{names[0]}` of {ix.nodes[owner].name}, too: does it honour that?"
-            for where, lines in sorted(_naming(ctx, node).items())[: _FEW // 2]:
+            for where, lines in sorted(_naming(ctx, node, matches.get(node.name, ())).items())[: _FEW // 2]:
                 if where not in shown and len(shown) < _FEW:  # the nearest types first
                     shown.add(where)
                     yield Place(where.path, tuple(lines[:4]), question, 2, f"made of {owner}")
 
 
-def _naming(ctx: Context, node: Node) -> dict[_Block, list[int]]:
+def _naming(ctx: Context, node: Node, matches: Iterable[tuple[str, int]]) -> dict[_Block, list[int]]:
     """The functions that name a type, by its name as it is written: the graph has no link from a function to the type of what it takes in every
     language."""
     ix = ctx.hix
-    folder, at = ix.snap.where_git_looks
     out: defaultdict[_Block, list[int]] = defaultdict(list)
-    for path, line, _ in lines_with(folder, at, [node.name]):
+    for path, line in matches:
         if language_for_path(path) == language_for_path(node.file_path) and not is_test_path(path) and not ctx.changed_file(path):
             where = _block(ix, path, line)
             if where is not None and ix.nodes[where.id].kind not in _TYPES:
