@@ -18,6 +18,7 @@ from code_intel.pr.change_impact import Change
 from code_intel.pr.diff import symbols_in_files
 from code_intel.pr.removed import RemovedImpact
 from code_intel.tests.hermetic_git import GIT_SETTINGS
+from pipeline.invariants import check_invariants
 
 _GIT_ENV = {**os.environ, "GIT_CONFIG_GLOBAL": GIT_SETTINGS, "GIT_CONFIG_NOSYSTEM": "1"}
 
@@ -99,6 +100,8 @@ def build_python_graph(root: Path, files: dict[str, str], *, dead_code: bool = T
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+    unknown_call_tiers = [violation for violation in check_invariants(graph) if violation.check == "calls_have_known_tier"]
+    assert not unknown_call_tiers, unknown_call_tiers
     return graph
 
 
