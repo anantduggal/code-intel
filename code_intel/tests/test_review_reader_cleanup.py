@@ -71,10 +71,12 @@ atexit.register(SlowToRelease().__del__)
 _STOP_DURING_WORKER_START = """
 import concurrent.futures.thread as workers
 import tempfile, threading
+from concurrent.futures import Future
 from pathlib import Path
+from code_intel.review.latency import wait_heard
 
 start_thread, join_thread, main = threading.Thread.start, threading.Thread.join, f.main
-opened, block = threading.Event(), threading.Event()
+opened = threading.Event()
 worker = None
 
 def notice(message):
@@ -88,7 +90,7 @@ def start(self):
         worker = self
         assert opened.wait(10)
         notice(b'started')
-        block.wait(30)  # the test signals this thread before ThreadPoolExecutor can register the worker
+        wait_heard([Future()], timeout=30)  # hear the stop before ThreadPoolExecutor can register the worker
 
 def join(self, *args, **kwargs):
     if self is worker:
