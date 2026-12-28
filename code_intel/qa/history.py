@@ -142,25 +142,23 @@ def _fix_tests(repo: Path, sha: str) -> list[str]:
     return [p for p in out.splitlines() if p and is_test_path(p)]
 
 
-def _message(r: Reason, fix_tests: list[str]) -> str:
-    stated = f"Its message says: \u201c{r.stated[0]}\u201d " if r.stated else ""
+def _message(fix_tests: list[str]) -> str:
     tests = f"; the fix's tests are {', '.join(fix_tests[:3])}." if fix_tests else "."
-    return f"{stated}A fix that is undone re-opens its bug. Check that the new code still does what the fix made it do{tests}"
+    return f"A fix that is undone re-opens its bug. Check that the new code still does what the fix made it do{tests}"
 
 
 def _finding(ctx: Context, sid: str, node: Node, r: Reason, age_days: float) -> Finding:
     repo = ctx.base.repo
     assert repo is not None  # checked by the caller
     path, line, side = _anchor(ctx, node, r.lines)
-    ref = f" (#{', #'.join(r.refs)})" if r.refs else ""
     days = max(0, round(age_days))
     fix_tests = _fix_tests(repo, r.sha)
     return Finding(
         rule=RULE,
         severity="warning",
         confidence=0.6,
-        title=f'`{qual_of(sid)}`: this change rewrites lines a fix wrote {days} days ago, {r.sha[:8]} "{r.subject[:80]}"{ref}',
-        message=_message(r, fix_tests),
+        title=f'`{qual_of(sid)}`: this change rewrites lines a fix wrote {days} days ago, {r.sha[:8]} "{r.subject[:200]}"',
+        message=_message(fix_tests),
         path=path,
         line=line,
         side=side,
@@ -183,7 +181,6 @@ def _finding(ctx: Context, sid: str, node: Node, r: Reason, age_days: float) -> 
             "subject": r.subject,
             "age_days": days,
             "refs": r.refs,
-            "reasons": r.stated,
             "past_formatting": r.past,
             "fix_tests": fix_tests,
             "callers": len(ctx.bix.callers(sid)),

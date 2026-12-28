@@ -21,7 +21,8 @@ code-intel review BASE...HEAD --no-model --format json --out .code-intel/review.
 code-intel review BASE...HEAD --no-model --context   # the same, readable, plus the graph context per changed symbol
 ```
 `--description` takes the PR description (title and body) and adds the description checks: claims the diff
-contradicts, changes the text never mentions, removed lines whose original reason it does not address.
+contradicts, changes the text never mentions, removed lines that came with a fix, or with another commit that
+gives a reason, which it does not name.
 
 The report gives you, per finding: rule, severity, confidence, the anchor (`path:line`, on a changed line when one
 exists), the evidence (every site with `path:line`, the code on that line, and the graph fact behind it; sites in files

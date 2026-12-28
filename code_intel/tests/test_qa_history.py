@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -10,6 +11,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
+from code_intel.db import GraphStore
 from code_intel.qa.history import RULE, check_undoes_recent_fix
 from code_intel.review.checks import ALL_CHECKS
 from code_intel.review.describe import Ancestry, check_description, parse, why_of_lines
@@ -143,6 +145,44 @@ def test_description_why_leaves_a_fix_it_reports_to_this_rule(shop):
     described = check_description(report, parse("Simplify `round_price`.", "test"), repo=shop.path)
     assert [f.rule for f in report.findings if f.rule == RULE] == [RULE]
     assert not [f for f in described if f.rule == "description-why"]
+
+
+# What wrote the guard in each file: the subject, how many other files that commit touched, and the rule that names it. The
+# first sentence of each message that gives a reason, and the issue in it, are about something else.
+WROTE = {
+    "alone": ("Default missing prices to 0", 0, "description-why"),
+    "wide": ("docs: a site built from the code, a README as its landing page, and the numbers of the scripts (#7)", 21, "description-why"),
+    "fix": ("Fix crash on None rates", 20, RULE),
+}
+ELSEWHERE = "The long pages moved to the site because no run had produced their examples, as #143241 of another project asks."
+
+
+def test_a_comment_on_removed_lines_names_their_commit_and_quotes_nothing_else_of_its_message(git_repo, tmp_path):
+    """Nothing in a message says which lines a sentence is about, so no sentence of it is held against the change."""
+    repo = git_repo("wrote")
+    repo.write("pyproject.toml", base.PYPROJECT)
+    for name in WROTE:
+        repo.write(f"shop/{name}.py", _function(name))
+    repo.commit("shop")
+    commits = {}
+    for name, (subject, others, _) in WROTE.items():
+        repo.write(f"shop/{name}.py", _function(name, GUARD))
+        for n in range(others):
+            repo.write(f"docs/{name}/{n}.md", f"page {n}\n")
+        commits[name] = repo.commit(f"{subject}\n\n{ELSEWHERE}")
+    for name in WROTE:
+        repo.write(f"shop/{name}.py", _function(name))
+    repo.commit("Take prices as they come: the caller checks them now")
+    GraphStore(tmp_path / "graph.db").init_db()
+    args = ["pr", "--base", "HEAD~1", "--head", "HEAD", "--db", str(tmp_path / "graph.db"), "--repo", str(repo.path), "--json"]
+    said = CliRunner().invoke(cli, args, catch_exceptions=False).stdout
+    found = {Path(f["path"]).stem: f for f in json.loads(said)["findings"] if f["rule"] in ("description-why", RULE)}
+    assert {name: (f["facts"]["commit"], f["rule"]) for name, f in found.items()} == {
+        name: (commits[name], rule) for name, (_, _, rule) in WROTE.items()
+    }
+    assert [(found[name]["message"], found[name]["suggestion"]) for name in ("alone", "wide")] == [("", "")] * 2
+    assert "because no run" not in said and "#143241" not in said
+    assert all(f'{commits[name][:8]} "{WROTE[name][0]}"' in f["title"] for name, f in found.items())
 
 
 def _shallow(shop, depth: int) -> Path:

@@ -14,9 +14,10 @@ diff and both graphs:
 - ``description-claim-unmet``: "rename A to B" / "remove X" where the diff does not do it.
 - ``description-tests``: "adds tests" with no test file in the diff; a named test that does not exist, or that
   reaches none of the changed code.
-- ``description-why``: lines this change removes or rewrites were added by a commit that gave a reason (a fix, a
-  workaround, an issue number) that the description does not address (Chesterton's fence). The reason comes from
-  ``git blame`` on the base; :func:`why_of_lines` is the one place a richer why layer plugs in.
+- ``description-why``: lines this change removes or rewrites came with a commit that gives a reason (a fix, a
+  workaround, an issue number) and that the description does not name (Chesterton's fence). The commit comes from
+  ``git blame`` on the base; :func:`why_of_lines` is the one place a richer why layer plugs in. The finding names the
+  commit and its subject and quotes nothing else of its message: no word there says which lines a sentence is about.
 
 Claims are extracted with patterns, not a model, so every finding quotes the sentence it comes from and a reader can
 see why it fired. Coverage ("does the description name this change?") is deliberately lenient (any word of the text
@@ -833,7 +834,7 @@ def check_description(report: Report, d: Description, repo: str | Path | None = 
                 path=paths[0] if paths else "", line=None,
             ))
 
-    # 5. why: lines removed or rewritten here were added for a reason the description does not address
+    # 5. why: lines removed or rewritten here came with a commit that gives a reason and that the description does not name
     if repo is not None:
         out += _why(report, d, Path(repo))
     for f in out:
@@ -842,7 +843,7 @@ def check_description(report: Report, d: Description, repo: str | Path | None = 
 
 
 def _why(report: Report, d: Description, repo: Path) -> list[Finding]:
-    """``description-why``: lines this change removes were added for a reason the description does not address."""
+    """``description-why``: lines this change removes came with a commit that gives a reason and that the description does not name."""
     out: list[Finding] = []
     # a fix that undoes-recent-fix already reports is one comment, not two
     seen: set[str] = {f.facts["commit"] for f in report.findings if f.rule == "undoes-recent-fix"}
@@ -877,16 +878,12 @@ def _removed_lines(report: Report) -> Iterator[tuple[str, Node, list[int]]]:
 
 
 def _why_finding(ctx: Context, sid: str, node: Node, r: Reason) -> Finding:
-    ref = f" (#{', #'.join(r.refs)})" if r.refs else ""
     blame = r.blame_fact
     return Finding(
-        rule="description-why", severity="info", confidence=0.5,
-        title=f"`{qual_of(sid)}`: lines this change removes were added in {r.sha[:8]} \"{r.subject[:80]}\"{ref}",
-        message=(f"Its message says: \u201c{r.stated[0]}\u201d " if r.stated else "")
-                + "The description does not say why that reason no longer applies.",
+        rule="description-why", severity="info", confidence=0.5, message="",
+        title=f"`{qual_of(sid)}`: lines this change removes were added in {r.sha[:8]} \"{r.subject[:200]}\"",
         path=node.file_path, line=r.lines[0], side="LEFT", symbol=sid,
         evidence=[Evidence(node.file_path, ln, "removed line", ctx.base.line(node.file_path, ln).strip()[:160],
                            "LEFT", blame, True) for ln in r.lines[:3]],
-        suggestion="Say in the description why the original reason no longer holds (or keep the lines).",
-        facts={"commit": r.sha, "refs": r.refs, "reasons": r.stated, "past_formatting": r.past},
+        facts={"commit": r.sha, "refs": r.refs, "past_formatting": r.past},
     )
