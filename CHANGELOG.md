@@ -2205,6 +2205,7 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- Owner pull requests split the test suite across ten runners while release candidates keep five parts per Python.
 - **`explain` answers sooner in projects with large files.** It reads all the functions that it needs of a file together. What it says stays the same.
 - Release candidates run the Docs, fresh install and graph checks before publication, while pull requests keep the changelog and test checks.
 - Review comments on removed lines (`description-why`, `undoes-recent-fix`) name the commit that the lines came with and
