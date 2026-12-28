@@ -1,0 +1,1 @@
+TypeScript anonymous default object members, source locations of object exports, and Storybook entry evidence.

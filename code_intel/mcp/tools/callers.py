@@ -13,8 +13,9 @@ from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import ByShape
 from code_intel.graph import CONFIDENT, places_at
 from code_intel.mcp.code import Source, cut
-from code_intel.mcp.formatting import doubtful_lines, format_symbol_ref, qualified_name_of, stable_key
+from code_intel.mcp.formatting import doubtful_lines, format_symbol_ref, qualified_name_of, stable_key, stored_entry_source
 from code_intel.mcp.room import Place, Room
+from code_intel.mcp.serving import METADATA
 from code_intel.mcp.tools.asked_by_text import Asked, asking_lines
 from code_intel.mcp.tools.impact import _seed_members, how_called, only_shape
 from code_intel.mcp.tools.own_uses import outside_of, own_uses, own_uses_line
@@ -282,6 +283,8 @@ def _users(node_id: str, adapter: Any, source: Source | None, text: _InText, roo
         may_call = sum(any(row["via"] in RUNS for row in rows) and all(row["confidence"] <= MAY_RUN for row in rows) for rows in running)
         count = f"{len(running)}, {may_call} of them only may call it" if may_call else f"{len(running)}"
         lines = [f"## Callers of {ref}{inside}: {count}\n"]
+    meta = target[METADATA] if len(target) > METADATA else None
+    entry = stored_entry_source(meta, target[3], start)
     if not running and not moved and not aside:
         there = outside_of(node_id, bool(own))
         lines.append(
@@ -289,6 +292,8 @@ def _users(node_id: str, adapter: Any, source: Source | None, text: _InText, roo
             if text.name
             else f"No calls to it were found{there} in the indexed code (dynamic calls are not seen)."
         )
+    if entry:
+        lines.append(entry)
     room.left -= sum(map(len, lines))
     lines += room.show(((f"{n}. {_user(rows, node_id, code)}", _places(rows)) for n, rows in enumerate(running, 1)), "callers")
     if others:

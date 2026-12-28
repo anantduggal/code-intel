@@ -3,7 +3,9 @@
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
+from code_intel.cli import cli
 from code_intel.tests.graph_fixture import build_graph
 from pipeline.frameworks.ts_storybook import Glob
 
@@ -62,3 +64,57 @@ def test_a_group_that_repeats_a_group_takes_no_longer() -> None:
 def test_a_glob_that_matches_nothing_leaves_the_others(tmp_path: Path) -> None:
     files = {".storybook/main.ts": 'export default { stories: ["../[z-a].tsx", "../ui/*.look.tsx"] }\n', "ui/a.look.tsx": _STORY}
     assert _unused(tmp_path, files) == set()
+
+
+@pytest.mark.parametrize("command", ["callers", "impact"])
+def test_the_cli_names_who_uses_exported_object_members(tmp_path: Path, command: str) -> None:
+    files = {
+        ".storybook/main.ts": 'export default {\n  stories: ["../src/*.stories.ts"],\n}\n',
+        "src/button.stories.ts": "const meta = { beforeEach() {} };\nexport default meta;\nexport const Story = { play() {} };",
+        "src/other.stories.ts": "export default { beforeEach() {} };",
+        "src/index.ts": "const api = { getItems() {} };\nexport { api };\nexport default { fetchPage() {} };",
+    }
+    build_graph(tmp_path, files)
+    for symbol, path, expect in [
+        ("Story.play", "src/button.stories.ts", "Storybook loads this story via .storybook/main.ts:2"),
+        ("meta.beforeEach", "src/button.stories.ts", "Storybook loads this story via .storybook/main.ts:2"),
+        ("default.beforeEach", "src/other.stories.ts", "Storybook loads this story via .storybook/main.ts:2"),
+        ("api.getItems", "src/index.ts", "Available to importers through the object exported at src/index.ts:2"),
+        ("default.fetchPage", "src/index.ts", "Available to importers through the object exported at src/index.ts:3"),
+    ]:
+        result = CliRunner().invoke(
+            cli,
+            [command, f"{path}:{symbol}", "--repo", str(tmp_path / "repo"), "--db", str(tmp_path / "out" / "graph.db")],
+            catch_exceptions=False,
+        )
+        assert result.exit_code == 0 and expect in result.output, result.output
+        if command == "callers":
+            assert "No callers in this project" in result.output
+
+
+@pytest.mark.parametrize("command", ["callers", "impact"])
+def test_a_computed_empty_story_selection_is_only_a_possible_entry(tmp_path: Path, command: str) -> None:
+    files = {
+        ".storybook/main.ts": "function selectedStories() { return [] }\nexport default { stories: selectedStories() }",
+        "story.stories.ts": "export const Story = { play() {} };",
+    }
+    build_graph(tmp_path, files)
+    args = [command, "story.stories.ts:Story.play", "--db", str(tmp_path / "out" / "graph.db")]
+    result = CliRunner().invoke(cli, args, catch_exceptions=False)
+    assert result.exit_code == 0
+    assert "Storybook may load this story" in result.output and ".storybook/main.ts:2" in result.output, result.output
+    assert "Storybook loads this story" not in result.output
+
+
+@pytest.mark.parametrize("type_export", ["export type { Cart, api }", "export { type Cart, type api }"])
+def test_a_type_export_does_not_export_an_object_value(tmp_path: Path, type_export: str) -> None:
+    graph = build_graph(tmp_path, {"cart.ts": f"class Cart {{}};\nconst api = {{ run() {{}} }};\n{type_export}"})
+
+    def metadata(node_id: str):
+        node = graph.get_node(node_id)
+        assert node is not None and node.metadata is not None
+        return node.metadata
+
+    cart = metadata("cart.ts:Cart:Class")
+    assert cart["exported"] and cart["dead_status"] == "suspected"
+    assert "object_export_line" not in metadata("cart.ts:api.run:Function")

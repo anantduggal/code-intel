@@ -25,7 +25,7 @@ from code_intel.constants import ASIDE_EDGES, CONSTRUCTOR_INIT, MAY_RUN, RUNS, E
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import Dependent, Dependents, Fits, StoredFits, may_run, only_possible
 from code_intel.graph import CONFIDENT, Place, SurePlace, joined_places, places_of, sure_places
-from code_intel.mcp.formatting import format_places, format_symbol_ref, qualified_name_of, stable_key
+from code_intel.mcp.formatting import format_places, format_symbol_ref, qualified_name_of, stable_key, stored_entry_source
 from code_intel.mcp.hints import impact_hints
 from code_intel.mcp.scope import ScopeType, filter_results_by_scope
 from code_intel.mcp.serving import ServingGraph
@@ -203,7 +203,9 @@ def format_impact(
     if callees:
         summary_parts.append(f"{len(callees)} {callee_tier.lower()}")
     parts.append(" -- ".join(summary_parts))
-    if total == 0 and not seed_is_test:
+    if entry := stored_entry_source(seed_meta, seed_file or "", row[4]):
+        parts.append(entry)
+    elif total == 0 and not seed_is_test:
         parts.append(_NOT_TRACKED + _public_api_note(seed_meta))
 
     test_files = _test_files(tiers)

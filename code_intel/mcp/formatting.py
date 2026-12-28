@@ -6,6 +6,7 @@ count headers used across all three tools (query, context, impact).
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 from bisect import bisect_right
@@ -32,6 +33,29 @@ def format_symbol_ref(name: str, file_path: str, start_line: int | None) -> str:
     if start_line is not None:
         return f"{name} [{file_path}:{start_line}]"
     return f"{name} [{file_path}]"
+
+
+def entry_source(reason: str, file: str, line: int | None, export_line: int | None = None) -> str:
+    """How a framework or an importer reaches a symbol via its source."""
+    mark = f"{file}:{line}" if line is not None else file
+    prefix = "alive_framework: "
+    if reason.startswith(prefix):
+        actor, sep, why = reason[len(prefix):].partition(": ")
+        if sep and why.startswith(("loads ", "may load ")):
+            named = f"{actor.capitalize()} {why}"
+            return named + (f" at {mark}" if " via " not in why else "")
+        return f"Framework entry via {actor}{f' ({why})' if sep else ''} at {mark}"
+    if export_line is not None:
+        return f"Available to importers through the object exported at {file}:{export_line}"
+    return ""
+
+
+def stored_entry_source(metadata: str | None, file: str, line: int | None) -> str:
+    try:
+        marks = json.loads(metadata) if metadata else {}
+    except (TypeError, ValueError):
+        return ""
+    return entry_source(marks.get("alive_reason") or "", file, line, marks.get("object_export_line"))
 
 
 def format_places(places: Sequence[Place], most: int = 10) -> str:
