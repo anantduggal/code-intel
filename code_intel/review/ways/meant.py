@@ -250,12 +250,9 @@ class Meant:
 
     def _led_there(self, path: str, line: int) -> bool:
         """Whether a link of the graph as it was led from the line to one of them."""
-        file, before = self._ctx.diff.by_new().get(path), line
-        was = path if file is None else file.old_path
+        was, before = self._ctx.line_before(path, line)
         if was is None:
             return False
-        if file is not None:
-            before = next((n for n in range(1, len(self._ctx.base.lines(was)) + 1) if file.map_line(n) == line), 0)
         return any(self._ctx.bix.file_of(e.source_id) == was and before in _places(e) for e in self._links)
 
     @cached_property

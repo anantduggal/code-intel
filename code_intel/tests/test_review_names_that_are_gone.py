@@ -8,6 +8,7 @@ import pytest
 from code_intel.review import flows, ts_names
 from code_intel.review.ways import relying
 from code_intel.review.ways.links import Around
+from code_intel.review.ways.meant import Meant
 
 VIEW = """import { isView } from './checks';
 
@@ -503,6 +504,41 @@ def test_who_uses_what_is_gone_is_told_in_a_file_that_the_change_edits_elsewhere
     )
     suspicions, _ = told(old | {path: text}, new | {path: after})
     assert suspicions == {(path, n) for n, line in enumerate(after.split("\n"), 1) if line in marks}
+
+
+def test_removed_names_share_one_line_map_for_a_renamed_file(git_repo, monkeypatch):
+    repo = git_repo()
+    use = "from shop import tax, total\n\n\ndef due():\n    price = total()\n    return price + tax()\n"
+    repo.write("shop.py", "def total(): return 2\n\ndef tax(): return 1\n")
+    repo.write("before.py", use.replace("\n\n", "\n# old\n", 1))
+    repo.commit("before")
+    repo.move("before.py", "after.py")
+    repo.write("after.py", "# new\n" + use)
+    repo.write("shop.py", "def stay(): return 0\n")
+    repo.write("new.py", "tax()\n")
+    repo.commit("after")
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, _):
+        ctx = report.context
+        assert ctx is not None
+        file = ctx.diff.by_new()["after.py"]
+        assert file.old_path == "before.py"
+        mapped, original = [], file.map_line
+
+        def counted(old):
+            mapped.append(old)
+            return original(old)
+
+        monkeypatch.setattr(file, "map_line", counted)
+        tax = Meant(ctx, ctx.bix.by_name["tax"])
+        total = Meant(ctx, ctx.bix.by_name["total"])
+        assert total._led_there("after.py", 6)
+        assert mapped == [1, 2, 3, 4, 5]
+        assert tax._led_there("after.py", 7)
+        assert total._led_there("after.py", 6)
+        assert not tax._led_there("after.py", 6)
+        assert not total._led_there("after.py", 1)
+        assert not tax._led_there("new.py", 1)
+        assert mapped == list(range(1, len(use.splitlines()) + 1))
 
 
 #: A type loses ``rate``: who sets it breaks like who reads it.
