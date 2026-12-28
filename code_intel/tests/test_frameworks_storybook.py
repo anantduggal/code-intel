@@ -74,7 +74,13 @@ def test_the_cli_names_who_uses_exported_object_members(tmp_path: Path, command:
         "src/other.stories.ts": "export default { beforeEach() {} };",
         "src/index.ts": "const api = { getItems() {} };\nexport { api };\nexport default { fetchPage() {} };",
     }
-    build_graph(tmp_path, files)
+    graph = build_graph(tmp_path, files)
+    assert any(
+        edge.source_id == "src/index.ts:api:Constant"
+        and edge.target_id == "src/index.ts:api.getItems:Function"
+        and edge.type.value == "DEFINES"
+        for edge in graph.iter_edges()
+    )
     for symbol, path, expect in [
         ("Story.play", "src/button.stories.ts", "Storybook loads this story via .storybook/main.ts:2"),
         ("meta.beforeEach", "src/button.stories.ts", "Storybook loads this story via .storybook/main.ts:2"),
@@ -118,3 +124,4 @@ def test_a_type_export_does_not_export_an_object_value(tmp_path: Path, type_expo
     cart = metadata("cart.ts:Cart:Class")
     assert cart["exported"] and cart["dead_status"] == "suspected"
     assert "object_export_line" not in metadata("cart.ts:api.run:Function")
+    assert graph.get_node("cart.ts:api:Constant") is None

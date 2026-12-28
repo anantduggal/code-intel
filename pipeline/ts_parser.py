@@ -353,6 +353,7 @@ GIVES_DEFAULT = "gives_default"
 IDLE_LINES = "idle_lines"
 #: On the default export of a file that is exported by its name as well: ``export function Card() {}`` and ``export default Card``
 NAMED_TOO = "named_too"
+LATE_VALUE_EXPORT = "late_value_export"
 
 
 def _default_of(statement: SyntaxNode) -> SyntaxNode | None:
@@ -386,6 +387,17 @@ def _extract_ts_symbols(
     edges: list[Edge] = []
     file_name = Path(file_path).name
     file_node_id = f"{file_path}:{file_name}:File"
+    named = _exported_by_name(tree.root_node)
+    exported_at = {name: line for name, line in named.items() if line is not None}
+    defaults: set[str] = set()
+    for child in tree.root_node.children:
+        if (one := _default_of(child)) is None or one.type != "identifier":
+            continue
+        name = _node_text(one)
+        defaults.add(name)
+        if child.child_by_field_name("source") is None and _exports_a_value(child, one.parent):
+            exported_at[name] = child.start_point[0] + 1
+    value_exports = set(exported_at)
 
     for child in tree.root_node.children:
         if child.type == "ERROR":
@@ -451,21 +463,11 @@ def _extract_ts_symbols(
             if not is_const:
                 continue
             lexical_nodes, lexical_edges = _handle_lexical_declaration(
-                actual, source, file_path, file_node_id, meta_base
+                actual, source, file_path, file_node_id, meta_base, value_exports
             )
             nodes.extend(lexical_nodes)
             edges.extend(lexical_edges)
 
-    named = _exported_by_name(tree.root_node)
-    defaults: set[str] = set()
-    exported_at = {name: line for name, line in named.items() if line is not None}
-    for child in tree.root_node.children:
-        if (one := _default_of(child)) is None or one.type != "identifier":
-            continue
-        name = _node_text(one)
-        defaults.add(name)
-        if child.child_by_field_name("source") is None and _exports_a_value(child, one.parent):
-            exported_at[name] = child.start_point[0] + 1
     for node in nodes:
         if (node.name in named or node.name in defaults) and node.kind != NodeKind.METHOD:
             marks = node.metadata or {}
@@ -1280,8 +1282,9 @@ def _handle_lexical_declaration(
     file_path: str,
     file_node_id: str,
     meta_base: dict[str, Any],
+    value_exports: set[str],
 ) -> tuple[list[Node], list[Edge]]:
-    """Handle a const declaration: arrow functions, call_expression wrappers, and ALL_CAPS constants."""
+    """Handle const declarations that define functions, wrappers or named constants."""
     nodes: list[Node] = []
     edges: list[Edge] = []
 
@@ -1401,7 +1404,7 @@ def _handle_lexical_declaration(
                     )
                 )
 
-        elif name_node and name_node.type == "identifier" and (_CONSTANT_RE.match(name) or meta_base.get("exported")):
+        elif name_node.type == "identifier" and (_CONSTANT_RE.match(name) or meta_base.get("exported") or name in value_exports):
             # ALL_CAPS or exported const -> Constant node
             start_line = lexical_node.start_point[0] + 1
             end_line = lexical_node.end_point[0] + 1
@@ -1409,6 +1412,8 @@ def _handle_lexical_declaration(
             qname = f"{file_path}:{name}"
 
             metadata = dict(meta_base)
+            if not meta_base.get("exported") and not _CONSTANT_RE.match(name):
+                metadata[LATE_VALUE_EXPORT] = True
 
             const_node = Node(
                 id=f"{file_path}:{name}:{NodeKind.CONSTANT}",

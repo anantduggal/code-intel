@@ -149,7 +149,7 @@ export const again = make(1).n + make(2).n
 def test_what_stands_behind_a_name_is_read_once_however_often_it_is_used(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     walks: list[tuple[str, str]] = []
     real = TsCallTracer._made_with
-    monkeypatch.setattr(TsCallTracer, "_made_with", lambda self, key, *more: walks.append(key) or real(self, key, *more))
+    monkeypatch.setattr(TsCallTracer, "_made_with", lambda self, key, **more: walks.append(key) or real(self, key, **more))
     files = {
         "make.ts": "export const make = (n: number) => ({ n, half: n })\n",
         "use.ts": 'import { make } from "./make"\nexport const { half } = make(4)\nexport const sum = ' + " + ".join(["half"] * 40) + "\n",

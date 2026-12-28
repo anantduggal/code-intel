@@ -1459,7 +1459,7 @@ def test_impact_reaches_the_users_of_a_built_value_and_callers_does_not_name_the
     assert "store.ts" in callers["callers"] and "apply" not in callers["callers"]
 
 
-def test_the_users_of_a_value_that_is_no_symbol_depend_on_what_built_it(tmp_path: Path) -> None:
+def test_the_users_of_an_aliased_default_value_still_depend_on_what_built_it(tmp_path: Path) -> None:
     files = {
         "make.ts": _MAKE
         + """export const { set, reset: again } = make()
@@ -1476,7 +1476,8 @@ export function d(x = passed) { return x }
 """,
     }
     taken = {("make.ts", "make.set", False), ("make.ts", "make.reset", False)}  # the file takes both out of what ``make`` gives
-    assert _references(tmp_path, files) == {(user, "make", True) for user in ("inside", "a", "b", "c", "d")} | taken | _GIVEN_BACK
+    alias = {("passed", "make", True), *((user, "passed", False) for user in ("make.ts", "c", "d"))}
+    assert _references(tmp_path, files) == {(user, "make", True) for user in ("inside", "a", "b", "c", "d")} | alias | taken | _GIVEN_BACK
 
 
 def test_members_of_joined_types_and_of_several_bases(tmp_path: Path) -> None:
@@ -3192,3 +3193,34 @@ export const Page = () => <Dialog />
         ("Page", EdgeType.RENDERS, "Dialog"),
         ("Page", EdgeType.RENDERS, "wrap.Inner"),
     }
+
+
+@pytest.mark.parametrize(
+    ("export", "imported"),
+    [
+        ("const value = make(); export { value }", "{ value }"),
+        ("const base = make(); const value = base; export { base, value }", "{ value }"),
+        ("const value = make(); export default value", "value"),
+        ("const value = make(); export { value as default }", "value"),
+    ],
+)
+def test_the_exported_constant_does_not_add_a_hop_to_its_builder(tmp_path: Path, export: str, imported: str) -> None:
+    files = {
+        "make.ts": f"export function make() {{ return 1 }}\n{export}",
+        "use.ts": f'import {imported} from "./make"; export function use() {{ return value }}',
+        "use.test.ts": 'import { use } from "./use"; test("reads the value", () => { expect(use()).toBe(1) })',
+    }
+    graph = build_graph(tmp_path, files)
+    assert graph.get_node("make.ts:value:Constant") is not None
+    runner = CliRunner()
+    common = ["--repo", str(tmp_path / "repo"), "--db", str(tmp_path / "out" / "graph.db"), "--json"]
+    callers = runner.invoke(cli, ["callers", "make.ts:value", *common], catch_exceptions=False)
+    assert callers.exit_code == 0 and "use.ts" in callers.output, callers.output
+    impact = runner.invoke(cli, ["impact", "make.ts:make", "--depth", "1", *common], catch_exceptions=False)
+    assert impact.exit_code == 0, impact.output
+    rows = [row for tier in json.loads(impact.output)["tiers"].values() for row in tier]
+    assert any(row["id"] == "use.ts:use:Function" and row["depth"] == 1 and row["called_at"] for row in rows)
+    selected = runner.invoke(cli, ["tests-for", "make.ts:make", *common], catch_exceptions=False)
+    assert selected.exit_code == 0, selected.output
+    chosen = json.loads(selected.output)["tests"]
+    assert any(row["file"] == "use.test.ts" and row["depth"] == 2 for row in chosen), chosen
