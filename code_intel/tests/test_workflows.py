@@ -155,13 +155,20 @@ def test_hosted_macos_runs_the_same_suite_separately() -> None:
     assert re.fullmatch(r"\d+ \d+ \* \* \*", nightly["cron"])
     python = (ROOT / ".python-version").read_text().strip()
     assert python in _linux_python_versions(linux["strategy"]["matrix"]["python"])[1]
-    whole = mac["jobs"]["pytest"]
-    assert whole["strategy"] == {"fail-fast": False, "matrix": {"include": [{"os": "macos-latest", "python": python}]}}
-    assert whole["name"] == gather["name"] and whole["timeout-minutes"] == linux["timeout-minutes"]
-    *before, tests = whole["steps"]
-    assert before == linux["steps"][: len(before)]  # the same environment
-    [part] = [step for step in linux["steps"] if step.get("name") == "Run tests"]
-    assert tests["env"] == part["env"] and tests["run"].endswith("--durations=60 --durations-min=0.5 code_intel/tests")
+    divide, tests, proof = mac["jobs"]["divide"], mac["jobs"]["tests"], mac["jobs"]["pytest"]
+    assert tests["runs-on"] == "macos-latest" and tests["timeout-minutes"] == linux["timeout-minutes"]
+    assert tests["strategy"]["matrix"]["python"] == proof["strategy"]["matrix"]["python"] == [python]
+    assert tests["steps"] == linux["steps"] and tests["env"] == linux["env"]  # the same environment, the same way to run and to report
+    # the whole suite no longer fits into one Mac's time: each runs a part, and one job proves that every file ran, once
+    parts = tests["strategy"]["matrix"]["part"]
+    assert parts == [str(n) for n in range(1, len(parts) + 1)] and tests["needs"] == "divide"
+    assert divide["steps"][-1]["run"].endswith(f"test_parts.py divide {len(parts)}")
+    assert proof["needs"] == ["divide", "tests"] and proof["if"] == "always()"
+    green, _, reports, once = proof["steps"]
+    assert [green, reports] == [gather["steps"][0], gather["steps"][2]]
+    assert once["run"] == gather["steps"][3]["run"].replace(
+        f" gather {len(checks['jobs']['tests']['strategy']['matrix']['part'])} ", f" gather {len(parts)} "
+    )
 
 
 def test_the_tests_run_in_five_parts_and_the_check_that_a_merge_asks_for_waits_for_all() -> None:

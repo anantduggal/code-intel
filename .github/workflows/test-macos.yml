@@ -10,16 +10,36 @@ permissions:
   contents: read
 
 jobs:
-  pytest:
-    name: pytest (${{ matrix.os }}, Python ${{ matrix.python }})
-    runs-on: ${{ matrix.os }}
+  # As in test.yml: one job says who runs what, each Mac runs its part, and one job is green only when every test file ran, once.
+  divide:
+    name: divide the tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read  # the seconds that each file took in an earlier run
+      contents: read
+    outputs:
+      parts: ${{ steps.divide.outputs.parts }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: divide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/test_parts.py divide 3
+
+  tests:
+    name: tests (macOS, part ${{ matrix.part }} of 3)
+    needs: divide
+    runs-on: macos-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-latest
-            python: "3.12"
+        python: ["3.12"]
+        part: ["1", "2", "3"]
+    env:
+      TEST_FILES: ${{ fromJSON(needs.divide.outputs.parts)[matrix.part] }}
     steps:
       - uses: actions/checkout@v4
 
@@ -31,6 +51,60 @@ jobs:
         run: uv sync --locked --extra dev --python ${{ matrix.python }}
 
       - name: Run tests
+        # -n auto: one worker per core; each test module stays on one worker (--dist loadfile in pyproject.toml), the longest first
+        # (--no-loadscope-reorder: in the order of TEST_FILES, not by the number of tests). tests/conftest.py leaves out all others.
+        # UV_NO_SYNC: no `uv run`, here or inside a test, re-syncs the environment installed above. A test that ran
+        # `uv sync --python 3.12` in the repository rebuilt .venv under the 3.11 and 3.13 jobs mid-run; conftest's
+        # guard fails any test that changes the environment, by name.
         env:
           UV_NO_SYNC: "1"
-        run: uv run --python ${{ matrix.python }} python -m pytest -q -n auto --durations=60 --durations-min=0.5 code_intel/tests
+        run: >-
+          uv run --python ${{ matrix.python }} python -m pytest -q -n auto --no-loadscope-reorder
+          --junitxml=${{ runner.temp }}/tests.xml -o junit_family=xunit1 -o junit_duration_report=total code_intel/tests
+
+      - name: What ran
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/test_parts.py report ${{ runner.temp }}/tests.xml ${{ runner.temp }}/part-${{ matrix.python }}-${{ matrix.part }}-${{ github.run_attempt }}.json $TEST_FILES
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: part-${{ matrix.python }}-${{ matrix.part }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/part-${{ matrix.python }}-${{ matrix.part }}-${{ github.run_attempt }}.json
+          retention-days: 14
+
+  pytest:
+    name: pytest (macos-latest, Python 3.12)
+    needs: [divide, tests]
+    if: always()  # GitHub counts a job that it leaves out as passed: this one has to run and say no when a part was red or never began
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        python: ["3.12"]
+    permissions:
+      actions: read  # the reports of the parts, those of an earlier attempt too
+      contents: read
+    steps:
+      - name: Every part was green
+        env:
+          PARTS: ${{ needs.tests.result }}
+        run: |
+          echo "The parts of all Pythons together: $PARTS"
+          [ "$PARTS" = success ]
+
+      - uses: actions/checkout@v4
+        if: ${{ !cancelled() }}
+
+      # "Re-run failed jobs" leaves the green parts out, and their reports belong to the attempt before. Without a token this step lists
+      # the newest attempt only; with one it asks for the whole run. test_parts.py goes by the last attempt of each part.
+      - uses: actions/download-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          pattern: part-${{ matrix.python }}-*
+          path: ${{ runner.temp }}/parts
+          github-token: ${{ github.token }}
+
+      - name: Every test file ran, once
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/test_parts.py gather 3 ${{ runner.temp }}/parts ${{ runner.temp }}/test-seconds.json
