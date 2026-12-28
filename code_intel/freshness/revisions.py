@@ -55,6 +55,7 @@ UPDATES_FILE = "freshness.jsonl"
 STAGING_PREFIX = ".staging-"
 STATE_DIR = ".code-intel"
 DATABASE = "graph.db"  # in every revision, whatever name ``--db`` gives
+OLD_HUBS = "hot_graph.json"
 DEFAULT_KEEP = 3
 
 _REVISION_NAME = re.compile(r"[0-9]{8}T[0-9]{12}Z-[^/\\]{1,12}")  # as ``publish`` gives it
@@ -64,8 +65,20 @@ _STAGING_NAME = re.compile(re.escape(STAGING_PREFIX) + r"[0-9]+-[0-9a-f]{8}")  #
 # search sidecars, embedding and enrichment caches) seeds the next build. The entries
 # of a state directory are never seeded: ``--db`` can name a folder that is both.
 # graph.db.wal and graph.db.lock: beside a graph from before December 2026.
-# ``graph.pickle`` held the graph a second time, in versions before the store in SQLite.
-_NOT_SEEDED = (DATABASE, f"{DATABASE}.wal", f"{DATABASE}.lock", "graph.pickle", ".lock", CURRENT_FILE, LOCK_FILE, GRAPHS_DIR, NOTE)
+# Of older versions: ``graph.pickle`` held the graph a second time, before the store in SQLite; ``hot_graph.json`` held the answers of
+# impact for a few symbols, which the server works out itself.
+_NOT_SEEDED = (
+    DATABASE,
+    f"{DATABASE}.wal",
+    f"{DATABASE}.lock",
+    "graph.pickle",
+    OLD_HUBS,
+    ".lock",
+    CURRENT_FILE,
+    LOCK_FILE,
+    GRAPHS_DIR,
+    NOTE,
+)
 
 
 def clone_or_copy(src: Path, dst: Path) -> str:
@@ -307,7 +320,7 @@ class RevisionStore:
         staging.mkdir()
         if seed_from is not None and only is not None:
             for name in only:
-                if seed_db or name != DATABASE:
+                if name not in _NOT_SEEDED or (seed_db and name == DATABASE):
                     (staging / name).parent.mkdir(parents=True, exist_ok=True)
                     clone_or_copy(seed_from / name, staging / name)
         elif seed_from is not None and seed_from.is_dir():

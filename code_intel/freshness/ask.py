@@ -59,7 +59,7 @@ ASKS = "asks_the_code_as_it_is"
 #: What a build writes beside the database, by name: the graph's content, its search indexes (a folder each for their parts) and
 #: what it was built from.
 _BESIDE = (
-    "graph.pickle", "manifest.json", "build_options.json", "hot_graph.json", "symbols.json", "names.json", "neighbours.npz",
+    "graph.pickle", "manifest.json", "build_options.json", "symbols.json", "names.json", "neighbours.npz",
     "text_representations.json", "search_manifest.json", "bm25_index.json", "bm25_index.parts", "bm25_body.json", "bm25_body.parts",
     "embedding_index.npy", "embedding_index_doc_ids.json", "embedding_local.npy", "embedding_local_doc_ids.json", "embedding_manifest.json",
     "sources.sha256", "texts",

@@ -601,6 +601,24 @@ def test_only_history_changed_in_the_second_checkout(shop, tmp_path, monkeypatch
     assert not any(load_search(actual).diff(load_search(fresh)).values())
 
 
+def test_a_copy_leaves_older_build_answers_in_the_original_checkout(shop, tmp_path, monkeypatch):
+    """An identical checkout can publish its copy without ever running the search writer."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+
+    def older_build(staging):
+        (staging / "hot_graph.json").write_text("{}")
+        return made_here.digests_of(staging)
+
+    with monkeypatch.context() as old:
+        old.setattr(commands, "digests_of", older_build)
+        _build(shop.path)
+    dest = tmp_path / "second"
+    shop.git("clone", "-q", str(shop.path), str(dest))
+    assert _build(dest, *QUESTION) == "incremental"
+    assert (_published(shop.path) / "hot_graph.json").read_text() == "{}"
+    assert not (_published(dest) / "hot_graph.json").exists()
+
+
 def test_only_words_of_changed_files_are_read_again(shop, tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setattr(file_state, "CLOCK_TICK_NS", 0)  # old enough for both builds to trust a stamp

@@ -15,7 +15,7 @@ from urllib.parse import unquote
 
 from code_intel.freshness.ask import _caches, _is_the_users
 from code_intel.freshness.made_here import MANIFEST, _end_old, _git_folder, digests_of
-from code_intel.freshness.revisions import DATABASE, GRAPHS_DIR, Revision, RevisionStore, clone_or_copy
+from code_intel.freshness.revisions import DATABASE, GRAPHS_DIR, OLD_HUBS, Revision, RevisionStore, clone_or_copy
 from code_intel.repo_top import _first_commits, _git
 from pipeline.fingerprint import BuildManifest
 
@@ -155,6 +155,8 @@ def take(repo: Path, settings: str, staging: Path) -> bool:
     for note in _candidates(repo, settings):
         with contextlib.suppress(OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
             if _copy(note, repo, staging):
+                # Verify the complete older bundle first. Even an unchanged checkout can publish this copy without rewriting search files.
+                (staging / OLD_HUBS).unlink(missing_ok=True)
                 return True
         # Keep the store's staging name and permissions. A later build collects the folder even after a crash.
         if any(staging.iterdir()):

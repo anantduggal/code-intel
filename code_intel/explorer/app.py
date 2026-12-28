@@ -169,10 +169,6 @@ def register_tools(
         look: Where the question that is asked now finds what the look at the disk for it found.
     """
     files = graph_dir(db_path) if db_path else None  # of this graph, which need not lie beside its database
-    if files:
-        from code_intel.mcp.hubs import load_hubs
-
-        adapter.impact_hubs, adapter.process_names = load_hubs(files)
     # Each revision registers fresh closures, so an in-flight request keeps
     # its own graph and symbol index even when the next server is ready.
     graph = serving_graph(adapter)
@@ -690,10 +686,8 @@ def _build_process_groups(
     node_ids = [r.node_id for r in results]
     result_map = {r.node_id: r for r in results}
 
-    names = getattr(adapter, "process_names", None)
     if isinstance(adapter, ServingGraph):
         names = adapter.processes(node_ids)
-    if isinstance(names, dict):
         rows = [(node_id, name) for node_id in node_ids for name in names.get(node_id, ())]
     else:
         # Query STEP_IN_PROCESS edges for all result node_ids
