@@ -66,7 +66,7 @@ from pipeline.ts_fields import alias_of
 from pipeline.ts_file_walker import is_ts
 from pipeline.ts_flow import Flow, Held, Marks
 from pipeline.ts_modules import below
-from pipeline.ts_parser import handed_back, is_hook_name, names_from_react
+from pipeline.ts_parser import LATE_VALUE_EXPORT, handed_back, is_hook_name, names_from_react
 from pipeline.ts_parser import unwrap_expression as _unwrap
 from pipeline.ts_recover import POSTFIX, marked, modules_in_types, prefixed
 from pipeline.ts_recover import called as _called
@@ -406,6 +406,7 @@ class TsCallTracer:
         self._shapes: dict[tuple[Any, ...], ClassInfo] = {}
         self._with_defaults: dict[ClassInfo, ClassInfo] = {}
         self.constants: set[str] = set()
+        self.late_exports: set[str] = set()
         self.nodes_by_file: dict[str, list] = defaultdict(list)
         source_files = []
         for node in graph.iter_nodes():
@@ -420,6 +421,8 @@ class TsCallTracer:
                     self.constants.add(node.id)
             elif not node.file_path.startswith(self._mount):
                 continue
+            if node.id in self.constants and (node.metadata or {}).get(LATE_VALUE_EXPORT):
+                self.late_exports.add(node.id)
             self.nodes_by_file[node.file_path].append(node)
         if real_paths:
             self.resolver = tsr.ModuleResolver(frontend_root, source_files, repository=repository, source=source)
@@ -428,7 +431,7 @@ class TsCallTracer:
             self.resolver = tsr.LOADED.pop(Path(frontend_root).resolve(), None) or tsr.module_resolver(graph, frontend_root)
         # (file, name) -> each use in its value, how sure and where: of a symbol, or of a name that is none
         self.built: dict[tuple[str, str], list[_Use]] = defaultdict(list)
-        self.behind: dict[tuple[str, str], dict[str, float]] = {}  # a name that is no symbol -> the symbols it is made with
+        self.behind: dict[tuple[tuple[str, str], bool], dict[str, float]] = {}  # the symbols a name is made with
         # (user, (file, name) of a module-level name) -> where the user reads it. Most lead to no link, so the places wait until one does
         self.reads: dict[tuple[str, tuple[str, str]], list[_Read]] = defaultdict(list)
         self.walked: set[str] = set()
@@ -2561,7 +2564,7 @@ class TsCallTracer:
     def _link_module_values(self) -> int:
         """``const api = make()`` runs when the module loads, so the file calls ``make``. The value depends on ``make``
         all the same, and who reads ``api`` on the value: REFERENCES links api -> make (``built_by``) and user -> api.
-        Where the value is no symbol (``export const { a } = make()``), its readers link to ``make`` themselves."""
+        A name with no symbol, or one whose only symbol comes from a later export clause, does not hide what makes it."""
         found: list[Edge] = []
 
         def link(user: str, used: dict[str, float], places: list[_Place], *, by_another: bool = False, **more: Any) -> None:
@@ -2587,13 +2590,17 @@ class TsCallTracer:
                     link(constant, {s: c for s, c in symbols.items() if s in self.constants}, places)
                     others = {s: c for s, c in symbols.items() if s not in self.constants}
                     link(constant, others, places, by_another=not isinstance(name, str), built_by=True)
+                    if not self.late_exports.isdisjoint(symbols):
+                        link(constant, self._symbols(name, sure, through_late_exports=True), places, by_another=True, built_by=True)
         for place, user, constant in self.used:
             link(user, {constant: 1.0}, [place])
         for (user, key), reads in self.reads.items():
             constant = self.constant(key)
-            if used := {constant: 1.0} if constant is not None else self._symbols(key, 1.0):
+            if used := {constant: 1.0} if constant is not None else self._symbols(key, 1.0, through_late_exports=True):
                 places = [_Place(call_line=read[1][0] + 1, call_at=_at(read)) for read in reads]
                 link(user, used, places, **({} if constant is not None else {"by_another": True, "built_by": True}))
+                if constant in self.late_exports:
+                    link(user, self._symbols(key, 1.0, through_late_exports=True), places, by_another=True, built_by=True)
         for e in found:
             self.graph.add_edge(e)
         return len(found)
@@ -2604,26 +2611,36 @@ class TsCallTracer:
         node_id = m.decls.get(key[1]) if m is not None else None
         return node_id if node_id in self.constants else None
 
-    def _made_with(self, key: tuple[str, str], seen: set) -> dict[str, float]:
-        """The symbols the value of a module-level name is made with, through names that are no symbols."""
-        seen.add(key)
+    def _made_with(self, key: tuple[str, str], *, through_late_exports: bool) -> dict[str, float]:
+        """The symbols that make a value, looking through names without symbols and, when requested, symbols made solely by a later export clause."""
+        seen = {key}
+        pending = [(used, sure) for used, sure, _ in reversed(self._built(key))]
         out: dict[str, float] = {}
-        for used, sure, _ in self._built(key):
-            for symbol, confidence in self._symbols(used, sure, seen).items():
-                out[symbol] = max(confidence, out.get(symbol, 0.0))
+        while pending:
+            used, sure = pending.pop()
+            if isinstance(used, str):
+                out[used] = max(sure, out.get(used, 0.0))
+            elif (constant := self._value_symbol(used, through_late_exports)) is not None:
+                out[constant] = 1.0
+            elif used not in seen:
+                seen.add(used)
+                pending.extend((name, strength) for name, strength, _ in reversed(self._built(used)))
         return out
 
-    def _symbols(self, used: str | tuple[str, str], sure: float, seen: set | None = None) -> dict[str, float]:
-        """A symbol that a value uses, or for a name that is none the symbols behind it; *seen*: the names on the way here."""
+    def _value_symbol(self, key: tuple[str, str], through_late_exports: bool) -> str | None:
+        constant = self.constant(key)
+        return None if through_late_exports and constant in self.late_exports else constant
+
+    def _symbols(self, used: str | tuple[str, str], sure: float, *, through_late_exports: bool = False) -> dict[str, float]:
+        """A symbol that a value uses, or the symbols that make it through aliases."""
         if isinstance(used, str):
             return {used: sure}
-        if (constant := self.constant(used)) is not None:
+        if (constant := self._value_symbol(used, through_late_exports)) is not None:
             return {constant: 1.0}
-        if seen is None:  # read once, however often the name is used
-            if used not in self.behind:
-                self.behind[used] = self._made_with(used, set())
-            return self.behind[used]
-        return self._made_with(used, seen) if used not in seen else {}
+        key = used, through_late_exports
+        if key not in self.behind:
+            self.behind[key] = self._made_with(used, through_late_exports=through_late_exports)
+        return self.behind[key]
 
     def kind_of(self, method: str) -> tuple[bool, str | None]:
         """Whether a method is called on its class and not on an object of it, and ``get`` or ``set`` for one that runs without a call."""

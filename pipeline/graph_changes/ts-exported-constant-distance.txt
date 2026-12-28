@@ -1,0 +1,1 @@
+Symbols for TypeScript const bindings exported by name and dependencies kept across published constant aliases.
