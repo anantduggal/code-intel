@@ -35,11 +35,11 @@ from pipeline.languages.cfamily_builds import Builds, Repo
 from pipeline.languages.cfamily_calls import _HEADER_SUFFIXES, _LITERALS, Functions, _is_macro
 from pipeline.languages.cfamily_cpp_calls import _MEMBER_ITEMS, Members, _qual, _record_at
 from pipeline.languages.cfamily_emit import ParsedFile
-from pipeline.languages.cfamily_roots import Collector, _arguments, _Declarations, _macro_uses, builds_of, needs_arguments, write
+from pipeline.languages.cfamily_roots import _C_NAMES, Collector, _arguments, _Declarations, _macro_uses, builds_of, needs_arguments, write
 
 # a name; a member's name after `.` or `->`; and a type's name, since a declaration may read a use as a type:
 # `std::thread t(PosixEnv::BackgroundThreadEntryPoint, this);` parses as a function `t` taking that type
-_QUERY = "[(identifier) (field_identifier) (type_identifier)] @i"
+_NAMES = _C_NAMES | {"field_identifier"}
 _INNER_DIRS = frozenset({"internal", "detail", "details", "impl", "private"})
 _CLASS_HEAD = re.compile(rb"\b(?:class|struct)\s+((?:[A-Z_][A-Z0-9_]*\s+)+)([A-Za-z_]\w*)\s*(?:final\s*)?[:{]")
 _NAMED = re.compile(r"\b([A-Za-z_]\w*)\s*\(")  # a name a header declares or calls
@@ -66,7 +66,7 @@ def _callables(graph) -> dict[str, list[str]]:
     out: dict[str, list[str]] = defaultdict(list)
     for n in graph.iter_nodes():
         meta = n.metadata or {}
-        if n.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and meta.get("language") == "cpp" and not meta.get("macro"):
+        if n.name and n.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and meta.get("language") == "cpp" and not meta.get("macro"):
             out[n.name].append(n.id)
     return out
 
@@ -82,9 +82,9 @@ class _NameUses:
         self.known_bytes = frozenset(name.encode() for name in (*self.by_name, *self.macros))
         self._memo: dict[tuple[str, tuple[str, ...]], frozenset[str]] = {}
 
-    def at(self, f: ParsedFile, ident) -> Iterable[str]:
+    def at(self, f: ParsedFile, ident, parent=None) -> Iterable[str]:
         name = f.source[ident.start_byte : ident.end_byte].decode("utf-8", "replace")
-        return self._of(name, _arguments(f, ident) if name in self.pasting else (), 0)
+        return self._of(name, _arguments(f, ident, parent) if name in self.pasting else (), 0)
 
     def of(self, name: str, path: str) -> Iterable[str]:
         return self._of(name, (), 0)
@@ -195,7 +195,7 @@ def add_roots(graph, files: list[ParsedFile], language: str, repo: Repo) -> dict
     builds = builds_of(files, repo)
     roots = _CppRoots(files, members, _Declarations(files, builds, functions), builds, repo, graph)
     by_start = {key: n.id for key, n in members.by_start.items()}
-    collector = Collector(by_start, _NameUses(graph, functions), repo.read_source, _QUERY)
+    collector = Collector(by_start, _NameUses(graph, functions), repo.read_source, _NAMES)
     for f in files:
         collector.file(f)
     return write(graph, collector, lambda n: _judged(n, functions), roots.root)

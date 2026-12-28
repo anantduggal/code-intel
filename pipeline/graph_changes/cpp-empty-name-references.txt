@@ -1,0 +1,1 @@
+A missing identifier or an empty macro paste no longer records a use of a nameless C++ method.

@@ -17,6 +17,24 @@ from code_intel.tests.graph_fixture import write_repo
 from code_intel.tests.hermetic_git import GIT_SETTINGS
 
 FILES = {
+    "ctor.cpp": """
+        static void target() {}
+        struct S {
+          S() try : a(0) {
+            struct L { void inner() { target(); } };
+          } catch (...) {}
+          int a;
+        };
+        static void called() {}
+        auto factory = [] {
+          struct Local {
+            Local() try : a(0) {
+              struct Nested { void use() { called(); } };
+            } catch (...) {}
+            int a;
+          };
+        };
+    """,
     "include/lib/api.h": """
         #pragma once
         namespace lib {
@@ -144,3 +162,77 @@ def test_a_library_api_is_a_root_public_header_or_export_macro(nodes) -> None:
 def test_constructors_operators_and_templates_are_not_judged(nodes) -> None:
     for name in ("src/impl.cc:lib::Api::Api", "src/impl.cc:lib::Api::operator==", "src/engine.h:Twice"):
         assert "dead_status" not in nodes[name], name
+
+
+@pytest.mark.parametrize(("name", "line"), [("target", 4), ("called", 12)])
+def test_nested_method_in_a_constructor_try_block_keeps_its_use(nodes, name, line) -> None:
+    """The outer constructor can be a symbol (S) or local to a lambda (Local)."""
+    assert "ctor.cpp:S::S" in nodes and "ctor.cpp:Local::Local" not in nodes
+    target = nodes[f"ctor.cpp:{name}"]
+    assert target["dead_status"] == "alive"
+    assert target["alive_reason"] == f"alive_reference: named at file scope, ctor.cpp:{line}"
+
+
+def test_generated_table_keeps_callbacks_without_climbing_back_from_every_row(tmp_path, monkeypatch) -> None:
+    """With #line between rows the grammar nests the table and inserts missing identifiers."""
+    pytest.importorskip("tree_sitter_cpp")
+    from tree_sitter import Node as SyntaxNode
+
+    from code_intel.constants import NodeKind
+    from code_intel.graph import KnowledgeGraph
+    from code_intel.models import Node
+    from pipeline.languages.base import RepoCtx
+    from pipeline.languages.cfamily import CppPlugin
+    from pipeline.languages.cfamily_roots import Collector
+    from pipeline.symbol_table import SymbolTable
+
+    getter = vars(SyntaxNode)["parent"]
+    seen = set()
+
+    def parent(node):
+        # Even one lookup for a missing name can search the whole tree. A real use needs at most its immediate parent.
+        assert node.start_byte < node.end_byte
+        assert node not in seen
+        seen.add(node)
+        return getter.__get__(node)
+
+    collect = Collector.file
+
+    def count_parents(self, f):
+        seen.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(SyntaxNode, "parent", property(parent))
+            collect(self, f)
+        if f.rel == "words.cpp":
+            assert not seen
+
+    monkeypatch.setattr(Collector, "file", count_parents)
+    (tmp_path / "main.cpp").write_text(
+        "struct S {\n  STDMETHOD_ { return 4; }\n};\n#define JOIN(a,b) a ## b\n#define NOTHING() JOIN(,)\nvoid ignore() { NOTHING(); }\n"
+        "void other() {}\n#if flag\n#define A(f) f\n#define B(f) f\n#define C(f) f\n#define D(f) f\n"
+        "#elif other\nvoid (*after)() = other;\n#endif\n"
+    )
+    for n in (32, 64):
+        rows = [f'#line {i} "words.gperf"\n{{"w{i}", keep}},' if i % 7 == 6 else '{"", keep},' for i in range(n)]
+        (tmp_path / "words.cpp").write_text(
+            "void keep() {}\nvoid flag() {}\nvoid guard() {}\nvoid branch() {}\n"
+            "#if flag && 1\nvoid (*cb)() = branch;\n#elif guard\n#endif\n#ifdef guard\n#endif\n"
+            "void use_last() {}\n#define PICK(x) use_##x\nstruct W { const char *name; void (*cb)(); };\nstatic const W words[] = {\n"
+            + "\n".join(rows)
+            + '\n{"end", PICK(last)},\n};\n'
+        )
+        graph, symbols, ctx, cpp = KnowledgeGraph(), SymbolTable(), RepoCtx("app", tmp_path), CppPlugin()
+        for path in ("main.cpp", "words.cpp"):
+            graph.add_node(Node(path, path, NodeKind.FILE, path))
+        cpp.parse(graph, symbols, ctx)
+        assert any(node.kind == NodeKind.METHOD and not node.name for node in graph.iter_nodes())
+        cpp.trace_calls(graph, symbols, ctx)
+        roots = {node.name: (node.metadata or {}).get("dead_code_root") for node in graph.iter_nodes()}
+        assert roots["keep"] == "alive_reference: named at file scope, words.cpp:15"
+        assert roots["use_last"] == f"alive_reference: named at file scope, words.cpp:{15 + n + n // 7}"
+        assert roots["branch"] == "alive_reference: named at file scope, words.cpp:6"
+        assert roots["other"] == "alive_reference: named at file scope, main.cpp:14"
+        assert roots["flag"] is roots["guard"] is None
+        # Pasting two empty arguments does not refer to the method whose name the parser missed.
+        ignored = next(node for node in graph.iter_nodes() if node.name == "ignore")
+        assert not (ignored.metadata or {}).get("dead_code_refs")
