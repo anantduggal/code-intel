@@ -1,0 +1,35 @@
+package a
+
+type Goer interface{ Go() int }
+
+func U0(g Goer) int { F0(); return K0{}.Go() + g.Go() }
+
+func U1(g Goer) int { F1(); return K1{}.Go() + g.Go() }
+
+func U2(g Goer) int { F2(); return K2{}.Go() + g.Go() }
+
+func U3(g Goer) int { F3(); return K3{}.Go() + g.Go() }
+
+func U4(g Goer) int { F4(); return K4{}.Go() + g.Go() }
+
+func U5(g Goer) int { F5(); return K5{}.Go() + g.Go() }
+
+func U6(g Goer) int { F6(); return K6{}.Go() + g.Go() }
+
+func U7(g Goer) int { F7(); return K7{}.Go() + g.Go() }
+
+func U8(g Goer) int { F8(); return K8{}.Go() + g.Go() }
+
+func U9(g Goer) int { F9(); return K9{}.Go() + g.Go() }
+
+func U10(g Goer) int { F10(); return K10{}.Go() + g.Go() }
+
+func U11(g Goer) int { F11(); return K11{}.Go() + g.Go() }
+
+func U12(g Goer) int { F12(); return K12{}.Go() + g.Go() }
+
+func U13(g Goer) int { F13(); return K13{}.Go() + g.Go() }
+
+func U14(g Goer) int { F14(); return K14{}.Go() + g.Go() }
+
+func U15(g Goer) int { F15(); return K15{}.Go() + g.Go() }

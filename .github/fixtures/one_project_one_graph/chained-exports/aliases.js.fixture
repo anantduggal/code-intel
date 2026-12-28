@@ -1,0 +1,5 @@
+function firstBody() { return 1; }
+function secondBody() { return 2; }
+
+exports.a = exports.b = { f() { return firstBody(); } };
+exports.c = exports.d = { g() { return secondBody(); } };

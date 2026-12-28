@@ -29,18 +29,23 @@ def run_cli(log, *args):
     return result.output
 
 
-def rows(path):
+def graph_rows(path):
     reader = GraphStore(path)
     reader.init_db(read_only=True)
     try:
-        nodes = digest(reader.query(f"SELECT {SYMBOL_COLUMNS} FROM CodeNode"))
-        edges = digest(reader.query("SELECT a.id,b.id,r.type, r.confidence, r.metadata FROM Link r JOIN CodeNode a ON "
-                                    "a.num = r.source JOIN CodeNode b ON b.num = r.target"))
-        if reader.query("SELECT count(*) FROM Link") != [(edges[0],)]:
+        nodes = reader.query(f"SELECT {SYMBOL_COLUMNS} FROM CodeNode")
+        edges = reader.query("SELECT a.id,b.id,r.type, r.confidence, r.metadata FROM Link r JOIN CodeNode a ON "
+                             "a.num = r.source JOIN CodeNode b ON b.num = r.target")
+        if reader.query("SELECT count(*) FROM Link") != [(len(edges),)]:
             raise ValueError(f"Stored relationship count disagrees with the rows in {path}")
         return nodes, edges
     finally:
         reader.close()
+
+
+def rows(path):
+    nodes, edges = graph_rows(path)
+    return digest(nodes), digest(edges)
 
 
 def scores(db):

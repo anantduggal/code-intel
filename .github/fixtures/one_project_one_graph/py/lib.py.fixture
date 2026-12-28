@@ -1,0 +1,448 @@
+import sys
+
+def f0():
+    return 0
+
+
+def f0():
+    return g0()
+
+
+if sys.platform == 'x':
+    def g0():
+        return 1
+else:
+    def g0():
+        return 2
+
+
+class K0:
+    def go(self):
+        return f0()
+
+    def go(self):
+        return g0()
+
+
+run0 = f0
+run0 = g0
+
+
+def f1():
+    return 1
+
+
+def f1():
+    return g1()
+
+
+if sys.platform == 'x':
+    def g1():
+        return 1
+else:
+    def g1():
+        return 2
+
+
+class K1:
+    def go(self):
+        return f1()
+
+    def go(self):
+        return g1()
+
+
+run1 = f1
+run1 = g1
+
+
+def f2():
+    return 2
+
+
+def f2():
+    return g2()
+
+
+if sys.platform == 'x':
+    def g2():
+        return 1
+else:
+    def g2():
+        return 2
+
+
+class K2:
+    def go(self):
+        return f2()
+
+    def go(self):
+        return g2()
+
+
+run2 = f2
+run2 = g2
+
+
+def f3():
+    return 3
+
+
+def f3():
+    return g3()
+
+
+if sys.platform == 'x':
+    def g3():
+        return 1
+else:
+    def g3():
+        return 2
+
+
+class K3:
+    def go(self):
+        return f3()
+
+    def go(self):
+        return g3()
+
+
+run3 = f3
+run3 = g3
+
+
+def f4():
+    return 4
+
+
+def f4():
+    return g4()
+
+
+if sys.platform == 'x':
+    def g4():
+        return 1
+else:
+    def g4():
+        return 2
+
+
+class K4:
+    def go(self):
+        return f4()
+
+    def go(self):
+        return g4()
+
+
+run4 = f4
+run4 = g4
+
+
+def f5():
+    return 5
+
+
+def f5():
+    return g5()
+
+
+if sys.platform == 'x':
+    def g5():
+        return 1
+else:
+    def g5():
+        return 2
+
+
+class K5:
+    def go(self):
+        return f5()
+
+    def go(self):
+        return g5()
+
+
+run5 = f5
+run5 = g5
+
+
+def f6():
+    return 6
+
+
+def f6():
+    return g6()
+
+
+if sys.platform == 'x':
+    def g6():
+        return 1
+else:
+    def g6():
+        return 2
+
+
+class K6:
+    def go(self):
+        return f6()
+
+    def go(self):
+        return g6()
+
+
+run6 = f6
+run6 = g6
+
+
+def f7():
+    return 7
+
+
+def f7():
+    return g7()
+
+
+if sys.platform == 'x':
+    def g7():
+        return 1
+else:
+    def g7():
+        return 2
+
+
+class K7:
+    def go(self):
+        return f7()
+
+    def go(self):
+        return g7()
+
+
+run7 = f7
+run7 = g7
+
+
+def f8():
+    return 8
+
+
+def f8():
+    return g8()
+
+
+if sys.platform == 'x':
+    def g8():
+        return 1
+else:
+    def g8():
+        return 2
+
+
+class K8:
+    def go(self):
+        return f8()
+
+    def go(self):
+        return g8()
+
+
+run8 = f8
+run8 = g8
+
+
+def f9():
+    return 9
+
+
+def f9():
+    return g9()
+
+
+if sys.platform == 'x':
+    def g9():
+        return 1
+else:
+    def g9():
+        return 2
+
+
+class K9:
+    def go(self):
+        return f9()
+
+    def go(self):
+        return g9()
+
+
+run9 = f9
+run9 = g9
+
+
+def f10():
+    return 10
+
+
+def f10():
+    return g10()
+
+
+if sys.platform == 'x':
+    def g10():
+        return 1
+else:
+    def g10():
+        return 2
+
+
+class K10:
+    def go(self):
+        return f10()
+
+    def go(self):
+        return g10()
+
+
+run10 = f10
+run10 = g10
+
+
+def f11():
+    return 11
+
+
+def f11():
+    return g11()
+
+
+if sys.platform == 'x':
+    def g11():
+        return 1
+else:
+    def g11():
+        return 2
+
+
+class K11:
+    def go(self):
+        return f11()
+
+    def go(self):
+        return g11()
+
+
+run11 = f11
+run11 = g11
+
+
+def f12():
+    return 12
+
+
+def f12():
+    return g12()
+
+
+if sys.platform == 'x':
+    def g12():
+        return 1
+else:
+    def g12():
+        return 2
+
+
+class K12:
+    def go(self):
+        return f12()
+
+    def go(self):
+        return g12()
+
+
+run12 = f12
+run12 = g12
+
+
+def f13():
+    return 13
+
+
+def f13():
+    return g13()
+
+
+if sys.platform == 'x':
+    def g13():
+        return 1
+else:
+    def g13():
+        return 2
+
+
+class K13:
+    def go(self):
+        return f13()
+
+    def go(self):
+        return g13()
+
+
+run13 = f13
+run13 = g13
+
+
+def f14():
+    return 14
+
+
+def f14():
+    return g14()
+
+
+if sys.platform == 'x':
+    def g14():
+        return 1
+else:
+    def g14():
+        return 2
+
+
+class K14:
+    def go(self):
+        return f14()
+
+    def go(self):
+        return g14()
+
+
+run14 = f14
+run14 = g14
+
+
+def f15():
+    return 15
+
+
+def f15():
+    return g15()
+
+
+if sys.platform == 'x':
+    def g15():
+        return 1
+else:
+    def g15():
+        return 2
+
+
+class K15:
+    def go(self):
+        return f15()
+
+    def go(self):
+        return g15()
+
+
+run15 = f15
+run15 = g15

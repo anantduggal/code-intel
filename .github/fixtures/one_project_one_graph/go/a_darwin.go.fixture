@@ -1,0 +1,129 @@
+package a
+
+func F0() int { return G0() }
+
+func G0() int { return 1 }
+
+type K0 struct{}
+
+func (k K0) Go() int { return G0() }
+
+func F1() int { return G1() }
+
+func G1() int { return 1 }
+
+type K1 struct{}
+
+func (k K1) Go() int { return G1() }
+
+func F2() int { return G2() }
+
+func G2() int { return 1 }
+
+type K2 struct{}
+
+func (k K2) Go() int { return G2() }
+
+func F3() int { return G3() }
+
+func G3() int { return 1 }
+
+type K3 struct{}
+
+func (k K3) Go() int { return G3() }
+
+func F4() int { return G4() }
+
+func G4() int { return 1 }
+
+type K4 struct{}
+
+func (k K4) Go() int { return G4() }
+
+func F5() int { return G5() }
+
+func G5() int { return 1 }
+
+type K5 struct{}
+
+func (k K5) Go() int { return G5() }
+
+func F6() int { return G6() }
+
+func G6() int { return 1 }
+
+type K6 struct{}
+
+func (k K6) Go() int { return G6() }
+
+func F7() int { return G7() }
+
+func G7() int { return 1 }
+
+type K7 struct{}
+
+func (k K7) Go() int { return G7() }
+
+func F8() int { return G8() }
+
+func G8() int { return 1 }
+
+type K8 struct{}
+
+func (k K8) Go() int { return G8() }
+
+func F9() int { return G9() }
+
+func G9() int { return 1 }
+
+type K9 struct{}
+
+func (k K9) Go() int { return G9() }
+
+func F10() int { return G10() }
+
+func G10() int { return 1 }
+
+type K10 struct{}
+
+func (k K10) Go() int { return G10() }
+
+func F11() int { return G11() }
+
+func G11() int { return 1 }
+
+type K11 struct{}
+
+func (k K11) Go() int { return G11() }
+
+func F12() int { return G12() }
+
+func G12() int { return 1 }
+
+type K12 struct{}
+
+func (k K12) Go() int { return G12() }
+
+func F13() int { return G13() }
+
+func G13() int { return 1 }
+
+type K13 struct{}
+
+func (k K13) Go() int { return G13() }
+
+func F14() int { return G14() }
+
+func G14() int { return 1 }
+
+type K14 struct{}
+
+func (k K14) Go() int { return G14() }
+
+func F15() int { return G15() }
+
+func G15() int { return 1 }
+
+type K15 struct{}
+
+func (k K15) Go() int { return G15() }

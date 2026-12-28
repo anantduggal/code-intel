@@ -1,0 +1,25 @@
+const lib = require('./lib');
+function u0() { return lib.m0(); }
+function u1() { return lib.m1(); }
+function u2() { return lib.m2(); }
+function u3() { return lib.m3(); }
+function u4() { return lib.m4(); }
+function u5() { return lib.m5(); }
+function u6() { return lib.m6(); }
+function u7() { return lib.m7(); }
+function u8() { return lib.m8(); }
+function u9() { return lib.m9(); }
+function u10() { return lib.m10(); }
+function u11() { return lib.m11(); }
+function u12() { return lib.m12(); }
+function u13() { return lib.m13(); }
+function u14() { return lib.m14(); }
+function u15() { return lib.m15(); }
+function u16() { return lib.m16(); }
+function u17() { return lib.m17(); }
+function u18() { return lib.m18(); }
+function u19() { return lib.m19(); }
+function u20() { return lib.m20(); }
+function u21() { return lib.m21(); }
+function u22() { return lib.m22(); }
+function u23() { return lib.m23(); }

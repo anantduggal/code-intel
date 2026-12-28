@@ -1,0 +1,144 @@
+export function f0(a: string): number;
+export function f0(a: number): number;
+export function f0(a: any) { return g0(); }
+function g0() { return 1; }
+export interface K0 { go(): number }
+export interface K0 { go(): number; more(): number }
+export class C0 implements K0 { go() { return f0(1); } more() { return g0(); } }
+export let run0 = f0;
+run0 = g0 as any;
+export function f1(a: string): number;
+export function f1(a: number): number;
+export function f1(a: any) { return g1(); }
+function g1() { return 1; }
+export interface K1 { go(): number }
+export interface K1 { go(): number; more(): number }
+export class C1 implements K1 { go() { return f1(1); } more() { return g1(); } }
+export let run1 = f1;
+run1 = g1 as any;
+export function f2(a: string): number;
+export function f2(a: number): number;
+export function f2(a: any) { return g2(); }
+function g2() { return 1; }
+export interface K2 { go(): number }
+export interface K2 { go(): number; more(): number }
+export class C2 implements K2 { go() { return f2(1); } more() { return g2(); } }
+export let run2 = f2;
+run2 = g2 as any;
+export function f3(a: string): number;
+export function f3(a: number): number;
+export function f3(a: any) { return g3(); }
+function g3() { return 1; }
+export interface K3 { go(): number }
+export interface K3 { go(): number; more(): number }
+export class C3 implements K3 { go() { return f3(1); } more() { return g3(); } }
+export let run3 = f3;
+run3 = g3 as any;
+export function f4(a: string): number;
+export function f4(a: number): number;
+export function f4(a: any) { return g4(); }
+function g4() { return 1; }
+export interface K4 { go(): number }
+export interface K4 { go(): number; more(): number }
+export class C4 implements K4 { go() { return f4(1); } more() { return g4(); } }
+export let run4 = f4;
+run4 = g4 as any;
+export function f5(a: string): number;
+export function f5(a: number): number;
+export function f5(a: any) { return g5(); }
+function g5() { return 1; }
+export interface K5 { go(): number }
+export interface K5 { go(): number; more(): number }
+export class C5 implements K5 { go() { return f5(1); } more() { return g5(); } }
+export let run5 = f5;
+run5 = g5 as any;
+export function f6(a: string): number;
+export function f6(a: number): number;
+export function f6(a: any) { return g6(); }
+function g6() { return 1; }
+export interface K6 { go(): number }
+export interface K6 { go(): number; more(): number }
+export class C6 implements K6 { go() { return f6(1); } more() { return g6(); } }
+export let run6 = f6;
+run6 = g6 as any;
+export function f7(a: string): number;
+export function f7(a: number): number;
+export function f7(a: any) { return g7(); }
+function g7() { return 1; }
+export interface K7 { go(): number }
+export interface K7 { go(): number; more(): number }
+export class C7 implements K7 { go() { return f7(1); } more() { return g7(); } }
+export let run7 = f7;
+run7 = g7 as any;
+export function f8(a: string): number;
+export function f8(a: number): number;
+export function f8(a: any) { return g8(); }
+function g8() { return 1; }
+export interface K8 { go(): number }
+export interface K8 { go(): number; more(): number }
+export class C8 implements K8 { go() { return f8(1); } more() { return g8(); } }
+export let run8 = f8;
+run8 = g8 as any;
+export function f9(a: string): number;
+export function f9(a: number): number;
+export function f9(a: any) { return g9(); }
+function g9() { return 1; }
+export interface K9 { go(): number }
+export interface K9 { go(): number; more(): number }
+export class C9 implements K9 { go() { return f9(1); } more() { return g9(); } }
+export let run9 = f9;
+run9 = g9 as any;
+export function f10(a: string): number;
+export function f10(a: number): number;
+export function f10(a: any) { return g10(); }
+function g10() { return 1; }
+export interface K10 { go(): number }
+export interface K10 { go(): number; more(): number }
+export class C10 implements K10 { go() { return f10(1); } more() { return g10(); } }
+export let run10 = f10;
+run10 = g10 as any;
+export function f11(a: string): number;
+export function f11(a: number): number;
+export function f11(a: any) { return g11(); }
+function g11() { return 1; }
+export interface K11 { go(): number }
+export interface K11 { go(): number; more(): number }
+export class C11 implements K11 { go() { return f11(1); } more() { return g11(); } }
+export let run11 = f11;
+run11 = g11 as any;
+export function f12(a: string): number;
+export function f12(a: number): number;
+export function f12(a: any) { return g12(); }
+function g12() { return 1; }
+export interface K12 { go(): number }
+export interface K12 { go(): number; more(): number }
+export class C12 implements K12 { go() { return f12(1); } more() { return g12(); } }
+export let run12 = f12;
+run12 = g12 as any;
+export function f13(a: string): number;
+export function f13(a: number): number;
+export function f13(a: any) { return g13(); }
+function g13() { return 1; }
+export interface K13 { go(): number }
+export interface K13 { go(): number; more(): number }
+export class C13 implements K13 { go() { return f13(1); } more() { return g13(); } }
+export let run13 = f13;
+run13 = g13 as any;
+export function f14(a: string): number;
+export function f14(a: number): number;
+export function f14(a: any) { return g14(); }
+function g14() { return 1; }
+export interface K14 { go(): number }
+export interface K14 { go(): number; more(): number }
+export class C14 implements K14 { go() { return f14(1); } more() { return g14(); } }
+export let run14 = f14;
+run14 = g14 as any;
+export function f15(a: string): number;
+export function f15(a: number): number;
+export function f15(a: any) { return g15(); }
+function g15() { return 1; }
+export interface K15 { go(): number }
+export interface K15 { go(): number; more(): number }
+export class C15 implements K15 { go() { return f15(1); } more() { return g15(); } }
+export let run15 = f15;
+run15 = g15 as any;

@@ -1,0 +1,17 @@
+import * as lib from './lib';
+export function u0(k: lib.K0) { lib.f0(1); lib.run0(1); k.go(); return new lib.C0().more(); }
+export function u1(k: lib.K1) { lib.f1(1); lib.run1(1); k.go(); return new lib.C1().more(); }
+export function u2(k: lib.K2) { lib.f2(1); lib.run2(1); k.go(); return new lib.C2().more(); }
+export function u3(k: lib.K3) { lib.f3(1); lib.run3(1); k.go(); return new lib.C3().more(); }
+export function u4(k: lib.K4) { lib.f4(1); lib.run4(1); k.go(); return new lib.C4().more(); }
+export function u5(k: lib.K5) { lib.f5(1); lib.run5(1); k.go(); return new lib.C5().more(); }
+export function u6(k: lib.K6) { lib.f6(1); lib.run6(1); k.go(); return new lib.C6().more(); }
+export function u7(k: lib.K7) { lib.f7(1); lib.run7(1); k.go(); return new lib.C7().more(); }
+export function u8(k: lib.K8) { lib.f8(1); lib.run8(1); k.go(); return new lib.C8().more(); }
+export function u9(k: lib.K9) { lib.f9(1); lib.run9(1); k.go(); return new lib.C9().more(); }
+export function u10(k: lib.K10) { lib.f10(1); lib.run10(1); k.go(); return new lib.C10().more(); }
+export function u11(k: lib.K11) { lib.f11(1); lib.run11(1); k.go(); return new lib.C11().more(); }
+export function u12(k: lib.K12) { lib.f12(1); lib.run12(1); k.go(); return new lib.C12().more(); }
+export function u13(k: lib.K13) { lib.f13(1); lib.run13(1); k.go(); return new lib.C13().more(); }
+export function u14(k: lib.K14) { lib.f14(1); lib.run14(1); k.go(); return new lib.C14().more(); }
+export function u15(k: lib.K15) { lib.f15(1); lib.run15(1); k.go(); return new lib.C15().more(); }

@@ -1,0 +1,161 @@
+trait Go { fn go(&self) -> i32; }
+#[cfg(unix)]
+fn f0() -> i32 { 0 }
+#[cfg(windows)]
+fn f0() -> i32 { g0() }
+fn g0() -> i32 { 1 }
+struct K0;
+impl K0 { fn go(&self) -> i32 { f0() } }
+impl Go for K0 { fn go(&self) -> i32 { g0() } }
+macro_rules! m0 { () => { f0() }; }
+pub fn u0(x: &dyn Go) -> i32 { m0!() + K0.go() + x.go() }
+#[cfg(unix)]
+fn f1() -> i32 { 1 }
+#[cfg(windows)]
+fn f1() -> i32 { g1() }
+fn g1() -> i32 { 1 }
+struct K1;
+impl K1 { fn go(&self) -> i32 { f1() } }
+impl Go for K1 { fn go(&self) -> i32 { g1() } }
+macro_rules! m1 { () => { f1() }; }
+pub fn u1(x: &dyn Go) -> i32 { m1!() + K1.go() + x.go() }
+#[cfg(unix)]
+fn f2() -> i32 { 2 }
+#[cfg(windows)]
+fn f2() -> i32 { g2() }
+fn g2() -> i32 { 1 }
+struct K2;
+impl K2 { fn go(&self) -> i32 { f2() } }
+impl Go for K2 { fn go(&self) -> i32 { g2() } }
+macro_rules! m2 { () => { f2() }; }
+pub fn u2(x: &dyn Go) -> i32 { m2!() + K2.go() + x.go() }
+#[cfg(unix)]
+fn f3() -> i32 { 3 }
+#[cfg(windows)]
+fn f3() -> i32 { g3() }
+fn g3() -> i32 { 1 }
+struct K3;
+impl K3 { fn go(&self) -> i32 { f3() } }
+impl Go for K3 { fn go(&self) -> i32 { g3() } }
+macro_rules! m3 { () => { f3() }; }
+pub fn u3(x: &dyn Go) -> i32 { m3!() + K3.go() + x.go() }
+#[cfg(unix)]
+fn f4() -> i32 { 4 }
+#[cfg(windows)]
+fn f4() -> i32 { g4() }
+fn g4() -> i32 { 1 }
+struct K4;
+impl K4 { fn go(&self) -> i32 { f4() } }
+impl Go for K4 { fn go(&self) -> i32 { g4() } }
+macro_rules! m4 { () => { f4() }; }
+pub fn u4(x: &dyn Go) -> i32 { m4!() + K4.go() + x.go() }
+#[cfg(unix)]
+fn f5() -> i32 { 5 }
+#[cfg(windows)]
+fn f5() -> i32 { g5() }
+fn g5() -> i32 { 1 }
+struct K5;
+impl K5 { fn go(&self) -> i32 { f5() } }
+impl Go for K5 { fn go(&self) -> i32 { g5() } }
+macro_rules! m5 { () => { f5() }; }
+pub fn u5(x: &dyn Go) -> i32 { m5!() + K5.go() + x.go() }
+#[cfg(unix)]
+fn f6() -> i32 { 6 }
+#[cfg(windows)]
+fn f6() -> i32 { g6() }
+fn g6() -> i32 { 1 }
+struct K6;
+impl K6 { fn go(&self) -> i32 { f6() } }
+impl Go for K6 { fn go(&self) -> i32 { g6() } }
+macro_rules! m6 { () => { f6() }; }
+pub fn u6(x: &dyn Go) -> i32 { m6!() + K6.go() + x.go() }
+#[cfg(unix)]
+fn f7() -> i32 { 7 }
+#[cfg(windows)]
+fn f7() -> i32 { g7() }
+fn g7() -> i32 { 1 }
+struct K7;
+impl K7 { fn go(&self) -> i32 { f7() } }
+impl Go for K7 { fn go(&self) -> i32 { g7() } }
+macro_rules! m7 { () => { f7() }; }
+pub fn u7(x: &dyn Go) -> i32 { m7!() + K7.go() + x.go() }
+#[cfg(unix)]
+fn f8() -> i32 { 8 }
+#[cfg(windows)]
+fn f8() -> i32 { g8() }
+fn g8() -> i32 { 1 }
+struct K8;
+impl K8 { fn go(&self) -> i32 { f8() } }
+impl Go for K8 { fn go(&self) -> i32 { g8() } }
+macro_rules! m8 { () => { f8() }; }
+pub fn u8(x: &dyn Go) -> i32 { m8!() + K8.go() + x.go() }
+#[cfg(unix)]
+fn f9() -> i32 { 9 }
+#[cfg(windows)]
+fn f9() -> i32 { g9() }
+fn g9() -> i32 { 1 }
+struct K9;
+impl K9 { fn go(&self) -> i32 { f9() } }
+impl Go for K9 { fn go(&self) -> i32 { g9() } }
+macro_rules! m9 { () => { f9() }; }
+pub fn u9(x: &dyn Go) -> i32 { m9!() + K9.go() + x.go() }
+#[cfg(unix)]
+fn f10() -> i32 { 10 }
+#[cfg(windows)]
+fn f10() -> i32 { g10() }
+fn g10() -> i32 { 1 }
+struct K10;
+impl K10 { fn go(&self) -> i32 { f10() } }
+impl Go for K10 { fn go(&self) -> i32 { g10() } }
+macro_rules! m10 { () => { f10() }; }
+pub fn u10(x: &dyn Go) -> i32 { m10!() + K10.go() + x.go() }
+#[cfg(unix)]
+fn f11() -> i32 { 11 }
+#[cfg(windows)]
+fn f11() -> i32 { g11() }
+fn g11() -> i32 { 1 }
+struct K11;
+impl K11 { fn go(&self) -> i32 { f11() } }
+impl Go for K11 { fn go(&self) -> i32 { g11() } }
+macro_rules! m11 { () => { f11() }; }
+pub fn u11(x: &dyn Go) -> i32 { m11!() + K11.go() + x.go() }
+#[cfg(unix)]
+fn f12() -> i32 { 12 }
+#[cfg(windows)]
+fn f12() -> i32 { g12() }
+fn g12() -> i32 { 1 }
+struct K12;
+impl K12 { fn go(&self) -> i32 { f12() } }
+impl Go for K12 { fn go(&self) -> i32 { g12() } }
+macro_rules! m12 { () => { f12() }; }
+pub fn u12(x: &dyn Go) -> i32 { m12!() + K12.go() + x.go() }
+#[cfg(unix)]
+fn f13() -> i32 { 13 }
+#[cfg(windows)]
+fn f13() -> i32 { g13() }
+fn g13() -> i32 { 1 }
+struct K13;
+impl K13 { fn go(&self) -> i32 { f13() } }
+impl Go for K13 { fn go(&self) -> i32 { g13() } }
+macro_rules! m13 { () => { f13() }; }
+pub fn u13(x: &dyn Go) -> i32 { m13!() + K13.go() + x.go() }
+#[cfg(unix)]
+fn f14() -> i32 { 14 }
+#[cfg(windows)]
+fn f14() -> i32 { g14() }
+fn g14() -> i32 { 1 }
+struct K14;
+impl K14 { fn go(&self) -> i32 { f14() } }
+impl Go for K14 { fn go(&self) -> i32 { g14() } }
+macro_rules! m14 { () => { f14() }; }
+pub fn u14(x: &dyn Go) -> i32 { m14!() + K14.go() + x.go() }
+#[cfg(unix)]
+fn f15() -> i32 { 15 }
+#[cfg(windows)]
+fn f15() -> i32 { g15() }
+fn g15() -> i32 { 1 }
+struct K15;
+impl K15 { fn go(&self) -> i32 { f15() } }
+impl Go for K15 { fn go(&self) -> i32 { g15() } }
+macro_rules! m15 { () => { f15() }; }
+pub fn u15(x: &dyn Go) -> i32 { m15!() + K15.go() + x.go() }

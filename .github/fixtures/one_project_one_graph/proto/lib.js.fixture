@@ -1,0 +1,96 @@
+class K0 { go() { return 1; } go() { return 2; } }
+K0.prototype.more = function () { return 1; };
+K0.prototype.more = function () { return 2; };
+exports.K0 = K0;
+class K1 { go() { return 1; } go() { return 2; } }
+K1.prototype.more = function () { return 1; };
+K1.prototype.more = function () { return 2; };
+exports.K1 = K1;
+class K2 { go() { return 1; } go() { return 2; } }
+K2.prototype.more = function () { return 1; };
+K2.prototype.more = function () { return 2; };
+exports.K2 = K2;
+class K3 { go() { return 1; } go() { return 2; } }
+K3.prototype.more = function () { return 1; };
+K3.prototype.more = function () { return 2; };
+exports.K3 = K3;
+class K4 { go() { return 1; } go() { return 2; } }
+K4.prototype.more = function () { return 1; };
+K4.prototype.more = function () { return 2; };
+exports.K4 = K4;
+class K5 { go() { return 1; } go() { return 2; } }
+K5.prototype.more = function () { return 1; };
+K5.prototype.more = function () { return 2; };
+exports.K5 = K5;
+class K6 { go() { return 1; } go() { return 2; } }
+K6.prototype.more = function () { return 1; };
+K6.prototype.more = function () { return 2; };
+exports.K6 = K6;
+class K7 { go() { return 1; } go() { return 2; } }
+K7.prototype.more = function () { return 1; };
+K7.prototype.more = function () { return 2; };
+exports.K7 = K7;
+class K8 { go() { return 1; } go() { return 2; } }
+K8.prototype.more = function () { return 1; };
+K8.prototype.more = function () { return 2; };
+exports.K8 = K8;
+class K9 { go() { return 1; } go() { return 2; } }
+K9.prototype.more = function () { return 1; };
+K9.prototype.more = function () { return 2; };
+exports.K9 = K9;
+class K10 { go() { return 1; } go() { return 2; } }
+K10.prototype.more = function () { return 1; };
+K10.prototype.more = function () { return 2; };
+exports.K10 = K10;
+class K11 { go() { return 1; } go() { return 2; } }
+K11.prototype.more = function () { return 1; };
+K11.prototype.more = function () { return 2; };
+exports.K11 = K11;
+class K12 { go() { return 1; } go() { return 2; } }
+K12.prototype.more = function () { return 1; };
+K12.prototype.more = function () { return 2; };
+exports.K12 = K12;
+class K13 { go() { return 1; } go() { return 2; } }
+K13.prototype.more = function () { return 1; };
+K13.prototype.more = function () { return 2; };
+exports.K13 = K13;
+class K14 { go() { return 1; } go() { return 2; } }
+K14.prototype.more = function () { return 1; };
+K14.prototype.more = function () { return 2; };
+exports.K14 = K14;
+class K15 { go() { return 1; } go() { return 2; } }
+K15.prototype.more = function () { return 1; };
+K15.prototype.more = function () { return 2; };
+exports.K15 = K15;
+class K16 { go() { return 1; } go() { return 2; } }
+K16.prototype.more = function () { return 1; };
+K16.prototype.more = function () { return 2; };
+exports.K16 = K16;
+class K17 { go() { return 1; } go() { return 2; } }
+K17.prototype.more = function () { return 1; };
+K17.prototype.more = function () { return 2; };
+exports.K17 = K17;
+class K18 { go() { return 1; } go() { return 2; } }
+K18.prototype.more = function () { return 1; };
+K18.prototype.more = function () { return 2; };
+exports.K18 = K18;
+class K19 { go() { return 1; } go() { return 2; } }
+K19.prototype.more = function () { return 1; };
+K19.prototype.more = function () { return 2; };
+exports.K19 = K19;
+class K20 { go() { return 1; } go() { return 2; } }
+K20.prototype.more = function () { return 1; };
+K20.prototype.more = function () { return 2; };
+exports.K20 = K20;
+class K21 { go() { return 1; } go() { return 2; } }
+K21.prototype.more = function () { return 1; };
+K21.prototype.more = function () { return 2; };
+exports.K21 = K21;
+class K22 { go() { return 1; } go() { return 2; } }
+K22.prototype.more = function () { return 1; };
+K22.prototype.more = function () { return 2; };
+exports.K22 = K22;
+class K23 { go() { return 1; } go() { return 2; } }
+K23.prototype.more = function () { return 1; };
+K23.prototype.more = function () { return 2; };
+exports.K23 = K23;
