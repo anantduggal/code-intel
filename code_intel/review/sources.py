@@ -124,6 +124,7 @@ class Snapshot:
     refused: tuple[str, ...] = ()  # files that are not in it, for the disk cannot hold their names
     # None means the regular root holds the files. A cached side writes these paths beside that root instead.
     converted: frozenset[str] | None = None
+    judged: bool = False  # its graph says who is dead: see :meth:`code_intel.review.snapshot.SnapshotBuilder.at`
     _lines: dict[str, list[str]] = field(default_factory=dict, repr=False)
     _known: frozenset[str] | None = field(default=None, repr=False, compare=False)  # self.files, to test membership
 
