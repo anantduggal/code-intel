@@ -885,8 +885,9 @@ def _add_override_dispatch(
     builds the class an attribute ``m`` holds.
 
     For the whole graph, from which the old ones are gone: derived from the marked edges (``dispatch_from``) and the current
-    class hierarchy, so an override added in a file the caller's file never references is picked up by an incremental build too. A
-    resolved call of a dunder dispatches only for protocols with a runtime receiver.
+    class hierarchy, so an override added in a file the caller's file never references is picked up by an incremental build too.
+    A resolved call of a dunder dispatches only for protocols with a runtime receiver. Context manager hooks use the same
+    receiver information as other method calls.
     """
     children: dict[str, set[str]] = {}
     held: set[str] = set()  # the attribute names that hold a class somewhere
@@ -921,7 +922,7 @@ def _add_override_dispatch(
     def reach(caller: str, target: str | None, origin: str, meta: dict[str, Any], kind: EdgeType = EdgeType.CALLS) -> None:
         name = target.rsplit(":", 2)[1].rsplit(".", 1)[-1] if target is not None else ""
         text_hooks = meta.get("text_hooks")
-        if not text_hooks and name.startswith("__") and name.endswith("__") and name != "__call__":
+        if not text_hooks and name.startswith("__") and name.endswith("__") and name != "__call__" and name not in _CONTEXT_MANAGER_HOOKS:
             return
         for sub in below(origin):
             if text_hooks:
@@ -3391,7 +3392,11 @@ def _sent_in_words(func: SyntaxNode, graph: KnowledgeGraph, place: Node, hint: t
     return ("annotation", read_at(names_in_full(graph, hint[1], place), imported_in(func), _line_around(func))) if hint[0] == "sent" else hint
 
 
-_ENTERS = frozenset({"__enter__", "__aenter__"})  # a ``with`` statement is no step of a chain: it does not count in its depth
+_SYNC_CONTEXT_METHODS = ("__enter__", "__exit__")
+_ASYNC_CONTEXT_METHODS = ("__aenter__", "__aexit__")
+_CONTEXT_MANAGER_HOOKS = frozenset((*_SYNC_CONTEXT_METHODS, *_ASYNC_CONTEXT_METHODS))
+# Entering a context manager is no step of a chain: it does not count in its depth.
+_ENTERS = frozenset({_SYNC_CONTEXT_METHODS[0], _ASYNC_CONTEXT_METHODS[0]})
 
 
 def _entered_hint(item: SyntaxNode, value: SyntaxNode | None) -> tuple[str, str] | None:
@@ -3407,8 +3412,8 @@ def _context_manager_methods(item: SyntaxNode) -> tuple[str, str]:
     while statement is not None and statement.type != "with_statement":
         statement = statement.parent
     if statement is not None and any(child.type == "async" for child in statement.children):
-        return "__aenter__", "__aexit__"
-    return "__enter__", "__exit__"
+        return _ASYNC_CONTEXT_METHODS
+    return _SYNC_CONTEXT_METHODS
 
 
 def _context_manager_calls(
