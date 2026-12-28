@@ -81,13 +81,20 @@ class Children:
             self._git[proc] = True
 
     def stop(self) -> None:
+        refusal: PermissionError | None = None
         with self._lock:
             if self._stopped:
                 return
             self._stopped = True
             self._changed.notify_all()
             for proc in self._git:
-                self._kill_git(proc)
+                try:
+                    self._kill_git(proc)
+                except PermissionError as error:
+                    if refusal is None:
+                        refusal = error
+        if refusal is not None:
+            raise refusal
 
     @contextmanager
     def using_scratch(self) -> Iterator[None]:
@@ -112,12 +119,15 @@ class Children:
 
     def __exit__(self, *_exc: object) -> None:
         with stop_waits():
-            self.stop()
-            with self._lock:
-                processes = tuple(self._git)
-            for proc in processes:
-                proc.wait()
-                self.forget(proc)
+            try:
+                self.stop()
+            finally:
+                with self._lock:
+                    # Waiting for a group that refused the signal could block shutdown.
+                    processes = tuple(proc for proc, signalled in self._git.items() if signalled)
+                for proc in processes:
+                    proc.wait()
+                    self.forget(proc)
 
     def wait_for_model(self, proc: subprocess.Popen[bytes], left: Callable[[], float]) -> bool:
         """Wait on a process exit, a changing review clock, or the same stop as the Git workers."""
@@ -186,9 +196,14 @@ def kill_group(proc: subprocess.Popen[bytes], signum: signal.Signals = signal.SI
     except ProcessLookupError:
         pass
     except PermissionError:
-        # Darwin can report EPERM when the group is already dying.
-        if proc.poll() is None:
-            raise
+        if proc.poll() is not None:
+            return
+        # Darwin can hide a dying leader from getpgid before waitpid can reap it.
+        try:
+            os.getpgid(proc.pid)
+        except ProcessLookupError:
+            return
+        raise
 
 
 def start_git(
