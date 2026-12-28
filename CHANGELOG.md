@@ -512,6 +512,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Repeat reviews avoid copying an entire commit when Git converts the line endings or encoding of a few files.
+  Existing cached review graphs are rebuilt once.
 - Agent review JSON still reports deleted Go constants and variables that other files use, even after the same finding has appeared in the agent’s leads.
 - Reviews that recheck removed TypeScript members reuse cached graphs and read files directly from each revision, reducing the wait before the agent starts.
 - **After an edit, calls through a Python name that several files hand on lead where a full build has them.** With `try: from a import x`,
