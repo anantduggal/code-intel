@@ -124,18 +124,29 @@ class Shape(Enum):
     OTHER = "other"  # passed, assigned, an attribute, a type
 
 
-def search(root: Path, names: Sequence[str], files: Iterable[str] | None = None) -> list[Match]:
-    """Every whole-word match of any of ``names`` in the text files under ``root``, or in these ``files`` of it alone, in line order."""
+def search(
+    root: Path, names: Sequence[str], files: Iterable[str] | None = None, *, if_changed: tuple[list[int], Sequence[str]] | None = None
+) -> list[Match]:
+    """Every whole-word match of any of ``names`` in the text files under ``root``, or in these ``files`` of it alone, in line order.
+    ``if_changed``: the stamp that narrowed the search and the complete list of names to use if the open file no longer has it."""
     spelled = [n.encode() for n in names]
     out: list[Match] = []
     for rel in source_files(root) if files is None else files:
-        source = _read(f"{root}/{rel}")
+        path = f"{root}/{rel}"
+        asked, encoded = names, spelled
+        if if_changed is None:
+            source = _read(path)
+        else:
+            source, stamp = _read_with_stamp(path)
+            if stamp != if_changed[0]:
+                asked = if_changed[1]
+                encoded = [n.encode() for n in asked]
         if source is None:
-            out.extend(_in_big_file(root, rel, functools.partial(_each_whole, spelled)))
-        elif any(name in source for name in spelled):  # most files hold none: they are not decoded
+            out.extend(_in_big_file(root, rel, functools.partial(_each_whole, encoded)))
+        elif any(name in source for name in encoded):  # most files hold none: they are not decoded
             text = source.decode("utf-8", errors="replace")
             also = also_in_a_name(as_text_says(rel, text))
-            out.extend(_in_text(rel, text, ((at, name) for name in names for at in _words(text, name, also))))
+            out.extend(_in_text(rel, text, ((at, name) for name in asked for at in _words(text, name, also))))
     return out
 
 
@@ -216,9 +227,19 @@ def also_in_a_name(path: str) -> str:
     return "$" if os.path.splitext(path)[1] in _DOLLAR_IN_A_NAME else ""
 
 
+@functools.lru_cache(maxsize=64)
+def _alone(letter: str, also: str) -> re.Pattern[str]:
+    """A letter that is a word. It stands first in the pattern, so the search itself passes over whatever else has it in it."""
+    one, more = re.escape(letter), re.escape(also)
+    return re.compile(rf"{one}(?![\w{more}])(?<![\w{more}]{one})")
+
+
 def _words(text: str, name: str, also: str = "") -> Iterator[int]:
     """Where ``name`` stands as a whole word, as ``\b`` has it, and with ``also`` in a word; a plain search is much faster than one with a
     pattern."""
+    if len(name) == 1:  # it is in every line, and hardly ever a word
+        yield from (found.start() for found in _alone(name, also).finditer(text))
+        return
     at = text.find(name)
     while at != -1:
         end = at + len(name)
@@ -307,14 +328,20 @@ def _walk(root: Path) -> list[str]:
 
 def _read(path: str) -> bytes | None:
     """The bytes of a text file, none of a binary one (a NUL byte in its first 8 KiB). None when it is too big, or cannot be read now."""
+    return _read_with_stamp(path)[0]
+
+
+def _read_with_stamp(path: str) -> tuple[bytes | None, list[int] | None]:
+    """Use the stamp of the open file: the name on disk can have changed since the index chose it."""
     try:
         with open(path, "rb", buffering=0) as file:
-            data = file.read() if os.fstat(file.fileno()).st_size <= MAX_FILE_BYTES else None
+            info = os.fstat(file.fileno())
+            if info.st_size > MAX_FILE_BYTES:
+                return None, None
+            data = file.read()
     except OSError:
-        return None
-    if data is None:
-        return None
-    return b"" if b"\0" in data[:8192] else source_utf8(path, data)
+        return None, None
+    return b"" if b"\0" in data[:8192] else source_utf8(path, data), [info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
 # ------------------------------------------------------------------------------------------------ one line

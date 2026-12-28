@@ -6,15 +6,17 @@ import re
 import shutil
 import sqlite3
 import subprocess
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
+from code_intel.cli import cli
 from code_intel.db import GraphStore
 from code_intel.freshness import refresh
 from code_intel.freshness.revisions import resolve_graph
-from code_intel.skills import source, words
+from code_intel.skills import sites, source, words
 from code_intel.skills.sites import NO_MOUNTS, find_sites_of_each
 from code_intel.skills.words import Directory, files_that_can_hold
 from code_intel.tests.differential import Repo, build, stored_db_diff
@@ -31,7 +33,7 @@ FILES = {
     "src/lib.rs": "pub fn haul(x: i32) -> i32 { x }\npub fn van() -> i32 { haul(1) }\n",
     "README.md": "Ask `price` and addItem, then Weigh; haul is für später: größe.\n",
     "conf.yaml": "run: lib:price\n",
-    "notes.txt": "nothing here\n",
+    "notes.txt": "nothing here but _ and $\n",
     "größe.py": "def größe():\n    return 1\n\n\ndef misst():\n    return größe()\n",
     "bild.bin": "price\0\1\2",
     "quiet.py": "globals()['quiet'] = int\n",
@@ -55,7 +57,11 @@ NAMES = (
     "misst",
     "alone7",
     "nowhere",
+    "x",
+    "_",
 )
+# Outside TypeScript a lone $ has no index word, so all files are candidates for the text search.
+SEARCH_NAMES = (*NAMES, "$")
 
 Edit = Callable[[Repo], None]
 
@@ -122,7 +128,7 @@ def _in_all_files(root: Path, name: str) -> set[tuple[str, int, int]]:
 def _places(repo: Repo, names: Iterable[str]) -> dict[str, set[tuple[str, int, int]]]:
     with GraphStore(resolve_graph(_db(repo))) as store:
         store.init_db(read_only=True)
-        holding, unknown = files_that_can_hold(store, repo.path, NO_MOUNTS, set(names))
+        holding, unknown, _ = files_that_can_hold(store, repo.path, NO_MOUNTS, set(names))
         found = source.search(repo.path, sorted(names), sorted(unknown.union(*holding.values())))
     return {name: {(m.path, m.line, m.col) for m in found if m.name == name} for name in names}
 
@@ -145,7 +151,7 @@ def test_the_same_places_as_in_all_files(repo: Repo, monkeypatch: pytest.MonkeyP
     change(repo)
     if update:
         build(repo.path, _db(repo), incremental=True)
-    assert _places(repo, NAMES) == {name: _in_all_files(repo.path, name) for name in NAMES}
+    assert _places(repo, SEARCH_NAMES) == {name: _in_all_files(repo.path, name) for name in SEARCH_NAMES}
 
 
 @pytest.mark.parametrize("update", [False, True], ids=["by a build", "by an update"])
@@ -178,6 +184,70 @@ def test_only_the_files_that_hold_the_name_are_opened(repo: Repo, monkeypatch: p
     opened.clear()
     _places(repo, ["price"])
     assert "other/f4.py" not in opened and "other/f3.py" in opened
+
+
+def test_names_asked_for_together_have_the_files_that_each_has_alone(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(file_state, "CLOCK_TICK_NS", 0)
+    build(repo.path, _db(repo), incremental=False)
+
+    def holding(names: Iterable[str]) -> dict[str, set[str]]:
+        with GraphStore(resolve_graph(_db(repo))) as store:
+            store.init_db(read_only=True)
+            return files_that_can_hold(store, repo.path, NO_MOUNTS, {*names})[0]
+
+    together = holding(SEARCH_NAMES)
+    assert together == {name: holding([name])[name] for name in SEARCH_NAMES} and together["price"] and together["$"]
+
+
+def test_impact_looks_for_a_name_only_in_the_code_that_has_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its answer tells the lines without a link of a symbol and of its users. No line of docs is one, and `callers` counts those."""
+    monkeypatch.setattr(file_state, "CLOCK_TICK_NS", 0)
+    shop = Repo(tmp_path / "shop")
+    for path, text in {
+        "shop.py": "def price():\n    return 1\n",
+        "till.py": "import shop\n\n\ndef total():\n    return shop.price()\n",
+        "by_price.py": "def of(x):\n    return x.price\n",
+        "by_total.py": "def of(x):\n    return x.total\n",
+        "neither.py": "def other(x): return x.value\n",
+        "README.md": "Ask price, then total.\n",
+    }.items():
+        shop.write(path, text)
+    shop.commit("shop")
+    build(shop.path, _db(shop), incremental=False)
+    looked, search = set[tuple[str, str]](), source.search
+
+    def counted(
+        root: Path, names: Iterable[str], files: Iterable[str], *, if_changed: tuple[list[int], Sequence[str]] | None = None
+    ) -> list[source.Match]:
+        looked.update((path, name) for path in files for name in names)
+        return search(root, [*names], files, if_changed=if_changed)
+
+    def asked(command: str) -> str:
+        looked.clear()
+        told = CliRunner().invoke(cli, [command, "price", "--db", str(_db(shop)), "--repo", str(shop.path)], catch_exceptions=False)
+        assert told.exit_code == 0, told.output
+        return told.output
+
+    monkeypatch.setattr(sites, "search", counted)
+    told = asked("impact")
+    assert "by_price.py: 2" in told and "by_total.py: 2" in told and "README.md" not in told
+    assert looked == {("shop.py", "price"), ("till.py", "price"), ("till.py", "total"), ("by_price.py", "price"), ("by_total.py", "total")}
+    assert "README.md: 1" in asked("callers") and ("README.md", "price") in looked
+
+    read = source._read_with_stamp
+
+    def edit_before_read(path: str) -> tuple[bytes | None, list[int] | None]:
+        if path == str(shop.path / "by_price.py"):
+            shop.write("by_price.py", "def of(x):\n    return x.price\n\ndef more(x):\n    return x.total\n")
+        return read(path)
+
+    with monkeypatch.context() as during:
+        during.setattr(source, "_read_with_stamp", edit_before_read)
+        assert "by_price.py: 5" in asked("impact")
+
+    shop.write("neither.py", "def other(x): return x.total\n")
+    told = asked("impact")
+    assert "by_price.py: 5" in told and "neither.py: 1" in told
 
 
 def test_an_update_cuts_only_the_changed_files_into_words(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
