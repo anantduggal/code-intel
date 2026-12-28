@@ -315,6 +315,7 @@ class GraphStore:
         if self._conn is not None:
             self._conn.close()
         self._conn = None
+        self._held = None
         self._kept.clear()
 
     def __enter__(self) -> GraphStore:
