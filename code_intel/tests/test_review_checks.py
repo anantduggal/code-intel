@@ -82,15 +82,15 @@ def test_order_total():
 
 
 @pytest.fixture
-def shop(git_repo):
-    repo = git_repo("shop")
-    repo.write("pyproject.toml", PYPROJECT)
-    repo.write("shop/__init__.py", INIT)
-    repo.write("shop/pricing.py", PRICING)
-    repo.write("shop/orders.py", ORDERS)
-    repo.write("tests/test_orders.py", TESTS)
-    repo.commit("shop")
-    return repo
+def shop(committed_repo):
+    files = {
+        "pyproject.toml": PYPROJECT,
+        "shop/__init__.py": INIT,
+        "shop/pricing.py": PRICING,
+        "shop/orders.py": ORDERS,
+        "tests/test_orders.py": TESTS,
+    }
+    return committed_repo("shop", ("shop", files))
 
 
 def _change(repo, path: str, old: str, new: str) -> str:
@@ -446,7 +446,7 @@ EDITED = {  # what the line became, and whether it still uses the removed `rate`
 
 @pytest.mark.parametrize("caller", ["bill", "invoice"])
 @pytest.mark.parametrize(("ext", "what"), [(ext, what) for what, texts in EDITED.items() for ext in texts])
-def test_what_an_edited_line_says_beside_its_code_is_no_use(git_repo, ext, what, caller):
+def test_what_an_edited_line_says_beside_its_code_is_no_use(committed_repo, ext, what, caller):
     folder = "app" if ext != ".rs" else "src"
     build = {
         ".go": {"go.mod": "module app\n\ngo 1.24\n"},
@@ -455,12 +455,10 @@ def test_what_an_edited_line_says_beside_its_code_is_no_use(git_repo, ext, what,
     }
     names = {".java": ("Shop", "Bill")}.get(ext, ("shop", "bill"))
     shop, bill = (f"{folder}/{name}{ext}" for name in names)
-    repo = git_repo("edited")
     crate = {"Cargo.toml": '[package]\nname = "app"\nversion = "1.0.0"\n', "src/lib.rs": "mod shop;\nmod bill;\n"} if ext == ".rs" else {}
     text = BILLS[ext].replace("NAME", "bill")
-    for path, source in {**build.get(ext, {}), **crate, shop: SHOP[ext], bill: text.replace("HERE", CALL[ext])}.items():
-        repo.write(path, source)
-    repo.commit("before")
+    files = {**build.get(ext, {}), **crate, shop: SHOP[ext], bill: text.replace("HERE", CALL[ext])}
+    repo = committed_repo("edited", ("before", files))
     start = SHOP[ext].index(
         {
             ".py": "def other",
@@ -546,11 +544,10 @@ TAKEN_OVER = {
 @pytest.mark.parametrize("caller", ["bill", "invoice"])
 @pytest.mark.parametrize("more", ["", ", 1"], ids=["as it was", "edited"])
 @pytest.mark.parametrize("what", TAKEN_OVER)
-def test_a_name_that_another_thing_has_now_is_not_the_removed_one(git_repo, what, more, caller):
+def test_a_name_that_another_thing_has_now_is_not_the_removed_one(committed_repo, what, more, caller):
     ext, head, line, now, told = TAKEN_OVER[what]
     form = {".py": IN_PY, ".ts": IN_TS}[ext]
-    repo = git_repo("taken")
-    for path, text in {
+    files = {
         "pyproject.toml": PYPROJECT,
         "package.json": '{"name": "web", "dependencies": {"taxes": "1"}}\n',
         "tsconfig.json": "{}\n",
@@ -558,9 +555,8 @@ def test_a_name_that_another_thing_has_now_is_not_the_removed_one(git_repo, what
         f"app/shop{ext}": SHOP[ext],
         **({f"app/vat{ext}": SHOP[ext]} if "vat" in now else {}),
         f"app/bill{ext}": form.format(head, "bill", line.replace("X", "")),
-    }.items():
-        repo.write(path, text)
-    repo.commit("before")
+    }
+    repo = committed_repo("taken", ("before", files))
     repo.write(f"app/shop{ext}", SHOP[ext][SHOP[ext].index({".py": "def other", ".ts": "export function other"}[ext]) :])
     text = form.format(now, caller, line.replace("X", more))
     repo.write(f"app/bill{ext}", text)
@@ -615,20 +611,18 @@ INNER_GIVEN: dict[str, tuple[str, str, str, bool | str]] = {
 }
 
 
-def _lost_inside(git_repo, what: str, use: str, more: str = "", name: str = "bill", to: str = "app/bill.py") -> tuple[list, list]:
+def _lost_inside(committed_repo, what: str, use: str, more: str = "", name: str = "bill", to: str = "app/bill.py") -> tuple[list, list]:
     """The places told when the function in ``bill`` goes, which is called *name* afterwards and stands in *to*; and those that are lost."""
     top, was, now, lost = INNER_GIVEN[what]
     hid = top == "IMPORT"
     top = "from taxes import rate\n\n\n" if hid else top
     head, inner, rest = INNER[".py"]
-    repo = git_repo("given")
     long = "".join(f"    shop.add({n}, x)\n" for n in range(12))  # so that it is still the same one by its lines
     body = long + rest.replace("LINE", use)
     inner = was.replace("INNER", inner) if "INNER" in was else was + inner
     beside = {"app/bill.py": "\n\ndef first(x):\n    return [x, x + 1]\n", "app/other.py": "\n\ndef second(x):\n    return {x: x - 1}\n"}
-    for path, text in {"pyproject.toml": PYPROJECT, "app/__init__.py": "", "app/shop.py": SHOP[".py"], "app/more.py": "LIMIT = 3\n", **beside, "app/bill.py": top * hid + head + inner + body + beside["app/bill.py"]}.items():
-        repo.write(path, text)
-    repo.commit("before")
+    files = {"pyproject.toml": PYPROJECT, "app/__init__.py": "", "app/shop.py": SHOP[".py"], "app/more.py": "LIMIT = 3\n", **beside, "app/bill.py": top * hid + head + inner + body + beside["app/bill.py"]}
+    repo = committed_repo("given", ("before", files))
     if to == "app/other.py":
         repo.write("app/bill.py", beside["app/bill.py"].lstrip())
     elif to != "app/bill.py":
@@ -644,8 +638,8 @@ def _lost_inside(git_repo, what: str, use: str, more: str = "", name: str = "bil
 @pytest.mark.parametrize("use", ["rate(total)", "list(map(rate, [total]))"])
 @pytest.mark.parametrize("more", ["", "  # yes"], ids=["as it was", "edited"])
 @pytest.mark.parametrize("what", INNER_GIVEN)
-def test_a_function_inside_another_is_gone_only_where_nothing_new_gives_its_name(git_repo, what, more, use):
-    told, lost = _lost_inside(git_repo, what, use, more)
+def test_a_function_inside_another_is_gone_only_where_nothing_new_gives_its_name(committed_repo, what, more, use):
+    told, lost = _lost_inside(committed_repo, what, use, more)
     assert told == lost
 
 
@@ -655,8 +649,8 @@ def test_a_function_inside_another_is_gone_only_where_nothing_new_gives_its_name
     ids=["renamed", "moved to another file", "its file renamed", "both renamed"],
 )
 @pytest.mark.parametrize("what", INNER_GIVEN)
-def test_so_it_is_where_the_function_around_it_goes_elsewhere(git_repo, what, name, to):
-    told, lost = _lost_inside(git_repo, what, "rate(total)", name=name, to=to)
+def test_so_it_is_where_the_function_around_it_goes_elsewhere(committed_repo, what, name, to):
+    told, lost = _lost_inside(committed_repo, what, "rate(total)", name=name, to=to)
     assert told == lost
 
 
@@ -770,12 +764,10 @@ HANDED_OUT = {
 @pytest.mark.parametrize("touched", ["", "// a page\n"], ids=["the file as it was", "another line of it edited"])
 @pytest.mark.parametrize("more", ["", " + 1"], ids=["as it was", "edited"])
 @pytest.mark.parametrize("what", HANDED_OUT)
-def test_what_an_object_hands_out_is_told_when_it_is_gone(git_repo, what, more, touched):
+def test_what_an_object_hands_out_is_told_when_it_is_gone(committed_repo, what, more, touched):
     (before, after), page = HANDED_OUT[what]
-    repo = git_repo("web")
-    for path, text in {"tsconfig.json": "{}\n", "app/shop.tsx": before, "app/page.tsx": page.replace("X", "")}.items():
-        repo.write(path, text)
-    repo.commit("before")
+    files = {"tsconfig.json": "{}\n", "app/shop.tsx": before, "app/page.tsx": page.replace("X", "")}
+    repo = committed_repo("web", ("before", files))
     repo.write("app/shop.tsx", after)
     text = page.replace("X", more) + touched
     repo.write("app/page.tsx", text)
@@ -3125,7 +3117,7 @@ def test_checks_never_break_the_report(tmp_path):
     assert "did not run" in "\n".join(markdown_lines(report, lambda p, n: f"{p}:{n}"))
 
 
-def test_removed_row_is_not_listed_twice(shop):
+def test_removed_row_is_not_listed_twice():
     from code_intel.review.findings import _mark_covered
 
     report = {"findings": [{"rule": "removed-still-referenced", "symbol": "shop/pricing.py:round_price:Function"}],

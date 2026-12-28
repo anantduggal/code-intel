@@ -29,25 +29,27 @@ from code_intel.freshness.ask import up_to_date
 from code_intel.freshness.revisions import graph_dir, resolve_graph
 from code_intel.git_settings import for_reading
 from code_intel.skills import sites
-from code_intel.tests.differential import Repo, build, stored_db_diff
+from code_intel.tests.conftest import GitRepo as Repo
+from code_intel.tests.differential import build, stored_db_diff
 from code_intel.tests.hermetic_git import own_settings
 from pipeline import file_state, scan
 from pipeline.git_head import worktree_status
 
 
 @pytest.fixture
-def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Repo:
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, committed_repo) -> Repo:
     for name, folder in {"XDG_CACHE_HOME": "cache", "XDG_CONFIG_HOME": "config", "HOME": "home"}.items():
         (tmp_path / folder / "git").mkdir(parents=True)
         monkeypatch.setenv(name, str(tmp_path / folder))
     monkeypatch.delenv("GIT_CONFIG_GLOBAL")  # the user's own settings count here
     (tmp_path / "home/.gitconfig").write_text(own_settings("[user]\n\tname = t\n\temail = t@example.com\n[include]\n\tpath = more\n"))
     (tmp_path / "home/dotfiles").write_text("nothing\n")
-    repo = Repo(tmp_path / "repo")
-    repo.write(".gitignore", ".code-intel/\nout/\n*.log\n")
-    repo.write("shop/tax.py", "def rate():\n    return 1\n")
-    repo.write("tool/main.go", "package main\n\nfunc main() {}\n")
-    repo.commit("shop")
+    files = {
+        ".gitignore": ".code-intel/\nout/\n*.log\n",
+        "shop/tax.py": "def rate():\n    return 1\n",
+        "tool/main.go": "package main\n\nfunc main() {}\n",
+    }
+    repo = committed_repo("repo", ("shop", files))
     repo.write("logs/a.log", "")
     repo.write("out/made.py", "made = 1\n")
     (repo.path / "empty/inner").mkdir(parents=True)
@@ -351,10 +353,8 @@ def _asks(repo: Repo, by: str) -> Callable[[], set[str]]:
 
 
 @pytest.fixture
-def told(repo: Repo) -> Repo:
-    sub = Repo(repo.path.parent / "sub")
-    sub.write("a.md", "of a `rate`\n")
-    sub.commit("sub")
+def told(repo: Repo, committed_repo) -> Repo:
+    committed_repo("sub", ("sub", {"a.md": "of a `rate`\n"}))
     repo.write("shop/cart.py", "from shop.tax import rate\n\n\ndef total():\n    return rate()\n")
     repo.write("docs/ask.md", "Ask for the `rate`.\n")
     repo.write("docs/quiet.md", "nothing\n")

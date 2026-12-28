@@ -11,7 +11,6 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable
 from functools import cache
 from pathlib import Path
-from typing import Any
 
 import pytest
 from tree_sitter import Node, Parser
@@ -210,24 +209,38 @@ def test_every_kind_of_code_in_every_other(tmp_path: Path, ending: str) -> None:
     assert _without_a_caller(graph, ending, files) == []
 
 
+def _told(folder: Path, ending: str, code: str, first: str):
+    down = first.count("\n")
+    folder.mkdir()
+    graph = build_graph(folder, {f"kind.{ending}": first + code, "load.ts": "export function load(x: any) { return x }\n"})
+    here = [n for n in graph.iter_nodes() if n.file_path == f"kind.{ending}" and n.kind != NodeKind.FILE]
+    links = [(e, (e.metadata or {}).get("call_line")) for e in graph.iter_edges() if e.source_id.startswith("kind.")]
+    return {n.id: (n.kind, n.name, n.source, (n.start_line or 0) - down) for n in here}, Counter(
+        (e.source_id, e.target_id, e.type, line and line - down) for e, line in links
+    )
+
+
+@pytest.fixture(scope="module")
+def plain(tmp_path_factory: pytest.TempPathFactory):
+    """One independent build of the unprefixed file for each language."""
+
+    @cache
+    def build(ending: str):
+        lines = [
+            _numbered(line, i) for i, line in enumerate(lines[number % len(lines)] for number, lines in enumerate(_combinations(ending)))
+        ]
+        code = "\n".join(["import { load } from './load'", *([TYPES] if ending != "js" else []), *lines, DECLARED])
+        return code, _told(tmp_path_factory.mktemp("plain") / ending, ending, code, "")
+
+    return build
+
+
 @pytest.mark.parametrize("ending", LANGUAGES)
 @pytest.mark.parametrize("begins", ["\n\n", "\r\n", "\ufeff", "// a\n", "/* a\n b */\n", "#!/usr/bin/env node\n", "'use client'\n\n"])
-def test_a_file_begins_as_it_likes(tmp_path: Path, ending: str, begins: str) -> None:
+def test_a_file_begins_as_it_likes(tmp_path: Path, plain, ending: str, begins: str) -> None:
     """Each symbol keeps its text and each link its ends, only further down: a text that is taken from the first word on has other lines."""
-    lines = [_numbered(line, i) for i, line in enumerate(lines[number % len(lines)] for number, lines in enumerate(_combinations(ending)))]
-    code = "\n".join(["import { load } from './load'", *([TYPES] if ending != "js" else []), *lines, DECLARED])
-
-    def told(name: str, first: str) -> tuple[dict[str, tuple[Any, ...]], Counter[tuple[Any, ...]]]:
-        folder, down = tmp_path / name, first.count("\n")
-        folder.mkdir()
-        graph = build_graph(folder, {f"kind.{ending}": first + code, "load.ts": "export function load(x: any) { return x }\n"})
-        here = [n for n in graph.iter_nodes() if n.file_path == f"kind.{ending}" and n.kind != NodeKind.FILE]
-        links = [(e, (e.metadata or {}).get("call_line")) for e in graph.iter_edges() if e.source_id.startswith("kind.")]
-        return {n.id: (n.kind, n.name, n.source, (n.start_line or 0) - down) for n in here}, Counter(
-            (e.source_id, e.target_id, e.type, line and line - down) for e, line in links
-        )
-
-    assert told("begun", begins) == told("plain", "")
+    code, (symbols, links) = plain(ending)
+    assert _told(tmp_path / "begun", ending, code, begins) == (symbols.copy(), links.copy())
 
 
 def test_the_pieces_have_every_kind_of_the_grammar(tmp_path: Path) -> None:

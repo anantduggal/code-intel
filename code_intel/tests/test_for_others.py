@@ -79,19 +79,18 @@ class _Index:
 
 
 @pytest.fixture
-def shop(git_repo, monkeypatch):
+def shop(committed_repo, monkeypatch):
     """A shop whose login calls the total that the last commit changed."""
     monkeypatch.setenv("CODE_INTEL_EMBED_MODEL", "off")
     for key in for_others.UPLOAD_KEYS:
         monkeypatch.delenv(key, raising=False)
-    repo = git_repo("shop")
-    repo.write("shop/__init__.py", '"""The shop."""\n')
-    repo.write("shop/cart.py", CART.format(", key=None"))
-    repo.write("shop/login.py", LOGIN.format(""))
-    repo.write("shop/app.py", "from shop.login import start\n\n\ndef begin():\n    return start()\n")
-    repo.commit("start")
-    repo.write("shop/cart.py", CART.format(""))
-    repo.commit("the total takes no key")
+    start = {
+        "shop/__init__.py": '"""The shop."""\n',
+        "shop/cart.py": CART.format(", key=None"),
+        "shop/login.py": LOGIN.format(""),
+        "shop/app.py": "from shop.login import start\n\n\ndef begin():\n    return start()\n",
+    }
+    repo = committed_repo("shop", ("start", start), ("the total takes no key", {"shop/cart.py": CART.format("")}))
     monkeypatch.chdir(repo.path)
     return repo
 

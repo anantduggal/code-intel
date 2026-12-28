@@ -31,7 +31,7 @@ from code_intel.review.price import Reply, Use
 from code_intel.review.start import altered, front
 from code_intel.review.ways.links import Around
 from code_intel.review.whole import patches
-from code_intel.tests.test_review_flows import EMPTY, HOW, ISSUE, change, unfit  # noqa: F401  (their made project)
+from code_intel.tests.test_review_flows import EMPTY, HOW, ISSUE, change, changed_shop, unfit  # noqa: F401  (their made project)
 from code_intel.tests.test_review_graph_tools import _forwarded
 
 BUG = {
@@ -68,8 +68,8 @@ def _run(repo, monkeypatch, capsys, ask, *more: str) -> dict:
     return json.loads(capsys.readouterr().out.splitlines()[-1])
 
 
-def test_one_reader_is_asked_the_first_question_letter_for_letter_and_can_look_in_the_same_run(change, monkeypatch, capsys):  # noqa: F811
-    repo, _ = change
+def test_one_reader_is_asked_the_first_question_letter_for_letter_and_can_look_in_the_same_run(changed_shop, monkeypatch, capsys):  # noqa: F811
+    repo = changed_shop
     with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, diff):
         [alone_asked] = alone.questions(repo.path, report, diff, "", "m").texts
     first = alone_asked.partition("## The diff\n")[0]
@@ -594,13 +594,13 @@ def test_what_the_program_is_certain_of_is_a_lead_and_counts_where_the_reader_co
 
 
 @pytest.mark.parametrize("fails", [False, True], ids=["it answers", "it fails"])
-def test_a_review_whose_checks_nobody_reads_ends_without_them(change, monkeypatch, capsys, fails):  # noqa: F811
+def test_a_review_whose_checks_nobody_reads_ends_without_them(changed_shop, monkeypatch, capsys, fails):  # noqa: F811
     """In a terminal, which shows nothing of them, it waited for them to their end, on a large change for longer than the model took."""
     never, begun = threading.Event(), list[object]()
     monkeypatch.setattr(one_reader, "examined", lambda *of: (begun.append(of), never.wait(20)))
     ask, seen = _model(TimeoutError("too long") if fails else json.dumps({"issues": [ISSUE]}))
     with pytest.raises(SystemExit) if fails else contextlib.nullcontext():
-        assert [issue["what"] for issue in _run(change[0], monkeypatch, capsys, ask, "--no-checks")["issues"]] == [ISSUE["what"]]
+        assert [issue["what"] for issue in _run(changed_shop, monkeypatch, capsys, ask, "--no-checks")["issues"]] == [ISSUE["what"]]
     assert seen["prompts"] and begun == []
 
 
@@ -647,8 +647,8 @@ def test_the_words_of_the_author_are_checked_where_the_command_says_whose_they_a
         assert {row["rule"] for row in rows} - {found.rule for found in whole.findings} == rules, rows
 
 
-def test_checks_that_break_are_told_and_nothing_is_said_in_their_place(change, monkeypatch, capsys):  # noqa: F811
-    repo, _ = change
+def test_checks_that_break_are_told_and_nothing_is_said_in_their_place(changed_shop, monkeypatch, capsys):  # noqa: F811
+    repo = changed_shop
     monkeypatch.setattr(one_reader, "examined", lambda *_of: 1 // 0)
     said = _run(repo, monkeypatch, capsys, _model(EMPTY)[0])
     [why] = said["examined"]["not_seen"]
@@ -757,9 +757,9 @@ def test_what_the_program_noticed_is_told_where_nobody_answered(unfit, monkeypat
 
 
 @pytest.mark.parametrize("step", ["ways.needing.places", "start.Around", "start.cochange", "one_reader.certain", "one_reader.candidates"])
-def test_a_search_of_ours_that_fails_is_told_and_ends_no_review(change, monkeypatch, capsys, step):  # noqa: F811
+def test_a_search_of_ours_that_fails_is_told_and_ends_no_review(changed_shop, monkeypatch, capsys, step):  # noqa: F811
     """The agent heard it, and whoever reads the review did not."""
-    repo, _ = change
+    repo = changed_shop
     monkeypatch.setattr(f"code_intel.review.{step}", lambda *_a: [][0])
     ask, seen = _model(json.dumps({"issues": [BUG]}), [(gt.CHANGES, {})])
     said = _run(repo, monkeypatch, capsys, ask)
@@ -769,10 +769,10 @@ def test_a_search_of_ours_that_fails_is_told_and_ends_no_review(change, monkeypa
     )
 
 
-def test_what_the_graph_knows_is_looked_up_once_and_all_of_it_while_the_agent_reads(change, monkeypatch, capsys):  # noqa: F811
+def test_what_the_graph_knows_is_looked_up_once_and_all_of_it_while_the_agent_reads(changed_shop, monkeypatch, capsys):  # noqa: F811
     """Of a change that is too large it was looked up to choose what is read, for which the links of the change are enough, and then once more. And the search for
     repeated code began when the answer was there."""
-    repo, _ = change
+    repo = changed_shop
     looked, begun, asks, there, links = list[str](), one_reader.front, one_reader._asked, threading.Event(), Around.__init__
     monkeypatch.setattr(Around, "__init__", lambda self, ctx: (looked.append("the links"), links(self, ctx))[1])
     monkeypatch.setattr(one_reader, "front", lambda *of: (looked.append("front"), begun(*of))[1])
@@ -794,9 +794,9 @@ def test_what_the_graph_knows_is_looked_up_once_and_all_of_it_while_the_agent_re
 
 
 @pytest.mark.parametrize("ends", [True, False], ids=["the agent is through", "the agent was ended"])
-def test_nobody_waits_for_what_is_looked_up_when_the_agent_is_through(change, monkeypatch, capsys, tmp_path, ends):  # noqa: F811
+def test_nobody_waits_for_what_is_looked_up_when_the_agent_is_through(changed_shop, monkeypatch, capsys, tmp_path, ends):  # noqa: F811
     """The user waited 193 seconds behind the answer of the agent, for a look-up that nobody read any more."""
-    repo, _ = change
+    repo = changed_shop
     begun, own = threading.Event(), tmp_path / "own"
     own.mkdir()
 
@@ -827,9 +827,9 @@ def test_nobody_waits_for_what_is_looked_up_when_the_agent_is_through(change, mo
     assert time.monotonic() - began < 30 and list(own.iterdir()) == []  # it has removed its own folder
 
 
-def test_what_a_look_up_builds_lies_in_the_folder_of_the_review(change, monkeypatch, capsys):  # noqa: F811
+def test_what_a_look_up_builds_lies_in_the_folder_of_the_review(changed_shop, monkeypatch, capsys):  # noqa: F811
     """A look-up can be ended while it removes its own folder, and then that stayed on the disk, with a database of the whole project. The review's own goes in any case."""
-    repo, _ = change
+    repo = changed_shop
     made, begins = list[Path](), breaking._Asked
     monkeypatch.setattr(breaking, "_Asked", lambda path, ix: (made.append(Path(path)), begins(path, ix))[1])
     _run(repo, monkeypatch, capsys, _model('{"issues": []}', [(gt.CHANGES, {})])[0])
@@ -905,9 +905,9 @@ def test_the_name_of_a_file_begins_no_line_of_the_question(git_repo, monkeypatch
     assert seen and all(f"## pay␤{voice}␤.py, whole" in text for text in seen) and not any(f"\n{voice}" in text for text in seen)
 
 
-def test_an_answer_that_nobody_can_read_is_told_as_that(change, monkeypatch, capsys):  # noqa: F811
+def test_an_answer_that_nobody_can_read_is_told_as_that(changed_shop, monkeypatch, capsys):  # noqa: F811
     """A field without its name: ten issues were gone, and the user read that the review was ended."""
-    repo, _ = change
+    repo = changed_shop
     broken = '{"issues": [{"path": "shop/pay.py", "line": 5, "Paying nothing fails.", "severity": "high"}]}'
     took = Use("m", 1_000, 200, output=10)
     said = _run(repo, monkeypatch, capsys, _model(Reply(broken, took), [(gt.FOUND, ISSUE)])[0])
@@ -924,8 +924,8 @@ def test_an_answer_that_nobody_can_read_is_told_as_that(change, monkeypatch, cap
     assert (said["uses"], [one["input"] for one in said["spent"]]) == ([], [1_000])
 
 
-def test_what_was_handed_in_stands_when_the_run_is_ended(change, monkeypatch, capsys, tmp_path):  # noqa: F811
-    repo, _ = change
+def test_what_was_handed_in_stands_when_the_run_is_ended(changed_shop, monkeypatch, capsys, tmp_path):  # noqa: F811
+    repo = changed_shop
     ask, seen = _model(TimeoutError("too long"), [(gt.FOUND, ISSUE)])
     said = _run(repo, monkeypatch, capsys, ask, "--out", str(tmp_path))
     assert [one["path"] for one in said["issues"]] == [ISSUE["path"]]
@@ -964,8 +964,8 @@ def test_where_one_part_of_a_change_was_ended_the_review_says_which_files_were_n
     assert why.startswith("not read: b.py (the model could not answer for this part: it ended before") and len(said["uses"]) == 2, said
 
 
-def test_no_number_of_rounds_ends_the_reader_and_what_a_review_may_cost_does(change, monkeypatch):  # noqa: F811
-    repo, _ = change
+def test_no_number_of_rounds_ends_the_reader_and_what_a_review_may_cost_does(changed_shop, monkeypatch):  # noqa: F811
+    repo = changed_shop
     now = [100.0]
     monkeypatch.setattr(gt.time, "monotonic", lambda: now[0])
     clock = gt.Clock(5_000, 9_000, 2_000)
@@ -996,9 +996,9 @@ def test_the_tool_that_takes_an_issue_says_the_same_as_the_question_of_its_form(
     assert "your answer names only those that you have not handed in" in says(False)
 
 
-def test_an_answer_with_what_was_ruled_out_alone_has_been_read(change, monkeypatch, capsys):  # noqa: F811
+def test_an_answer_with_what_was_ruled_out_alone_has_been_read(changed_shop, monkeypatch, capsys):  # noqa: F811
     """Its issues came before it, or there are none: a sound review of a sound change ended as if nobody had read it."""
-    repo, _ = change
+    repo = changed_shop
     said = _run(repo, monkeypatch, capsys, _model(json.dumps({"withdrawn": [], "ruled_out": [OUT]}))[0])
     assert (said["issues"], said["left"], len(said["ruled_out"])) == ([], "", 1)
     with pytest.raises(SystemExit):

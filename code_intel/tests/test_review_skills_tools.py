@@ -47,5 +47,5 @@ def test_a_view_gives_one_symbols_lines_by_fact_id(svc):
         (lambda r: format_view(r, "HEAD~1..HEAD", "x", "fields"), "No view `fields` in this build. Views: callers, contract."),
     ],
 )
-def test_an_unknown_name_says_what_exists(svc, call, said):
-    assert call(svc.path).startswith(said)
+def test_an_unknown_name_says_what_exists(tmp_path, call, said):
+    assert call(tmp_path).startswith(said)

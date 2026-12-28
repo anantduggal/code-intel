@@ -22,7 +22,7 @@ from code_intel.review import flows, one_reader
 from code_intel.review import graph_tools as gt
 from code_intel.review.children import current
 from code_intel.review.flows import _late_questions
-from code_intel.tests.test_review_flows import change  # noqa: F401  (their made project)
+from code_intel.tests.test_review_flows import change, changed_shop  # noqa: F401  (their made project)
 from code_intel.tests.test_review_one_reader import BUG, _run
 
 LIST = "total (shop/cart.py:1) can raise now; relied on at shop/api.py:4\n" * 40
@@ -58,9 +58,10 @@ def agent(change, monkeypatch) -> Callable[..., Any]:  # noqa: F811
     return of
 
 
-def _ready(slow: _Slow) -> None:
-    slow.may_end.set()
-    time.sleep(0.3)
+def _ready(tools: gt.GraphTools, may_end: threading.Event) -> None:
+    may_end.set()
+    for question in tools._late[1]:
+        question.reply.result(timeout=5)
 
 
 def _left(tools: gt.GraphTools) -> int:
@@ -78,7 +79,7 @@ def test_what_came_too_late_goes_out_with_the_next_answer_once(agent) -> None:
         assert ask(gt.CHANGES).startswith("No answer within")
         before = ask("context", symbol="total")
         assert "raise ValueError('empty')" in before and LIST.strip() not in before
-        _ready(slow)
+        _ready(tools, slow.may_end)
         after = ask("context", symbol="pay")
         assert "def pay(" in after and after.count(LIST.strip()) == 1
         assert LIST.strip() not in ask("context", symbol="total")
@@ -89,7 +90,7 @@ def test_who_asks_again_by_the_same_words_gets_it_once(agent) -> None:
     slow = _Slow()
     with agent(slow) as (tools, ask):
         assert ask(gt.CHANGES).startswith("No answer within")
-        _ready(slow)
+        _ready(tools, slow.may_end)
         assert ask(gt.CHANGES).count(LIST.strip()) == 1
         assert LIST.strip() not in ask("context", symbol="total")
         assert _whole(tools)
@@ -103,7 +104,7 @@ def test_what_nobody_heard_is_paid_for_by_nobody(agent) -> None:
         paid = _left(tools)
     with agent(slow) as (tools, ask):
         ask(gt.CHANGES)
-        _ready(slow)
+        _ready(tools, slow.may_end)
         assert _left(tools) > paid + 500  # nothing has gone out
         ask(gt.FOUND, **BUG)
         assert paid - 60 < _left(tools) <= paid  # once, with its heading
@@ -114,17 +115,17 @@ def test_a_finding_that_is_handed_in_brings_it_too(agent) -> None:
     slow = _Slow()
     with agent(slow) as (tools, ask):
         ask(gt.CHANGES)
-        _ready(slow)
+        _ready(tools, slow.may_end)
         said = ask(gt.FOUND, **BUG)
         assert "Noted, 1 in all." in said and said.count(LIST.strip()) == 1 and _whole(tools)
 
 
 def test_with_little_room_the_late_answer_is_no_last_round(agent, monkeypatch) -> None:
     slow = _Slow()
-    monkeypatch.setattr(gt, "A_TURN", 0.05)
-    with agent(slow, gt.Clock(600, gt._TOO_LITTLE + 1_500, 1_000, flows.AGAIN)) as (_tools, ask):
+    monkeypatch.setattr(gt, "A_TURN", 0)
+    with agent(slow, gt.Clock(600, gt._TOO_LITTLE + 1_500, 1_000, flows.AGAIN)) as (tools, ask):
         ask(gt.CHANGES)
-        _ready(slow)
+        _ready(tools, slow.may_end)
         again = ask(gt.CHANGES)
         assert "relied on at shop/api.py:4" in again and "The next round of questions is the last one" in again
 
@@ -140,7 +141,7 @@ def test_beside_an_answer_that_fills_the_room_the_one_asked_for_first_has_its_sh
     slow = _Slow()
     with agent(slow, _fills_the_room(monkeypatch)) as (tools, ask):
         ask(gt.CHANGES)
-        _ready(slow)
+        _ready(tools, slow.may_end)
         said = ask("context", symbol="total")
         assert said.count(LIST.strip()) == 1 and said.count(gt._CUT) == 1 and _whole(tools)
         assert sum(call["chars"] for call in tools.asked[1]) == len(said)  # each length is counted once
@@ -151,7 +152,7 @@ def test_what_there_is_no_room_for_is_told_and_not_taken_for_given(agent, monkey
     with agent(slow, _fills_the_room(monkeypatch)) as (tools, ask):
         ask(gt.CHANGES)
         assert gt._CUT in ask("context", symbol="total")
-        _ready(slow)
+        _ready(tools, slow.may_end)
         assert ask(gt.FOUND, **BUG) == "Noted, 1 in all." and not _whole(tools)
 
 
@@ -160,7 +161,7 @@ def test_who_asks_again_when_there_is_no_room_is_refused_and_it_is_told(agent, m
     with agent(slow, _fills_the_room(monkeypatch)) as (tools, ask):
         ask(gt.CHANGES)
         ask("context", symbol="total")
-        _ready(slow)
+        _ready(tools, slow.may_end)
         assert ask(gt.CHANGES) == gt._WIDE_USED
         assert "with 1 question still open; it never got the answer to changes()" in _late_questions(tools.asked[1])
         tools._ends[1] = tools._turns[1] - 1
@@ -201,8 +202,7 @@ def test_a_name_beside_lines_is_told_when_there_was_room_for_the_lines_alone(age
     monkeypatch.setattr(gt, "_with_places", lambda *asked: (may_end.wait(30), places(*asked))[1])
     with agent(lambda: LIST) as (tools, ask):
         assert ask("context", symbol=["total", "shop/pay.py:1-3"]).startswith("No answer within")
-        may_end.set()
-        time.sleep(0.3)
+        _ready(tools, may_end)
         tools._given[1] = 59_000
         said = ask(gt.FOUND, **BUG)
         assert "shop/pay.py:1-3" in said and gt._CUT in said and not _whole(tools)
@@ -211,12 +211,11 @@ def test_a_name_beside_lines_is_told_when_there_was_room_for_the_lines_alone(age
 
 def test_who_asked_in_its_last_round_hears_it_though_it_may_ask_no_more(agent, monkeypatch) -> None:
     slow = _Slow()
-    monkeypatch.setattr(gt, "A_TURN", 0.05)
+    monkeypatch.setattr(gt, "A_TURN", 0)  # each successive question begins its own round
     with agent(slow, gt.Clock(600, gt._TOO_LITTLE + 900, 1_000, flows.AGAIN)) as (tools, ask):
         assert "The next round of questions is the last one" in ask("context", symbol="total")
-        time.sleep(0.1)
         assert ask(gt.CHANGES).startswith("No answer within")
-        _ready(slow)
+        _ready(tools, slow.may_end)
         said = ask("context", symbol="pay")
         assert said.startswith(tools.no_more) and said.count("relied on at shop/api.py:4") > 10
         assert "never got" not in _late_questions(tools.asked[1])
@@ -225,10 +224,10 @@ def test_who_asked_in_its_last_round_hears_it_though_it_may_ask_no_more(agent, m
 def test_what_the_others_found_is_not_lost_with_it(agent) -> None:
     slow, board = _Slow(), gt.Board()
     other = board.join()
-    with agent(slow, board=board) as (_tools, ask):
+    with agent(slow, board=board) as (tools, ask):
         board.add(other, BUG | {"what": "found by the other"})
         said = [ask(gt.CHANGES)]
-        _ready(slow)
+        _ready(tools, slow.may_end)
         said += [ask("context", symbol="total"), ask("context", symbol="pay")]
         assert sum("found by the other" in one for one in said) == 1
 
@@ -244,7 +243,7 @@ def test_two_that_come_late_go_out_together_each_by_its_name(agent, monkeypatch)
     monkeypatch.setattr(gt, "answer", waits)
     with agent(slow) as (tools, ask):
         assert ask(gt.CHANGES).startswith("No answer within") and ask("impact", symbol="total").startswith("No answer within")
-        _ready(slow)
+        _ready(tools, slow.may_end)
         said = ask("context", symbol="total")
         assert "=== changes()" in said and '=== impact(symbol="total")' in said and said.count(LIST.strip()) == 1 and _whole(tools)
 
@@ -253,7 +252,7 @@ def test_the_same_question_twice_at_one_moment_is_answered_once(agent) -> None:
     slow = _Slow()
     with agent(slow) as (tools, ask), ThreadPoolExecutor(2) as pool:
         assert all(said.startswith("No answer within") for said in pool.map(ask, [gt.CHANGES] * 2))
-        _ready(slow)
+        _ready(tools, slow.may_end)
         assert ask("context", symbol="total").count(LIST.strip()) == 1 and LIST.strip() not in ask("context", symbol="pay")
         assert _whole(tools)
 
@@ -274,8 +273,8 @@ def test_a_finding_alone_does_not_start_the_time_for_questions(agent) -> None:
         assert ask(gt.FOUND, **BUG) == "Noted, 1 in all." and tools.left(1) is None
 
 
-def test_a_review_that_ends_does_not_wait_for_a_late_answer_and_ends_its_git(change, monkeypatch, capsys) -> None:  # noqa: F811
-    repo, _ = change
+def test_a_review_that_ends_does_not_wait_for_a_late_answer_and_ends_its_git(changed_shop, monkeypatch, capsys) -> None:  # noqa: F811
+    repo = changed_shop
     monkeypatch.setattr(gt, "ANSWER_WITHIN", 0.3)
     begun = list[subprocess.Popen[bytes]]()
 
@@ -297,8 +296,8 @@ def test_a_review_that_ends_does_not_wait_for_a_late_answer_and_ends_its_git(cha
     assert any('impact(symbol="total")' in why for why in said["open"]), said["open"]
 
 
-def test_what_no_later_answer_brought_is_told_and_no_whole_review(change, monkeypatch, capsys) -> None:  # noqa: F811
-    repo, _ = change
+def test_what_no_later_answer_brought_is_told_and_no_whole_review(changed_shop, monkeypatch, capsys) -> None:  # noqa: F811
+    repo = changed_shop
     monkeypatch.setattr(gt, "ANSWER_WITHIN", 0.3)
     may_end, altered, runs, made = threading.Event(), one_reader.altered, list[one_reader.Run](), one_reader._run
 
@@ -337,13 +336,21 @@ def test_a_place_that_was_heard_of_stays_shown_when_another_answer_with_it_is_lo
     assert shown == sorted(gt.sites(heard[0]))  # and what the lost one alone had is not
 
 
-def test_who_goes_away_before_the_answer_leaves_no_traceback(agent, capfd) -> None:
+def test_who_goes_away_before_the_answer_leaves_no_traceback(agent, capfd, monkeypatch) -> None:
     slow = _Slow()
     with agent(slow) as (tools, ask):
+        queued = threading.Event()
+        wait_for = tools.wait_for
+
+        def enqueue(draw, question):
+            wait_for(draw, question)
+            question.reply.add_done_callback(lambda _: queued.set())
+
+        monkeypatch.setattr(tools, "wait_for", enqueue)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as gone:
             gone.connect(str(tools.socket))
             gone.sendall((json.dumps({"tool": gt.CHANGES, "args": {}, "draw": 1}) + "\n").encode())
-            time.sleep(0.1)
-        _ready(slow)
+        slow.may_end.set()
+        assert queued.wait(5)
         assert LIST.strip() in ask("context", symbol="total")  # it was not given, so it still comes
     assert "Traceback" not in capfd.readouterr().err

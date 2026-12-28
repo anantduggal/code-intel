@@ -352,3 +352,29 @@ def git_repo(tmp_path: Path) -> Callable[[str | GitRepo], GitRepo]:
         return GitRepo(tmp_path / name.path.name, template=name)
 
     return make
+
+
+_Commit = tuple[str, tuple[tuple[str, str], ...]]
+
+
+@pytest.fixture(scope="module")
+def _histories() -> dict[tuple[str, tuple[_Commit, ...]], GitRepo]:
+    return {}
+
+
+@pytest.fixture
+def committed_repo(git_template, git_repo, _histories):
+    """Copy a small history, built once per module for each sequence of commits and file contents."""
+
+    def make(name: str, *commits: tuple[str, dict[str, str]]) -> GitRepo:
+        key = name, tuple((message, tuple(files.items())) for message, files in commits)
+        if key not in _histories:
+            repo = git_template(name)
+            for message, files in commits:
+                for path, text in files.items():
+                    repo.write(path, text)
+                repo.commit(message)
+            _histories[key] = repo
+        return git_repo(_histories[key])
+
+    return make

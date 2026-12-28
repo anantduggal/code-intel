@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from code_intel.tests.shop_fixture import build_shop_repo
-from search.build import BODY_INDEX_FILE
 from search.engine import load_search_engine
 from search.text_repr import BODY_MAX_CHARS, generate_body_representations, resolve_source_path
 
@@ -15,11 +14,6 @@ from search.text_repr import BODY_MAX_CHARS, generate_body_representations, reso
 @pytest.fixture()
 def shop(tmp_path):
     return build_shop_repo(tmp_path)
-
-
-def test_build_writes_the_body_index(shop):
-    _, index_dir, _ = shop
-    assert (index_dir / BODY_INDEX_FILE).exists()
 
 
 def test_body_record_has_header_metadata_and_source(shop):

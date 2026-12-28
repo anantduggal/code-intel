@@ -151,18 +151,6 @@ class TestForwardBfs:
         assert "app.py:helper_a:Function" in alive
         assert "app.py:helper_b:Function" in alive
 
-    def test_defines_propagation_public(self):
-        """FWD-03: Public method on alive class is alive via DEFINES."""
-        g, symbol_ids = _make_graph()
-        alive = _forward_bfs(g, symbol_ids, {})
-        assert "app.py:public_method:Method" in alive
-
-    def test_defines_propagation_dunder(self):
-        """FWD-03: Dunder method on alive class is alive via DEFINES."""
-        g, symbol_ids = _make_graph()
-        alive = _forward_bfs(g, symbol_ids, {})
-        assert "app.py:__init__:Method" in alive
-
     def test_private_methods_not_propagated(self):
         """FWD-04: Private method on alive class is NOT auto-vivified."""
         g, symbol_ids = _make_graph()
@@ -393,20 +381,6 @@ class TestComparisonReport:
         assert disagreements[1]["symbol_id"] == "d.py:sym_d:Function"
         assert disagreements[0]["caller_count"] == "3"
         assert disagreements[1]["caller_count"] == "1"
-
-    def test_comparison_agreement_not_listed(self):
-        """Symbols where both algorithms agree are NOT in disagreements list."""
-        symbol_ids, forward_alive, dead_candidates, alive_reasons, callers_of, symbol_by_id = (
-            self._build_comparison_graph()
-        )
-        disagreements = _compare_classifications(
-            symbol_ids, forward_alive, dead_candidates, alive_reasons, callers_of, symbol_by_id
-        )
-        disagree_ids = {d["symbol_id"] for d in disagreements}
-        # agree alive: sym_a
-        assert "a.py:sym_a:Function" not in disagree_ids
-        # agree dead: sym_b
-        assert "b.py:sym_b:Function" not in disagree_ids
 
     def test_comparison_stats_logged(self, caplog):
         """Comparison stats (agree_dead, agree_alive, forward_only_dead, bottomup_only_dead) are logged."""

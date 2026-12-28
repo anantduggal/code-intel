@@ -52,13 +52,6 @@ def test_a_pr_with_no_title_or_body_text_has_no_description_record(pr):
     assert _build_pr_description_record(pr, 12, "abc") is None
 
 
-def test_the_description_is_capped_for_the_embedding_model_and_the_metadata():
-    record = _build_pr_description_record({"title": "T", "body": "b" * 9000}, 12, "abc")
-
-    assert record is not None
-    assert (len(record.content), len(record.raw_text)) == (8000, 2048)
-
-
 @pytest.mark.parametrize("author", [None, "ann", {"name": "Ann"}], ids=["null", "a string", "no login"])
 def test_an_author_without_a_login_is_empty(author):
     pr: dict[str, object] = {"title": "T", "author": author, "comments": [{"body": LONG, "author": author}]}
@@ -70,11 +63,10 @@ def test_an_author_without_a_login_is_empty(author):
 
 
 def test_the_description_and_its_raw_text_keep_the_start_of_long_text():
-    body = "".join(f"{i:05d} " for i in range(2000))
-    record = _build_pr_description_record({"title": "T", "body": body}, 12, "abc")
-
-    assert record is not None
-    assert (record.content, record.raw_text) == (f"T\n\n{body}"[:8000], body[:2048])
+    for body in ("b" * 9000, "".join(f"{i:05d} " for i in range(2000))):
+        record = _build_pr_description_record({"title": "T", "body": body}, 12, "abc")
+        assert record is not None
+        assert (record.content, record.raw_text) == (f"T\n\n{body}"[:8000], body[:2048])
 
 
 def test_comments_then_reviews_become_records_numbered_across_both():

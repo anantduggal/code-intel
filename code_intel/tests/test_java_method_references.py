@@ -110,15 +110,8 @@ def test_a_method_reference_is_a_call_through_its_receiver(calls) -> None:
 
 
 @needs_grammar
-def test_with_no_written_arguments_an_overloaded_name_links_nothing(calls) -> None:
-    """`pricer::price` names price(String) and price(int), and `Orders::new` two constructors: neither is guessed."""
-    from_each = {t for (s, t) in calls if s == EACH}
-    assert not any(t.startswith((SHOP + "Pricer.price", SHOP + "Orders.Orders")) for t in from_each)
-
-
-@needs_grammar
 def test_a_reference_to_a_type_the_repository_lacks_links_nothing(calls) -> None:
-    """`String::trim` is the JDK's, as `skus.forEach(..)` is: counted, never linked."""
+    """`String::trim` is the JDK's, as `skus.forEach(..)` is: counted, never linked. Neither overloaded pricer::price nor Orders::new is guessed."""
     assert {t for (s, t) in calls if s == EACH} == {
         SHOP + "Orders.add",
         SHOP + "Ledger.audit",
