@@ -226,3 +226,17 @@ def test_a_constructor_adding_a_member_keeps_existing_builders_compatible(tmp_pa
     use = "import { Box } from './lib';\nexport function use() { return new Box().name; }\n"
     _, report = _report(tmp_path, before, after, use, extension="ts")
     assert [(row["name"], row["tier"]) for row in report["outside_callers"] if row["name"] == "use"] == [("use", "uses_it")]
+
+
+@pytest.mark.parametrize("edit", ["body", "parameter", "rename"])
+def test_a_typescript_method_installation_keeps_its_outside_caller(tmp_path, edit):
+    before = "export class Box { tool: any; open(): any { this.tool = { run: (x: number) => x + 1 }; return this; } }\n"
+    after = {
+        "body": before.replace("x + 1", "x + 2"),
+        "parameter": before.replace("x: number", "x: number, y: number"),
+        "rename": before.replace("run:", "go:"),
+    }[edit]
+    use = "import { Box } from './lib';\nexport function use() { return new Box().open().tool.run(1); }\n"
+    path, _ = _report(tmp_path, before, after, use, extension="ts")
+    report = json.loads(_type(path, "pr", "--base", "HEAD~1", "--head", "HEAD", "--json"))
+    assert [(row["name"], row["tier"]) for row in report["outside_callers"] if row["name"] == "use"] == [("use", "uses_it")]

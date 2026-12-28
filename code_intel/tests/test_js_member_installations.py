@@ -151,6 +151,52 @@ def test_a_javascript_class_keeps_its_links_when_a_write_is_unresolved(tmp_path,
     assert {"lib.js:K:Class", "lib.js:K.run:Method"} <= calls
 
 
+def test_a_javascript_base_class_is_read_at_the_extends_clause(tmp_path):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"members"}',
+            "lib.js": "let K = class { run() { return 1 } };\n"
+            "class Before extends K {}\n"
+            "K = class { run() { return 2 } };\n"
+            "class After extends K {}\n"
+            "module.exports = { before: new Before(), after: new After() };\n",
+            "use.js": "const lib = require('./lib');\nexport function before() { return lib.before.run() }\n"
+            "export function after() { return lib.after.run() }\n",
+        },
+    )
+    bases = {(edge.source_id, edge.target_id) for edge in graph.get_edges(edge_type=EdgeType.EXTENDS)}
+    assert bases >= {("lib.js:Before:Class", "lib.js:K:Class"), ("lib.js:After:Class", "lib.js:K#2:Class")}
+    calls = {
+        (edge.source_id, edge.target_id)
+        for edge in graph.get_edges(edge_type=EdgeType.CALLS)
+        if edge.source_id.startswith("use.js:") and edge.target_id.endswith(".run:Method")
+    }
+    assert calls == {("use.js:before:Function", "lib.js:K.run:Method"), ("use.js:after:Function", "lib.js:K#2.run:Method")}
+
+
+@pytest.mark.parametrize(
+    "directive,publish,called",
+    [
+        ("", "{ function f() { return inner() } f(); }\nexports.run = f;", "inner"),
+        ("", "exports.run = f;\n{ function f() { return inner() } f(); }", "outer"),
+        ("'use strict';\n", "{ function f() { return inner() } f(); }\nexports.run = f;", "outer"),
+    ],
+)
+def test_the_export_observes_a_legacy_block_function_only_after_it_runs(tmp_path, directive, publish, called):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"members"}',
+            "lib.js": directive + "function outer() {}\nfunction inner() {}\nvar f = function () { return outer() };\n" + publish,
+            "use.js": "const lib = require('./lib');\nexport function page() { return lib.run(); }\n",
+        },
+    )
+    calls = graph.get_edges(edge_type=EdgeType.CALLS)
+    bodies = {edge.target_id for edge in calls if edge.source_id == "use.js:page:Function"}
+    assert f"lib.js:{called}:Function" in {edge.target_id for edge in calls if edge.source_id in bodies}
+
+
 def test_javascript_assignments_keep_types_from_an_imported_typescript_module(tmp_path):
     graph = build_graph(
         tmp_path,

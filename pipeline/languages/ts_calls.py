@@ -2193,8 +2193,22 @@ class TsCallTracer:
     def base_of(self, c: ClassInfo) -> ClassInfo | None:
         base = c.above
         if base is None and c.heritage is not None:
-            base = self.class_named(c.module, c.heritage) or self._made_base(c)
+            base = self.reassigned_class(c.module, c.heritage) if not c.shape else None
+            base = base or self.class_named(c.module, c.heritage) or self._made_base(c)
         return base.itself if base is not None and c.whose is not None else base
+
+    def reassigned_class(self, module: Module, ref: Any, walker: _Walker | None = None) -> ClassInfo | None:
+        """The definite class a JavaScript module binding holds at this construction or inheritance site."""
+        if module.typed or ref is None or ref.type != "identifier" or (name := _text(ref)) not in module.assigned or name not in module.classes:
+            return None
+        if self.scope_of(module, ref) is not None or (flow := self.flow(module, name, module.tree.root_node)) is None:
+            return None
+        # The class named by the original declaration is the binding's own value.
+        held = flow.at(ref)
+        if held is None or held == {Held("own")}:
+            return None
+        ty = (walker or _Walker(self, module)).held(flow, held)
+        return ty[1] if ty is not None and ty[0] == "static" else None
 
     def _made_base(self, c: ClassInfo) -> ClassInfo | None:
         """The class of any other expression behind ``extends``: ``extends walks(Animal)``, or a name for what that gave."""
@@ -4625,8 +4639,9 @@ class _Walker:
                 else:
                     b = self.tr.bind_reference(self.m, name) or self.tr.whole_module(self.m, name)
                     held = self.tr.held_by(b) if b is not None else None
-                    c = held[1].classes.get(held[2]) if held is not None else None
-                    target = held[1].decls.get(held[2]) if held is not None else None
+                    reassigned = self.tr.reassigned_class(self.m, name, self) if kind == EdgeType.EXTENDS and info is not None and not info.shape else None
+                    c = reassigned or (held[1].classes.get(held[2]) if held is not None else None)
+                    target = reassigned.node_id if reassigned is not None else held[1].decls.get(held[2]) if held is not None else None
                     if c is None and target is None and kind == EdgeType.EXTENDS and (c := self.class_value(name)) is not None:
                         target = c.node_id  # ``extends walks(Animal)``
                 used = self.tr.graph.get_node(target) if target not in (None, node_id) else None
@@ -6315,13 +6330,8 @@ class _Walker:
             local = self.here(ref)
             if local is not None:
                 return local[1] if local[0] == "static" else None
-            name = _text(ref)
-            if not self.m.typed and name in self.m.classes and (flow := self.tr.flow(self.m, name, self.m.tree.root_node)) is not None:
-                # A class declaration is the binding's own value before a write replaces it.
-                if (held := flow.at(ref)) is not None and held != {Held("own")}:
-                    ty = self.held(flow, held)
-                    if ty is not None and ty[0] == "static":
-                        return ty[1]
+            if (reassigned := self.tr.reassigned_class(self.m, ref, self)) is not None:
+                return reassigned
             c = self.tr.class_named(self.m, ref)
             if c is not None and c.node_id is not None:
                 self.node_of(self.tr.bind_module_name(self.m, _text(ref)))  # notes a second name

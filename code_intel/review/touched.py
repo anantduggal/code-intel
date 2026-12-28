@@ -558,12 +558,12 @@ class _File:
         spans = self.spans(n)
         if (body := self._member_body(n)) is not None:
             spans += self.spans(body)
-        # A TypeScript constructor is also affected when the code it gives its instances changes.
-        constructor = n.name == "constructor" and n.kind == NodeKind.METHOD and suffix(self.written) in TS
+        # TypeScript code that installs a member on its receiver is affected when the installed function changes.
+        may_install = n.kind in _RUNS and suffix(self.written) in TS
         members = [
             span
             for member in self.members[qual_of(n.id)]
-            if not (constructor and self._installs_on_receiver(member, n))
+            if not (may_install and self._installs_on_receiver(member, n))
             for span in self.spans(member)
         ]
         if _installed_accessor(n) and len(siblings := self.accessors[n.start_line, n.end_line]) > 1 and self.root is not None:
