@@ -984,10 +984,11 @@ class Selector:
     @cached_property
     def _record(self) -> Callable[[str], Any]:
         """The metadata of a file, by its path: all that the build noted of it, so it is decoded once for all of its tests."""
+        view = self.view  # The selector stores record. Capturing self would keep the whole view alive in a cycle.
 
         @functools.cache
         def record(path: str) -> Any:
-            held = self.view.field([file_id(path)], "metadata").get(file_id(path))
+            held = view.field([file_id(path)], "metadata").get(file_id(path))
             return json.loads(held) if isinstance(held, str) else held
 
         return record

@@ -264,10 +264,10 @@ def _build(db: str, repo: str, target: _Target, depth: int, checks: bool) -> tup
     from code_intel.pr.diff import DiffError
     from code_intel.pr.report import build_report
 
-    adapter = open_graph(db)
-    t0 = time.perf_counter()
     try:
-        report = build_report(adapter, repo, target.spec, depth=depth)
+        with open_graph(db) as adapter:
+            t0 = time.perf_counter()
+            report = build_report(adapter, repo, target.spec, depth=depth)
     except DiffError as exc:
         click.echo(f"Error: {exc}\n(fetch both commits: actions/checkout with fetch-depth: 0)", err=True)
         sys.exit(1)
@@ -470,9 +470,9 @@ def prepush(
         click.echo(f"Error: no merge base between {base} and HEAD{f' ({NO_COMMIT})' if no_commit_yet(repo) else ''}.", err=True)
         sys.exit(1)
     spec = merge_base if uncommitted else f"{merge_base}..HEAD"
-    adapter = open_graph(db)
     try:
-        report = build_report(adapter, repo, spec, depth=depth)
+        with open_graph(db) as adapter:
+            report = build_report(adapter, repo, spec, depth=depth)
     except DiffError as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(1)

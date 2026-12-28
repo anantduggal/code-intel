@@ -6,7 +6,9 @@ test covers event parsing -> merge-base diff -> report -> markdown -> create, th
 
 from __future__ import annotations
 
+import gc
 import json
+import weakref
 from collections.abc import Mapping
 
 import httpx
@@ -15,9 +17,11 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.db import GraphStore
+from code_intel.pr import commands
 from code_intel.pr.diff import DiffError
 from code_intel.pr.markdown import MARKER
 from code_intel.pr.report import build_report
+from code_intel.review import findings
 from code_intel.tests.review_fixture import build_head_db, git, make_shop_pr_repo
 
 
@@ -415,11 +419,45 @@ def _memory_views(monkeypatch) -> list:
     real = report.MemoryView
 
     def spy(graph):
-        made.append(graph)
-        return real(graph)
+        view = real(graph)
+        made.append(tuple(weakref.ref(item) for item in (view, next(iter(graph.iter_nodes())), next(iter(graph.iter_edges())))))
+        return view
 
     monkeypatch.setattr(report, "MemoryView", spy)
     return made
+
+
+@pytest.mark.parametrize("command", [("pr", "--head", "feature"), ("prepush", "--committed")], ids=["pr", "prepush"])
+def test_report_releases_its_graph_before_review(shop, monkeypatch, command):
+    root, db = shop
+    made = _memory_views(monkeypatch)
+    opened, alive = [], []
+    open_graph, attach = commands.open_graph, findings.attach
+
+    def record(path):
+        store = open_graph(path)
+        opened.append(store)  # A removed-name lookup can still reference the closed adapter.
+        return store
+
+    def review(*args, **kwargs):
+        (store,) = opened
+        (objects,) = made
+        alive.append((store._conn is not None, store._held is not None, *(ref() is not None for ref in objects)))
+        return attach(*args, **kwargs)
+
+    monkeypatch.setattr(commands, "open_graph", record)
+    monkeypatch.setattr(findings, "attach", review)
+    args = [*command, "--base", "main", "--db", str(db), "--repo", str(root), "--json"]
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        result = CliRunner().invoke(cli, args, catch_exceptions=False)
+    finally:
+        if enabled:
+            gc.enable()
+    assert result.exit_code == 0, result.output
+    assert alive == [(False, False, False, False, False)]  # database, rows, view, node and link
+    assert "verdict" in json.loads(result.stdout)["checks"]
 
 
 def test_the_selection_reads_the_graph_from_memory_and_picks_the_tests_the_database_picks(tmp_path, monkeypatch):
