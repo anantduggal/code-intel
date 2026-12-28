@@ -2177,6 +2177,8 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The agent's review of a large project asks its first question sooner.** While the two kept code graphs were loaded and indexed, Python's garbage
+  collector went through them again and again, though nothing of them could go before the review ended. It rests meanwhile now.
 - Reviews can finish while their temporary snapshot files are being removed.
 - **In a large project a review by Codex that you read in the terminal asks the model sooner.** Before, it first worked out which code of the whole
   project is not used, and only `--format json` and `--out` say that. Now it does so for these alone. A graph that is kept without it is finished
