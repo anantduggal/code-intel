@@ -512,6 +512,9 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A review by Codex on a Mac can no longer fail because one of its Git programs is just ending.** macOS refuses to stop a program that is ending: the
+  review then ended with an error, or, while another of its Git programs still ran, waited for it: for 16 minutes, after which its answer was lost, or for
+  5 seconds after Ctrl-C. A temporary folder could stay behind. A real refusal is still told, once the others have been ended.
 - A graph of a review that was made without the search for unused code says so also where the other side of the same review starts from it, and is
   completed for whoever asks for a whole one. Every command asks for both sides in the same way, so no review was wrong.
 - TypeScript reviews check known subtypes first after a member is removed, so they can start sooner when a linked subtype still provides it.
