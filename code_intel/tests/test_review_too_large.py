@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from code_intel.review import flows, one_reader, too_large
+from code_intel.review import flows, one_reader, too_large, users_outside
 from code_intel.review.code_view import in_the_change
 from code_intel.review.too_large import MOST_LINES, MOST_TOKENS, is_too_large, read_of
 from code_intel.review.ways.links import Around
@@ -56,6 +56,30 @@ def test_a_review_reads_two_thousand_changed_lines_and_names_what_it_does_not_re
         [said] = found.said()
         assert said.startswith(f"{found.lines:,} changed lines, more than one review can judge well: split it. Not read by the model: m")
         assert not graph or "def f2(x):" in found.text  # what other code uses goes first
+
+
+def test_counting_readers_keeps_the_same_large_diff_selection_without_rendering_users(git_repo, monkeypatch):
+    repo = git_repo("shop")
+    repo.write("a.py", "".join(_functions(8)))
+    repo.write("use.py", "from a import f6\n\ndef use():\n    return f6(1)\n")
+    repo.commit("before")
+    repo.write("a.py", "".join(_functions(8, 3)))
+    repo.commit("after")
+
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
+        ctx = report.context
+        assert ctx is not None
+        around = Around(ctx)
+        assert around.used
+
+        def no_source(*_args):
+            pytest.fail("Counting readers should not render a linked user's source")
+
+        monkeypatch.setattr(users_outside, "_code", no_source)
+        weights = too_large.reader_weights(ctx)
+        old = too_large._hangs_on(ctx, around)
+        assert weights == {path: kept for path, spans in old.items() if (kept := [(span, weight) for span, weight in spans if span])}
+        assert read_of(change, {}, 8, ctx, weights=weights) == read_of(change, {}, 8, ctx, around)
 
 
 def test_a_large_file_is_cut_before_a_definition_and_keeps_its_numbers(read):

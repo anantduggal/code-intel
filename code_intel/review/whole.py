@@ -1,7 +1,6 @@
 """The whole change for a model that reviews it: in one question where the model can hold it, else in as many as it takes.
 
-A question once held the first 60,000 characters of the diff and left the rest out, without a word. Now nothing that a person
-wrote is left out:
+The agent review picks the files in scope before it passes their diff to this planner:
 
 - **Room.** What a model holds stands in ``prices.toml`` (``context``). A share of it is for the change (:data:`SHARE`); the
   rest is for what the model looks up and writes.
@@ -49,6 +48,9 @@ class Patch:
 
     path: str
     text: str
+    old_path: str | None = field(default=None, compare=False, repr=False)
+    new_path: str | None = field(default=None, compare=False, repr=False)
+    has_textual_hunk: bool = field(default=False, compare=False, repr=False)
 
 
 @dataclass
@@ -77,7 +79,12 @@ def patches(diff: str) -> list[Patch]:
     """The files of a diff, in its order. Every line of a file's text starts with a sign, so this start is git's own."""
     texts = [t for t in re.split(r"(?m)^(?=diff --git )", diff) if t.strip()]
     files = [parse_unified(t).files for t in texts]
-    return [Patch((f[0].new_path or f[0].old_path or "") if f else "", t) for f, t in zip(files, texts, strict=True)]
+    return [
+        Patch(file.new_path or file.old_path or "", text, file.old_path, file.new_path, any(h.added or h.removed for h in file.hunks))
+        if (file := (parsed[0] if parsed else None)) is not None
+        else Patch("", text)
+        for parsed, text in zip(files, texts, strict=True)
+    ]
 
 
 def written_by_tools(repo: Path, head_sha: str, paths: list[str]) -> dict[str, str]:
@@ -102,10 +109,27 @@ def written_by_tools(repo: Path, head_sha: str, paths: list[str]) -> dict[str, s
     return out
 
 
-def split(repo: Path, head_sha: str, diff: str, size: int, opens_files: bool = False) -> Whole:
+def patch_attributes(repo: Path, base: str, head: str, files: Sequence[Patch]) -> tuple[dict[str, str], dict[str, str]]:
+    """Generated and lock names on each side of a move or deletion."""
+    before = written_by_tools(repo, base, [file.old_path for file in files if file.old_path and file.old_path != file.new_path])
+    after = written_by_tools(repo, head, [file.path for file in files])
+    return before, after
+
+
+def split(
+    repo: Path,
+    head_sha: str,
+    diff: str,
+    size: int,
+    opens_files: bool = False,
+    *,
+    tools: Mapping[str, str] | None = None,
+    describe: bool = True,
+) -> Whole:
     """*diff* in parts of at most *size* characters. *opens_files*: the model that gets them can read the repository."""
     files = patches(diff)
-    tools = written_by_tools(repo, head_sha, [f.path for f in files])
+    if tools is None:
+        tools = written_by_tools(repo, head_sha, [f.path for f in files])
     out = Whole()
     last = size  # the characters in the part that is being filled; full before the first one
     for file in files:
@@ -132,20 +156,35 @@ def split(repo: Path, head_sha: str, diff: str, size: int, opens_files: bool = F
         else:
             out.unread[file.path] = tools[file.path]
     out.others = (
-        [_others(files, tools, out, n, opens_files) for n in range(len(out.parts))] if len(out.parts) > 1 else [""] * len(out.parts)
+        [_others(files, tools, out, n, opens_files) for n in range(len(out.parts))]
+        if describe and len(out.parts) > 1
+        else [""] * len(out.parts)
     )
     return out
 
 
-def side_by_side(repo: Path, head_sha: str, diff: str, count: int, aside: Mapping[str, Mapping[str, int]], most: int) -> Whole:
+def side_by_side(
+    repo: Path,
+    head_sha: str,
+    diff: str,
+    count: int,
+    aside: Mapping[str, Mapping[str, int]],
+    most: int,
+    *,
+    tools: Mapping[str, str] | None = None,
+    describe: bool = True,
+    exact: bool = False,
+) -> Whole:
     """*diff* in at most *count* parts of about the same length, for as many readers who can open the project. Files that lie beside each other stay together, in git's
     order. *aside*: the files that belong to others, a test or a page of the docs, each with how much it has to do with each file: it goes where the code is that it
     is about, or else where there is most room. What no person wrote comes last, and only where a part has at most *most* characters with it."""
     files = patches(diff)
-    tools = written_by_tools(repo, head_sha, [f.path for f in files])
+    if tools is None:
+        tools = written_by_tools(repo, head_sha, [f.path for f in files])
     own = [f for f in files if f.path not in tools and f.path not in aside] or [f for f in files if f.path not in tools]
     size = sum(len(f.text) for f in own) // count + 1
-    while len(held := _filled(own, size)) > count:
+    edit_room = size if exact else None
+    while len(held := _filled(own, size, edit_room=edit_room)) > count:
         size += size // 20 + 1
     lengths = [sum(len(text) for _, text in part) for part in held]
     rest = sorted((f for f in files if f not in own), key=lambda f: (f.path in tools, -len(f.text)))
@@ -162,17 +201,39 @@ def side_by_side(repo: Path, head_sha: str, diff: str, count: int, aside: Mappin
     order = {file.path: n for n, file in enumerate(files)}
     for part in held:
         part.sort(key=lambda one: order[one[0]])  # the pieces of one file keep their order
+    if edit_room is not None:
+        _join_parts_without_textual_edits(held)
+    for part in held:
         out.parts.append("".join(text for _, text in part))
         out.paths.append(list(dict.fromkeys(path for path, _ in part)))
-    out.others = [_others(files, tools, out, n, True) for n in range(len(held))] if len(held) > 1 else [""] * len(held)
+    out.others = [_others(files, tools, out, n, True) for n in range(len(held))] if describe and len(held) > 1 else [""] * len(held)
     return out
 
 
-def _filled(files: Sequence[Patch], size: int) -> list[list[tuple[str, str]]]:
+def _has_textual_change(text: str) -> bool:
+    return any(file.has_textual_hunk for file in patches(text))
+
+
+def _join_parts_without_textual_edits(parts: list[list[tuple[str, str]]]) -> None:
+    """Keep metadata-only changes with the nearest part that has textual edits."""
+    combined: list[list[tuple[str, str]]] = []
+    leading: list[tuple[str, str]] = []
+    for part in parts:
+        if any(_has_textual_change(text) for _, text in part):
+            combined.append(leading + part)
+            leading = []
+        elif combined:
+            combined[-1].extend(part)
+        else:
+            leading.extend(part)
+    parts[:] = combined or ([leading] if leading else [])
+
+
+def _filled(files: Sequence[Patch], size: int, *, edit_room: int | None = None) -> list[list[tuple[str, str]]]:
     """The files in parts of at most *size* characters, one after the other; a file that is longer is cut. A single line that is longer stands whole."""
     out, last = list[list[tuple[str, str]]](), size
     for file in files:
-        for text in cut_file(file.text, size):
+        for text in cut_file(file.text, size, edit_room=edit_room):
             if last + len(text) > size:
                 out.append([])
                 last = 0
@@ -208,7 +269,7 @@ def lines_in(part: str, path: str) -> str:
     return f"{hunks[0][first]}-{last}" + (" as it was before" if gone else "")
 
 
-def _others(files: list[Patch], tools: dict[str, str], whole: Whole, n: int, opens_files: bool) -> str:
+def _others(files: list[Patch], tools: Mapping[str, str], whole: Whole, n: int, opens_files: bool) -> str:
     """What part *n* is told of the rest: every other file, how much of it changes, and at which definitions; and of a file
     that is cut, which of its lines the other parts hold."""
     paths = whole.paths
@@ -236,14 +297,14 @@ def _others(files: list[Patch], tools: dict[str, str], whole: Whole, n: int, ope
     return "\n".join(lines)
 
 
-def cut_file(text: str, size: int) -> list[str]:
+def cut_file(text: str, size: int, *, edit_room: int | None = None) -> list[str]:
     """One file's diff in pieces of at most *size* characters, each with the file's head: whole hunks, and a hunk that is longer than
     a piece cut before a definition."""
     if len(text) <= size:
         return [text]
     head, *hunks = re.split(r"(?m)^(?=@@ )", text)
     out, piece = [], head
-    for hunk in (part for h in hunks for part in _cut(h, max(size - len(head), 1))):
+    for hunk in (part for h in hunks for part in _cut(h, max(size - len(head), 1), edit_room=edit_room)):
         if piece != head and len(piece) + len(hunk) > size:
             out.append(piece)
             piece = head
@@ -261,7 +322,7 @@ def _as_hunk(old: int, new: int, place: str, rows: list[str]) -> str:
     return f"@@ -{old},{olds} +{new},{news} @@{place}\n" + "".join(rows)
 
 
-def _cut(hunk: str, size: int) -> list[str]:
+def _cut(hunk: str, size: int, *, edit_room: int | None = None) -> list[str]:
     """A hunk in hunks of at most *size* characters (a single longer line stays whole), with line numbers that are right."""
     first, *rows = _rows(hunk)
     m = HUNK.match(first)
@@ -271,11 +332,26 @@ def _cut(hunk: str, size: int) -> list[str]:
     while rows:
         place = "" if out else m[3]
         n = _best_cut(rows, size - len(f"@@ -{old},{len(rows)} +{new},{len(rows)} @@{place}\n"))  # as long as its first line can be
+        if edit_room is not None and n < len(rows):
+            n = _between_edits(rows, n, edit_room)
         taken, rows = rows[:n], rows[n:]
         out.append(_as_hunk(old, new, place, taken))
         old += sum(row[:1] in ("-", " ") for row in taken)
         new += sum(row[:1] in ("+", " ") for row in taken)
     return out
+
+
+def _between_edits(rows: list[str], cut: int, room: int) -> int:
+    """Keep a replacement together when it fits into one reader's share."""
+    if rows[cut].startswith("\\"):
+        cut += 1  # the no-newline marker belongs to the preceding row
+    first = end = cut
+    while first > 0 and rows[first - 1][:1] in ("-", "+", "\\"):
+        first -= 1
+    while end < len(rows) and rows[end][:1] in ("-", "+", "\\"):
+        end += 1
+    edit = rows[first:end]
+    return (first or end) if {"-", "+"} <= {row[:1] for row in edit} and sum(map(len, edit)) <= room else cut
 
 
 def _best_cut(rows: list[str], size: int) -> int:

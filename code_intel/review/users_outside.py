@@ -65,12 +65,26 @@ class UsedOutside:
     users: list[User]  # those in tests last; the sure ones first, then the nearest
 
 
-def users_outside(ctx: Context) -> list[UsedOutside]:
-    """Each changed symbol that something outside the change uses, the most used first, then by path."""
+def _outside_changes(ctx: Context) -> dict[str, str]:
     changed = dict(changed_ids(ctx)) | dict(_changed_values(ctx))
     changed |= {ctx.moved.get(sid) or ctx.renamed[sid]: change for sid, change in changed.items() if change in ("moved", "renamed")}
     for owner in _changed_in_their_fields(ctx, changed):
         del changed[owner]
+    return changed
+
+
+def head_used_outside(ctx: Context, targets: Collection[str]) -> set[str]:
+    """Which head definitions have a user outside the change, without reading user source."""
+    eligible = set(_outside_changes(ctx)) & ctx.hix.nodes.keys() & set(targets)
+    touched = ctx.diff.changed_paths()
+    return {
+        sid for sid, edges in _links(ctx.hix, eligible).items() if any(ctx.hix.file_of(edge.source_id) not in touched for edge in edges)
+    }
+
+
+def users_outside(ctx: Context) -> list[UsedOutside]:
+    """Each changed symbol that something outside the change uses, the most used first, then by path."""
+    changed = _outside_changes(ctx)
     now = _links(ctx.hix, {sid for sid in changed if sid in ctx.hix.nodes})
     gone = {sid for sid in changed if sid not in ctx.hix.nodes}
     before = _links(ctx.bix, gone)

@@ -18,7 +18,8 @@ from code_intel.constants import NodeKind
 from code_intel.repo_config import ConfigError, load_repo_config
 from code_intel.review.checks import is_test_path
 from code_intel.review.code_view import changed_in, in_the_change
-from code_intel.review.ways.links import block, has_parser
+from code_intel.review.users_outside import head_used_outside
+from code_intel.review.ways.links import Links, altered, block, has_parser
 from code_intel.review.whole import Patch, cut_file, patches
 from code_intel.review.written import said_in
 
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
 MOST_LINES = 2_000
 MOST_TOKENS = 40 * MOST_LINES  # of their text: a line of code has about ten, and one of a table or of packed code thousands
 _SMALL = 300  # characters: a file is not cut into smaller pieces
+SCOPE_EXCLUSION = "outside the review scope"
 
 
 def most_lines(repo: Path) -> int:
@@ -48,6 +50,7 @@ class Read:
     text: str
     lines: int = 0  # changed ones that somebody wrote
     unread: dict[str, str] = field(default_factory=dict)  # a file that is not in the text, or not all of it -> how much of it
+    excluded: dict[str, str] = field(default_factory=dict)  # a changed file outside the review scope -> its kind
 
     def said(self) -> list[str]:
         """What stands at the top of the review."""
@@ -59,30 +62,58 @@ class Read:
             f"{self.lines:,} changed lines, more than one review can judge well: split it. Not read by the model: {', '.join(files[:60])}{more}"
         ]
 
+    def scope_notes(self) -> list[str]:
+        """Intentional exclusions describe the review scope rather than an incomplete result."""
+        kinds: dict[str, list[str]] = defaultdict(list)
+        for path, kind in sorted(self.excluded.items()):
+            kinds[kind].append(path.replace("\n", "␤").replace("\r", "␍"))
+        notes = []
+        for kind, paths in sorted(kinds.items()):
+            count = len(paths)
+            names = ", ".join(paths[:5])
+            more = f" and {count - 5} more" if count > 5 else ""
+            files = f"a {kind} file" if count == 1 else f"{count} {kind} files"
+            notes.append(f"The review skipped {files} ({names}{more}).")
+        return notes
+
+    def scope_unread(self) -> dict[str, str]:
+        """The full list for the existing unread map in the JSON report."""
+        return {path: f"{SCOPE_EXCLUSION} ({kind} file)" for path, kind in sorted(self.excluded.items())}
+
 
 def is_too_large(change: str, tools: Mapping[str, str], most: int) -> bool:
     """*tools*: the files that no person wrote, and how we know (:func:`code_intel.review.whole.written_by_tools`)."""
     return _too_many([patch for patch in patches(change) if patch.path not in tools], most)
 
 
-def read_of(change: str, tools: Mapping[str, str], most: int, ctx: Context | None = None, links: Around | None = None) -> Read:
+def read_of(
+    change: str,
+    tools: Mapping[str, str],
+    most: int,
+    ctx: Context | None = None,
+    links: Around | None = None,
+    *,
+    scope_filtered: bool = False,
+    weights: Mapping[str, list[tuple[range, int]]] | None = None,
+) -> Read:
     """All of it, where that is not too much; else what most other code hangs on. Without a graph (*ctx*, *links*) nobody knows that: then git's order
     decides, tests last."""
-    out = dict(tools) | dict.fromkeys(_says_the_same(ctx, tools) if ctx is not None else (), "it says the same in another place or layout")
+    same = _says_the_same(ctx, tools) if ctx is not None and not scope_filtered else ()
+    out = dict(tools) | dict.fromkeys(same, "it says the same in another place or layout")
     written = [patch for patch in patches(change) if patch.path not in out]
     lines = sum(_lines(patch.text) for patch in written)
     if not _too_many(written, most):
         return Read(change, lines)
     pieces = [piece for patch in written for piece in _smaller(patch, max(most // 4, 1))]
-    hangs_on = _hangs_on(ctx, links) if ctx is not None and links is not None else {}
+    hangs_on = weights if weights is not None else _hangs_on(ctx, links) if ctx is not None and links is not None else {}
 
     def weight(piece: Patch) -> int:
         there = in_the_change(piece.text)[piece.path]
         return sum(many for span, many in hangs_on.get(piece.path, ()) if not there.isdisjoint(span))
 
-    weights = [weight(piece) for piece in pieces]
+    scores = [weight(piece) for piece in pieces]
     taken, left, room = set[int](), most, MOST_TOKENS
-    for n in sorted(range(len(pieces)), key=lambda n: (-weights[n], is_test_path(pieces[n].path), n)):
+    for n in sorted(range(len(pieces)), key=lambda n: (-scores[n], is_test_path(pieces[n].path), n)):
         if (many := _lines(pieces[n].text)) <= left and (size := estimate_tokens(pieces[n].text)) <= room:
             taken.add(n)
             left, room = left - many, room - size
@@ -115,15 +146,28 @@ def _smaller(patch: Patch, lines: int) -> list[Patch]:
     return out
 
 
-def _says_the_same(ctx: Context, known: Collection[str]) -> list[str]:
+def _says_the_same(ctx: Context, known: Collection[str], *, same_path_only: bool = False) -> list[str]:
     """The files that only moved, or were laid out in another way: their syntax trees are the same."""
     out = []
     for f in ctx.diff.files:
         if f.new_path is None or f.old_path is None or f.new_path in known or not has_parser(f.new_path):
             continue
+        if same_path_only and f.new_path != f.old_path:
+            continue
         before, after = ("\n".join(side.lines(path)) for side, path in ((ctx.base, f.old_path), (ctx.head, f.new_path)))
         if (tree := said_in(f.new_path, after)) is not None and tree == said_in(f.old_path, before):
             out.append(f.new_path)
+    return out
+
+
+def reader_weights(ctx: Context) -> Mapping[str, list[tuple[range, int]]]:
+    """The same selection weights as Around, before rendering any linked user."""
+    things = [(thing.node, lines) for thing in altered(ctx) if (lines := _span(ctx, thing))]
+    used = head_used_outside(ctx, {node.id for node, _ in things})
+    links = Links(ctx.hix)
+    out: defaultdict[str, list[tuple[range, int]]] = defaultdict(list)
+    for node, lines in things:
+        out[node.file_path].append((lines, len(links.users(node.id)) + (node.id in used)))
     return out
 
 

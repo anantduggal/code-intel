@@ -8,17 +8,36 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from functools import cached_property, partial
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
-from code_intel.advanced.budget import estimate_tokens
+from code_intel.advanced.budget import estimate_tokens_for_chars
 from code_intel.review import cited
 from code_intel.review.checks import is_test_path
 from code_intel.review.llm import _issue_row, issues_prompt
-from code_intel.review.whole import CHARS_PER_TOKEN, HUNK, Whole, patches, room, side_by_side, split, written_by_tools
+from code_intel.review.snapshot import tracked_at
+from code_intel.review.sources import WORKTREE, read_blob, read_listed
+from code_intel.review.whole import (
+    CHARS_PER_TOKEN,
+    HUNK,
+    LOCK_FILES,
+    Patch,
+    Whole,
+    _has_textual_change,
+    patches,
+    room,
+    side_by_side,
+    split,
+    written_by_tools,
+)
+from code_intel.skills.install import front_matter
 from pipeline.doc_paths import is_docs
+from pipeline.frameworks.context import language_for_path
+from pipeline.test_paths import is_python_test
+from pipeline.test_paths import is_test_path as is_language_test
 
 if TYPE_CHECKING:
     from code_intel.review.checks import Context
@@ -37,25 +56,163 @@ class Questions:
 ONE_READER, MOST_READERS = 22_000, 3
 
 
-def questions(repo: Path, report: Report, change: str, says: str, model: str) -> Questions:
+@dataclass
+class _ScopeFiles:
+    paths: Callable[[], Collection[str]]
+    source: Callable[[str], bytes | None]
+
+    @cached_property
+    def code_folders(self) -> set[str]:
+        folders: set[str] = set()
+        for path in self.paths():
+            folder = path.rpartition("/")[0]
+            if folder and folder not in folders and language_for_path(path) and not _is_test_change(path, tuple(folder.split("/"))):
+                folders.add(folder)
+        return folders
+
+
+def scope_files(repo: Path, report: Report) -> tuple[_ScopeFiles, _ScopeFiles]:
+    """Use the two reviewed versions' file lists and source, including when the graphs came from cache."""
+    if (ctx := report.context) is not None:
+        return _ScopeFiles(lambda: ctx.base.files, ctx.base.source), _ScopeFiles(lambda: ctx.head.files, ctx.head.source)
+
+    def at(sha: str) -> _ScopeFiles:
+        paths = partial(tracked_at, repo, sha)
+        if sha == WORKTREE:
+            files = frozenset(paths())
+            return _ScopeFiles(lambda: files, lambda name: read_listed(repo, name, files))
+        return _ScopeFiles(paths, partial(read_blob, repo, sha))
+
+    return at(report.base_sha), at(report.head_sha)
+
+
+def scoped_patches(
+    files: Sequence[Patch],
+    before: Mapping[str, str],
+    after: Mapping[str, str],
+    layout: Collection[str] = (),
+    *,
+    source: tuple[_ScopeFiles, _ScopeFiles] | None = None,
+) -> tuple[str, dict[str, str]]:
+    """A move stays in scope when either side belongs to the review."""
+    kept: list[Patch] = []
+    omitted: dict[str, str] = {}
+    base, head = source or (None, None)
+    for file in files:
+        new = _scope_reason(file.new_path, after, head) if file.new_path is not None else None
+        old = new
+        if file.old_path is not None and (file.old_path != file.new_path or (new == "documentation" and file.old_path.endswith(".md"))):
+            old = _scope_reason(file.old_path, before, base)
+        if file.old_path is None:
+            old = new
+        if file.new_path is None:
+            new = old
+        if old and new:
+            omitted[file.path] = new
+        elif file.old_path == file.new_path and file.path in layout:
+            omitted[file.path] = "layout-only"
+        else:
+            kept.append(file)
+    return ("".join(file.text for file in kept) if any(file.has_textual_hunk for file in kept) else ""), omitted
+
+
+def _scope_reason(name: str, tools: Mapping[str, str], side: _ScopeFiles | None = None) -> str | None:
+    path = PurePosixPath(name)
+    if path.name.lower() in LOCK_FILES:
+        return "lock"
+    if name in tools:
+        return "generated"
+    if path.suffix == ".snap" or "__snapshots__" in path.parts[:-1]:
+        return "test"
+    if path.suffix == ".md" and side is not None and not is_docs(path.stem.upper()):
+        folder = path.parent
+        if {"doc", "docs"}.isdisjoint(part.lower() for part in folder.parts) and (
+            str(folder) in side.code_folders or str(folder.parent) in side.code_folders
+        ):
+            return None
+        # The Agent Skills format uses both keys in its leading YAML block.
+        # https://agentskills.io/specification#frontmatter
+        raw = side.source(name) or b""
+        if raw.startswith((b"---\n", b"---\r\n")):
+            meta = front_matter(raw.decode("utf-8", errors="replace").replace("\r\n", "\n"))
+            if {"name", "description"} <= meta.keys():
+                return None
+    if path.suffix == ".mdx" or is_docs(path.stem if path.suffix == ".txt" else name):
+        return "documentation"
+    return "test" if _is_test_change(name, path.parts[:-1]) else None
+
+
+def _is_test_change(name: str, folders: tuple[str, ...]) -> bool:
+    language = language_for_path(name)
+    if language is None:
+        return any(folder in {"test", "tests", "__tests__", "testdata"} for folder in folders)
+    if "testdata" in folders:
+        return True
+    return is_python_test(name) if language == "python" else is_language_test(name)
+
+
+def questions(
+    repo: Path,
+    report: Report,
+    change: str,
+    says: str,
+    model: str,
+    *,
+    filtered: bool = False,
+    tools: Mapping[str, str] | None = None,
+    readers: int | None = None,
+) -> Questions:
     """*change*: the text of the diff. *says*: what its author writes about it. Below the diff stands of each changed file the code around
     what is changed (:func:`near_the_change`), for the agent can open the rest, and of a large change each agent gets a part. Where there is no graph to ask, the files
     stand there whole, the shortest first, as many as there is room for."""
-    whole = split(repo, report.head_sha, change, room(model))
-    out = _questions(repo, report, whole, says, model)
-    if (ctx := report.context) is None or len(out.texts) != 1:
-        return out
-    if not whole.unread.keys().isdisjoint(
-        whole.paths[0]
-    ):  # one line is longer than all that a question holds: one reader gets its beginning, and that is told
-        return out
-    tools = written_by_tools(repo, report.head_sha, whole.paths[0])  # that no person wrote is no work for one more reader
-    others = estimate_tokens(says + numbered("".join(file.text for file in patches(whole.parts[0]) if file.path in tools)))
-    count = min(math.ceil((estimate_tokens(out.texts[0]) - others) / ONE_READER), MOST_READERS)
+    if tools is None:
+        tools = written_by_tools(repo, report.head_sha, [file.path for file in patches(change)])
+    whole = split(repo, report.head_sha, change, room(model), tools=tools)
+    ctx = report.context
+    whole, around = _more_readers(repo, report, change, says, model, whole, tools, filtered=filtered)
+    if readers is not None and (len(whole.parts) != readers or any(not _has_textual_change(part) for part in whole.parts)):
+        aside = _aside(ctx) if ctx is not None else {}
+        divided = side_by_side(repo, report.head_sha, change, readers, aside, ONE_READER * CHARS_PER_TOKEN, tools=tools, exact=True)
+        if len(divided.parts) != 1 or len(whole.parts) != 1:
+            whole, around = divided, None
+    return _questions(repo, report, whole, says, model, filtered=filtered, tools=tools, around=around)
+
+
+def reader_count(repo: Path, report: Report, change: str, says: str, model: str, tools: Mapping[str, str]) -> int:
+    """Count the readers of today's unfiltered change without formatting any question."""
+    whole = split(repo, report.head_sha, change, room(model), tools=tools, describe=False)
+    whole, _ = _more_readers(repo, report, change, says, model, whole, tools, describe=False)
+    return len(whole.parts)
+
+
+def _more_readers(
+    repo: Path,
+    report: Report,
+    change: str,
+    says: str,
+    model: str,
+    whole: Whole,
+    tools: Mapping[str, str],
+    *,
+    filtered: bool = False,
+    describe: bool = True,
+) -> tuple[Whole, NearChange | None]:
+    if (ctx := report.context) is None or len(whole.parts) != 1 or not whole.unread.keys().isdisjoint(whole.paths[0]):
+        return whole, None
+    part = whole.parts[0]
+    shown = _numbered_size(part)
+    around = _near_plan(ctx, [path for path in whole.paths[0] if path not in tools], room(model) - shown)
+    # The formatter keeps one newline between the diff, optional part description, and the source around it.
+    others = whole.others[0]
+    question_size = len(_intro(says, filtered)) + shown + (len(others) + 1 if others else 0) + 1 + around.size
+    generated_size = _numbered_size("".join(file.text for file in patches(part) if file.path in tools))
+    tokens = estimate_tokens_for_chars(question_size) - estimate_tokens_for_chars(len(says) + generated_size)
+    count = min(math.ceil(tokens / ONE_READER), MOST_READERS)
     if count < 2:
-        return out
-    whole = side_by_side(repo, report.head_sha, change, count, _aside(ctx), ONE_READER * CHARS_PER_TOKEN)
-    return _questions(repo, report, whole, says, model)
+        return whole, around
+    return side_by_side(
+        repo, report.head_sha, change, count, _aside(ctx), ONE_READER * CHARS_PER_TOKEN, tools=tools, describe=describe
+    ), None
 
 
 def on_one_line(text: str, paths: Iterable[str]) -> str:
@@ -77,19 +234,44 @@ def _aside(ctx: Context) -> dict[str, dict[str, int]]:
     return {path: dict(found) for path, found in out.items()}
 
 
-def _questions(repo: Path, report: Report, whole: Whole, says: str, model: str) -> Questions:
-    lines_of = cited.sides(report, repo)
+def _intro(says: str, filtered: bool) -> str:
     said = f"{issues_prompt(facts=False, form='brief')}\n\n## What the author says\n{says.strip() or '(nothing)'}\n"
+    focus = (
+        "Review the code and settings changes below, with tests, documentation, lockfiles, and generated files left out.\n"
+        if filtered
+        else ""
+    )
+    return said + "\n## The diff\n" + focus
+
+
+def _questions(
+    repo: Path,
+    report: Report,
+    whole: Whole,
+    says: str,
+    model: str,
+    *,
+    filtered: bool = False,
+    tools: Mapping[str, str] | None = None,
+    around: NearChange | None = None,
+) -> Questions:
+    lines_of = cited.sides(report, repo)
+    intro = _intro(says, filtered)
     out = Questions([], whole)
-    tools = written_by_tools(repo, report.head_sha, [path for paths in whole.paths for path in paths])
+    if tools is None:
+        tools = written_by_tools(repo, report.head_sha, [path for paths in whole.paths for path in paths])
     for diff, paths, others in zip(whole.parts, whole.paths, whole.others, strict=True):
         shown = numbered(diff)
-        text = "\n".join([said, f"## The diff\n{shown}", *([others] if others else []), ""])
+        text = intro + shown + (f"\n{others}" if others else "") + "\n"
         if report.context is not None:
-            around = near_the_change(report.context, [path for path in paths if path not in tools], room(model) - len(shown))
-            out.texts.append(
-                text + (around if len(whole.parts) == 1 else "")
-            )  # who reads a part of a large change opens what he needs himself
+            if len(whole.parts) == 1:
+                plan = (
+                    around
+                    if around is not None
+                    else _near_plan(report.context, [path for path in paths if path not in tools], room(model) - len(shown))
+                )
+                text += plan.render()
+            out.texts.append(text)
             continue
         files = {path: _numbered(lines) for path in paths if path not in tools and _is_text(lines := lines_of("head", path))}
         left = room(model) - len(diff)
@@ -109,46 +291,93 @@ AROUND_TEXT = 12  # where no symbol of the graph is around, as in a settings fil
 MOST_AROUND = 100_000  # characters for all of it: the reader needs room to look
 
 
-def numbered(diff: str) -> str:
-    """The diff with the number of each line in front: in the new file, and with a b, as in an answer, in the old one."""
-    out, inside, old, new = list[str](), False, 0, 0
-    for row in diff.split("\n"):  # and at no other sign that a line of the project can hold
+def _numbering(diff: str) -> Iterator[tuple[str, str]]:
+    inside, old, new = False, 0, 0
+    for row in diff.split("\n"):
+        prefix = ""
         if hunk := HUNK.match(row):
             inside, old, new = True, int(hunk[1]), int(hunk[2])
         elif row.startswith("diff --git "):
             inside = False
         elif inside and row[:1] == "-":
-            row, old = f"-b{old} | {row[1:]}", old + 1
+            prefix, old = f"-b{old} | ", old + 1
         elif inside and row[:1] in ("+", " "):
-            row, old, new = f"{row[0]}{new} | {row[1:]}", old + (row[0] == " "), new + 1
-        out.append(row)
-    return "\n".join(out)
+            prefix, old, new = f"{row[0]}{new} | ", old + (row[0] == " "), new + 1
+        yield row, prefix
+
+
+def numbered(diff: str) -> str:
+    """The diff with the number of each line in front, with b for lines on the old side."""
+    return "\n".join(prefix + row[1:] if prefix else row for row, prefix in _numbering(diff))
+
+
+def _numbered_size(diff: str) -> int:
+    return sum(len(row) + (len(prefix) - 1 if prefix else 0) + 1 for row, prefix in _numbering(diff)) - 1
+
+
+@dataclass(frozen=True)
+class NearBlock:
+    header: str
+    lines: list[str]
+    numbers: list[int]
+    size: int
+
+    def render(self) -> str:
+        rows, last = list[str](), 0
+        for n in self.numbers:
+            if n > last + 1:
+                rows.append("...")
+            rows.append(f"{n} | {self.lines[n - 1]}")
+            last = n
+        if last < len(self.lines):
+            rows.append("...")
+        return self.header + "\n".join(rows) + "\n"
+
+
+@dataclass(frozen=True)
+class NearChange:
+    blocks: list[NearBlock]
+    missing: str
+
+    @property
+    def size(self) -> int:
+        return sum(block.size for block in self.blocks) + len(self.missing)
+
+    def render(self) -> str:
+        return "".join(block.render() for block in self.blocks) + self.missing
 
 
 def near_the_change(ctx: Context, paths: Sequence[str], most: int = MOST_AROUND) -> str:
-    """Of each of the changed files the functions that the change alters, as they are now, without what the diff shows already. The shortest first, as many as *most* characters
-    hold; the others are named."""
-    out, left = dict[str, str](), list[str]()
+    """The source around a diff, without the lines the diff already contains."""
+    return _near_plan(ctx, paths, most).render()
+
+
+def _near_plan(ctx: Context, paths: Sequence[str], most: int) -> NearChange:
+    """Select the source around a diff using the same character lengths used to render it."""
+    out: dict[str, NearBlock] = {}
+    changed = ctx.diff.by_new()
     for path in paths:
-        one = ctx.diff.by_new().get(path)
-        lines = ctx.hix.snap.lines(path) if one is not None and one.old_path is not None else []  # a new file stands in the diff, whole
+        one = changed.get(path)
+        lines = ctx.hix.snap.lines(path) if one is not None and one.old_path is not None else []
         if one is None or not _is_text(lines):
             continue
         in_diff = {n for hunk in one.hunks for n in range(hunk.new_start, hunk.new_start + hunk.new_len)}
         shown = {n for hunk in one.hunks for at in (hunk.added or (hunk.new_start,)) for n in _around(ctx, path, at) if 0 < n <= len(lines)}
         if shown <= in_diff:
             continue
-        rows, last = list[str](), 0
-        for n in sorted(shown):
-            rows += ["..."] * (n > last + 1) + [f"{n} | {lines[n - 1]}"]
-            last = n
-        out[path] = f"\n## {path}, the code around the change, after it\n" + "\n".join([*rows, *["..."] * (last < len(lines))]) + "\n"
-    held, most = 0, min(most, MOST_AROUND)
-    for path in sorted(out, key=lambda path: len(out[path])):
-        if (held := held + len(out[path])) > most:
-            left.append(path)
-    more = f"\n## No room for the code around the changes in\n{', '.join(path for path in out if path in left)}\n" if left else ""
-    return "".join(text for path, text in out.items() if path not in left) + more
+        numbers = sorted(shown)
+        header = f"\n## {path}, the code around the change, after it\n"
+        gaps = sum(n > last + 1 for last, n in zip([0, *numbers], numbers))
+        gaps += numbers[-1] < len(lines)
+        size = len(header) + sum(len(str(n)) + 4 + len(lines[n - 1]) for n in numbers) + gaps * len("...\n")
+        out[path] = NearBlock(header, lines, numbers, size)
+    held, cap = 0, min(most, MOST_AROUND)
+    left = set()
+    for path in sorted(out, key=lambda path: out[path].size):
+        if (held := held + out[path].size) > cap:
+            left.add(path)
+    missing = f"\n## No room for the code around the changes in\n{', '.join(path for path in out if path in left)}\n" if left else ""
+    return NearChange([block for path, block in out.items() if path not in left], missing)
 
 
 def _around(ctx: Context, path: str, line: int) -> Iterable[int]:

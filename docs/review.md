@@ -288,14 +288,24 @@ graph and is asked on every run.
   by a line that is there; what got no word stands in the notes. (A change of which a model can read no file, such as one long generated file, ends at once.) Where nothing was found
   around the change, a line says that no issue was found in the code checked there, or why none was checked; the JSON says how many places were looked at (`stats.with_graph`).
 
-  A large change, of more than about 22,000 tokens with the code around it, is read by two or three such agents side by side, each a part of it with the room of a whole review: files that lie
-  beside each other stay together, each test goes with the code that it calls, where there is room, and each agent hears which files the others have and may open them. It gets its part of the diff alone, and opens the code around it by itself. What two of them name in the same line is one issue, unless only one of them calls it older or gives it no grade.
-  Lock files and generated ones do not count for that. Each part may cost what a review of a small change may, about 0.40 dollars with gpt-6.2-sol at the standard speed, so a large change usually comes to about 1.20 at the most, and one with a very long text to more.
+  When a change includes code or settings, agent questions leave out changed tests, documentation, lockfiles, and files marked as generated.
+  A move stays in scope when either name is in scope, including code moved into a test folder.
+  Markdown stays in scope if it starts with `name` and `description` front matter, or shares its folder or the one above with non-test code below the repository root.
+  The nearby-code rule excludes pages under `doc` and `docs`. Standard names such as README and CHANGELOG are still documentation. The front matter follows the [Agent Skills format](https://agentskills.io/specification#frontmatter).
+  The review names up to five skipped files of each kind, then gives the remaining count. The JSON `unread` map lists every skipped file.
+  When the retained diff has no added or deleted lines, the review uses the original diff.
+  The whole change determines how many agents review it. Larger changes can get two or three agents, who divide the code and settings that remain.
+  The review uses fewer agents when the remaining edits cannot be divided that many ways. Each agent gets the room of a whole review.
+  Files in the same area stay together where possible. Each agent sees its part of the diff, can open the code around it, and hears which files the other parts cover.
+  What two of them name on the same line is one issue, unless only one calls it older or gives it no grade.
+  Each part may cost about $0.40 with gpt-6.2-sol at the standard speed, so a large change usually comes to about $1.20 at most.
+  A review with very long text may cost more.
 
-  A review with the graph reads at most 2,000 changed lines. Above that it says so first, asks you to split the change, reads the lines that most other code depends on,
-  names every file that it did not read, and calls itself `incomplete`. It ends with exit 0 as any other; with `--fail-on` it ends with 1 for what it
-  found, else with 2, for that gate does not open for what nobody read. Lock files, what your project marks as generated, and files that only
-  moved or have another layout do not count. `[review] most_lines` in `.code-intel.toml` sets another number.
+  A review with the graph reads at most 2,000 changed lines from the files in scope. Above that it asks you to split the change, reads the lines that most other
+  code depends on, names the files it could not fit, and calls itself `incomplete`. It ends with exit 0. With `--fail-on` it ends with 1 for what it
+  found or 2 for an incomplete review. A pure rename counts as zero textual lines. When a change exceeds the limit, files edited in place that
+  only changed layout are excluded before allocating readers and counted as layout-only in the scope note.
+  `[review] most_lines` in `.code-intel.toml` sets another number.
 
   Where the graph is not ready after 120 seconds, the review is the one without a graph, and a line says that the code around the change was not checked. Where it cannot be built, the
   same model reads the pull request with its changed files whole, and the review says that too. When no changed file is in a language that the graph reads, and with `--quick`, there is no graph and
