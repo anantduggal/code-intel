@@ -23,7 +23,7 @@ from pipeline.languages.ts_public_api import take_over_marks
 from pipeline.languages.ts_sends import take_over_notes
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import SourceFiles, is_ts, reads_its_own, source_files
-from pipeline.workspace_graph import FRONTEND, RepoGraph, WorkspaceGraph
+from pipeline.workspace_graph import FRONTEND, RepoGraph, WorkspaceGraph, _Move
 
 if TYPE_CHECKING:
     from code_intel.models import Node
@@ -129,6 +129,17 @@ def _join(rest: KnowledgeGraph, ts: KnowledgeGraph, ts_symtab: SymbolTable) -> t
     return joined.graph, joined.symtab
 
 
+def ts_file_paths(graph: KnowledgeGraph) -> set[str]:
+    """The paths frontend_files would see in ts_alone, without moving the symbols and links."""
+    mount = FRONTEND + "/"
+    move = _Move(mount, fold_frontend=False)
+    return {
+        path
+        for node in graph.iter_nodes()
+        if node.kind == NodeKind.FILE and _in_ts(node) and (path := move.path(node.file_path)).startswith(mount)
+    }
+
+
 def ts_alone(graph: KnowledgeGraph) -> KnowledgeGraph:
     """The repository's own TS/JS in ``graph`` as the TS stages build it: alone, under ``frontend/``. For an update, which
     gives it back with ``put_ts_back``. A link to something else (an endpoint) keeps the id it has."""
@@ -181,5 +192,9 @@ def put_ts_back(
 
 
 def _ts_nodes(graph: KnowledgeGraph) -> list[Node]:
+    return [n for n in graph.iter_nodes() if n.kind != NodeKind.FOLDER and _in_ts(n)]
+
+
+def _in_ts(node: Node) -> bool:
     """The files and symbols of the TS/JS. An endpoint and a request in it have an id of their own."""
-    return [n for n in graph.iter_nodes() if n.kind != NodeKind.FOLDER and is_ts(n) and n.id.startswith(f"{n.file_path}:")]
+    return is_ts(node) and node.id.startswith(f"{node.file_path}:")

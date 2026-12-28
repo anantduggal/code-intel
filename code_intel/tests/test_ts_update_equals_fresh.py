@@ -4,12 +4,15 @@ import json
 import re
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.constants import EdgeType
+from code_intel.freshness import refresh
+from code_intel.freshness.ask import up_to_date
 from code_intel.graph import KnowledgeGraph
 from code_intel.tests.differential import Repo, load, stored_db_diff
 from pipeline.invariants import diff_layer1
@@ -628,6 +631,24 @@ def test_an_update_reads_the_changed_file_and_those_that_import_it(tmp_path: Pat
     assert updated == fresh, sorted(set(updated) ^ set(fresh))
     # entry.ts says bill; pass.ts hands every name on, and shows nothing of its own. A second tree is read by what imports what.
     assert f"Cascade: {1 if layout == LAYOUTS[0] else 2} additional files" in log, log
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_a_question_after_an_edit_mounts_only_for_tracing(tmp_path: Path, layout: str) -> None:
+    repo = Repo(tmp_path / "web")
+    repo.write("frontend/price.ts", "export function bill() { return 1 }\n")
+    repo.write("tool", "#!/usr/bin/env node\nconsole.log(1)\n")
+    for n in range(12):
+        repo.write(f"src/pad{n}.ts", f"export const pad{n} = {n}\n")
+    repo.commit("base")
+    db, fresh = tmp_path / "kept/graph.db", tmp_path / "fresh/graph.db"
+    _build(repo, layout, db)
+    repo.write("frontend/price.ts", "export function price() { return 2 }\n")
+    with patch.object(refresh, "ts_alone", wraps=refresh.ts_alone) as mounted:
+        updated = up_to_date(db)
+    assert mounted.call_count == (1 if layout == "its own" else 0)
+    _build(repo, layout, fresh)
+    assert not stored_db_diff(updated, fresh)
 
 
 def test_python_and_typescript_of_one_repository(tmp_path: Path) -> None:
