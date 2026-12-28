@@ -2214,6 +2214,8 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- After an edit to a NestJS service, incremental builds can reuse the routes and framework entry points of unchanged files.
+  Existing graphs rebuild once to record the new information.
 - `code-intel pr` and `code-intel prepush` release the graph used to select tests
   before loading the graphs for review.
 - **Reviews reuse line numbers when checking references to removed names.** If several references appear in the same edited or renamed file,
