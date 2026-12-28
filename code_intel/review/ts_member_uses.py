@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -48,6 +48,7 @@ from pipeline.ts_parser import parse_file, unwrap_expression
 from pipeline.ts_scopes import member_key
 
 if TYPE_CHECKING:
+    from code_intel.models import Node as GraphNode
     from code_intel.review.checks import Context, Index
     from code_intel.review.linemap import FileDiff
 
@@ -191,25 +192,36 @@ class _MemberTracer(TsCallTracer):
         self.type_sources = type_sources
 
     @cached_property
+    def _project_type_nodes(self) -> dict[str, GraphNode]:
+        return {node.id: node for nodes in self.nodes_by_file.values() for node in nodes if node.kind in _TYPES}
+
+    def _project_type(self, type_id: str) -> ClassInfo | None:
+        node = self._project_type_nodes.get(type_id)
+        if node is None or (module := self.module(node.file_path)) is None:
+            return None
+        info = module.classes.get(node.name) or self.class_of(type_id)
+        return info if info is not None and _owner(self, info) == type_id else None
+
+    @cached_property
     def project_types(self) -> dict[str, ClassInfo]:
-        return {
-            node.id: info
-            for nodes in self.nodes_by_file.values()
-            for node in nodes
-            if node.kind in _TYPES
-            and (module := self.module(node.file_path)) is not None
-            and (info := module.classes.get(node.name) or self.class_of(node.id)) is not None
-            and _owner(self, info) == node.id
-        }
+        return {type_id: info for type_id in self._project_type_nodes if (info := self._project_type(type_id)) is not None}
+
+    @cached_property
+    def _linked_subtypes(self) -> dict[str, list[str]]:
+        derived: dict[str, list[str]] = defaultdict(list)
+        for kind in (EdgeType.EXTENDS, EdgeType.IMPLEMENTS):
+            for edge in self.graph.get_edges(kind):
+                if edge.source_id in self._project_type_nodes and edge.target_id in self._project_type_nodes:
+                    derived[edge.target_id].append(edge.source_id)
+        return derived
 
     @cached_property
     def derived_types(self) -> dict[str, set[str]]:
-        derived: dict[str, set[str]] = defaultdict(set)
-        for kind in (EdgeType.EXTENDS, EdgeType.IMPLEMENTS):
-            for edge in self.graph.get_edges(kind):
-                if edge.source_id in self.project_types and edge.target_id in self.project_types:
-                    derived[edge.target_id].add(edge.source_id)
-        return derived
+        return {
+            type_id: {child for child in children if child in self.project_types}
+            for type_id, children in self._linked_subtypes.items()
+            if type_id in self.project_types
+        }
 
     @cached_property
     def additional_types(self) -> set[ClassInfo]:
@@ -232,6 +244,8 @@ class _MemberTracer(TsCallTracer):
 
     def _subtype_may_supply(self, base: ClassInfo, side: str, member: str) -> bool:
         base_id = _owner(self, base)
+        if base_id is not None and self._linked_subtype_may_supply(base_id, side, member):
+            return True
         known = {base_id} if base_id is not None else set()
         todo = list(self.derived_types.get(base_id, ())) if base_id is not None else []
         while todo:
@@ -251,6 +265,25 @@ class _MemberTracer(TsCallTracer):
             and any(self.is_one(other, parent) or self._declares_implementation(other, parent) for parent in bases)
             for other in self.additional_types
         )
+
+    def _linked_subtype_may_supply(self, base_id: str, side: str, member: str) -> bool:
+        """Look at the nearest linked types before considering the rest of the project."""
+        children = self._linked_subtypes.get(base_id)
+        if not children or self._project_type(base_id) is None:
+            return False
+        seen = {base_id}
+        pending = deque(children)
+        while pending:
+            type_id = pending.popleft()
+            if type_id in seen:
+                continue
+            seen.add(type_id)
+            if (info := self._project_type(type_id)) is None:
+                continue
+            if self.has_member(info.side(side), member) is not False:
+                return True
+            pending.extend(self._linked_subtypes.get(type_id, ()))
+        return False
 
     def _declares_implementation(self, other: ClassInfo, parent: ClassInfo) -> bool:
         """A source-only declaration has no IMPLEMENTS edge in the graph."""

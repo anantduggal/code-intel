@@ -4,10 +4,11 @@ from pathlib import Path
 
 import pytest
 
-from code_intel.review import graph_tools
+from code_intel.review import graph_tools, ts_member_uses
 from code_intel.review.engine import review, review_snapshots
 from code_intel.review.linemap import git_diff
 from code_intel.review.snapshot import SnapshotBuilder
+from code_intel.review.sources import SnapshotFiles
 from code_intel.review.start import altered, front
 from code_intel.tests.graph_fixture import write_repo
 from code_intel.tests.review_fixture import git
@@ -429,6 +430,84 @@ def test_another_project_type_built_on_the_receiver_can_keep_the_member(tmp_path
     [finding] = [f for f in report.findings if f.rule == "removed-still-referenced"]
     assert finding.severity == "warning"
     assert finding.facts["may_be"] == ["pay.ts:3"]
+
+
+@pytest.mark.parametrize("unrelated", [50, 100])
+def test_linked_subtype_recheck_reads_only_its_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unrelated: int) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": "export interface Order { id: number; total(): number }\n",
+            "own.ts": 'import { Order } from "./order";\nexport class Own implements Order { id = 1; total() { return 2; } }\n',
+            "use.ts": 'import { Order } from "./order";\nexport function pay(order: Order) { return order.total(); }\n',
+            **{f"far{i}.ts": f"export class Far{i} {{ value() {{ return {i}; }} }}\n" for i in range(unrelated)},
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text("export interface Order { id: number; sum(): number }\n", encoding="utf-8")
+    git(root, "commit", "-qam", "rename the interface member")
+    cache = tmp_path / "cache"
+    before = review(root, "HEAD~1..HEAD", cache_dir=cache)
+
+    opened: list[set[str]] = []
+    active: set[str] | None = None
+    source = SnapshotFiles.source
+    ask = ts_member_uses._MemberTracer._subtype_may_supply
+
+    def read_file(files: SnapshotFiles, path: str) -> bytes | None:
+        if active is not None:
+            active.add(path)
+        return source(files, path)
+
+    def ask_and_count(tracer, base, side, member):
+        nonlocal active
+        opened_here: set[str] = set()
+        active = opened_here
+        try:
+            return ask(tracer, base, side, member)
+        finally:
+            opened.append(opened_here)
+            active = None
+
+    monkeypatch.setattr(SnapshotFiles, "source", read_file)
+    monkeypatch.setattr(ts_member_uses._MemberTracer, "_subtype_may_supply", ask_and_count)
+    after = review(root, "HEAD~1..HEAD", cache_dir=cache)
+    assert [f.to_dict() for f in after.findings] == [f.to_dict() for f in before.findings]
+    assert opened == [{"own.ts"}]
+
+
+def test_linked_subtype_recheck_cannot_cross_an_unread_type(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": "export interface Order { id: string; total: number }\n",
+            "middle.ts": 'import { Order } from "./order";\nexport abstract class Middle implements Order { id = ""; }\n',
+            "leaf.ts": 'import { Middle } from "./middle";\nexport class Leaf extends Middle { total = 2; }\n',
+            "pay.ts": USER,
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text("export interface Order { id: string }\n", encoding="utf-8")
+    git(root, "commit", "-qam", "remove the interface member")
+    cache = tmp_path / "cache"
+    review(root, "HEAD~1..HEAD", cache_dir=cache)
+
+    module = ts_member_uses._MemberTracer.module
+    ask = ts_member_uses._MemberTracer._subtype_may_supply
+    answers: list[bool] = []
+
+    def hide_middle(tracer, path):
+        return None if path == "middle.ts" else module(tracer, path)
+
+    def ask_and_record(tracer, base, side, member):
+        answer = ask(tracer, base, side, member)
+        answers.append(answer)
+        return answer
+
+    monkeypatch.setattr(ts_member_uses._MemberTracer, "module", hide_middle)
+    monkeypatch.setattr(ts_member_uses._MemberTracer, "_subtype_may_supply", ask_and_record)
+    review(root, "HEAD~1..HEAD", cache_dir=cache)
+    assert answers == [False]
 
 
 def test_a_file_cue_keeps_an_existing_method_error(tmp_path: Path) -> None:
