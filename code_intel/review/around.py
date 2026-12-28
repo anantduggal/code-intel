@@ -78,7 +78,7 @@ class Found(NamedTuple):
     repeated_code: tuple[Candidate, ...] = ()
     meant: tuple[Accepted, ...] = ()  # what the author did on purpose, with their words: listed apart, and a gate counts it
     examined: dict[str, Any] | None = (
-        None  # what the checks and the graph say of the change, for the JSON; None: there was no graph, or a check broke
+        None  # what the checks and the graph say of the change, for the JSON; None: there was no graph, a check broke, or nobody reads it
     )
     unanswered: tuple[Issue, ...] = ()  # what the graph is certain of and the model gave no answer to: a gate counts it
 
@@ -104,9 +104,11 @@ class Around:
         checks_only: bool = False,
         *,
         refresh: bool = False,
+        with_checks: bool = True,
     ) -> Around:
         """*says*: what the author writes about the change. *source*: where that stands, if it is to be checked against the change. *rules_off*: the rules
-        whose findings the agent does not get to check. *checks_only*: ask nobody, for :meth:`checks`."""
+        whose findings the agent does not get to check. *checks_only*: ask nobody, for :meth:`checks`. *with_checks*: somebody reads what
+        they say, so they run beside the agent, too, and the answer waits for them."""
         at = kept_answer.key(repo, report, model, says, rules_off=rules_off) if cache is not None and not checks_only else None
         if cache is not None and at is not None and not refresh:
             if (kept := kept_answer.read(repo, cache, at.name)) is not None:
@@ -116,6 +118,7 @@ class Around:
         words.flush()
         more = [*([f"--source={source}"] if source is not None else []), *(f"--rules-off={rule}" for rule in rules_off)]
         more += ["--checks-only"] if checks_only else []
+        more += [] if with_checks else ["--no-checks"]
         running = cls([*_command(repo, report, model, cache, Path(words.name)), *more], model, words)
         if cache is not None and at is not None:
 
