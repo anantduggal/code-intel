@@ -148,6 +148,7 @@ class RawCall:
     local_defs: dict[str, str] | None = None  # Nested defs and classes visible from the caller: name -> node
     on_own: bool = False  # The receiver is proven to be the method's own object, or its class (``_own_object``)
     at: tuple[int, int] | None = None  # The place of the called name: line from 1, column from 0 in bytes
+    value_at: tuple[int, int] | None = None  # The place of the value, for a method that Python itself calls on it: no name is written there
     span: Span | None = None  # The whole call expression; of an attribute that is taken without a call, its own (``x.run``)
     unread: bool = False  # Our rules cannot tell what it is called on (``(a or b).run()``): only a checker can
     for_def: str | None = None  # The def or class whose decorators or header the call is in: it runs with that statement
@@ -1894,7 +1895,7 @@ def _hint_read_at(hint: tuple[str, str], names: Collection[str], line: int) -> t
         return how, _GIVEN.join([again(packed), *map("".join, handed)])
     if how in ("elem", "falsy", "lambda") or how in _STEPLESS:
         return how, again(text)
-    if how == "item" or how in ("attr_of", "returns_of"):
+    if how in ("item", "item_of", "attr_of", "returns_of"):
         step, _, base = text.partition("|")
         return how, f"{step}|{again(base)}"
     if how == "not_instance":
@@ -2249,9 +2250,9 @@ def _or_written(value: tuple[str, str] | None, written: tuple[str, str]) -> tupl
 def _hints_there(func_ts: Any, rebound: dict[str, _Rebound], raw: RawCall) -> dict[str, tuple[str, str]]:
     """The hints of the names in ``rebound`` that the expression around one call has, at its place: where the method was taken for ``run``
     after ``run = x.run``, and at each place that may have taken it."""
-    if raw.at is None:
+    if (place := raw.at or raw.value_at) is None:
         return {}
-    found = [_hints_around(func_ts, rebound, at) for at in (raw.at, *raw.also_at)]
+    found = [_hints_around(func_ts, rebound, at) for at in (place, *raw.also_at)]
     several = {name: _one_of(each.get(name) for each in found) for name in dict.fromkeys(name for each in found for name in each)}
     return {name: hint for name, hint in several.items() if hint is not None}
 
@@ -2769,7 +2770,7 @@ _BUILT_IN = frozenset({"builtin", "filled", "holding"})  # the hints of these va
 _NOTHING = ("builtin", "None")  # what a place of a tuple holds where ``None`` is written
 _FILLED_LATER = frozenset({"list", "set", "dict"})  # made empty, they say nothing of what is put into them
 #: The steps that take out of a container what its numbers stand for (``_type_holding``); of a tuple it is ``item`` by its place.
-_TAKEN_BY = {"list": [("elem", "")], "set": [("elem", "")], "Generator": [("elem", "")], "dict": [("elem", ""), ("item_of", "")]}
+_TAKEN_BY = {"list": [("elem", "")], "set": [("elem", "")], "Generator": [("elem", "")], "dict": [("elem", ""), ("item_of", "|")]}
 
 
 def _written_out(value: SyntaxNode) -> tuple[str, str]:
@@ -2922,7 +2923,7 @@ def _with_inner(hint: tuple[str, str], change: Callable[[tuple[str, str]], tuple
     if how == "holding":
         type_text, held = _held(text)
         return _holding(type_text, map(change, held))
-    if how not in ("elem", "item", "falsy", "lambda", "not_instance", "attr_of", "returns_of") and how not in _STEPLESS:
+    if how not in ("elem", "item", "falsy", "lambda", "not_instance", "attr_of", "item_of", "returns_of") and how not in _STEPLESS:
         return hint
     step, bar, packed = ("", "", text) if how in _STEPLESS or how in ("elem", "falsy", "lambda") else text.partition("|")
     inner = change(_unpack(packed))
@@ -3214,7 +3215,7 @@ def _unpack(text: str) -> tuple[str, str]:
 
 # Hints for a receiver expression (``_receiver_expr_hint``), resolved by ``_ClassResolver._chain_class``
 _CHAIN_HOWS = frozenset({"name", "attr_of", "item_of", "slice_of", "returns_of", "await_of", "called"})
-_STEPLESS = frozenset({"item_of", "slice_of", "await_of", "called"})  # chain steps with no attribute or method name
+_STEPLESS = frozenset({"slice_of", "await_of", "called"})  # chain steps with no attribute or method name
 
 
 def _receiver_expr_hint(node: Any | None, depth: int = 0) -> tuple[str, str] | None:
@@ -3223,7 +3224,7 @@ def _receiver_expr_hint(node: Any | None, depth: int = 0) -> tuple[str, str] | N
 
     ``("name", a)`` is typed later from the caller's scope (``self``/``cls``: the enclosing class); ``T(...)`` and
     ``a.f(...)`` keep their call hints (``constructor`` / ``call_attr``). Each further step wraps the hint before it:
-    ``attr_of`` ``b|<base>``, ``item_of`` ``<base>``, ``slice_of`` ``<base>``, ``returns_of`` ``f|<base>``,
+    ``attr_of`` ``b|<base>``, ``item_of`` ``key|<base>``, ``slice_of`` ``<base>``, ``returns_of`` ``f|<base>``,
     ``await_of`` ``<base>`` (``await a.f()``), ``called`` ``<base>`` (``make()()``). ``(a or b).f()``: ``one_of`` them.
     ``(yield a).f()``: ``_sent_hint``. Anything else -> None.
     """
@@ -3333,7 +3334,18 @@ def _subscript_hint(node: Any, depth: int) -> tuple[str, str] | None:
     how = "slice_of" if any(c.type == "slice" for c in node.named_children) else "item_of"
     value = node.child_by_field_name("value")
     base = _written_out(value) if value is not None and value.type in _WRITTEN_OUT else _receiver_expr_hint(value, depth + 1)
-    return (how, _pack(base)) if base is not None else None
+    if base is None:
+        return None
+    if how == "slice_of":
+        return how, _pack(base)
+    keys = node.children_by_field_name("subscript")
+    key = keys[0] if len(keys) == 1 else None
+    # Hex keeps source text containing a pipe or an internal separator out of the hint syntax.
+    literal = key.text.hex() if key is not None and key.text and key.type in _REGISTRY_KEYS else ""
+    return how, f"{literal}|{_pack(base)}"
+
+
+_REGISTRY_KEYS = frozenset({"string", "concatenated_string", "integer", "float", "unary_operator", "true", "false", "none", "tuple"})
 
 
 def _attribute_step_hint(node: Any, depth: int) -> tuple[str, str] | None:
@@ -3424,7 +3436,12 @@ def _bind_chain_names(hint: tuple[str, str], bind: Any) -> tuple[str, str] | Non
         return None
     if bound[0] == "classref":  # a name of the module, so this is a longer one: ``shop.views``, and ``shop.views.View()`` calls it
         called = "call_attr" if "." in bound[1] else "constructor", bound[1]
-        return {"attr_of": ("classref", f"{bound[1]}.{step}"), "returns_of": ("call_attr", f"{bound[1]}.{step}"), "called": called}.get(how)
+        return {
+            "attr_of": ("classref", f"{bound[1]}.{step}"),
+            "returns_of": ("call_attr", f"{bound[1]}.{step}"),
+            "called": called,
+            "item_of": ("item_of", f"{step}|{_pack(bound)}"),
+        }.get(how)
     return (how, _pack(bound) if how in _STEPLESS else f"{step}|{_pack(bound)}")
 
 
@@ -4848,6 +4865,12 @@ class _ClassResolver:
         again = functools.partial(self._def_itself, depth=depth + 1)
         if how in ("local_def", "local_class"):
             return text, None, None
+        if how == "item_of":
+            key, base = _chain_parts(how, text)
+            name = base[1] if base[0] == "classref" else _written(base)
+            if name is None or (base[0] != "classref" and name.partition(".")[0] in (scope or {})):
+                return None
+            return self._imported_registry_call(file_path, name, key)
         if how == "classref":
             if is_out_of_a_table(text):
                 return None
@@ -4882,6 +4905,91 @@ class _ClassResolver:
             fn, owner = self._called_def((how, text), file_path, ctx_class, scope, depth)
             fn = None if fn is not None and fn.is_async else fn  # that gives a coroutine
         return self._given_def(fn, owner) if fn is not None else None
+
+    def _imported_registry_call(self, file_path: str, name: str, key: str) -> _Called | None:
+        """A literal key selects its entry; a runtime key can choose any value in the imported dict."""
+        for module, member in self._origins(self._value_origin(file_path, name)):
+            held = self.module_hints(module).get(member)
+            if held is None:
+                continue
+            if held[0] != "holding" or not held[1].startswith("dict["):
+                return None
+            if key:
+                return self._registry_literal(module, member, key)
+            items = _taken(("item_of", f"|{_pack(held)}"))
+            if items is None:
+                return None
+            found: list[_Called | None] = [None]  # the key and the effective runtime mapping are unknown
+            for how, label in _parts(items):
+                if how != "classref" or not is_out_of_a_table(label):
+                    continue
+                text, _ = place_of(label)
+                target = _as_called(self._callee("call_attr" if "." in text else "constructor", text, module, None, None, 0))
+                if target is not None:
+                    found.append(target)
+            return self._one_called(tuple(dict.fromkeys(found)), (file_path, name))
+        return None
+
+    def _registry_literal(self, module: str, member: str, key: str) -> _Called | None:
+        from pipeline.frameworks.pyast import module_assignments  # pyast uses this module's syntax walker.
+
+        root = self.tree(module)
+        if root is None:
+            return None
+        try:
+            chosen = python_literal(bytes.fromhex(key).decode())
+        except (SyntaxError, ValueError, TypeError):
+            return None
+        tables = [value for name, value, _ in module_assignments(root) if name == member]
+        if not tables or tables[-1].type != "dictionary":
+            return None
+        table = tables[-1]
+        for mention in reversed(list(_named_at(root, member))):
+            if mention.start_byte <= table.end_byte:
+                break
+            access = mention.parent
+            if access is None:
+                continue
+            if access.type == "augmented_assignment" and use_of(mention).writes:
+                return None
+            if access.type == "attribute" and access.child_by_field_name("object") == mention:
+                if name_text(access.child_by_field_name("attribute")) in {"clear", "pop", "popitem", "update", "setdefault"}:
+                    return None
+            if access.type != "subscript" or access.child_by_field_name("value") != mention or not use_of(access).writes:
+                continue
+            index = access.child_by_field_name("subscript")
+            try:
+                changed = python_literal(name_text(index))
+            except (SyntaxError, ValueError, TypeError):
+                return None
+            if changed != chosen:
+                continue
+            assignment = access.parent
+            if assignment is None or assignment.type != "assignment" or assignment.parent is None or assignment.parent.parent != root:
+                return None
+            return self._registry_entry_call(module, member, key, assignment.child_by_field_name("right"))
+        for pair in reversed(table.named_children):
+            if pair.type == "comment":
+                continue
+            written = pair.child_by_field_name("key")
+            if written is None or written.type not in _REGISTRY_KEYS:
+                return None  # an unpacked or computed key could replace the entry
+            try:
+                entry = python_literal(name_text(written))
+            except (SyntaxError, ValueError, TypeError):
+                return None
+            if entry != chosen:
+                continue
+            return self._registry_entry_call(module, member, key, pair.child_by_field_name("value"))
+        return None
+
+    def _registry_entry_call(self, module: str, member: str, key: str, value: SyntaxNode | None) -> _Called | None:
+        label = _written(_receiver_expr_hint(value) or _UNTYPED)
+        if label is None:
+            return None
+        how = "call_attr" if "." in label else "constructor"
+        target = _as_called(self._callee(how, label, module, None, None, 0))
+        return self._one_called((None, target), (module, member, key)) if target is not None else None
 
     def _given_def(self, fn: Node, owner: str | None) -> _Called | None:
         """The def, the class or the lambda that ``fn(...)`` gives back, whatever type is written for it."""
@@ -6184,7 +6292,7 @@ class _ClassResolver:
             if fn is not None:
                 return self._return_text(fn, file_path)
             return self._awaitable_text(base, file_path, ctx_class, scope, depth)
-        if how in _STEPLESS:
+        if how == "item_of" or how in _STEPLESS:
             return self._subscripted_text(how, base, file_path, ctx_class, scope, depth)
         owner = self._chain_owner(base, file_path, ctx_class, scope, depth - (step in _ENTERS))
         if owner is None:
@@ -7765,6 +7873,8 @@ def _parse_callee(
         else:
             raw.at = place
             raw.span = _span(func_node) if name is not func_node else None
+    elif raw is not None and func_node.type == "subscript":
+        raw.value_at = (func_node.start_point[0] + 1, func_node.start_point[1])
     return raw
 
 
@@ -8338,6 +8448,9 @@ def _value_called(call: RawCall, classes: _ClassResolver, *, by_type: bool) -> _
     what the value that make gives runs."""
     hint = call.receiver_hint or (call.scope_hints or {}).get(call.call_name)
     if hint is not None:
+        head = _named_first(hint)
+        if hint[0] == "item_of" and head in call.local_names - call.local_imports and head not in (call.scope_hints or {}):
+            return None
         return classes.called_value(hint, call.caller_file, call.enclosing_class_id, call.scope_hints, by_type=by_type)
     if call.call_name in call.local_names or call.call_name in (call.local_defs or {}):
         return None
