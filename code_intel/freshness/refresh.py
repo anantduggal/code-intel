@@ -94,7 +94,7 @@ from pipeline.ts_import_resolver import (
     unknown_packages,
 )
 from pipeline.ts_parser import parse_file, parse_ts_repo, read_symbols
-from pipeline.ts_real_paths import put_ts_back, ts_alone
+from pipeline.ts_real_paths import put_ts_back, ts_alone, ts_file_paths
 from pipeline.type_analyzer import analyze_types
 from pipeline.workspace_graph import FRONTEND
 from search.bm25 import build_bm25_index
@@ -682,10 +682,11 @@ def _moved_imports(
 ) -> tuple[set[str], set[str]]:
     """The TypeScript files with an import that leads elsewhere now, and those that asked for a folder near them and get another answer. An import leads where it led in the stored graph, unless a file
     came or went or a project setting changed: then all are looked up again."""
+    if not changes.ts_settings:
+        before = ts_file_paths(graph) if ts_real_paths else {node.file_path for node in frontend_files(graph, None)}
+        if before == {node.file_path for node in frontend_files(ts_walk, None)}:
+            return set(), set()
     stored = ts_alone(graph) if ts_real_paths else graph
-    before, now = ({node.file_path for node in frontend_files(each, None)} for each in (stored, ts_walk))
-    if before == now and not changes.ts_settings:
-        return set(), set()
     mount = f"{FRONTEND}/" if ts_real_paths else ""  # what the TS stages put before a path of the graph
     moved, asked = imports_that_move(stored, ts_walk, ts_root)
     return {path.removeprefix(mount) for path in moved}, {path.removeprefix(mount) for path in asked}
