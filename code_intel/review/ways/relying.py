@@ -4,7 +4,7 @@ gone."""
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -29,9 +29,11 @@ from code_intel.review.ways.links import (
     said_by_a_program,
 )
 from code_intel.review.ways.meant import COMMENT, Meant, brought_by, texts_that_are
-from code_intel.review.word_search import lines_matching, lines_with
+from code_intel.review.word_search import _DEEPEST, _joined, groups_with, matching_groups
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from code_intel.review.checks import Context, Index
 
 _FEW = 8
@@ -188,6 +190,7 @@ _SQL = frozenset(
 )
 _MOST_WORDS = 400  # git takes tenths of a second for so many in a large project, and half a minute for two thousand
 _SAME_WORD = 12  # lines that have it: a word that stands in more says little
+FRESH_LINES = 6  # as many lines as following can show for a word that is new
 
 
 @dataclass
@@ -196,13 +199,14 @@ class Words:
     new: dict[str, str] = field(default_factory=dict)  # a text in quotes that the change brings into a file -> which file
     names: set[str] = field(default_factory=set)  # those of them that were the name of something
     keys: dict[str, str] = field(default_factory=dict)  # those that were a key, of a setting or a word in quotes in code -> in which file
-    found: dict[str, list[tuple[str, int, str]]] = field(default_factory=dict)  # word -> path, line and text of who still says it
+    found: dict[str, list[tuple[str, int, bytes]]] = field(default_factory=dict)  # word -> path, line and text of who still says it
     lost: set[tuple[str, str, int]] = field(default_factory=set)  # those of them that can mean nothing but what is gone: word, path, line
     further: dict[tuple[str, str, int], tuple[int, ...]] = field(default_factory=dict)  # the lines that fail with one of them
     defined: dict[str, str] = field(
         default_factory=dict
     )  # those of the names that a definition had, with its id: each line is asked what it means
     not_asked: int = 0  # how many of what is gone was not looked for, since there is too much of it
+    often: Counter[str] = field(default_factory=Counter)  # words of gone whose lines are counted but not shown
 
 
 def _texts(lines: list[str]) -> set[str]:
@@ -320,22 +324,39 @@ def said_elsewhere(ctx: Context) -> Words:
     if not gone and not fresh:
         return Words()
     folder, at = ix.snap.where_git_looks
-    found: defaultdict[str, list[tuple[str, int, str]]] = defaultdict(list)
+    found: defaultdict[str, list[tuple[str, int, bytes]]] = defaultdict(list)
+    often: Counter[str] = Counter()
+    too_many_new: set[str] = set()
     names_first = sorted(gone, key=lambda word: word not in names)
     asked = [*names_first, *sorted(fresh.keys() - gone.keys(), key=lambda word: (-len(word), word))][:_MOST_WORDS]
     addresses = [word for word in asked if word.startswith("/")]  # one can have a beginning of its own in front: ``/api/orders``
-    any_of = "|".join(map(re.escape, sorted(asked, key=len, reverse=True)))
-    one_of = re.compile(
-        rf"(?<![\w-])(?:{any_of})(?![\w-])|(?<=\w)(?=/)(?:{any_of})(?![\w-])"
-    )  # an address can have a beginning of its own in front
-    lines = lines_with(folder, at, asked)
-    lines += lines_matching(folder, at, ["-F", *(part for word in addresses for part in ("-e", word))]) if addresses else []
-    for path, line, text in dict.fromkeys(lines):
-        if (
-            not is_test_path(path) and not NO_SETTINGS.search(path) and line not in ctx.added_by_file.get(path, ())
-        ):  # what came is read in the change
-            for word in sorted(set(one_of.findall(text[:2_000]))):
-                found[word].append((path, line, text))
+    # Of names that can match at the same offset, one is a prefix of the other. Reverse lexicographic order still tries the longer first.
+    any_of = _joined(sorted(asked, reverse=True), _DEEPEST)
+    pattern = rf"(?:(?<![\w-])|(?<=\w)(?=/))(?:{any_of})(?![\w-])"
+    one_of = re.compile(pattern)
+    ascii_words = {word.encode("ascii"): word for word in asked if word.isascii()}
+    ascii_one_of = re.compile(pattern.encode("ascii")) if len(ascii_words) == len(asked) else None
+    for path, line, text in _word_rows(folder, at, asked, addresses, ctx.added_by_file):
+        prefix = text[:2_000]
+        if ascii_one_of is not None and prefix.isascii():
+            words_here = (ascii_words[word] for word in sorted(set(ascii_one_of.findall(prefix))))
+        else:
+            words_here = iter(sorted(set(one_of.findall(text.decode(errors="replace")[:2_000]))))
+        for word in words_here:
+            if word in often:
+                often[word] += 1
+            elif word not in too_many_new:
+                places = found[word]
+                if word not in nodes:
+                    if word in gone and len(places) == (COMMON if word in names else _SAME_WORD):
+                        often[word] = len(places) + 1
+                        del found[word]
+                        continue
+                    if word not in gone and len(places) == FRESH_LINES:
+                        too_many_new.add(word)
+                        del found[word]
+                        continue
+                places.append((path, line, text))
     lost, further = set[tuple[str, str, int]](), dict[tuple[str, str, int], tuple[int, ...]]()
     for word, of in nodes.items():
         meant, places = Meant(ctx, of), found.pop(word, [])
@@ -347,16 +368,61 @@ def said_elsewhere(ctx: Context) -> Words:
             found[word] = left
     fresh = {word: at for word, at in fresh.items() if word not in gone}
     return Words(
-        gone, fresh, names, keys, found, lost, further, {word: of[0].id for word, of in nodes.items()}, max(0, len(gone) - _MOST_WORDS)
+        gone,
+        fresh,
+        names,
+        keys,
+        found,
+        lost,
+        further,
+        {word: of[0].id for word, of in nodes.items()},
+        max(0, len(gone) - _MOST_WORDS),
+        often,
     )
+
+
+def _word_rows(
+    folder: Path, at: str | None, asked: list[str], addresses: list[str], added_by_file: dict[str, set[int]]
+) -> Iterator[tuple[str, int, bytes]]:
+    """The same unique rows in the order of the word search, then the literal address search."""
+    ordinary = groups_with(folder, at, asked, *SETTINGS_SEARCH_EXCLUDES)
+    literal = re.compile(_joined(sorted(addresses), _DEEPEST).encode()) if addresses else None
+    address_rows = (
+        matching_groups(folder, at, ["-F", *(part for word in addresses for part in ("-e", word))], *SETTINGS_SEARCH_EXCLUDES)
+        if addresses
+        else ()
+    )
+    held: set[tuple[str, int, bytes]] = set()
+    ambiguous: set[tuple[str, int, str]] = set()
+    for first, groups in ((True, ordinary), (False, address_rows)):
+        for path, rows in groups:
+            if is_test_path(path) or NO_SETTINGS.search(path):
+                continue
+            added = added_by_file.get(path, ())
+            for line, text in rows:
+                if line in added:
+                    continue
+                row = path, line, text
+                if "\ufffd" in path:
+                    decoded = path, line, text.decode(errors="replace")
+                    if decoded in ambiguous:
+                        continue
+                    ambiguous.add(decoded)
+                elif first:
+                    if literal is not None and literal.search(text):
+                        held.add(row)
+                elif row in held:
+                    continue
+                yield row
 
 
 def said_too_often(ctx: Context) -> dict[str, str]:
     """Of what is gone, the texts that stand in too many places to show them: the text -> half a sentence that says so. Nobody has looked there."""
     words = ctx.said_elsewhere
     most = {word: COMMON if word in words.names else _SAME_WORD for word in words.gone}
-    often = {word: at for word, at in words.found.items() if word in words.gone and len(at) > most[word]}
-    said = {word: f"`{word}`, {words.gone[word]}, still stands in {len(at)} lines" for word, at in sorted(often.items())}
+    often = dict(words.often)
+    often.update({word: len(at) for word, at in words.found.items() if word in words.gone and len(at) > most[word]})
+    said = {word: f"`{word}`, {words.gone[word]}, still stands in {count} lines" for word, count in sorted(often.items())}
     if words.not_asked:
         said[""] = f"{words.not_asked} more names and texts that the change takes away were not looked for"
     return said
@@ -407,7 +473,7 @@ def _gone(ctx: Context, links: Around) -> Iterator[Place]:
                 if (word, path, line) in told:
                     continue
                 claims = (word, path, line) in words.lost or (
-                    not named and word in words.keys and _as_a_key(ctx, word, words.keys[word], path, line, text)
+                    not named and word in words.keys and _as_a_key(ctx, word, words.keys[word], path, line, text.decode(errors="replace"))
                 )
                 claims = claims or (
                     named and word not in words.defined

@@ -16,7 +16,7 @@ from types import ModuleType
 import pytest
 
 from code_intel.pr import fields
-from code_intel.review import code_of, flows, graph_tools, one_reader, start
+from code_intel.review import code_of, flows, graph_tools, one_reader, start, word_search
 from code_intel.review.certain import certain
 from code_intel.review.code_view import in_the_change
 from code_intel.review.model import Report
@@ -370,6 +370,52 @@ def listen(bus):
 def test_what_goes_and_somebody_still_says_is_found_by_the_word(start_of, old, new, said):
     text, (word, line) = start_of({"app.py": APP} | old, new), said
     assert f"    > still says {word}: what does it find now?\n" in text and f"\n{line:>5} | {APP.splitlines()[line - 1]}" in text, text
+
+
+def test_relying_search_leaves_tests_and_text_at_git(start_of, monkeypatch):
+    kept = {"contest.py", "src/Testing/x.py", "mydocs/live.py", "a/test_x/y.py", "code.py"}
+    omitted = {"src/testing/x.py", "test_x.py", "Docs/x.py", "npm-shrinkwrap.json"}
+    omitted |= {f"tests/{idx}/case.py" for idx in range(16)} | {f"notes/part{idx}.md" for idx in range(16)}
+    use = "def current(cfg):\n    return cfg['ttl_seconds']\n"
+    old, new = {"config.yaml": "ttl_seconds: 60\n"}, {"config.yaml": "ttl_ms: 60000\n"}
+    searched = []
+    real_git = word_search.git
+
+    def raw(folder, *args, **kwargs):
+        result = real_git(folder, *args, **kwargs)
+        if args[:1] == ("grep",) and isinstance(result, bytes) and b"ttl_seconds" in result:
+            searched.append(result)
+        return result
+
+    monkeypatch.setattr(word_search, "git", raw)
+    ordinary = start_of(old | dict.fromkeys(kept, use), new)
+    extra = start_of(old | dict.fromkeys(kept | omitted, use), new)
+    assert extra == ordinary
+    assert all(f"### {path}\n" in extra for path in kept)
+    assert len(searched) == 2
+    assert all(b":" + path.encode() + suffix not in searched[1] for path in omitted for suffix in (b"\0", b"\n"))
+    assert searched[0].count(b"ttl_seconds") == searched[1].count(b"ttl_seconds") == len(kept)
+
+
+def test_common_words_are_counted_without_retaining_their_rows(git_repo):
+    repo = git_repo("shop")
+    repo.write("config.yaml", "ttl_seconds: 60\n")
+    users = "read(ttl_seconds)\n" * 13 + "read(ttl_seconds_longer)\n"
+    repo.write("readers.py", users)
+    repo.write("tests/readers.py", "read(ttl_seconds)\n")
+    repo.write("events.py", "read('fresh.event')\n" * 7)
+    repo.write("publish.py", "publish()\n")
+    repo.commit("before")
+    repo.write("config.yaml", "ttl_ms: 60000\n")
+    repo.write("publish.py", "publish('fresh.event')\n")
+    repo.write("readers.py", users + "write(ttl_seconds)\n")
+    repo.commit("after")
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, _):
+        ctx = report.context
+        assert ctx is not None
+        assert relying.said_too_often(ctx)["ttl_seconds"] == "`ttl_seconds`, gone from config.yaml, still stands in 13 lines"
+        assert "fresh.event" in ctx.said_elsewhere.new
+        assert {"ttl_seconds", "fresh.event"}.isdisjoint(ctx.said_elsewhere.found)
 
 
 def test_changed_lines_outside_of_any_function_are_a_place_too(start_of):
@@ -847,10 +893,10 @@ def test_the_project_is_searched_once_for_a_name_and_never_for_what_no_review_te
         search = getattr(module, name)
         monkeypatch.setattr(module, name, lambda *given, **named: (searched.append(name), search(*given, **named))[1])
 
-    told(relying, "lines_with")  # who still says a name that is gone: three ways ask it
+    told(relying, "groups_with")  # who still says a name that is gone: three ways ask it
     told(fields, "find_sites")  # who says the name of a changed field: diff-impact tells it
     with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, _):
         assert report.context is not None
         said = altered(report.context, front(report.context))
     assert "rebate (cart.py:9), renamed" in said and "now: total: float" in said and said.count("shop.py:5") == 2, said
-    assert searched == ["lines_with"]
+    assert searched == ["groups_with"]
