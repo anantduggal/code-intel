@@ -514,6 +514,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- `code-intel build` finishes on C and C++ projects with large generated tables and still finds callbacks named only in those tables.
 - Review cleanup tests now wake when a stop reaches another thread during worker startup or snapshot creation.
 - **Rust: a name that is another type under another `cfg` leads to each of them.** Of `type Job = ..;`, `use other::Job;` and `struct Job`, each under a `cfg`
   of its own, the first type alone was seen: calls to the others had no link, their methods could look unused, and a method could be taken for one of the wrong
