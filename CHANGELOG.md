@@ -512,6 +512,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Python callers and change impact now show which subclass hooks a context manager may invoke through a declared base type.
 - Python callers and impact link formatting and printing expressions to the object methods they run. String joins show calls from explicit conversions that produce their input.
 - Python callers and impact show where a with or async with statement calls a context manager's entry and exit methods.
 - Claude Code gets callers from the graph when it searches with `rg`, `grep` or `git grep` in Bash. If you installed the Grep hook earlier, run `code-intel setup --agents claude --grep-hook --no-mcp` again in the project.
