@@ -27,7 +27,7 @@ import sys
 import weakref
 from bisect import bisect_left
 from collections import Counter, defaultdict, deque
-from collections.abc import Callable, Container, Iterable, Iterator
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from functools import cache, cached_property, lru_cache, partial
 from heapq import merge
@@ -415,6 +415,34 @@ class _InitializerDependency(NamedTuple):
     function: Node
     parameters: tuple[int | None, ...]
 
+
+def _constructions(graph: KnowledgeGraph) -> tuple[set[str], list[Edge]]:
+    """The classes constructed by the current calls, and the constructor links from the last pass."""
+    classes: set[str] = set()
+    links: list[Edge] = []
+    for edge in graph.get_edges(edge_type=EdgeType.CALLS):
+        meta = edge.metadata or {}
+        if meta.get("language") != "typescript":
+            continue
+        if meta.get("call_kind") in ("new", "super"):
+            classes.add(edge.target_id)
+        if meta.get("resolution_tier") == "constructor_init":
+            links.append(edge)
+    return classes, links
+
+
+def known_constructors(graph: KnowledgeGraph, changed: set[str]) -> dict[str, str | None]:
+    """Before invalidation, a constructed class without a link is a known miss. An unused class tells us nothing.
+    Exclude classes that can see a change through their imports."""
+    classes, links = _constructions(graph)
+    targets = {edge.source_id: edge.target_id for edge in links}
+    kept: dict[str, str | None] = {}
+    for key in classes:
+        node = graph.get_node(key)
+        if node is None or node.file_path in changed:
+            continue
+        kept[key] = targets.get(key)
+    return kept
 
 
 class TsCallTracer:
@@ -3963,7 +3991,7 @@ class TsCallTracer:
         """A graph path or symbol id as it appears in a repository-relative note."""
         return path.removeprefix(self.mount)
 
-    def run(self, files: set[str] | None = None) -> int:
+    def run(self, files: set[str] | None = None, *, constructors: Mapping[str, str | None] | None = None) -> int:
         if self._real_paths:
             raise ValueError("a review graph is read-only")
         self._add_typed_members(files)
@@ -3988,7 +4016,7 @@ class TsCallTracer:
             self._through(m)
         added += self._link_module_values()
         added += self._link_assigned_parameters(files is not None)
-        self._link_constructors()
+        self._link_constructors(constructors)
         link_given_bases(self.graph, self.bases_given, files)
         for class_id, places in self.own_built.items():
             if (node := self.graph.get_node(class_id)) is not None:
@@ -4242,18 +4270,22 @@ class TsCallTracer:
         metadata = (node.metadata if node is not None else None) or {}
         return bool(metadata.get("is_static")), metadata.get("accessor")
 
-    def _link_constructors(self) -> None:
+    def _link_constructors(self, constructors: Mapping[str, str | None] | None) -> None:
         """A class that is constructed runs its own constructor or the nearest base's: one ``constructor_init`` link
         from the class to it, as for Python's ``__init__`` (pipeline/call_tracer.py). Derived again from every
         construction in the graph, since the last one may be gone from a file that is not the class's."""
-        calls = [e for e in self.graph.get_edges(edge_type=EdgeType.CALLS) if (e.metadata or {}).get("language") == "typescript"]
-        self.graph.remove_edges([e for e in calls if e.metadata.get("resolution_tier") == "constructor_init"])
-        for class_id in sorted({e.target_id for e in calls if e.metadata.get("call_kind") in ("new", "super")}):
-            c = self.class_of(class_id)
-            found = self.method_of(c, "constructor") if c is not None else None
-            if found is not None:
+        classes, links = _constructions(self.graph)
+        self.graph.remove_edges(links)
+        for class_id in sorted(classes):
+            if constructors is not None and class_id in constructors:
+                target = constructors[class_id]
+            else:
+                c = self.class_of(class_id)
+                found = self.method_of(c, "constructor") if c is not None else None
+                target = found[1] if found is not None else None
+            if target is not None:
                 metadata = {"resolution_tier": "constructor_init", "call_kind": "constructor", "language": "typescript"}
-                self.graph.add_edge(Edge(source_id=class_id, target_id=found[1], type=EdgeType.CALLS, metadata=metadata))
+                self.graph.add_edge(Edge(source_id=class_id, target_id=target, type=EdgeType.CALLS, metadata=metadata))
 
     def symbols_of(self, m: Module) -> _Symbols:
         """What the walkers of a file ask about its symbols. There is one for each value that a function gives back, so it is made once."""
@@ -7798,7 +7830,9 @@ class _Walker:
             self.edge(node, name, target, tier, "jsx", EdgeType.RENDERS)
 
 
-def trace_ts_calls(graph: KnowledgeGraph, frontend_root: Path, changed_files: set[str] | None = None) -> dict:
+def trace_ts_calls(
+    graph: KnowledgeGraph, frontend_root: Path, changed_files: set[str] | None = None, *, constructors: Mapping[str, str | None] | None = None
+) -> dict:
     """Add CALLS / RENDERS / USES_HOOK edges for call sites inside TS/JS files (all files, or only ``changed_files``). It says how many, and as
     ``asked_again`` of which other files the requests are new ones."""
     if not frontend_root or not Path(frontend_root).exists():
@@ -7810,7 +7844,7 @@ def trace_ts_calls(graph: KnowledgeGraph, frontend_root: Path, changed_files: se
     frames = sys.getrecursionlimit()
     sys.setrecursionlimit(max(frames, _MAX_FRAMES))
     try:
-        added = tracer.run(changed_files)
+        added = tracer.run(changed_files, constructors=constructors)
         mark_public_api(tracer)
     finally:
         sys.setrecursionlimit(frames)
