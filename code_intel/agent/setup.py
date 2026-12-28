@@ -10,7 +10,7 @@ block into the file that agent always loads, which points to the server and its 
 | Cursor | ``.cursor/mcp.json`` | ``.cursor/rules/code-intel.mdc`` |
 
 ``--grep-hook`` (opt-in, Claude Code only) adds a PostToolUse hook in ``.claude/settings.local.json``. After every
-Grep it adds the graph's view of the hits to the agent's context: the symbol each hit is in, the callee each call
+Grep or matching Bash search it adds the graph's view of the hits to the agent's context: the symbol each hit is in, the callee each call
 resolves to, and the resolved callers of an identifier in the pattern. It reaches agents through the tool they
 already use (``code_intel/agent/grep_hook.py``). The file is the personal settings file, because the command holds
 this machine's interpreter and install paths. ``--no-mcp`` leaves the MCP registration and the rules alone, so with
@@ -45,6 +45,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from code_intel.agent.hook_settings import HOOK_SETTINGS, is_our_hook
 from code_intel.agent.rules import RULES
 from code_intel.mcp.surface import ENV_LONG_ANSWERS, LONG_ANSWERS, enabled_tools
 
@@ -77,7 +78,6 @@ def rules_block(grep_hook: bool = False, tools: str | None = None) -> str:
     return "\n".join(lines) + "\n"
 
 
-HOOK_SETTINGS = Path(".claude") / "settings.local.json"
 HOOK_RULE = ("- Grep results in this repository come with code-intel annotations (the symbol each hit is in, the callee "
              "each call resolves to, resolved callers of names in the pattern). They come from the same graph: use them "
              "instead of re-reading files to find out which method a call reaches.")
@@ -92,13 +92,20 @@ def hook_command(python: str, index_ref: str, inside_repo: bool) -> str:
     return f"{shlex.quote(python)} -I -S {shlex.quote(script)} --index {idx}"
 
 
-def _is_our_hook(h: object) -> bool:
-    c = h.get("command", "") if isinstance(h, dict) else ""
-    return isinstance(c, str) and "grep_hook.py" in c and "--index" in c
+def _handlers(command: str) -> list[dict]:
+    grep = {"type": "command", "command": command, "timeout": 10}
+    shell = [
+        {**grep, "if": f"Bash({program} *)", "command": f"{command} --search {name}"}
+        for name, program in (
+            ("rg", "rg"), ("grep", "grep"), ("git", "git grep"), ("git-C", "git -C * grep"),
+            ("/usr/bin/grep", "/usr/bin/grep"), ("egrep", "egrep"), ("fgrep", "fgrep"),
+        )
+    ]
+    return [{"matcher": "Grep", "hooks": [grep]}, {"matcher": "Bash", "hooks": shell}]
 
 
 def apply_claude_hook(path: Path, command: str | None, dry_run: bool) -> Change:
-    """Set (or with ``command=None`` remove) our PostToolUse Grep hook; every other setting and hook is kept."""
+    """Set (or with ``command=None`` remove) our Grep and Bash hooks. Keep every other setting and hook."""
     data: dict = {}
     exists = path.exists()
     if exists:
@@ -110,22 +117,21 @@ def apply_claude_hook(path: Path, command: str | None, dry_run: bool) -> Change:
             return Change(path, "refused", "not a settings object with a 'hooks' object")
     hooks = dict(data.get("hooks") or {})
     groups = hooks.get("PostToolUse") or []
-    ours = [(g, h) for g in groups if isinstance(g, dict) for h in (g.get("hooks") or []) if _is_our_hook(h)]
-    if command is not None and len(ours) == 1 and ours[0][1].get("command") == command and \
-            ours[0][0].get("matcher") == "Grep":
+    ours = [(g, h) for g in groups if isinstance(g, dict) for h in (g.get("hooks") or []) if is_our_hook(h)]
+    wanted = _handlers(command) if command is not None else []
+    if command is not None and [(g.get("matcher"), h) for g, h in ours] == [(g["matcher"], h) for g in wanted for h in g["hooks"]]:
         return Change(path, "unchanged")
     if command is None and not ours:
         return Change(path, "absent")
     kept = []
     for g in groups:
-        if isinstance(g, dict) and any(_is_our_hook(h) for h in g.get("hooks") or []):
-            rest = [h for h in g["hooks"] if not _is_our_hook(h)]
+        if isinstance(g, dict) and any(is_our_hook(h) for h in g.get("hooks") or []):
+            rest = [h for h in g["hooks"] if not is_our_hook(h)]
             if rest:
                 kept.append({**g, "hooks": rest})
         else:
             kept.append(g)
-    if command is not None:
-        kept.append({"matcher": "Grep", "hooks": [{"type": "command", "command": command, "timeout": 10}]})
+    kept.extend(wanted)
     if kept:
         hooks["PostToolUse"] = kept
     else:
