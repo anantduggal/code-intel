@@ -1,0 +1,1 @@
+Go blank declarations retain the compiler-checked code without introducing a name. Rebuild saved graphs to discard false incoming edges to blank declarations and apply their compile-time dead-code classification.

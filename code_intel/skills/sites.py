@@ -187,6 +187,10 @@ class Target:
             return cls(id=node_id, name=short_name(node_id))
         return cls(**{f: info[f] for f in cls.__dataclass_fields__})
 
+    def has_source_name(self) -> bool:
+        """Go blank identifiers and Rust unnamed items have no spelling that names them in code."""
+        return self.name != "_" or not self.file_path.endswith((".go", ".rs"))
+
     def describe(self) -> str:
         """``qualified name (kind, file:line)``, for a report header."""
         where = f"{self.file_path}:{self.start_line}" if self.file_path else "?"
@@ -317,7 +321,7 @@ def find_sites_of_each(
     for node_id, others in zip(node_ids, alike or [()] * len(node_ids), strict=True):
         target, *more = (Target.lookup(adapter, i) for i in (node_id, *(other for other in others if other != node_id)))
         target, *more = (dataclasses.replace(one, file_path=mounts.to_text(one.file_path)) for one in (target, *more))
-        names = [n for n in dict.fromkeys([target.name, *aliases]) if is_a_name(n)]
+        names = [n for n in dict.fromkeys([target.name, *aliases]) if is_a_name(n)] if target.has_source_name() else []
         notes = [] if names else ["the target has no plain name to search for; graph edges only"]
         each.append(
             _Question(
@@ -327,7 +331,7 @@ def find_sites_of_each(
                 enough[node_id] if enough is not None else None,
             )
         )
-    _Edges.load(adapter, [(q.edges, {*q.sites.names, q.sites.target.name}) for q in each], root, mounts)
+    _Edges.load(adapter, [(q.edges, {*q.sites.names, q.sites.target.name}) for q in each if q.sites.target.has_source_name()], root, mounts)
     files = _Files(adapter, root, mounts)
     holding, unknown = files_that_can_hold(adapter, root, mounts, {name for q in each for name in q.sites.names}, seen)
     names = {name for q in each for name in q.sites.names}

@@ -535,6 +535,8 @@ class _InText:
     def beside(self, shown: set[Place], room: Room) -> list[str]:
         """What the text has beside the places that are ``shown``: the lines of code that no link explains, the number of those that
         are no use of it, and what can be said of all."""
+        if not self.name:
+            return []
         others = sorted({name for names in self.aliases.values() for name in names})
         quoted = " or ".join(f"`{name}`" for name in (self.name, *others))
         left = self.unexplained(shown)

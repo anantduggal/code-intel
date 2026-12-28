@@ -348,6 +348,11 @@ class FileRead:
         self.nodes.append((node, parent_id))
         return node.id
 
+    def add_blank(self, node: Node, at: int) -> None:
+        """The compiler checks the declaration but it introduces no binding."""
+        node.metadata = {**(node.metadata or {}), "dead_code_roots": False, "blank_declaration_at": at}
+        self.add(node, self.file.path)
+
     def add_member(self, node: Node, parent_id: str, type_name: str = "") -> None:
         self.file.mark(node)
         self.nodes.append((node, parent_id))
@@ -411,7 +416,7 @@ def _module_paths(root: Path) -> Modules:
 
 
 #: What reading a file writes into the metadata of a node.
-_READ = frozenset({"language", "exported", "receiver", "generated", "dead_code_roots", "owner", EMBEDDED, "type", "default"})
+_READ = frozenset({"language", "exported", "receiver", "generated", "dead_code_roots", "blank_declaration_at", "owner", EMBEDDED, "type", "default"})
 _TRACED = frozenset({EdgeType.CALLS, EdgeType.REFERENCES, EdgeType.USES_TYPE, EdgeType.READS, EdgeType.WRITES})
 _TIERS = frozenset({"same_file", "import_resolved", "receiver_method", MEMBER_TIER})
 
@@ -530,6 +535,7 @@ class GoPlugin(BaseLanguagePlugin):
         self._spelt: dict[str, str] = {}  # part of a signature -> the same without aliases
         self._settled: dict[str, list[list]] = defaultdict(list)  # import path -> what aliases have changed in its tables after it was read
         self._files: dict[str, GoFile] = {}
+        self._blank_declarations: dict[tuple[str, int], str] = {}
         self.in_place: set[str] = set()  # the methods of interfaces written in place
         self._written_in_place: list[InterfaceOf] = []
         self._of_interfaces: set[str] = set()  # the methods of interfaces with a name
@@ -721,10 +727,12 @@ class GoPlugin(BaseLanguagePlugin):
     def _put_into(self, graph, symtab, part: FileRead, file_id: str) -> None:
         for node, parent_id in part.nodes:
             graph.add_node(node)
+            if (at := (node.metadata or {}).get("blank_declaration_at")) is not None:
+                self._blank_declarations[node.file_path, at] = node.id
             if parent_id and node.kind != NodeKind.FIELD:  # `owner` says it: fields are no members to those who walk these links
                 source_id = file_id if parent_id == part.file.path else parent_id
                 graph.add_edge(Edge(source_id=source_id, target_id=node.id, type=EdgeType.DEFINES))
-            if node.kind not in (NodeKind.FIELD, NodeKind.CONSTANT):  # they are found by their type or package, never by the name alone
+            if node.kind not in (NodeKind.FIELD, NodeKind.CONSTANT) and node.name != "_":
                 symtab.add(node)
 
     def _take_in(self, part: FileRead) -> None:
@@ -806,8 +814,12 @@ class GoPlugin(BaseLanguagePlugin):
                             qualified_name=f"{ipath}:{name}", parameters=self._params_text(decl, source),
                             is_test=is_test, source=text(decl, source)[:4000],
                             metadata={"language": "go", "exported": name[:1].isupper()})
-                node_id, made = add(node, path), read_type(decl, source, gf)
-                if pkg.takes(name, rank, node_id if name not in ("init", "_") else "", gf.condition):
+                if name == "_":
+                    part.add_blank(node, decl.start_byte)
+                    continue
+                node_id = add(node, path)
+                made = read_type(decl, source, gf)
+                if pkg.takes(name, rank, node_id if name != "init" else "", gf.condition):
                     pkg.funcs[name] = node.id
                     pkg.func_types[name] = made
                 elif not pkg.ties(name, rank):
@@ -833,6 +845,9 @@ class GoPlugin(BaseLanguagePlugin):
                             start_line=spec.start_point[0] + 1, end_line=spec.end_point[0] + 1,
                             qualified_name=f"{ipath}:{name}", is_test=is_test, source=text(spec, source)[:4000],
                             metadata={"language": "go", "exported": name[:1].isupper()})
+                if name == "_":
+                    part.add_blank(node, spec.start_byte)
+                    continue
                 node_id = add(node, path)
                 in_function = spec.parent is not None and spec.parent.parent is not None and spec.parent.parent.type != "source_file"
                 if in_function:
@@ -879,6 +894,9 @@ class GoPlugin(BaseLanguagePlugin):
                 node = Node(id=f"{path}:{name}:{NodeKind.TYPE_ALIAS}", name=name, kind=NodeKind.TYPE_ALIAS,
                             file_path=path, start_line=spec.start_point[0] + 1, end_line=spec.end_point[0] + 1,
                             qualified_name=f"{ipath}:{name}", is_test=is_test, metadata={"language": "go"})
+                if name == "_":
+                    part.add_blank(node, spec.start_byte)
+                    continue
                 node_id = add(node, path)
                 in_function = spec.parent is not None and spec.parent.parent is not None and spec.parent.parent.type != "source_file"
                 seen_from = self._seen_from(part, spec, source, in_function)
@@ -1053,13 +1071,16 @@ class GoPlugin(BaseLanguagePlugin):
         name = text(name_node, source)
         path, pkg = gf.path, gf.package
         node_id = f"{path}:{ref.name}.{name}:{NodeKind.METHOD}"
-        if part.ids[node_id]:
+        if name != "_" and part.ids[node_id]:
             return
         node = Node(id=node_id, name=name, kind=NodeKind.METHOD, file_path=path,
                     start_line=decl.start_point[0] + 1, end_line=decl.end_point[0] + 1,
                     qualified_name=f"{pkg.import_path}:{ref.name}.{name}", parameters=self._params_text(decl, source),
                     is_test=gf.is_test, source=text(decl, source)[:4000],
                     metadata={"language": "go", "exported": name[:1].isupper(), "receiver": ref.name})
+        if name == "_":
+            part.add_blank(node, decl.start_byte)
+            return
         part.add(node, "")
         part.sigs[node_id] = signature(decl, source, gf)
         info = pkg.types.setdefault(ref.name, TypeInfo("", NodeKind.CLASS))
@@ -2252,7 +2273,9 @@ class _CallWalker:
                 name = text(child.child_by_field_name("name"), self.src)
                 caller = self.pkg.funcs.get(name)
                 caller = caller if caller and caller.startswith(self.gf.path + ":") else f"{self.gf.path}:{name}:Function"
-                if name == "init" or self.graph.get_node(caller) is None:
+                if name == "_":
+                    caller = self.p._blank_declarations.get((self.gf.path, child.start_byte), caller)
+                elif name == "init" or self.graph.get_node(caller) is None:
                     caller = self._node_at(child) or caller
                 self._bind_type_params(child)
                 self._walk_def(child, caller)
@@ -2266,7 +2289,10 @@ class _CallWalker:
                 rname = pd.child_by_field_name("name")
                 given = self._bind_type_params(child, self.p.bounds(ref))
                 receiver = (text(rname, self.src), replace(ref, args=given)) if rname is not None else None
-                self._walk_def(child, f"{self.gf.path}:{ref.name}.{name}:{NodeKind.METHOD}", receiver)
+                caller = self.p._blank_declarations.get(
+                    (self.gf.path, child.start_byte), f"{self.gf.path}:{ref.name}.{name}:{NodeKind.METHOD}"
+                )
+                self._walk_def(child, caller, receiver)
             elif child.type in ("var_declaration", "const_declaration"):
                 self._walk([child], self.file_id)
             elif child.type == "type_declaration":
@@ -2291,14 +2317,23 @@ class _CallWalker:
                 return n.id
         return None
 
-    def _walk_type(self, spec) -> None:
-        """The types a package's type is made of."""
-        name = text(spec.child_by_field_name("name"), self.src)
-        kinds = (NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.TYPE_ALIAS)
-        user = next((i for k in kinds if self.graph.get_node(i := f"{self.gf.path}:{name}:{k}") is not None), None)
+    def _walk_type(self, spec, user: str | None = None) -> None:
+        """The types a declaration is made of, resolved in its lexical scope."""
+        if user is None:
+            name = text(spec.child_by_field_name("name"), self.src)
+            kinds = (NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.TYPE_ALIAS)
+            user = self.p._blank_declarations.get((self.gf.path, spec.start_byte)) if name == "_" else next(
+                (i for k in kinds if self.graph.get_node(i := f"{self.gf.path}:{name}:{k}") is not None), None
+            )
         if user is not None:
-            self._bind_type_params(spec)
-            self._use_types([spec.child_by_field_name("type_parameters"), spec.child_by_field_name("type")], user, "type")
+            parameters = self.p.type_params
+            self.scopes.open()
+            try:
+                self._bind_type_params(spec)
+                self._use_types([spec.child_by_field_name("type_parameters"), spec.child_by_field_name("type")], user, "type")
+            finally:
+                self.scopes.close()
+                self.p.type_params = parameters
 
     def _bind_type_params(self, decl, bounds: tuple[GoType | None, ...] = ()) -> tuple[TypeRef, ...]:
         """A type parameter is known by its constraint, as an alias is by what it stands for: constraints can name each
@@ -2503,6 +2538,9 @@ class _CallWalker:
             if key is not None and [c.type for c in key.named_children] == ["identifier"]:
                 return [c for c in n.named_children if c != key]
         elif t in ("type_spec", "type_alias"):
+            if (blank := self.p._blank_declarations.get((self.gf.path, n.start_byte))) is not None:
+                self._walk_type(n, blank)
+                return []
             self._local_type(n)
             return [n.child_by_field_name("type")]
         elif t in _BLOCKS:
