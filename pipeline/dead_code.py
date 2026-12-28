@@ -1024,6 +1024,18 @@ def _unread_imports_of(graph: KnowledgeGraph, dead: set[str]) -> dict[str, str]:
     return found
 
 
+LEGACY_EXPORT_EVIDENCE = "not exported, not an entry point"
+
+
+def dead_export_evidence(mark: object) -> str:
+    """Describe the symbol's own export mark after its liveness gates have declined it."""
+    if mark is True:
+        return "exported, but no package gives it out"
+    if mark is False:
+        return "not exported"
+    return "not an entry point"
+
+
 def _dead_evidence(
     node: Node, callers: set[str], symbol_by_id: dict[str, Node], in_cycle: bool, read_note: str | None = None, taken_at: str | None = None
 ) -> str:
@@ -1046,7 +1058,7 @@ def _dead_evidence(
         head = f"only called by dead code: {', '.join(ref(c) for c in sorted(callers)[:3])}"
         if len(callers) > 3:
             head += f" and {len(callers) - 3} more"
-    parts = [head, read_note or "0 name reads outside its definition", "not exported, not an entry point"]
+    parts = [head, read_note or "0 name reads outside its definition", dead_export_evidence((node.metadata or {}).get("exported"))]
     if taken_at is not None:
         parts.insert(1, f"imported at {taken_at}, where nothing reads it: that import goes with it")
     decorators = [d for d in (node.decorators or []) if d]
