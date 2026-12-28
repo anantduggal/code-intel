@@ -44,7 +44,7 @@ from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, converte
 from code_intel.review.sources import read_blob as read_blob
 from code_intel.review.sources import read_file as read_file
 from pipeline import checker
-from pipeline.build_memory import build_collection_interval
+from pipeline.build_memory import Loading, build_collection_interval
 from pipeline.parse_cache import release_build_trees, with_parse_session
 from pipeline.repo_files import RepoReads, noted, noting_reads
 from pipeline.scan import hidden_among, leads_out
@@ -527,8 +527,15 @@ class Side(NamedTuple):
 class SnapshotBuilder:
     """Builds (and caches) the snapshots of one repository."""
 
-    def __init__(self, repo: Path, cache_dir: Path | None = None, log: Callable[[str], None] = lambda _m: None):
+    def __init__(
+        self,
+        repo: Path,
+        cache_dir: Path | None = None,
+        log: Callable[[str], None] = lambda _m: None,
+        loading: Loading = contextlib.nullcontext,
+    ):
         self.repo = repo.resolve()
+        self._loading = loading
         self.log = log
         self.cache_dir = cache_dir
         self._scratch = ScratchDir.create()  # removed by close(), also when SIGTERM ends the review
@@ -560,7 +567,9 @@ class SnapshotBuilder:
             return Snapshot(ref, WORKTREE, root, graph, files, copied=self.repo if root != self.repo else None, hidden=hidden, asked=asked)
         sha = resolve_ref(self.repo, ref)
         root = self._scratch.path / sha
-        side = commit_side(self.repo, sha, root, self.cache_dir, self._version, self.log, self._start(seed, sha), judged)
+        side = commit_side(
+            self.repo, sha, root, self.cache_dir, self._version, self.log, self._start(seed, sha), judged, self._loading
+        )
         self._end_old_graphs(side)
         return self._snapshot(ref, sha, side)
 
@@ -664,14 +673,15 @@ def _refusing(log: Callable[[str], None]) -> Callable[[str], None]:
 
 
 def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, version: str,
-                log: Callable[[str], None] = _quiet, seed: _Seed | None = None, judged: bool = True) -> Side:
+                log: Callable[[str], None] = _quiet, seed: _Seed | None = None, judged: bool = True,
+                loading: Loading = contextlib.nullcontext) -> Side:
     """One commit of *repo*: its files, its graph (read from *cache_dir*, or built from its files, which are extracted into *root*
     then) and the seconds that took. A module function, so a worker process can run it for one side of a review. *judged*: see
     :meth:`SnapshotBuilder.at`."""
     t = time.perf_counter()
     path = cache_dir / f"{tree_id(repo, sha)}-{version}.pickle" if cache_dir is not None else None
     notes, refuse = _notes_for(repo, cache_dir), _refusing(log)
-    kept, held = _load(path, repo, notes, refuse) if path is not None else None, _held(repo, sha)
+    kept, held = _load(path, repo, notes, refuse, loading) if path is not None else None, _held(repo, sha)
     if kept is not None:
         try:
             changed = RepoReads.from_json(kept.asked).changed_folders(None, external_only=True)
@@ -728,7 +738,8 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
     )
 
 
-def _load(path: Path, repo: Path, notes: MadeHere | None = None, refuse: Callable[[str], None] = _quiet) -> _Kept | None:
+def _load(path: Path, repo: Path, notes: MadeHere | None = None, refuse: Callable[[str], None] = _quiet,
+          loading: Loading = contextlib.nullcontext) -> _Kept | None:
     """The graph that is kept at *path*. One that ``notes`` do not hold is not opened, and ``refuse`` hears its name."""
     try:
         with path.open("rb") as f:
@@ -737,7 +748,8 @@ def _load(path: Path, repo: Path, notes: MadeHere | None = None, refuse: Callabl
                     refuse(path.name)
                     return None
                 f.seek(0)
-            kept = _Kept(*GraphReader(f).load())
+            with loading():
+                kept = _Kept(*GraphReader(f).load())
         # one of another form ends here; notes that do not come back as they are would say that nothing was asked for
         as_we_write_them = RepoReads.from_json(kept.asked).to_json() == kept.asked
         frozenset(kept.languages)

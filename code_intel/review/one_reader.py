@@ -17,7 +17,7 @@ import json
 import time
 from collections.abc import Callable, Collection, Sequence
 from concurrent.futures import Future
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -74,6 +74,7 @@ from code_intel.review.start import MOST_LEADS, Lead, altered, front, tried
 from code_intel.review.too_large import Read, is_too_large, most_lines, read_of
 from code_intel.review.ways.links import Around, one_line
 from code_intel.review.whole import room, split, unread_notices
+from pipeline.build_memory import Loading, set_aside_to_the_end
 from pipeline.doc_paths import is_docs
 
 OFFERED = (graph_tools.CHANGES, "context", "callers", "search", "impact", graph_tools.FILES, graph_tools.FOUND)
@@ -301,11 +302,12 @@ def review(
     source: str | None = None,
     rules_off: Collection[str] = (),
     with_checks: bool = True,
+    loading: Loading = nullcontext,
 ) -> Flows:
     """The review. Where the graph cannot be built, the model has the pull request alone, and that is told. *source*: where what the author *says* stands,
     if it is to be checked against the change. *rules_off*: the rules whose findings the agent does not get to check. *with_checks*: somebody reads what
     code-intel's own checks say of the change, so they run beside the agent and are waited for. They alone ask who is dead in the project: without them
-    nobody looks for that, and the agent begins sooner."""
+    nobody looks for that, and the agent begins sooner. *loading*: see :func:`code_intel.review.flows.graphs`."""
     begun, stopped, failed = time.perf_counter(), Children(), list[str]()
     known: dict[str, Any] = {}
     with (
@@ -324,7 +326,7 @@ def review(
 
         why = ""
         try:
-            report, _ = end.enter_context(graphs(repo, base, head, cache, at_once, judged=with_checks))
+            report, _ = end.enter_context(graphs(repo, base, head, cache, at_once, judged=with_checks, loading=loading))
         except NothingToRead:  # nobody is asked, so nobody waits for the graphs
             report = known["report"]
         except Exception as exc:
@@ -526,4 +528,4 @@ def questions(
 
 
 if __name__ == "__main__":
-    main(None, review, questions)
+    main(None, review, questions, loading=set_aside_to_the_end)  # this program ends with its review
