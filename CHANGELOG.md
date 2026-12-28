@@ -512,6 +512,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Callers and impact identify framework entries and show where an exported TypeScript object makes a member available.
+  Storybook results point to the matching story configuration, and members of anonymous default object exports can be queried directly.
 - Callers, impact and sites omit discard expressions from the uses of unnamed Go declarations and Rust constants.
   Go preserves the calls and constant reads inside blank declarations for dead-code analysis.
 - **A review by Codex on a Mac can no longer fail because one of its Git programs is just ending.** macOS refuses to stop a program that is ending: the
