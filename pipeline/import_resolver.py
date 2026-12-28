@@ -12,7 +12,7 @@ import hashlib
 import logging
 import sys
 from collections import defaultdict
-from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Set
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Set
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -147,7 +147,7 @@ def resolve_imports(
     # Pass 1b: extract raw imports from all files
     # Prefer pre-cached metadata from parser (no file re-read); fall back to disk
     all_imports: list[RawImport] = []
-    # file -> the __init__.py files its imports were looked up in, and the folders of which it matters whether they are packages
+    # file -> the files its imports were looked up in and followed through, and the folders of which it matters whether they are packages
     sources: dict[str, set[str]] = {}
     cache_hits = 0
     for node in graph.iter_nodes():
@@ -187,11 +187,13 @@ def resolve_imports(
                 ]
             yield _Lead(imp if nth == 0 else replace(imp, branch=True), found, modules.files.get(module), certain)
 
+    by_stars: dict[str, set[str]] = defaultdict(set)  # file -> those that its star imports take names from, near and far
+
     def of_another(node: Node) -> list[_Lead]:
         """What the imports of a file lead to that is not resolved now."""
         read, reexports.read = reexports.read, set()  # this is no reading of the file that asks
         own = sorted(_imports_of(node, repo_path), key=lambda i: i.deferred)
-        in_order = _with_star_names(own, modules, repo_path, defaultdict(set))
+        in_order = _with_star_names(own, modules, repo_path, by_stars)
         found = [
             lead
             for each in in_order
@@ -202,10 +204,10 @@ def resolve_imports(
         reexports.read = read
         return found
 
-    choices = _ImportChoices(graph, sources.keys(), of_another)
+    choices = _ImportChoices(graph, sources, of_another, by_stars)
     bound: dict[str, list[str]] = {path: [] for path in sources}  # file -> all that a reader of its imports can see
     ways: dict[tuple[str, str], list[dict[str, object]]] = {}  # (file, target) -> how the file imports it
-    in_order = _with_star_names(sorted(all_imports, key=lambda i: i.deferred), modules, repo_path, sources)
+    in_order = _with_star_names(sorted(all_imports, key=lambda i: i.deferred), modules, repo_path, by_stars)
     for imp in (single for each in in_order for single in modules.name_by_name(each)):
         if imp.is_star:
             found_in = modules.find(imp.source_file, imp.dot_count, imp.module_path)
@@ -251,6 +253,8 @@ def resolve_imports(
             file_node.metadata.setdefault("imported_twice", []).extend([target, way] for way in known)
     for path, own in choices.record_own().items():  # without their lines: a line more above them changes nothing for a reader
         bound[path].append(repr([rest for _, *rest in own]))
+    for path, read in sources.items():
+        read |= by_stars.get(path, set())
     _keep_import_sources(graph, sources)
     for path, seen in bound.items():
         graph.set_import_digest(path, hashlib.sha256("\n".join(sorted(seen)).encode()).hexdigest()[:16])
@@ -258,7 +262,7 @@ def resolve_imports(
     return graph
 
 
-def _with_star_names(imports: list[RawImport], modules: ModuleFiles, repo_path: Path, sources: dict[str, set[str]]) -> Iterator[RawImport]:
+def _with_star_names(imports: list[RawImport], modules: ModuleFiles, repo_path: Path, by_stars: dict[str, set[str]]) -> Iterator[RawImport]:
     """The imports, a star import at module scope with the names it binds, so that it is a choice for each like a named
     import. One whose module cannot be read may bind any name that another star import of the file does. Where every
     import on the way runs there is no choice: the names are looked up when one is used."""
@@ -268,7 +272,7 @@ def _with_star_names(imports: list[RawImport], modules: ModuleFiles, repo_path: 
     for imp in imports:
         if imp.is_star and not imp.deferred:
             given = star_names.of(modules.find(imp.source_file, imp.dot_count, imp.module_path))
-            sources[imp.source_file] |= given.read
+            by_stars[imp.source_file] |= given.read
             _, certain = modules.options(imp.source_file, imp.dot_count, imp.module_path)
             if imp.branch or given.branched or not given.all_known or not certain:
                 unsure.add(imp.source_file)
@@ -361,12 +365,15 @@ class _ImportChoices:
     any branch settles the name again, but one of a name that has choices in its own module takes them all. A name that is
     only possibly from a file has choices too, if only one.
 
-    What is noted of a file is the same whichever files are resolved with it (*here*): of the imports of all others that a name is followed
-    into, *of_another* says where they lead."""
+    What is noted of a file is the same whichever files are resolved with it (the keys of *read*): of the imports of all others that a name is
+    followed into, *of_another* says where they lead. *read* gets, for each file, those that its names are followed through, and those that one
+    of these has a star import of (*by_stars*), which can give the name after an edit: else nobody behind them is asked about it."""
 
-    def __init__(self, graph: KnowledgeGraph, here: Set[str], of_another: Callable[[Node], list[_Lead]]) -> None:
-        self._graph, self._here, self._of_another = graph, here, of_another
-        self._looked_into = set(here)
+    def __init__(
+        self, graph: KnowledgeGraph, read: dict[str, set[str]], of_another: Callable[[Node], list[_Lead]], by_stars: Mapping[str, Set[str]]
+    ) -> None:
+        self._graph, self._here, self._read, self._of_another, self._by_stars = graph, read.keys(), read, of_another, by_stars
+        self._looked_into = set(read)
         self._files = {n.file_path: n.id for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
         # (file, name) -> each import at module scope that may bind it, with the (file, name) it takes when that is in the repository
         self._bound: dict[tuple[str, str], list[_Taken]] = {}
@@ -413,7 +420,7 @@ class _ImportChoices:
         self._settle(here)
         for path, name in here:
             bound, unsure = self._last((path, name))
-            followed = [self._followed(*taken) for taken in bound]
+            followed = [self._followed(*taken, self._read[path]) for taken in bound]
             distinct = {choice["target"] or choice["module"]: choice for found, _ in reversed(followed) for choice in reversed(found)}
             if len(distinct) > 1 or unsure or any(maybe for _, maybe in followed):
                 several.setdefault(path, {})[name] = list(reversed(distinct.values()))
@@ -429,7 +436,7 @@ class _ImportChoices:
         own: dict[str, list[Any]] = {}
         for path in [path for path in self._here if path in self._late]:
             for line, name, choice, taken, certain in self._late[path]:
-                found, unsure = self._followed(choice, taken)
+                found, unsure = self._followed(choice, taken, self._read[path])
                 is_open = unsure or len(found) > 1
                 own.setdefault(path, []).append([line, name, found if is_open else [choice], certain and not is_open])
             node = self._graph.get_node(self._files.get(path, ""))
@@ -438,12 +445,12 @@ class _ImportChoices:
         return own
 
     def _open(self, choice: ImportChoice, taken: tuple[str, str] | None) -> bool:
-        found, unsure = self._followed(choice, taken)
+        found, unsure = self._followed(choice, taken, set())
         return unsure or len(found) > 1
 
-    def _followed(self, choice: ImportChoice, taken: tuple[str, str] | None) -> tuple[list[ImportChoice], bool]:
+    def _followed(self, choice: ImportChoice, taken: tuple[str, str] | None, through: set[str]) -> tuple[list[ImportChoice], bool]:
         """What an import of ``taken`` may bind, followed from module to module, each looked at once; and whether one on the
-        way is only possibly the module."""
+        way is only possibly the module. *through* gets the files on the way."""
         found: dict[str, ImportChoice] = {}
         unsure = False
         todo, seen = [(choice["target"], taken)], {taken}
@@ -457,6 +464,7 @@ class _ImportChoices:
                 if after is None or after not in seen:
                     seen.add(after)
                     todo.append((there["target"] or (target if len(further) == 1 else None), after))
+        through.update(*({key[0], *self._by_stars.get(key[0], ())} for key in seen if key is not None))
         return list(found.values()) or [choice], unsure
 
     def _last(self, key: tuple[str, str]) -> tuple[list[_Taken], bool]:

@@ -253,6 +253,60 @@ def test_an_update_hands_on_what_a_function_imports_as_a_build_does(tmp_path: Pa
     _replay(tmp_path, base, *({path: base[path] + ONE_FUNCTION_MORE} for path in ("pkg/taker.py", "pkg/lazy.py", "pkg/a.py")))
 
 
+BY_GLOBAL = "def init():\n    global x\n    from pkg.{0} import x\n"
+#: What stands between ``pkg.a`` and ``pkg.either``, which does not say that it reads ``pkg.a``.
+BETWEEN = {
+    "a function": {"pkg/lazy.py": BY_GLOBAL.format("a")},
+    "two functions": {"pkg/lazy.py": BY_GLOBAL.format("second"), "pkg/second.py": BY_GLOBAL.format("a")},
+    "a function and a module": {"pkg/lazy.py": "from pkg.second import x\n", "pkg/second.py": BY_GLOBAL.format("a")},
+    "a function and a choice": {
+        "pkg/lazy.py": HANDED_ON["pkg/either.py"].replace("pkg.a", "pkg.second"),
+        "pkg/second.py": BY_GLOBAL.format("a"),
+    },
+}
+TAKES_C, TAKES_D = "import pkg.c as x\n", "import pkg.d as x\n"
+#: A star import that may not run, so that each name is asked for in every star import beside it, too.
+PERHAPS = "try:\n    from pkg.extra import *\nexcept ImportError:\n    pass\n"
+#: Who hands ``x`` on: the file that is edited, and what is there before.
+GIVES = {
+    "a module": ("pkg/a.py", {"pkg/a.py": TAKES_C}),
+    "a star import, later": ("pkg/shelf.py", {"pkg/a.py": "from pkg.b import x\nfrom pkg.shelf import *\n" + PERHAPS, "pkg/shelf.py": ""}),
+    "a star import far off, later": (
+        "pkg/shelf.py",
+        {
+            "pkg/a.py": "from pkg.b import x\nfrom pkg.shop import *\n" + PERHAPS,
+            "pkg/shop.py": "from pkg.shelf import *\n",
+            "pkg/shelf.py": "",
+        },
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("gives", "between"),
+    [
+        *(("a module", between) for between in BETWEEN),
+        ("a star import, later", "a function"),
+        ("a star import far off, later", "two functions"),
+    ],
+)
+def test_an_update_follows_a_name_there_and_back(tmp_path: Path, gives: str, between: str) -> None:
+    """What hands ``x`` on takes another module, then that is taken back, with an edit in between that changes nothing for ``x``. Each time all who
+    come by it are read again, over whatever files it goes, and each file is noted to have read what it is in a whole build."""
+    path, files = GIVES[gives]
+    taker = {"pkg/either.py": HANDED_ON["pkg/either.py"].replace("pkg.a", "pkg.lazy")}
+    base = {
+        **HANDED_ON,
+        "pkg/extra.py": "y = 1\n",
+        **files,
+        **BETWEEN[between],
+        **taker,
+        "pkg/behind.py": HANDED_ON["pkg/reader.py"].replace("either", "reader"),
+    }
+    quiet = [{name: base[name] + ONE_FUNCTION_MORE} for name in ("pkg/either.py", "pkg/reader.py")]
+    _replay(tmp_path, base, {path: TAKES_D}, quiet[0], {path: files[path]}, quiet[1], {path: TAKES_D})
+
+
 def test_what_functions_hand_on_is_gone_through_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Each of 60 modules takes ``x`` in a function from the one before it: whether that counts is asked once for each, not once more for all behind it."""
     asked, real = [0], _ImportChoices._open
