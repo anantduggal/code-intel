@@ -493,6 +493,29 @@ def test_one_selector_answers_every_target_as_select_tests_does(shop_both) -> No
             assert _key(selector.select([t])) == _key(select_tests(mem, [t], roots=roots, read_text=read_text)), (t.id, roots)
 
 
+def test_one_target_does_not_track_origins_for_the_walk(shop_both, monkeypatch: pytest.MonkeyPatch) -> None:
+    from code_intel.advanced import tests_for as tf
+
+    _, view, graph, repo = shop_both
+    targets = _shop_targets(view, graph)
+    cart = next(target for target in targets if target.kind == "Class" and target.name == "Cart")
+    origins = tf._note_origins
+    calls = 0
+
+    def counted(*args, **kwargs) -> None:
+        nonlocal calls
+        calls += 1
+        origins(*args, **kwargs)
+
+    monkeypatch.setattr(tf, "_note_origins", counted)
+    selector = Selector(view, roots={"": repo})
+    hits = selector.select([cart])
+    assert hits and {hit.target for hit in hits} == {cart.id}
+    assert calls == 0
+    assert selector.select(targets)
+    assert calls > 0
+
+
 def test_a_selector_normalizes_each_test_name_once_across_targets(shop_both, monkeypatch) -> None:
     from code_intel.advanced import tests_for
 

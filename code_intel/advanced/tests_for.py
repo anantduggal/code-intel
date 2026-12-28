@@ -738,7 +738,7 @@ def _walk(
         if not frontier:
             break
         edges, groups = hops.into(frontier)
-        known = set(best)
+        known = set(best) if origins is not None else set()
         start = {st: best[st][1] for st in frontier}
         came = {st: origins[st] for st in frontier} if origins is not None else {}
         for g, methods in groups.items():  # it stands for all of them: as sure as the surest, and from the first origin
@@ -954,9 +954,14 @@ class Selector:
         the tests that use a fixture it reaches, then calls on fixture objects, then tests named after a target."""
         hits = _Hits()
         seeds = self._seeds(targets, hits)
-        origins = {(seed, False): target for seed, target in seeds.items()}
+        # With one target, even a class whose members are separate seeds has only one origin.
+        origins = None if len(targets) == 1 else {(seed, False): target for seed, target in seeds.items()}
         deps = _walk(self.view, set(seeds), max_depth, self._mentions, origins)
-        starts = {**seeds, **{nid: origins[(nid, may)] for nid, (_, _, _, may) in deps.items()}}
+        starts = dict(seeds)
+        if origins is None:
+            starts.update(dict.fromkeys(deps, targets[0].id))
+        else:
+            starts.update({nid: origins[(nid, may)] for nid, (_, _, _, may) in deps.items()})
         self._graph_hits(deps, starts, {t.id: t.qualified for t in targets}, hits)
         if self.source and self._typed:
             self._fixture_calls({**deps, **dict.fromkeys(seeds, (0, 1.0, "", False))}, starts, hits)
