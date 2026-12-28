@@ -42,6 +42,7 @@ from pathlib import Path
 from struct import calcsize
 from typing import Any, NamedTuple
 
+from code_intel.blame import porcelain_owners
 from code_intel.models import Node
 from code_intel.review.checks import Context, _external_may_define, is_test_path, qual_of, span
 from code_intel.review.listed import DEFS
@@ -375,7 +376,7 @@ class Ancestry:
                 if words not in self._blamed:
                     # Keep the single-range deadline and cap it at the review git runner's 120 s default.
                     out = _git_out(self.repo, *words, timeout=min(120, 15 * len(batch)))
-                    self._blamed[words] = [(m.group(1), int(m.group(2))) for m in re.finditer(r"^([0-9a-f]{40}) \d+ (\d+)", out, re.MULTILINE)]
+                    self._blamed[words] = porcelain_owners(out)
                 owners.extend(self._blamed[words])
             return owners
 
