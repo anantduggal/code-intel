@@ -1,0 +1,1 @@
+Rust call tracing can infer a declarative macro's result from its selected arm, including calls on the result through later bindings and fields. Existing graphs must be rebuilt to pick up the new call links.

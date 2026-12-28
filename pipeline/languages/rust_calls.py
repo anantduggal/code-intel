@@ -72,6 +72,7 @@ from pipeline.languages.rust_fields import (
     whole_pattern,
 )
 from pipeline.languages.rust_own_methods import STD, Own, OwnMethods
+from pipeline.languages.rust_rules import Fragment, MacroRules
 from pipeline.languages.rust_tokens import A_NAME, unbound_names
 from pipeline.languages.rust_unplaced import MadeOn, UnplacedCall, calls_in_tokens, methods_they_may_mean, opening_of
 from pipeline.source import Places
@@ -226,13 +227,16 @@ class Ty:
     ``either``: read from what has another type under another `cfg`; ``bare``: named by a path in an expression, `Vec::new()`, which does not say of
     what it is. The links do not ask for these two, `rust_unplaced.MadeOn` does."""
 
-    __slots__ = ("args", "bare", "borrowed", "either", "is_dyn", "item", "kind", "likely", "outside", "path", "traits")
+    __slots__ = (
+        "args", "bare", "borrowed", "either", "is_dyn", "item", "kind", "likely", "macro_partial", "outside", "path", "traits",
+    )
 
     def __init__(self, kind: str, item=None, path: tuple = (), args: tuple = (), traits: tuple = (), likely: bool = False) -> None:
         self.kind, self.item, self.path, self.traits, self.likely = kind, item, path, traits, likely
         self.args = tuple(a.as_borrowed(None) if isinstance(a, Ty) else a for a in args)
         self.borrowed: Borrows | None = None
         self.bare = self.either = False
+        self.macro_partial = False
         self.is_dyn = False  # a "bound" that is a type by itself, `dyn Trait`
         self.outside: tuple[str, ...] = ()  # of a "bound": the last names of its traits of other crates
 
@@ -273,6 +277,15 @@ class Ty:
             return self
         out = copy(self)
         out.args, out.either = tuple(a.as_either() if isinstance(a, Ty) else a for a in self.args), True
+        return out
+
+    def as_partial_macro(self) -> Ty:
+        """One readable branch determined this type, while another branch remains unknown."""
+        if self.macro_partial:
+            return self
+        out = copy(self)
+        out.macro_partial = True
+        out.args = tuple(arg.as_partial_macro() if isinstance(arg, Ty) else arg for arg in self.args)
         return out
 
     @property
@@ -734,6 +747,14 @@ class CallTracer:
         self.body_constants: dict[str, list[tuple[str, int]]] = defaultdict(list)  # a macro -> the paths in its rules' bodies that may name one
         self.macro_users: dict[str, dict[tuple, Frame]] = defaultdict(dict)  # a macro -> one frame for each place that its names are looked up in
         self.macro_at = {(nid.rsplit(":", 2)[0], start): nid for nid, start in st.macro_defs}
+        self.macro_place = {nid: place for place, nid in self.macro_at.items()}
+        self.macro_rules = MacroRules(self.p._grammar)
+        self.macro_syntax: dict[str, Node | None] = {}
+        self.macro_env: dict[str, dict[str, Ty | None]] = {}
+        self.expanding: set[tuple[str, bytes]] = set()
+        self.macro_fragments: dict[bytes, str] = {}
+        self.macro_identifiers: dict[bytes, bytes] = {}
+        self.macro_serial = 0
 
     # -- driver ------------------------------------------------------------------------------------------------------
     def run(self) -> None:
@@ -873,7 +894,7 @@ class CallTracer:
                 self._bind_parameters(node, src, w.frame, saved)
                 self._until(w, node.end_byte, w.frame, saved)
             if name == "mdef":
-                self.on_macro_def(node, src, line0, spans)
+                self.on_macro_def(node, src, line0, spans, w.frame)
             elif w.frame is not None:
                 self._on_capture(name, node, src, line0, w, w.frame, on_use)
             elif name == "macro" and spans is not None:
@@ -1155,7 +1176,7 @@ class CallTracer:
         """A macro call: an edge to the macro, then the calls in its arguments, re-parsed as a body."""
         mac = node.child_by_field_name("macro")
         if mac is not None:
-            self._macro_edge(_t(mac, src), mac.start_byte, line0 + node.start_point[0] + 1, frame)
+            self._macro_edge(_t(mac, src), self._in_the_file(mac, src), line0 + node.start_point[0] + 1, frame)
         tt = next((c for c in node.named_children if c.type == "token_tree"), None)
         if tt is None or tt.end_byte - tt.start_byte < 4:
             return
@@ -1390,7 +1411,7 @@ class CallTracer:
         return Frame(file_id, None, module, Scope(module, uses=uses), uses, end, None)
 
     def _macro_edge(self, macro: str, at: int, line: int, frame: Frame) -> None:
-        target = self.resolve_macro(macro, frame)
+        target = self.resolve_macro(macro, frame, at if not self.ref_only else None)
         if target is not None and target.node_id:
             by_place = (frame.caller, frame.passed, *map(id, frame.uses)) if frame.uses or frame.scope.locals else ()
             self.macro_users[target.node_id].setdefault((id(frame.module), *by_place), frame.as_here())
@@ -1929,7 +1950,7 @@ class CallTracer:
         if self.in_a_test is not None:
             self.by_tests[caller, target] = self.in_a_test and self.by_tests.get((caller, target), True)
 
-    def on_macro_def(self, node, src: bytes, line0: int, spans) -> None:
+    def on_macro_def(self, node, src: bytes, line0: int, spans, frame: Frame | None) -> None:
         """Each rule's transcriber of a `macro_rules!`, walked as a body of the macro. ripgrep's `message!` calls
         `crate::messages::messages()`: nothing else does. Its calls are recorded as uses (dead_code_refs), not
         CALLS edges: rust-analyzer indexes no reference in a macro definition, and the expansion sites are where
@@ -1940,6 +1961,9 @@ class CallTracer:
             if spans is not None:
                 self._keep_names_in(node, "")
             return
+        self.macro_syntax[caller] = node
+        if frame is not None:
+            self.macro_env[caller] = dict(frame.env)
         for rule in node.named_children:
             right = rule.child_by_field_name("right") if rule.type == "macro_rule" else None
             if right is None or right.end_byte - right.start_byte < 4:
@@ -1974,13 +1998,14 @@ class CallTracer:
         field = fn.child_by_field_name("field")
         if field is None:
             return _NO_CALL
-        if recv is None:
-            member = self._extension_method(node, _t(field, src), frame)
-            if member is not None:
-                return member, "receiver_method", {"receiver": "unknown"}
-            self.stats["method_unknown_receiver"] += 1
-            return _NO_CALL
         name = _t(field, src)
+        if recv is None:
+            unknown = self._unknown_receiver(node, name, frame)
+            if unknown[0] is None:
+                self.stats["method_unknown_receiver"] += 1
+            return unknown
+        if recv.kind == "macro_conflict":
+            return _NO_CALL
         self.hint_closures(node, recv, name, cache)
         if recv.kind == "function":
             member = self._function_method(recv.definition, name, frame)
@@ -1989,7 +2014,7 @@ class CallTracer:
         found = self._by_the_arguments(found, node, src, frame, cache)
         if found is None:
             self.stats["method_unresolved_known_receiver" if recv.kind in ("item", "bound") else "method_external"] += 1
-            return _NO_CALL
+            return self._unknown_receiver(node, name, frame) if recv.macro_partial else _NO_CALL
         out = (found[0], "receiver_method", {
             **({"dispatch": "trait"} if found.by_trait else {}),
             **({"receiver": "unread" if found.unread else "likely"} if recv.likely or found.likely or found.unread else {}),
@@ -1997,6 +2022,10 @@ class CallTracer:
         })
         self.hint_from_signature(node, found[0], recv, cache)
         return out
+
+    def _unknown_receiver(self, call, name: str, frame: Frame) -> tuple:
+        member = self._extension_method(call, name, frame)
+        return (member, "receiver_method", {"receiver": "unknown"}) if member is not None else _NO_CALL
 
     def _extension_method(self, call, name: str, frame: Frame):
         """The method of a project's trait that a call may be where nobody can say what type its receiver has (`parts.extract()` with parts of
@@ -2393,28 +2422,33 @@ class CallTracer:
             return self._method_of_path(segs, frame)
         return None
 
-    def resolve_macro(self, text: str, frame: Frame):
+    def resolve_macro(self, text: str, frame: Frame, at: int | None = None):
         """The macro a macro invocation names, a `macro_rules!` or a function of a crate of macros: by its path; else in textual scope, through a `use`, from a
         `#[macro_use]` module, or a dependency's `#[macro_export]`, in that order."""
         text = text.strip()
         if "::" in text:
             segs = tuple(s.strip() for s in text.split("::"))
             return _macro_of(self._by_uses(segs, frame.uses, frame.module, "any", "!") or self.res.resolve(frame.module, segs, macro="!"))
-        for find in (self._macro_in_scope, self._macro_by_use, self._macro_use_mod, self._macro_of_dep):
+        own = self._macro_in_scope(text, frame, at)
+        if own is not None:
+            return own
+        for find in (self._macro_by_use, self._macro_use_mod, self._macro_of_dep):
             found = find(text, frame)
             if found is not None:
                 return found
         return None
 
-    def _macro_in_scope(self, text: str, frame: Frame):
+    def _macro_in_scope(self, text: str, frame: Frame, at: int | None):
         """Textual scope: the function and those around it, the module, then its parents (macro_rules defined before use)."""
         if own := frame.scope.locals.get(text + "!"):
             return self.res.one_of(own)
         m = frame.module
         while m is not None:
-            item = next((item for item in m.items.get(text + "!", ()) if item.kind == "macro"), None)
-            if item is not None:
-                return item
+            known = [item for item in m.items.get(text + "!", ()) if item.kind == "macro"]
+            for item in reversed(self.res._built(known, m.crate)):
+                path, position = self.macro_place.get(item.node_id, ("", 0))
+                if at is None or path != self.path or position < at:
+                    return item
             m = m.parent
         return None
 
@@ -3423,7 +3457,10 @@ class CallTracer:
     def _infer_field(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         base = self.infer(node.child_by_field_name("value"), src, frame, cache, depth + 1)
         fld = node.child_by_field_name("field")
-        return self.field(base, _t(fld, src)) if fld is not None else None
+        if base is not None and base.kind == "macro_conflict":
+            return base
+        ty = self.field(base, _t(fld, src)) if fld is not None else None
+        return ty.as_partial_macro() if ty is not None and base is not None and base.macro_partial else ty
 
     def _infer_inner(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         """`&x`, `(x)`: the type of what they wrap."""
@@ -3449,6 +3486,8 @@ class CallTracer:
 
     def _infer_try(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         inner = self.infer(node.named_children[0] if node.named_children else None, src, frame, cache, depth + 1)
+        if inner is not None and inner.kind == "macro_conflict":
+            return inner
         if inner is not None and inner.kind == "ext" and inner.last in ("Result", "Option", "Poll"):
             return inner.arg(0)
         return None
@@ -3519,6 +3558,8 @@ class CallTracer:
             return Ty("function", item)
         if item is not None and item.kind in ("const", "static", "assoc_const"):
             return self._type_of_a_constant(item)
+        if item is not None and item.kind in ("struct", "union"):
+            return Ty("item", item).as_borrowed(())
         return None
 
     def _type_of_a_constant(self, item: Item) -> Ty | None:
@@ -3550,10 +3591,105 @@ class CallTracer:
         return Ty("tuple", args=tuple(self.infer(c, src, frame, cache, depth + 1) for c in node.named_children))
 
     def _infer_macro(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
-        mac = node.child_by_field_name("macro")
-        name = _t(mac, src) if mac is not None else ""
-        made = _MACRO_TYPES.get(name)
-        return _ext(made) if made is not None else None
+        name = node.child_by_field_name("macro")
+        if name is None:
+            return None
+        text = _t(name, src)
+        at = self._in_the_file(name, src) if id(src) in self.read_from else self.macro_calls.get(id(src), (name.start_byte, src))[0]
+        macro = self.resolve_macro(text, frame, at)
+        if macro is None:
+            made = _MACRO_TYPES.get(text)
+            return _ext(made) if made is not None else None
+        definition = self._macro_definition(macro.node_id)
+        arguments = next((child for child in node.named_children if child.type == "token_tree"), None)
+        if definition is None or arguments is None:
+            return None
+        key = (macro.node_id, arguments.text)
+        if key in self.expanding:
+            return None
+        self.expanding.add(key)
+        try:
+            return self._macro_value(definition, arguments, macro, frame, depth, at)
+        finally:
+            self.expanding.remove(key)
+
+    def _macro_definition(self, node_id: str) -> Node | None:
+        if node_id not in self.macro_place:
+            return None
+        if node_id not in self.macro_syntax:
+            path, start = self.macro_place[node_id]
+            tree = self.p._grammar.parse(self.st.files[path].read())
+            node = tree.root_node.named_descendant_for_byte_range(start, start + 1)
+            while node is not None and node.type != "macro_definition":
+                node = node.parent
+            self.macro_syntax[node_id] = node
+        return self.macro_syntax[node_id]
+
+    def _macro_value(self, definition: Node, arguments: Node, macro: Item, frame: Frame, depth: int, at: int) -> Ty | None:
+        scope = frame.scope
+        self.macro_serial += 1
+        prefix = f"__ci_macro_{self.macro_serial}_"
+        crate = prefix + "crate"
+        uses = [Use(crate, ("crate",), False, macro.module, macro.module.file, 0), *frame.uses]
+        expanded_scope = Scope(scope.module, scope.generics, scope.self_ty, scope.subst, scope.locals, uses)
+        expanded_frame = Frame(frame.caller, frame.item, frame.module, expanded_scope, uses, frame.end, frame.parent)
+        expanded_frame.env.update(self.macro_env.get(macro.node_id, ()))
+        captured: dict[Fragment, bytes] = {}
+        identifiers: dict[bytes, bytes] = {}
+
+        def capture(fragment: Fragment) -> bytes:
+            text = fragment.text
+            if text in self.macro_fragments or text in self.macro_identifiers:
+                name = text.decode()
+                expanded_frame.env[name] = frame.env.get(name)
+                return text
+            if fragment.kind in ("expr", "expr_2021", "block"):
+                if text := captured.get(fragment):
+                    return text
+                value, source = self.macro_rules.expression(fragment.text)
+                name = prefix + str(len(captured))
+                expanded_frame.env[name] = self._infer_macro_text(value, source, frame, depth, at)
+                text = captured[fragment] = name.encode()
+                return text
+            if fragment.kind == "ident":
+                name = text.decode()
+                if name in frame.env or name in expanded_frame.env:
+                    marked = captured.get(fragment)
+                    if marked is None:
+                        synthetic = prefix + str(len(captured))
+                        expanded_frame.env[synthetic] = frame.env.get(name)
+                        marked = captured[fragment] = synthetic.encode()
+                        identifiers[marked] = text
+                    return marked
+            return text
+
+        source = self.macro_rules.expand(
+            definition, arguments, self.macro_fragments, self.macro_identifiers, capture, crate.encode(),
+        )
+        if source is None:
+            return None
+        names = self.macro_identifiers | identifiers
+        value, written = self.macro_rules.expression(source, names)
+        if value is None:
+            value, written = self.macro_rules.expression(b"{" + source + b"}", names)
+        active = {name: fragment.kind for fragment, name in captured.items() if name not in identifiers}
+        self.macro_fragments.update(active)
+        self.macro_identifiers.update(identifiers)
+        try:
+            ty = self._infer_macro_text(value, written, expanded_frame, depth, at)
+            return Ty("macro_conflict") if ty is not None and ty.either else ty
+        finally:
+            for name in active:
+                del self.macro_fragments[name]
+            for name in identifiers:
+                del self.macro_identifiers[name]
+
+    def _infer_macro_text(self, value: Node | None, source: bytes, frame: Frame, depth: int, at: int) -> Ty | None:
+        self.macro_calls[id(source)] = at, source
+        try:
+            return self.infer(value, source, frame, {}, depth + 1)
+        finally:
+            del self.macro_calls[id(source)]
 
     def _infer_match(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         """The type of the first arm whose value can be told, each arm's pattern bound against the scrutinee."""
@@ -3562,6 +3698,7 @@ class CallTracer:
             cache[key] = None
             val = self.match_value(node, src, frame, cache)
             body = node.child_by_field_name("body")
+            branches = []
             for arm in (body.named_children if body is not None else []):
                 pat, value = arm.child_by_field_name("pattern"), arm.child_by_field_name("value")
                 if arm.type != "match_arm" or pat is None or value is None:
@@ -3570,9 +3707,13 @@ class CallTracer:
                 self.bind(pat, val, src, frame, saved=saved)
                 r = self.infer(value, src, frame, cache, depth + 1)
                 _restore(frame, saved)
-                if r is not None:
+                if self.expanding:
+                    branches.append(r)
+                elif r is not None:
                     cache[key] = r
                     break
+            if self.expanding:
+                cache[key] = _macro_branch_type(branches)
         return cache[key]
 
     def _infer_if(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
@@ -3583,6 +3724,13 @@ class CallTracer:
             pat, val = cond.child_by_field_name("pattern"), cond.child_by_field_name("value")
             if pat is not None:
                 self.bind(pat, self.infer(val, src, frame, cache, depth + 1), src, frame, saved=saved)
+        if self.expanding:
+            consequence = self.infer(cons, src, frame, cache, depth + 1)
+            _restore(frame, saved)
+            alt = node.child_by_field_name("alternative")
+            inner = alt.named_children[0] if alt is not None and alt.named_children else None
+            alternative = self.infer(inner, src, frame, cache, depth + 1) if inner is not None else Ty("tuple")
+            return _macro_branch_type([consequence, alternative])
         r = self.infer(cons, src, frame, cache, depth + 1) if cons is not None else None
         _restore(frame, saved)
         if r is None:
@@ -3783,6 +3931,10 @@ class CallTracer:
                 return _ext(prefix.last, self.infer(first, src, frame, cache, depth + 1))
             return prefix
         if last in ("default", "with_capacity"):
+            if last == "default" and prefix.kind == "ext" and prefix.path in {
+                ("Default",), ("std", "default", "Default"), ("core", "default", "Default"),
+            }:
+                return None  # Default::default returns the inferred Self, not the trait.
             return prefix
         return self.infer(first, src, frame, cache, depth + 1) if last == "clone" else None  # `Arc::clone(&users)`: another one of the same
 
@@ -3858,12 +4010,17 @@ class CallTracer:
         tail may name one (``|| { let mut c = dir.command(); c.set(); c }``). ``unsafe { .. }``'s tail is the block it
         holds, read the same way. A block that ends in a statement has no value."""
         kids = [c for c in block.named_children if c.type not in ("line_comment", "block_comment")]
-        if not kids or kids[-1].type in _STATEMENTS:
+        if not kids:
+            return None
+        tail = kids[-1]
+        if self.expanding and tail.type == "expression_statement" and tail.children[-1].type != ";":
+            tail = tail.named_children[0]
+        elif tail.type in _STATEMENTS:
             return None
         saved: dict = {}
         for let in (c for c in kids[:-1] if c.type == "let_declaration"):
             self.bind_let(let, src, frame, cache, saved)
-        value = self.infer(kids[-1], src, frame, cache, depth + 1)
+        value = self.infer(tail, src, frame, cache, depth + 1)
         _restore(frame, saved)
         return value
 
@@ -4163,6 +4320,18 @@ class CallTracer:
         if family is None:
             return self.std_ret(recv, name)
         return family(recv, name, lambda: self.closure_ret(closure, params, src, frame, cache, depth))
+
+
+def _macro_branch_type(branches: list[Ty | None]) -> Ty | None:
+    """Use the first known result unless arms establish distinct workspace types."""
+    known = [ty for ty in branches if ty is not None]
+    if not known:
+        return None
+    if any(ty.kind == "macro_conflict" for ty in known) or len({id(ty.item) for ty in known if ty.kind == "item"}) > 1:
+        return Ty("macro_conflict")
+    if len(known) != len(branches) or any(ty.macro_partial for ty in known):
+        return known[0].as_partial_macro()
+    return known[0]
 
 
 def _of_several(ty: Ty | None, is_one: bool) -> Ty | None:

@@ -68,8 +68,8 @@ pub trait Out { fn push(self: Pin<&mut Self>) -> u8; fn left(&self) -> u8; }
 impl Out for Db { fn push(self: Pin<&mut Self>) -> u8 { 7 } fn left(&self) -> u8 { 8 } }
 impl<P: std::ops::DerefMut<Target: Out>> Out for Pin<P> { fn push(self: Pin<&mut Self>) -> u8 { 9 } fn left(&self) -> u8 { 10 } }
 impl Out for Arc<Db> { fn push(self: Pin<&mut Self>) -> u8 { 11 } fn left(&self) -> u8 { 12 } }
-pub fn a_pointer_to_what_nobody_says(db: &mut Db) -> u8 { let db = part!(db); Pin::new(&mut *db).push() }  // part!
-pub fn a_star_before_one(db: Db) -> u8 { let db = Arc::new(part!(db)); (*db).left() }  // part! Out.left?
+pub fn a_pointer_to_a_value_passed_through_a_macro(db: &mut Db) -> u8 { let db = part!(db); Pin::new(&mut *db).push() }  // part! <Db as Out>.push
+pub fn a_star_before_one(db: Db) -> u8 { let db = Arc::new(part!(db)); (*db).left() }  // part! <Db as Out>.left
 """
 WEB = """
 pub mod web {
@@ -113,7 +113,7 @@ def calls(tmp_path_factory: pytest.TempPathFactory) -> set[tuple[str, str]]:
 
 @pytest.mark.parametrize(
     ("name", "expected"),
-    [(m[1], re.split(r" (?=[A-Z<])(?!as |Names)", m[2])) for m in re.finditer(r"^pub fn (\w+).*//[ ]*(.*?)[ ]*$", CODE, re.M)],
+    [(m[1], re.split(r" (?![^<>]*>)(?=[A-Z<])(?!as |Names)", m[2])) for m in re.finditer(r"^pub fn (\w+).*//[ ]*(.*?)[ ]*$", CODE, re.M)],
     ids=lambda v: v if isinstance(v, str) else "",
 )
 def test_who_is_called_behind_the_wrapper(calls: set[tuple[str, str]], name: str, expected: list[str]) -> None:
