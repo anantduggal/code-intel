@@ -13,6 +13,8 @@ jobs:
       contents: read
     outputs:
       tested: ${{ steps.check.outputs.tested }}
+      run_id: ${{ steps.check.outputs.run_id }}
+      run_attempt: ${{ steps.check.outputs.run_attempt }}
     steps:
       - uses: actions/checkout@v4
 
@@ -44,3 +46,50 @@ jobs:
       contents: read
       pull-requests: read
     uses: ./.github/workflows/test.yml
+
+  deploy-docs:
+    name: Deploy the verified Docs site
+    needs: [proof, full]
+    if: >-
+      ${{ !cancelled() && needs.proof.result == 'success' &&
+          (needs.proof.outputs.tested == 'yes' || needs.full.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: code-intel-docs-deploy
+      queue: max
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Check that this is still main
+        id: main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [ "$current" = "$GITHUB_SHA" ]; then
+            echo "current=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/download-artifact@v4
+        if: steps.main.outputs.current == 'yes'
+        with:
+          name: docs-site-${{ github.sha }}-${{ needs.proof.outputs.run_attempt || needs.full.outputs.docs_attempt }}
+          run-id: ${{ needs.proof.outputs.run_id || github.run_id }}
+          github-token: ${{ github.token }}
+          path: site
+
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.main.outputs.current == 'yes'
+        with:
+          path: site
+
+      - id: deployment
+        if: steps.main.outputs.current == 'yes'
+        uses: actions/deploy-pages@v4

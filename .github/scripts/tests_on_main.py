@@ -25,6 +25,7 @@ from typing import Any
 
 API = "https://api.github.com"
 FAILED = frozenset({"failure", "cancelled", "timed_out", "startup_failure"})
+DOCS_JOB = "Docs facts and strict site"
 OTHERS = "Every part was green"  # the first step of test.yml's job `pytest`: red there, it repeats the red of a part
 
 Fetch = Callable[[str, str], Any]  # (method, path) -> the decoded JSON reply, or None for an empty one
@@ -68,13 +69,13 @@ def jobs_of(fetch: Fetch, repo: str, run_id: str) -> list[dict[str, Any]]:
         page += 1
 
 
-def tested(fetch: Fetch, repo: str, sha: str) -> bool:
+def tested(fetch: Fetch, repo: str, sha: str) -> tuple[int, int] | None:
     """Only the latest full run on this commit can supply the result for main."""
     path = f"/repos/{repo}/actions/workflows/test.yml/runs?event=workflow_dispatch&head_sha={sha}&per_page=100"
     reply = fetch("GET", path)
     runs = reply["workflow_runs"]
     if not runs or len(runs) != reply["total_count"]:
-        return False
+        return None
     latest = max(runs, key=lambda run: run["id"])
     if (
         latest["head_sha"] != sha
@@ -82,18 +83,21 @@ def tested(fetch: Fetch, repo: str, sha: str) -> bool:
         or latest["status"] != "completed"
         or latest["conclusion"] != "success"
     ):
-        return False
+        return None
     jobs = jobs_of(fetch, repo, str(latest["id"]))
-    if not jobs or len({job["name"] for job in jobs}) != len(jobs):
-        return False
-    return all(
+    names = {job["name"] for job in jobs}
+    if DOCS_JOB not in names or len(names) != len(jobs):
+        return None
+    if not all(
         job["run_id"] == latest["id"]
         and job["run_attempt"] == latest["run_attempt"]
         and job["head_sha"] == sha
         and job["status"] == "completed"
         and job["conclusion"] == "success"
         for job in jobs
-    )
+    ):
+        return None
+    return latest["id"], latest["run_attempt"]
 
 
 def run(fetch: Fetch, repo: str, run_id: str) -> str:
@@ -120,13 +124,14 @@ def main() -> int:
     fetch, repo = _fetch(os.environ["GH_TOKEN"]), os.environ["REPO"]
     if sys.argv[1:] == ["proof"]:
         try:
-            passed = tested(fetch, repo, os.environ["GITHUB_SHA"])
+            receipt = tested(fetch, repo, os.environ["GITHUB_SHA"])
         except (OSError, HTTPException, KeyError, TypeError, ValueError):
             print("Could not verify the earlier run. Running the full suite on main.")
             return 0
-        if passed:
+        if receipt is not None:
+            run_id, attempt = receipt
             with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-                print("tested=yes", file=output)
+                print(f"tested=yes\nrun_id={run_id}\nrun_attempt={attempt}", file=output)
     else:
         print(run(fetch, repo, os.environ["RUN_ID"]))
     return 0

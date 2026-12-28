@@ -270,17 +270,30 @@ def test_dogfood_job_builds_and_checks_this_repo() -> None:
     assert "eval/dogfood.py" in runs and (ROOT / "eval" / "dogfood.py").is_file()
     assert "exit $rc" in runs, "the job fails when the check fails"
     checkout = next(s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout"))
-    assert checkout.get("with", {}).get("fetch-depth") == 0, "the PR comparison needs the base commit"
+    assert checkout.get("with", {}).get("fetch-depth") == 0, "the candidate comparison needs its parent commit"
 
 
 def test_changelog_check_reads_all_open_pr_heads_and_propagates_lookup_failures() -> None:
-    job = _load("test.yml")["jobs"]["dogfood"]
+    job = _load("test.yml")["jobs"]["lint"]
     assert job["permissions"] == {"contents": "read", "pull-requests": "read"}
     step = next(s for s in job["steps"] if "tools/changelog.py" in s.get("run", ""))
     assert step["if"] == "github.event_name == 'pull_request'"
     assert step["shell"] == "bash"  # Actions enables pipefail for an explicit bash shell.
     assert "gh api --paginate" in step["run"] and ".[].head.sha" in step["run"]
     assert "python3 tools/changelog.py --pull-request" in step["run"]
+
+
+def test_only_the_three_structural_checks_move_to_the_candidate() -> None:
+    workflow = _load("test.yml")
+    jobs = workflow["jobs"]
+    guards = {job["name"]: job["if"] for job in jobs.values() if job.get("if") == "github.event_name != 'pull_request'"}
+    assert set(guards) == {"dogfood (code-intel on itself)", "fresh pip install + structural build", "Docs facts and strict site"}
+    assert _triggers(workflow)["workflow_dispatch"]["inputs"]["base_sha"]["type"] == "string"
+    assert _triggers(_load("docs.yml")) == {"workflow_dispatch": None}
+    artifact = jobs["docs"]["steps"][-1]["with"]
+    assert artifact["name"] == "docs-site-${{ github.sha }}-${{ github.run_attempt }}"
+    assert artifact["if-no-files-found"] == "error"
+    assert _triggers(workflow)["workflow_call"]["outputs"]["docs_attempt"]["value"] == "${{ jobs.docs.outputs.run_attempt }}"
 
 
 # Every workflow and composite action, as GitHub reads them. GitHub substitutes `${{ ... }}` in a run script before the
@@ -556,7 +569,11 @@ def test_main_uses_the_full_suite_unless_the_same_commit_passed() -> None:
     assert _triggers(wf) == {"push": {"branches": ["main"]}}
     proof = wf["jobs"]["proof"]
     assert proof["permissions"] == {"actions": "read", "contents": "read"}
-    assert proof["outputs"]["tested"] == "${{ steps.check.outputs.tested }}"
+    assert proof["outputs"] == {
+        "tested": "${{ steps.check.outputs.tested }}",
+        "run_id": "${{ steps.check.outputs.run_id }}",
+        "run_attempt": "${{ steps.check.outputs.run_attempt }}",
+    }
     _, check, setup, warm = proof["steps"]
     assert check["id"] == "check"
     assert check["run"] == "python3 .github/scripts/tests_on_main.py proof"
@@ -571,12 +588,31 @@ def test_main_uses_the_full_suite_unless_the_same_commit_passed() -> None:
     asked = {scope for job in _load("test.yml")["jobs"].values() for scope in job.get("permissions", {})}
     assert asked <= full["permissions"].keys()
 
+    deploy = wf["jobs"]["deploy-docs"]
+    assert deploy["needs"] == ["proof", "full"]
+    assert deploy["concurrency"] == {"group": "code-intel-docs-deploy", "queue": "max"}
+    assert "needs.full.result == 'success'" in deploy["if"]
+    assert "needs.proof.outputs.tested == 'yes'" in deploy["if"]
+    _, download, upload, publish = deploy["steps"]
+    assert (
+        download["with"]["name"] == "docs-site-${{ github.sha }}-${{ needs.proof.outputs.run_attempt || needs.full.outputs.docs_attempt }}"
+    )
+    assert download["with"]["run-id"] == "${{ needs.proof.outputs.run_id || github.run_id }}"
+    assert all(step["if"] == "steps.main.outputs.current == 'yes'" for step in (download, upload, publish))
+
 
 def test_main_rejects_an_earlier_success_or_an_incomplete_attempt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     mod = _rerun_script()
     sha = "a" * 40
     good = {"id": 8, "head_sha": sha, "event": "workflow_dispatch", "status": "completed", "conclusion": "success", "run_attempt": 2}
-    job = {"name": "test", "run_id": 8, "head_sha": sha, "status": "completed", "conclusion": "success", "run_attempt": 2}
+    job = {
+        "name": "Docs facts and strict site",
+        "run_id": 8,
+        "head_sha": sha,
+        "status": "completed",
+        "conclusion": "success",
+        "run_attempt": 2,
+    }
     runs, jobs = [good], [job]
     unavailable = False
     missing = 0
@@ -601,7 +637,7 @@ def test_main_rejects_an_earlier_success_or_an_incomplete_attempt(tmp_path: Path
         monkeypatch.setenv("REPO", "o/r")
         monkeypatch.setenv("GH_TOKEN", "")
         assert mod.main() == 0
-        return output.read_text() == "tested=yes\n"
+        return output.read_text() == "tested=yes\nrun_id=8\nrun_attempt=2\n"
 
     assert reused()
     for bad in ({"head_sha": "b" * 40}, {"event": "pull_request"}, {"status": "queued"}, {"conclusion": "failure"}):
@@ -612,6 +648,8 @@ def test_main_rejects_an_earlier_success_or_an_incomplete_attempt(tmp_path: Path
         jobs = [{**job, **change}]
         assert not reused()
     jobs = []
+    assert not reused()
+    jobs = [{**job, "name": "an unrelated green job"}]
     assert not reused()
     jobs = [job, job]
     assert not reused()
