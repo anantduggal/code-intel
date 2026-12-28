@@ -512,6 +512,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- The nightly tests on macOS finish again. They run on five Macs, since the suite no longer fitted into the time limit of one.
 - `callers` and `impact` find a TypeScript constant that is exported below its declaration, as in `const api = make()` followed by `export { api }` or `export default api`. Before, they said that there is no such symbol.
 - Callers and impact identify framework entries and show where an exported TypeScript object makes a member available.
   Storybook results point to the matching story configuration, and members of anonymous default object exports can be queried directly.
