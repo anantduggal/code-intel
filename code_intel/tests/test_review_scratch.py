@@ -8,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,10 +18,20 @@ import pytest
 import code_intel
 from code_intel.review.graph_tools import GraphTools
 from code_intel.review.model import Report
-from code_intel.review.scratch import LOCK, PREFIX, ScratchDir, stop_waits, sweep
+from code_intel.review.scratch import LOCK, PREFIX, REMOVING, ScratchDir, stop_waits, sweep
+from code_intel.review.snapshot import SnapshotBuilder
 from code_intel.tests import conftest
 
 ROOT = Path(code_intel.__file__).resolve().parents[1]
+
+
+def wait_for_snapshot_deletion(root: Path) -> None:
+    """A handed-over snapshot can outlive the process that started clearing it."""
+    deadline = time.monotonic() + 10
+    while left := list(root.glob(f"{PREFIX}*{REMOVING}")):
+        assert time.monotonic() < deadline, left
+        time.sleep(0.01)
+
 
 # A review whose snapshot stalls at one stage (argv[3]) and says so by touching a file (argv[2]).
 STALLED_REVIEW = """
@@ -86,8 +97,11 @@ def default_sigterm():
     signal.signal(signal.SIGTERM, previous)
 
 
-@pytest.mark.parametrize("stage", ["extract", "graph", "sides", "starting", "ending"])
-def test_a_review_stopped_by_sigterm_mid_snapshot_leaves_no_scratch_folder(git_repo, tmp_path, stage):
+@pytest.mark.parametrize(
+    ("stage", "signum"),
+    [(stage, signal.SIGTERM) for stage in ("extract", "graph", "sides", "starting", "ending")] + [("graph", signal.SIGINT)],
+)
+def test_a_review_stopped_mid_snapshot_leaves_no_scratch_folder(git_repo, tmp_path, stage, signum):
     repo = git_repo("shop")
     for i in range(4):  # 400 KB, more than a pipe holds: git is still writing when the review stops mid-extract
         repo.write(f"shop/catalog_{i}.py", "PRICE = 1\n" * 10_000)
@@ -103,18 +117,65 @@ def test_a_review_stopped_by_sigterm_mid_snapshot_leaves_no_scratch_folder(git_r
     try:
         _wait_for(started, child)
         assert len(list(tmp.glob(f"{PREFIX}*"))) == 1  # mid-snapshot: its scratch folder is there
-        child.send_signal(signal.SIGTERM)
+        child.send_signal(signum)
         status = child.wait(timeout=60)
     finally:
         if child.poll() is None:
             child.kill()
             child.wait()
-    assert list(tmp.iterdir()) == []
-    assert status == 128 + signal.SIGTERM  # ended by SystemExit, not by the signal itself
+    wait_for_snapshot_deletion(tmp)
+    assert not list(tmp.glob(f"{PREFIX}*"))
+    expected = {128 + signum, -signum} if signum == signal.SIGINT else {128 + signum}
+    assert status in expected
     if at_once == "1":  # no side process outlives the review: each was killed before its folder went
         for pid in map(int, Path(f"{started}.pids").read_text().split()):
             with pytest.raises(ProcessLookupError):
                 os.kill(pid, 0)
+
+
+def test_a_live_process_reaps_all_fifty_snapshot_cleaners(tmp_path, monkeypatch):
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    spawn, start = subprocess.Popen, threading.Thread.start
+    started, reapers = [], []
+
+    def remember_spawn(command, *args, **kwargs):
+        child = spawn(command, *args, **kwargs)
+        if command[0] == "/bin/rm":
+            started.append(child.pid)
+        return child
+
+    def remember_thread(thread):
+        if thread.name == "snapshot-cleanup":
+            reapers.append(thread)
+        start(thread)
+
+    monkeypatch.setattr(subprocess, "Popen", remember_spawn)
+    monkeypatch.setattr(threading.Thread, "start", remember_thread)
+    for _ in range(50):
+        with SnapshotBuilder(tmp_path) as builder:
+            (builder._scratch.path / "file").touch()
+    assert len(started) == len(reapers) == 50
+    for thread in reapers:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+    for pid in started:
+        with pytest.raises(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+    assert not list(tmp_path.glob(f"{PREFIX}*"))
+
+
+def test_a_snapshot_is_removed_synchronously_if_rm_cannot_start(tmp_path, monkeypatch):
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+
+    def cannot_start(*args, **kwargs):
+        raise OSError("could not start rm")
+
+    with SnapshotBuilder(tmp_path) as builder:
+        folder = builder._scratch.path
+        (folder / "file").touch()
+        monkeypatch.setattr(subprocess, "Popen", cannot_start)
+
+    assert not folder.exists() and not list(tmp_path.glob(f"{PREFIX}*"))
 
 
 def test_making_a_scratch_folder_first_removes_the_ones_no_live_review_holds(tmp_path, default_sigterm):

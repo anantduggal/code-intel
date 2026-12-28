@@ -507,7 +507,7 @@ class SnapshotBuilder:
         self._version = _code_version()
 
     def close(self) -> None:
-        self._scratch.remove()
+        self._scratch.remove_in_background()
 
     def __enter__(self) -> Self:
         return self

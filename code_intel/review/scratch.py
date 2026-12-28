@@ -21,6 +21,7 @@ import logging
 import os
 import shutil
 import signal
+import subprocess
 import tempfile
 import threading
 import time
@@ -35,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 PREFIX = "code-intel-review-"
 LOCK = ".lock"
+REMOVING = "-removing"
 # How long a folder nobody holds must have been unchanged before it is removed, by whether it has a lock file. With
 # one, a free lock means its process is gone; the minute covers the moment between making a folder and locking it.
 # Without one, it was made before folders were locked and may still serve a long run of that older code: a day.
@@ -67,6 +69,42 @@ class ScratchDir:
             if self._armed:
                 _TERM.disarm()
                 self._armed = False
+
+    def remove_in_background(self) -> None:
+        """Hand the snapshot tree and its lock to a separate process."""
+        if self._lock is None:
+            self.remove()
+            return
+        with stop_waits():
+            root = self.path.absolute()
+            try:
+                # A closed snapshot must stop serving reads before any of its files are removed.
+                root = root.rename(root.with_name(f"{root.name}{REMOVING}"))
+                # Keep the lock visible to sweep until the tree is gone. If rm is killed midway, sweep can still recover it.
+                entries = [path for path in root.iterdir() if path.name != LOCK]
+                child = subprocess.Popen(
+                    ["/bin/rm", "-rf", "--", *entries, root],
+                    cwd="/",
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    pass_fds=(self._lock.fileno(),),
+                )
+            except OSError:
+                self.path = root
+                self.remove()
+                return
+            self._lock.close()
+            self._lock = None
+            if self._armed:
+                _TERM.disarm()
+                self._armed = False
+            # A command can exit now. A server that stays up must reap its own children.
+            try:
+                threading.Thread(target=child.wait, name="snapshot-cleanup", daemon=True).start()
+            except RuntimeError:  # the child still needs a wait if the host cannot start a thread
+                child.wait()
 
 
 @contextmanager
