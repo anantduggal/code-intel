@@ -512,6 +512,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Python callers and impact explain when the language or standard library may invoke a documented data-model hook, including hooks installed through a class namespace.
 - In a partial clone, `why` and `changes SYMBOL` fetch missing versions of a file together using your Git connection settings.
   If the remote refuses the request or fails to reply, the answer explains what happened.
 - Python callers and impact show which registered classes or functions could run when code calls an entry from an imported dictionary.
