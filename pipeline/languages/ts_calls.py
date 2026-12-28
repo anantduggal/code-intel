@@ -66,6 +66,7 @@ from pipeline.languages.ts_loads import Loads
 from pipeline.languages.ts_requests import Requests
 from pipeline.languages.ts_sends import Sends
 from pipeline.overrides import OUTSIDE_BASES
+from pipeline.parse_cache import typescript_files
 from pipeline.repo_files import RepositoryFiles
 from pipeline.source import read_source
 from pipeline.ts_checks import REPEATS, Check, Use, checks_of, path_of
@@ -540,11 +541,13 @@ class TsCallTracer:
         if path in self.modules:
             return self.modules[path]
         self.modules[path] = None
-        from pipeline.ts_parser import PARSED, parse_file
+        from pipeline.ts_parser import parse_file
 
         # Parsed earlier in this build: the very tree the graph's definitions came from. Re-reading the file to
         # compare cost one open per file (0.1 s on 510 files) and could only disagree if it changed mid-build.
-        parsed = None if self._real_paths else PARSED.pop(path, None)
+        files = typescript_files()
+        handover = files.pop(path, None) if files is not None and not self._real_paths else None
+        parsed, marks = handover if handover is not None else (None, None)
         if parsed is None:
             name = self.relative(path)
             try:
@@ -555,11 +558,11 @@ class TsCallTracer:
                 return None
             parsed = parse_file(path, source)
         m = Module(path=path, tree=parsed.tree, source=parsed.source, typed=parsed.typed, code=parsed.code)
-        self._index(m)
+        self._index(m, marks)
         self.modules[path] = m
         return m
 
-    def _index(self, m: Module) -> None:
+    def _index(self, m: Module, marks: dict[str, list[Node]] | None) -> None:
         ranked: dict[str, tuple[int, str]] = {}
         methods: dict[str, dict[str, str]] = defaultdict(dict)
         numbered: list[tuple[int, str, str, str]] = []
@@ -618,7 +621,8 @@ class TsCallTracer:
             self.namesakes[member].append(member)
         m.decls = {k: v for k, (_r, v) in ranked.items()}
         m.methods = methods
-        marks = marked(m.tree)
+        if marks is None:
+            marks = marked(m.tree)
         later = self._latest_named_export_writes(m, marks.get("assigned", ())) if installed_at else {}
         for name, symbols in m.named_installations.items():
             if len(symbols) != 1 or symbols[0] in m.uncertain_installations or later.get(name, -1) > installed_at[name]:
@@ -7804,7 +7808,6 @@ def trace_ts_calls(graph: KnowledgeGraph, frontend_root: Path, changed_files: se
     if not frontend_root or not Path(frontend_root).exists():
         return {}
     from pipeline.languages.ts_public_api import mark_public_api  # it reads this module's tables
-    from pipeline.ts_parser import PARSED
 
     tracer = TsCallTracer(graph, Path(frontend_root))
     frames = sys.getrecursionlimit()
@@ -7815,7 +7818,8 @@ def trace_ts_calls(graph: KnowledgeGraph, frontend_root: Path, changed_files: se
     finally:
         sys.setrecursionlimit(frames)
         tracer.let_go()
-        PARSED.clear()  # trees are only shared within one build
+        if (files := typescript_files()) is not None:
+            files.clear()
         TsCallTracer.is_shadowed.cache_clear()  # they hold the trees, too
         for kept in (_parameters, _type_parameter, _type_parameters_in, _types_declared_in, names_from_react):
             kept.cache_clear()

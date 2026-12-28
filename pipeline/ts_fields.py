@@ -23,7 +23,7 @@ from pipeline.ts_scopes import CLASSES, member_key
 
 MAX_TEXT = 400  # characters of a type, a default or a value that is written
 _OWNERS = frozenset({NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.TYPE_ALIAS, NodeKind.ENUM, NodeKind.CONSTANT})
-_QUERY = """[
+PATTERNS = """[
   (class_body) @body (interface_body) @body (enum_body) @body (type_alias_declaration value: (_) @type)
   (variable_declarator value: (call_expression) @validator) (variable_declarator) @variable
 ]"""
@@ -46,7 +46,9 @@ def one_line(node: SyntaxNode | None, source: bytes) -> str:
     return re.sub(r"\s*\n\s*", " ", text)[:MAX_TEXT]
 
 
-def fields_of(tree: Tree, source: bytes, file_path: str, symbols: list[Node], *, typed: bool) -> list[Node]:
+def fields_of(
+    tree: Tree, source: bytes, file_path: str, symbols: list[Node], *, typed: bool, groups: dict[str, list[SyntaxNode]] | None = None
+) -> list[Node]:
     """The fields of a file. *symbols*: its other symbols, of which each field gets its owner. A constant among them gets its written type
     and its value, as a field has them."""
     owners = {(n.start_line, n.name): n for n in symbols if n.kind in _OWNERS}
@@ -56,7 +58,8 @@ def fields_of(tree: Tree, source: bytes, file_path: str, symbols: list[Node], *,
     taken = {n.id.rsplit(":", 1)[0] for n in symbols}
     statics: dict[str, bool] = {}  # the path of each field -> whether it is one of the class
     found: list[Node] = []
-    groups = captures(_query(tree.language), tree.root_node)
+    if groups is None:
+        groups = captures(_query(tree.language), tree.root_node)
     imported = _imported(tree.root_node)
     holders = sorted(((n, how) for how, nodes in groups.items() for n in nodes), key=lambda each: each[0].start_byte)
     for holder, how in holders:
@@ -90,7 +93,7 @@ def fields_of(tree: Tree, source: bytes, file_path: str, symbols: list[Node], *,
 
 @functools.cache
 def _query(language: Language) -> Query:
-    return Query(language, _QUERY)
+    return Query(language, PATTERNS)
 
 
 def _symbol(field: Declared, path: str, owner: Node, file_path: str, source: bytes) -> Node:

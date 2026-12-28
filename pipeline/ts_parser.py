@@ -24,9 +24,10 @@ from tree_sitter_typescript import language_tsx, language_typescript
 from code_intel.constants import MEMBER_INSTALLATIONS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
-from pipeline import ts_shown
+from pipeline import ts_fields, ts_recover, ts_shown
 from pipeline.frameworks.tsast import walk
 from pipeline.languages.of_file import LANGUAGE, as_text_says, suffix
+from pipeline.parse_cache import typescript_files
 from pipeline.references import NAMED, declares, is_script, names_read, places_of, shared_lines
 from pipeline.source import Places, read_source
 from pipeline.symbol_names import DefinitionIds, by_turn
@@ -71,11 +72,6 @@ class Parsed(NamedTuple):
     tree: Tree
     typed: bool  # TypeScript, not JavaScript
     code: Code | None  # of a component file
-
-
-# The last parse of each file in this process, by graph path: the call tracer reuses a tree whose source is unchanged
-# instead of parsing the file again.
-PARSED: dict[str, Parsed] = {}
 
 
 @functools.cache
@@ -299,11 +295,10 @@ def parse_ts_repo(
         except OSError:
             continue
 
-        PARSED[file_path] = parsed = parse_file(file_path, source)
+        parsed = parse_file(file_path, source)
         source, tree = parsed.source, parsed.tree
-
-        found = found_in(tree, member_writes=True, typed=parsed.typed)
-        _update_file_metadata(node, tree, source, found, component=parsed.code is not None, with_file_uses=with_file_uses)
+        found, shown, fields, marks = file_captures(tree, parsed.typed, with_file_uses=with_file_uses)
+        _update_file_metadata(node, tree, source, found, shown if with_file_uses else None, component=parsed.code is not None)
         symbol_nodes, defines_edges = _extract_ts_symbols(tree, source, file_path, found, typed=parsed.typed)
         _of_a_program(file_path, symbol_nodes)
         if parsed.code is not None:  # to whoever imports the file it is its component
@@ -320,7 +315,7 @@ def parse_ts_repo(
             facts = {"name_reads": reads, IDLE_LINES: idle, **facts}
         kept = {key: held for key, held in (node.metadata or {}).items() if key not in facts}
         node.metadata = {**kept, **{key: held for key, held in facts.items() if held or key == "name_reads"}}
-        for field in _of_a_program(file_path, fields_of(tree, source, file_path, symbol_nodes, typed=parsed.typed)):
+        for field in _of_a_program(file_path, fields_of(tree, source, file_path, symbol_nodes, typed=parsed.typed, groups=fields)):
             graph.add_node(field)
         if parsed.code is not None:
             component = _component(file_path, parsed.code)
@@ -336,6 +331,9 @@ def parse_ts_repo(
             symbol_table.add(sym_node)
         for edge in defines_edges:
             graph.add_edge(edge)
+        if (files := typescript_files()) is not None:
+            files[file_path] = parsed, marks
+        del found, shown, fields, marks
 
     return graph, symbol_table
 
@@ -350,8 +348,29 @@ def found_in(tree: Tree, *, member_writes: bool = False, typed: bool = False) ->
 
 @functools.cache
 def _file_query(language: Language, member_writes: bool, typed: bool) -> Query:
+    return Query(language, _file_patterns(member_writes, typed))
+
+
+def _file_patterns(member_writes: bool, typed: bool) -> str:
     writes = (_OBJECT_WRITES if typed else _MEMBER_WRITES) if member_writes else ""
-    return Query(language, " ".join((_NESTED, writes, _LOADS, *NAMED)))
+    return " ".join((_NESTED, writes, _LOADS, *NAMED))
+
+
+@functools.cache
+def _combined_query(language: Language, typed: bool, with_file_uses: bool = True) -> Query:
+    """Keep capture names separate, including references to them in predicates."""
+    surface = ts_shown.patterns() if with_file_uses else ""
+    patterns = (_file_patterns(True, typed), surface, ts_fields.PATTERNS, ts_recover.marked_patterns())
+    return Query(language, "\n".join(pattern.replace("@", f"@p{i}.") for i, pattern in enumerate(patterns)))
+
+
+def file_captures(tree: Tree, typed: bool, *, with_file_uses: bool = True) -> list[dict[str, list[SyntaxNode]]]:
+    """Search one parse once. Only the call tracer's part goes on to the next phase."""
+    parts: list[dict[str, list[SyntaxNode]]] = [{}, {}, {}, {}]
+    for name, nodes in captures(_combined_query(tree.language, typed, with_file_uses), tree.root_node).items():
+        reader, _, capture = name.partition(".")
+        parts[int(reader[1:])][capture] = nodes
+    return parts
 
 
 def _component(file_path: str, code: Code) -> Node:
@@ -381,15 +400,15 @@ def _of_a_program(file_path: str, symbols: Iterable[Node]) -> list[Node]:
     return found
 
 
-def _update_file_metadata(node: Node, tree: Tree, source: bytes, found: _Found, *, component: bool, with_file_uses: bool) -> None:
+def _update_file_metadata(node: Node, tree: Tree, source: bytes, found: _Found, shown: dict[str, list[SyntaxNode]] | None, *, component: bool) -> None:
     # Valid declarations around a syntax error remain useful. Keep them and
     # expose the partial parse to callers that check the file's completeness.
     if tree.root_node.has_error:
         node.metadata = {**(node.metadata or {}), "parse_error": True}
     if any(_default_of(child) is not None for child in tree.root_node.children):
         node.metadata = {**(node.metadata or {}), GIVES_DEFAULT: True}
-    if with_file_uses:
-        node.metadata = {**(node.metadata or {}), "shown": ts_shown.digest(tree, source, component=component)}
+    if shown is not None:
+        node.metadata = {**(node.metadata or {}), "shown": ts_shown.digest(tree, source, component=component, groups=shown)}
     imports = _extract_imports(tree, source, found)
     if imports:
         node.metadata = {**(node.metadata or {}), "imports": imports}
@@ -2945,7 +2964,8 @@ def _extract_imports(tree: Any, source: bytes, found: _Found | None = None) -> l
             **_whole(whole),
         })
 
-    imports.extend(_extract_loads((found or found_in(tree)).get("load", ()), tree.root_node, own_require, source, places))
+    loads = (found if found is not None else found_in(tree)).get("load", ())
+    imports.extend(_extract_loads(loads, tree.root_node, own_require, source, places))
     imports.extend(_types_of_modules(tree, source, places))
     return imports
 

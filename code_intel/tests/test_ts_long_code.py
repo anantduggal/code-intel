@@ -201,6 +201,10 @@ def test_a_search_keeps_no_match_open_for_each_line(kind: str, monkeypatch: pyte
     queries.update(
         {
             "ts_shown._query": ts_shown._query(TSX_LANGUAGE),
+            "combined TS": ts_parser._combined_query(TSX_LANGUAGE, True),
+            "combined JS": ts_parser._combined_query(TSX_LANGUAGE, False),
+            "comparison TS": ts_parser._combined_query(TSX_LANGUAGE, True, False),
+            "comparison JS": ts_parser._combined_query(TSX_LANGUAGE, False, False),
             "ts_fields._query": ts_fields._query(TSX_LANGUAGE),
             "ts_recover._marked_query": ts_recover._marked_query(TSX_LANGUAGE),
             "ts_recover._first_names_query": ts_recover._first_names_query(TSX_LANGUAGE),

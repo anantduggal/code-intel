@@ -15,6 +15,7 @@ from code_intel.review.engine import review
 from code_intel.review.snapshot import SnapshotBuilder, _load, laid_out, parsed_languages
 from code_intel.review.sources import SnapshotFiles
 from pipeline import ts_import_resolver, ts_parser, ts_real_paths
+from pipeline.parse_cache import parse_session
 
 #: a type that has a method of its own and the same one through a type of another module: only who reads that module knows that it stays
 ORDER = """package shop
@@ -181,12 +182,13 @@ def test_cached_review_leaves_the_typescript_build_handover_intact(git_repo, tmp
     parsed = ts_parser.parse_file("unrelated.ts", b"export const one = 1")
     other_build = tmp_path / "other-build"
     resolver = ts_import_resolver.ModuleResolver(other_build, ())
-    monkeypatch.setitem(ts_parser.PARSED, "unrelated.ts", parsed)
     monkeypatch.setitem(ts_import_resolver.LOADED, other_build, resolver)
 
-    _said(repo, base, head, cache)
+    with parse_session() as session:
+        session.typescript["unrelated.ts"] = parsed, {}
+        _said(repo, base, head, cache)
+        assert session.typescript["unrelated.ts"][0] is parsed
 
-    assert ts_parser.PARSED["unrelated.ts"] is parsed
     assert ts_import_resolver.LOADED[other_build] is resolver
 
 

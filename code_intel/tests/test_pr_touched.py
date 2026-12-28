@@ -292,12 +292,22 @@ def test_comparison_skips_only_the_file_uses(tmp_path: Path) -> None:
     with (
         patch.object(ts_shown, "digest", wraps=ts_shown.digest) as shown,
         patch.object(ts_parser, "names_read", wraps=ts_parser.names_read) as reads,
+        patch.object(ts_parser, "captures", wraps=ts_parser.captures) as searches,
     ):
+
+        def searches_for_surface() -> list[bool]:
+            # The second part of the combined query finds file surface statements.
+            queries = [call.args[0] for call in searches.call_args_list]
+            return [any(q.capture_name(i).startswith("p1.") for i in range(q.capture_count)) for q in queries]
+
         assert _touched(root, base, head) == {"total:Function": ("modified", 1), "price:Function": ("modified", 1)}
         assert (shown.call_count, reads.call_count) == (0, 0)
+        assert searches_for_surface() == [False] * 4
+        searches.reset_mock()
         # The ordinary reader still honors the repository exclusion and computes both facts.
         graph = touched.parsed_files(root, list(head))
         assert (shown.call_count, reads.call_count) == (1, 1)
+        assert searches_for_surface() == [True]
         assert graph.get_node("cart.ts:total:Function") is not None
         assert graph.get_node("generated/item.ts:price:Function") is None
 
