@@ -11,17 +11,22 @@ import logging
 import re
 import subprocess
 from collections.abc import Iterable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import tree_sitter_python
 from tree_sitter import Language, Parser
 
+from code_intel.blame import porcelain_owners
 from code_intel.db import GraphStore
 from code_intel.intent.models import IntentRecord
 from code_intel.intent.store import IntentStore
 from code_intel.repo_top import has_commit
+from code_intel.review.children import run_git
+from code_intel.review.latency import in_order
 from pipeline.scan import read_file
+from pipeline.source import source_utf8
 
 logger = logging.getLogger(__name__)
 
@@ -108,18 +113,13 @@ def take_back_hidden(
 
 def _records(repo_path: Path, adapter: GraphStore, file_paths: Iterable[str]) -> list[IntentRecord]:
     records: list[IntentRecord] = []
-    for file_path in file_paths:
-        raw_comments = _extract_file_comments(file_path, repo_path)
-        for comment in raw_comments:
-            text = comment["text"]
-
-            if _is_trivial_comment(text):
-                continue
-
-            start_line: int = comment["start_line"]
+    # Keep the graph on this thread and preserve the input order even when later files finish first.
+    paths = list(file_paths)
+    files = in_order([partial(_extract_file_comments, path, repo_path) for path in paths], workers=4)
+    for file_path, comments in zip(paths, files, strict=True):
+        for start_line, text, commit_sha in comments:
             annotation_type = _detect_annotation_type(text)
             symbol_id = _find_enclosing_symbol(adapter, file_path, start_line)
-            commit_sha = _blame_line(repo_path, file_path, start_line)
 
             # Build content with structural context for embedding
             if symbol_id:
@@ -134,7 +134,7 @@ def _records(repo_path: Path, adapter: GraphStore, file_paths: Iterable[str]) ->
                 _id=f"comment:{file_path}:{start_line}",
                 content=content,
                 source_type="comment",
-                commit_sha=commit_sha or "",
+                commit_sha=commit_sha,
                 pr_number=None,
                 author="",
                 date="",
@@ -158,21 +158,14 @@ def _get_python_files_from_graph(adapter: GraphStore) -> list[str]:
         return []
 
 
-def _extract_file_comments(file_path: str, repo_path: Path) -> list[dict[str, Any]]:
-    """Parse a Python file with tree-sitter and extract comment nodes.
-
-    Merges consecutive comment lines (adjacent lines all starting with #)
-    into single records.
-
-    Returns:
-        List of dicts with keys: text, start_line, end_line.
-    """
+def _extract_file_comments(file_path: str, repo_path: Path) -> list[tuple[int, str, str]]:
+    """First line, text and owner of each nontrivial block of comments in one working file."""
     source = read_file(repo_path, file_path)
     if source is None:
         return []
 
     parser = Parser(PY_LANGUAGE)
-    tree = parser.parse(source)
+    tree = parser.parse(source_utf8(file_path, source))
 
     # Collect all comment nodes with their line numbers
     raw_comments: list[tuple[int, str]] = []
@@ -185,7 +178,7 @@ def _extract_file_comments(file_path: str, repo_path: Path) -> list[dict[str, An
     raw_comments.sort(key=lambda c: c[0])
 
     # Merge consecutive comment lines
-    merged: list[dict[str, Any]] = []
+    merged: list[tuple[int, str]] = []
     i = 0
     while i < len(raw_comments):
         start_line = raw_comments[i][0]
@@ -199,16 +192,15 @@ def _extract_file_comments(file_path: str, repo_path: Path) -> list[dict[str, An
             end_line = raw_comments[j][0]
             j += 1
 
-        merged.append(
-            {
-                "text": "\n".join(texts),
-                "start_line": start_line,
-                "end_line": end_line,
-            }
-        )
+        text = "\n".join(texts)
+        if not _is_trivial_comment(text):
+            merged.append((start_line, text))
         i = j
 
-    return merged
+    if not merged:
+        return []
+    owners = _blame_file(repo_path, file_path, source)
+    return [(line, text, owners.get(line, "")) for line, text in merged]
 
 
 def _walk_comments(node: Any, comments: list[tuple[int, str]]) -> None:
@@ -217,7 +209,7 @@ def _walk_comments(node: Any, comments: list[tuple[int, str]]) -> None:
     Strips leading ``# `` or ``#`` prefix from each comment line.
     """
     if node.type == "comment":
-        text = node.text.decode("utf-8") if isinstance(node.text, bytes) else str(node.text)
+        text = node.text.decode("utf-8", errors="replace") if isinstance(node.text, bytes) else str(node.text)
         # Strip leading # (with optional space)
         if text.startswith("# "):
             text = text[2:]
@@ -305,38 +297,13 @@ def _find_enclosing_symbol(adapter: GraphStore, file_path: str, line: int) -> st
         return None
 
 
-def _blame_line(repo_path: Path, file_path: str, line: int) -> str | None:
-    """Git blame a single line to get the commit SHA that last modified it.
-
-    Uses ``git blame -L {line},{line} --porcelain`` and parses the first
-    line for the commit hash.
-
-    Returns:
-        40-char commit SHA, or None on error.
-    """
-    cmd = [
-        "git",
-        "blame",
-        "-L",
-        f"{line},{line}",
-        "--porcelain",
-        file_path,
-    ]
-
+def _blame_file(repo_path: Path, file_path: str, source: bytes) -> dict[int, str]:
+    """Blame the exact bytes we parsed, even if an edit moved lines while we were reading."""
+    cmd = ["git", "blame", "--no-textconv", "--porcelain", "--contents", "-", "--", file_path]
     try:
-        result = subprocess.run(
-            cmd,
-            cwd=repo_path,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-    except (FileNotFoundError, subprocess.CalledProcessError):
-        return None
-
-    # First line of porcelain output is: <sha> <orig_line> <final_line> [<num_lines>]
-    first_line = result.stdout.split("\n", 1)[0]
-    parts = first_line.split()
-    if parts and len(parts[0]) == 40:
-        return parts[0]
-    return None
+        result = run_git(cmd, cwd=repo_path, input=source)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if result.returncode:
+        return {}
+    return {line: sha for sha, line in porcelain_owners(result.stdout)}
