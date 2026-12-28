@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import queue
@@ -17,7 +18,7 @@ from contextlib import ExitStack, suppress
 
 import pytest
 
-from code_intel.review import around, latency
+from code_intel.review import around, flows, latency
 from code_intel.review import children as child_processes
 from code_intel.review.around import GRACE
 from code_intel.review.fix_history import MAX_WORKERS
@@ -29,6 +30,73 @@ from code_intel.review.snapshot import WORKTREE
 from code_intel.review.sources import read_blob
 from code_intel.tests.test_review_flows_ends import ANSWER, STOP, program  # noqa: F401
 from code_intel.tests.test_review_scratch import wait_for_snapshot_deletion
+
+
+@pytest.mark.parametrize("leader_gone", [True, False], ids=["dying group", "live group"])
+def test_a_git_group_refusal_does_not_interrupt_stopping_other_groups(git_repo, monkeypatch, capsys, leader_gone):
+    repo = git_repo("shop")
+    repo.write("cart.py", "rate = 1\n")
+    repo.commit("a shop")
+    children = child_processes.Children()
+    first_code = "pass" if leader_gone else "import signal; signal.pause()"
+    first = children.git([sys.executable, "-S", "-c", first_code], cwd=None, env=None, stdin=None, stderr=subprocess.DEVNULL)
+    second = children.git(
+        [sys.executable, "-S", "-c", "import signal; signal.pause()"], cwd=None, env=None, stdin=None, stderr=subprocess.DEVNULL
+    )
+    real_killpg, real_getpgid = os.killpg, os.getpgid
+    first_wait, second_wait = first.wait, second.wait
+    signalled = []
+
+    def killpg(pid, signum):
+        signalled.append(pid)
+        if pid == first.pid:
+            raise PermissionError(errno.EPERM, "group refused the signal")
+        real_killpg(pid, signum)
+
+    def getpgid(pid):
+        if pid == first.pid and leader_gone:
+            raise ProcessLookupError(errno.ESRCH, "leader is gone")
+        return real_getpgid(pid)
+
+    def run(*_args, **_kwargs):
+        with children, latency.beside(children):
+            raise SystemExit(128 + signal.SIGINT)
+
+    def cannot_reap_a_live_group(*_args, **_kwargs):
+        raise AssertionError("shutdown tried to wait for a group it could not kill")
+
+    def reap_second():
+        assert second.pid in signalled, "shutdown did not signal the second group"
+        return second_wait(timeout=5)
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    monkeypatch.setattr(os, "getpgid", getpgid)
+    monkeypatch.setattr(first, "poll", lambda: None)
+    monkeypatch.setattr(second, "wait", reap_second)
+    if not leader_gone:
+        monkeypatch.setattr(first, "wait", cannot_reap_a_live_group)
+    try:
+        with pytest.raises(SystemExit) as stopped:
+            flows.main(
+                ["--repo", str(repo.path), "--base", "HEAD", "--head", "HEAD", "--model", "unused", "--stays"],
+                run,
+                lambda *_args, **_kwargs: [],
+            )
+        assert stopped.value.code == (128 + signal.SIGINT if leader_gone else 2), capsys.readouterr().err
+        assert signalled == [first.pid, second.pid]
+        assert second.returncode == -signal.SIGKILL
+        if leader_gone:
+            assert first.returncode == 0
+        else:
+            assert "PermissionError" in capsys.readouterr().err
+    finally:
+        for proc, wait in ((first, first_wait), (second, second_wait)):
+            if proc.returncode is None:
+                with suppress(ProcessLookupError, PermissionError):
+                    real_killpg(proc.pid, signal.SIGKILL)
+            wait(timeout=5)
+            if proc.stdout is not None:
+                proc.stdout.close()
 
 
 @pytest.mark.parametrize(("pickaxe", "frozen"), [(False, False), (True, False), (True, True)])
