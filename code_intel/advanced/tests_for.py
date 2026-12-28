@@ -33,6 +33,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import cache, cached_property
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +73,8 @@ _NAME_SCORE = 0.35
 _JS_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
 _TEST_FILE_RE = re.compile(r"(^|/)(test_[^/]+\.py|[^/]+_test\.py|conftest\.py|[^/]+_test\.go|[^/]+\.(test|spec)\.[cm]?[jt]sx?)$")
 _PARAM_NAME = re.compile(r"[A-Za-z_]\w*")
+_MENTION_WORD = re.compile(r"\w+")
+_MIN_MENTION_LENGTH = 3
 
 
 @dataclass
@@ -585,6 +588,7 @@ class _Mentions:
         self.source = source
         self.symbols: dict[str, list[NodeInfo]] = {}
         self.found: dict[str, list[tuple[str, str]]] = {}  # class id -> its referrers, once read
+        self._words: dict[str, dict[str, list[tuple[int, int]]]] = {}
 
     def referrers_of(self, classes: list[NodeInfo]) -> list[tuple[str, str]]:
         """:meth:`referrers`, kept per class, so a :class:`Selector` reads a class's names once for all its targets.
@@ -633,6 +637,33 @@ class _Mentions:
                 out[ids[fid]] = reads
         return out
 
+    @cached_property
+    def _type_words(self) -> set[str]:
+        return {name for name in self.view.names(_TYPE_KINDS) if len(name) >= _MIN_MENTION_LENGTH and _MENTION_WORD.fullmatch(name)}
+
+    def _source_hits(self, path: str, names: Collection[str]) -> list[tuple[int, str]]:
+        if not self._type_words.issuperset(names):
+            # In a mixed group a name with punctuation can consume a shorter ordinary name.
+            pattern = re.compile(r"(?<!\w)(" + "|".join(sorted(map(re.escape, names), key=len, reverse=True)) + r")\b")
+            return [(line, name) for line, text in self._source_lines(path) for name in set(pattern.findall(text))]
+        if (words := self._words.get(path)) is None:
+            words = self._words[path] = defaultdict(list)
+            for line, text in self._source_lines(path):
+                matched = dict.fromkeys(word for word in _MENTION_WORD.findall(text) if word in self._type_words)
+                for position, word in enumerate(matched):
+                    words[word].append((line, position))
+        if len(names) == 1:
+            name = next(iter(names))
+            return [(line, name) for line, _ in words.get(name, ())]
+        positions = sorted((line, position, name) for name in names for line, position in words.get(name, ()))
+        # Feed each line's names to the set in the same encounter order as the old regex scan.
+        return [(line, name) for line, hits in groupby(positions, key=lambda hit: hit[0]) for name in {hit[2] for hit in hits}]
+
+    def _source_lines(self, path: str) -> Iterator[tuple[int, str]]:
+        for line, text in enumerate(self.source.lines(path), 1):
+            if not text.lstrip().startswith(("#", "//", "import ", "from ", "use ")):
+                yield line, text
+
     def referrers(self, classes: list[NodeInfo]) -> list[tuple[str, str]]:
         """(symbol id, class id): the innermost function, method or class whose code reads the class's name.
 
@@ -641,7 +672,7 @@ class _Mentions:
         which the parsed reads leave out: on click, the reads alone found 0.775 of the tests that run a function,
         the scan 0.865, at nearly the same precision (0.291 against 0.276).
         """
-        classes = [c for c in classes if len(c.name) >= 3]
+        classes = [c for c in classes if len(c.name) >= _MIN_MENTION_LENGTH]
         if not classes:
             return []
         by_file: dict[str, list[NodeInfo]] = {}
@@ -659,10 +690,7 @@ class _Mentions:
             if path in reads:
                 hits = [(ln, name) for name in named for ln in reads[path].get(name, [])]
             elif self.source:
-                pattern = re.compile(r"(?<!\w)(" + "|".join(sorted(map(re.escape, named), key=len, reverse=True)) + r")\b")
-                for i, text in enumerate(self.source.lines(path), 1):
-                    if not text.lstrip().startswith(("#", "//", "import ", "from ", "use ")):
-                        hits.extend((i, name) for name in set(pattern.findall(text)))
+                hits = self._source_hits(path, named.keys())
             for line, name in hits:
                 sym = self._enclosing(path, line)
                 if sym is not None:

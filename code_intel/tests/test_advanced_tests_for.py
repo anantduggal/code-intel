@@ -893,6 +893,38 @@ def test_a_review_of_several_changed_symbols_reads_each_link_once(git_repo, monk
         assert later.tests_reaching("shop.py:price0:Function") == ["tests/test_total.py::test_total", "tests/test_shop.py::test_bill"]
 
 
+def test_mention_groups_scan_the_words_of_a_file_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    graph = KnowledgeGraph()
+    path = "client.ts"
+    file = Node(f"{path}:{path}:File", path, NodeKind.FILE, path)
+    caller = Node(f"{path}:update:Function", "update", NodeKind.FUNCTION, path, start_line=1, end_line=8)
+    graph.add_node(file)
+    graph.add_node(caller)
+    classes = [Node(f"{name}.ts:{name}:Class", name, NodeKind.CLASS, f"{name}.ts") for name in ("Counter", "Café", "$Counter")]
+    for cls in classes:
+        graph.add_node(cls)
+        graph.add_edge(Edge(file.id, cls.id, EdgeType.IMPORTS))
+    text = "\nfunction update() {\n  // Café\n  from Counter\n  const value = $Counter;\n  Café(); Café();\n}"
+    source = Source(read_text=lambda requested: text if requested == path else None)
+    scans: Counter[str] = Counter()
+    lines = source.lines
+
+    def counted(requested: str) -> list[str]:
+        scans[requested] += 1
+        return lines(requested)
+
+    monkeypatch.setattr(source, "lines", counted)
+    view = MemoryView(graph)
+    counter, cafe, dollar = view.infos(cls.id for cls in classes).values()
+    mentions = _Mentions(view, source)
+    assert mentions.referrers_of([counter]) == [(caller.id, counter.id)]
+    assert mentions.referrers_of([cafe]) == [(caller.id, cafe.id)]
+    assert scans[path] == 1
+    assert set(mentions._words[path]) == {"Counter", "Café"}
+    # The longer signed name consumes the shorter ordinary name when both are in the same group.
+    assert _Mentions(view, source).referrers([counter, dollar]) == [(caller.id, dollar.id)]
+
+
 def test_links_that_are_kept_are_given_as_they_were_found(shop_both) -> None:
     """With the kinds of who calls, in the order of the first answer, and whatever was done to that one."""
     _, view, graph, _ = shop_both
