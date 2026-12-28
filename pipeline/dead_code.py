@@ -118,6 +118,9 @@ def _classify_framework(node: Node, graph: KnowledgeGraph, rules: list[tuple[str
 
 def _classify_dunder(node: Node, graph: KnowledgeGraph) -> str | None:
     """DEAD-004: what Python itself calls is alive: a class's dunder methods, and a module's ``__getattr__`` and ``__dir__``."""
+    reason = (node.metadata or {}).get("dead_code_root")
+    if isinstance(reason, str) and reason.startswith("alive_dunder: "):
+        return reason
     if node.name in (DUNDER_METHODS if node.kind == NodeKind.METHOD else MODULE_HOOKS if node.kind == NodeKind.FUNCTION else ()):
         return f"alive_dunder: {node.name}"
     return None

@@ -360,6 +360,7 @@ TYPE_WRAPPERS: frozenset[str] = frozenset(
 
 #: The functions of a module that Python itself calls (PEP 562).
 MODULE_HOOKS: frozenset[str] = frozenset({"__getattr__", "__dir__"})
+PYTHON_PROTOCOL_ENTRY = "Python may invoke "
 
 DUNDER_METHODS: frozenset[str] = frozenset(
     {

@@ -392,9 +392,10 @@ def test_the_classes_of_a_program_are_read_as_those_of_a_file_with_an_ending(tmp
             for edge in graph.get_edges(edge_type=kind)
         }
         methods = {
-            n.name: ((n.metadata or {}).get("dead_status"), (n.metadata or {}).get("alive_reason"))
+            n.name: ((n.metadata or {}).get("dead_status"), reason.replace("ship.py", "ship") if reason is not None else None)
             for n in graph.iter_nodes()
             if n.kind == NodeKind.METHOD
+            for reason in [(n.metadata or {}).get("alive_reason")]
         }
         said.append((uses, methods))
         assert all(is_python(n) for n in graph.iter_nodes() if n.kind == NodeKind.FIELD)
