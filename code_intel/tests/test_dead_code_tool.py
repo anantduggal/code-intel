@@ -19,7 +19,7 @@ from code_intel.mcp.tools.dead_code import dead_code_data, format_dead_code
 from code_intel.models import Node
 from code_intel.tests.mcp_fixture import build_mcp_db
 
-EVIDENCE = "0 callers; 0 name reads outside its definition; not exported, not an entry point; no registry / framework decorator"
+EVIDENCE = "0 callers; 0 name reads outside its definition; not an entry point; no registry / framework decorator"
 
 
 def _dead(id_: str, kind: NodeKind, file_path: str, line: int, **meta) -> Node:
@@ -84,6 +84,31 @@ def test_default_output_names_the_symbols_with_path_line_kind_and_evidence(adapt
     assert "`RETRY_LIMIT` (Constant)" in out  # constants were left out of the old query
     assert "maybe_unused" not in out and "1 possibly dead" in out
     assert "_make_fixture_order" not in out and "1 dead symbols in test files not listed" in out
+
+
+@pytest.mark.parametrize(
+    ("exported", "reason"),
+    [(True, "exported, but no package gives it out"), (False, "not exported"), (None, "not an entry point")],
+)
+def test_existing_graphs_show_the_symbols_export_mark(tmp_path, exported, reason):
+    legacy = EVIDENCE.replace("not an entry point", "not exported, not an entry point")
+    graph = KnowledgeGraph()
+    graph.add_node(
+        _dead(
+            "web/widget.ts:widget:Function",
+            NodeKind.FUNCTION,
+            "web/widget.ts",
+            5,
+            exported=exported,
+            default_export=exported is True,
+            dead_evidence=legacy,
+        )
+    )
+    with GraphStore(tmp_path / "graph.db") as db:
+        db.init_db()
+        db.bulk_load(graph)
+        answer = dead_code_data(db)["confirmed"]
+    assert [row["dead_evidence"] for row in answer] == [EVIDENCE.replace("not an entry point", reason)]
 
 
 def test_language_kind_and_path_filters(adapter):

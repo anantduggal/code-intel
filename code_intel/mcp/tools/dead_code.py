@@ -31,6 +31,7 @@ from code_intel.mcp.envelope import Status, tool_error
 from code_intel.mcp.formatting import MAY_BE_LOADED, files_not_imported_heading
 from code_intel.mcp.hints import dead_code_hints
 from pipeline import test_paths
+from pipeline.dead_code import LEGACY_EXPORT_EVIDENCE, dead_export_evidence
 from pipeline.languages.of_file import LANGUAGE
 from pipeline.unused_imports import DeadImport
 
@@ -125,10 +126,15 @@ def _query_dead_symbols(
         metadata = json.loads(row[6]) if row[6] else {}
         status = metadata.get("dead_status", "alive")
         if status in ("dead", "suspected", "deprecated") and _is_in(langs, row[3], metadata):
+            evidence = metadata.get("dead_evidence", "")
+            legacy_part = f"; {LEGACY_EXPORT_EVIDENCE}; "
+            if isinstance(evidence, str) and legacy_part in evidence:
+                reason = dead_export_evidence(metadata.get("exported"))
+                evidence = evidence.replace(legacy_part, f"; {reason}; ", 1)
             results.append({
                 "id": row[0], "name": row[1], "kind": row[2], "file_path": row[3], "start_line": row[4],
                 "end_line": row[5], "dead_status": status, "dead_reason": metadata.get("dead_reason", ""),
-                "dead_detail": metadata.get("dead_detail", ""), "dead_evidence": metadata.get("dead_evidence", ""),
+                "dead_detail": metadata.get("dead_detail", ""), "dead_evidence": evidence,
             })
     return results
 

@@ -18,7 +18,7 @@ for the verdict:
 ## Confirmed dead (3)
 
 ### src/click/_winconsole.py (3)
-- L60 `STDIN_FILENO` (Constant): 0 callers; 0 name reads outside its definition; not exported, not an entry point; no registry / framework decorator
+- L60 `STDIN_FILENO` (Constant): 0 callers; 0 name reads outside its definition; not an entry point; no registry / framework decorator
 ```
 
 The kinds are functions, methods, classes, constants, React components and hooks, and imports (`--kind component`).
