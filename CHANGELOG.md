@@ -512,6 +512,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- In a partial clone, `why` and `changes SYMBOL` fetch missing versions of a file together using your Git connection settings.
+  If the remote refuses the request or fails to reply, the answer explains what happened.
 - Python callers and impact show which registered classes or functions could run when code calls an entry from an imported dictionary.
 - `build --enrich` reads a file's comment history once and keeps each comment with its source line, including in edited files.
   A non-UTF-8 author or source line no longer stops the remaining files.
