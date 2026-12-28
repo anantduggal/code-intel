@@ -53,6 +53,7 @@ def node_info(adapter: Any, node_id: str) -> dict[str, Any]:
         "id": r[0], "name": r[1], "kind": r[2], "file_path": r[3], "start_line": r[4], "end_line": r[5],
         "is_test": bool(r[6]), "qualified_name": r[7] or "",
         "dead_status": meta.get("dead_status", "alive"), "alive_reason": meta.get("alive_reason", ""),
+        **({"object_export_line": line} if (line := meta.get("object_export_line")) else {}),
     }
 
 

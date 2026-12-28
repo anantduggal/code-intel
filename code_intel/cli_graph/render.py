@@ -13,6 +13,7 @@ from code_intel.mcp.formatting import (
     MAY_BE_LOADED,
     EveryLine,
     by_title,
+    entry_source,
     field_label,
     field_places,
     files_not_imported_heading,
@@ -124,6 +125,10 @@ def _via(row: Mapping[str, Any]) -> str:
     return f"{via}, possible" if row.get("possible") else via
 
 
+def _entry(s: dict[str, Any]) -> str:
+    return entry_source(s.get("alive_reason") or "", s.get("file_path") or "", s.get("start_line"), s.get("object_export_line"))
+
+
 def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
     from code_intel.mcp.tools.unexplained import Unexplained, whole  # here: no other table needs the search
 
@@ -136,7 +141,9 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
     out.line(f"{total} dependents{within}" + (f": {summary}" if summary else ""))
     if d["whole"]:
         out.line(f"{whole('', [row for rows in d['tiers'].values() for row in rows], d['asked_by_text'], bool(d['only_have_its_name'] or d['only_have_a_users_name']))}.")
-    if total == 0 and not s.get("is_test"):
+    if entry := _entry(s):
+        out.line(entry)
+    if total == 0 and not entry and not s.get("is_test"):
         note = "No dependents in the graph. Dynamic dispatch, string lookups and callers outside this repo are not tracked."
         if "public_api" in (s.get("alive_reason") or "") or "exported" in (s.get("alive_reason") or ""):
             note += " It is public API: outside callers are likely."
@@ -189,9 +196,15 @@ def render_callers(out: Out, d: dict[str, Any], limit: int) -> None:
     out.styled((title, "bold"), "  ", (loc(s), "dim"))
     if d["own_uses"]:
         out.line(own_uses_line(s["id"], d["own_uses"]))
+    entry = _entry(s)
     if not d["callers"]:
-        none = "Nobody in the graph sets or reads it" if is_field else f"No callers{outside_of(s['id'], bool(d['own_uses']))} in the graph"
-        out.line(f"{none} (dynamic dispatch and callers outside this repo are not tracked).", style="dim")
+        if entry and not is_field:
+            out.line(f"No callers{outside_of(s['id'], bool(d['own_uses']))} in this project are recorded.", style="dim")
+        else:
+            none = "Nobody in the graph sets or reads it" if is_field else f"No callers{outside_of(s['id'], bool(d['own_uses']))} in the graph"
+            out.line(f"{none} (dynamic dispatch and callers outside this repo are not tracked).", style="dim")
+    if entry:
+        out.line(entry)
     title = f"{d['count']} {'set or read it' if is_field else 'callers'}" + (f", {d['may_call']} of them only may call it" if d["may_call"] else "")
     _dependents(out, s, title, ("user" if is_field else "caller", "calls"), d["callers"], limit)
     referring = len({r["id"] for r in d["references"]})

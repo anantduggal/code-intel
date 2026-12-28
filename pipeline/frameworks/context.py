@@ -245,6 +245,10 @@ class FrameworkCtx:
                 out[(fp, parent)].append(node)
         return out
 
+    def members_at(self, file: str, local: str) -> list[Node]:
+        """Immediate members even when the object holding them has no symbol of its own."""
+        return list(self._children_by_local.get((file, local), ()))
+
     def members(self, cls: Node) -> list[Node]:
         """Methods and inner classes a class defines (by DEFINES edge, else by local-name prefix).
 
@@ -253,7 +257,7 @@ class FrameworkCtx:
         found = self._children.get(cls.id)
         if found:
             return found
-        return list(self._children_by_local.get((cls.file_path, local_name(cls)), ()))
+        return self.members_at(cls.file_path, local_name(cls))
 
     @cached_property
     def _classes_by_name(self) -> dict[str, list[Node]]:

@@ -457,23 +457,54 @@ def _extract_ts_symbols(
             edges.extend(lexical_edges)
 
     named = _exported_by_name(tree.root_node)
-    defaults = {_node_text(one) for one in map(_default_of, tree.root_node.children) if one is not None and one.type == "identifier"}
+    defaults: set[str] = set()
+    exported_at = {name: line for name, line in named.items() if line is not None}
+    for child in tree.root_node.children:
+        if (one := _default_of(child)) is None or one.type != "identifier":
+            continue
+        name = _node_text(one)
+        defaults.add(name)
+        if child.child_by_field_name("source") is None and _exports_a_value(child, one.parent):
+            exported_at[name] = child.start_point[0] + 1
     for node in nodes:
-        if node.name in named | defaults and node.kind != NodeKind.METHOD:
+        if (node.name in named or node.name in defaults) and node.kind != NodeKind.METHOD:
             marks = node.metadata or {}
             by_name = node.name in named or (marks["exported"] and not marks["default_export"])
             is_default = node.name in defaults or marks["default_export"]
             node.metadata = {**marks, "exported": True, "default_export": is_default, **({NAMED_TOO: True} if by_name and is_default else {})}
-    _add_nested_symbols((found or found_in(tree)).get("definition", ()), source, file_path, file_node_id, nodes, edges)
+    _add_nested_symbols((found or found_in(tree)).get("definition", ()), source, file_path, file_node_id, nodes, edges, exported_at)
     return nodes, edges
 
 
-def _exported_by_name(root: Any) -> set[str]:
-    """The names of the file in its lines ``export { quote, total as sum }``; what one gives as the default is told by `_default_of`."""
-    lines = (child for child in root.children if child.type == "export_statement" and child.child_by_field_name("source") is None)
-    clauses = (clause for line in lines for clause in line.named_children if clause.type == "export_clause")
-    specs = (spec for clause in clauses for spec in clause.named_children if spec.type == "export_specifier")
-    return {_node_text(s.child_by_field_name("name")) for s in specs if (a := s.child_by_field_name("alias")) is None or a.text != b"default"}
+def _exports_a_value(statement: SyntaxNode, specifier: SyntaxNode | None) -> bool:
+    """Both a type-only export statement and a type-only specifier export a type, not a value."""
+    return all(c.type != "type" for c in statement.children) and (
+        specifier is None or specifier.type != "export_specifier" or all(c.type != "type" for c in specifier.children)
+    )
+
+
+def _exported_by_name(root: Any) -> dict[str, int | None]:
+    """Each local name listed in an export, with its source line where it exports a value."""
+    out: dict[str, int | None] = {}
+    for statement in root.children:
+        if statement.type != "export_statement" or statement.child_by_field_name("source") is not None:
+            continue
+        for clause in statement.named_children:
+            if clause.type != "export_clause":
+                continue
+            for specifier in clause.named_children:
+                if specifier.type != "export_specifier":
+                    continue
+                alias = specifier.child_by_field_name("alias")
+                local = specifier.child_by_field_name("name")
+                if local is None or (alias is not None and alias.text == b"default"):
+                    continue
+                name = _node_text(local)
+                if _exports_a_value(statement, specifier):
+                    out[name] = specifier.start_point[0] + 1
+                else:
+                    out.setdefault(name, None)
+    return out
 
 
 _NESTED = """[
@@ -487,7 +518,8 @@ _NESTED = """[
 
 
 def _add_nested_symbols(
-    definitions: Iterable[SyntaxNode], source: bytes, file_path: str, file_id: str, nodes: list[Node], edges: list[Edge]
+    definitions: Iterable[SyntaxNode], source: bytes, file_path: str, file_id: str, nodes: list[Node], edges: list[Edge],
+    exported_at: dict[str, int],
 ) -> None:
     """Named functions and classes inside a function become symbols of the definition that holds them, named
     ``outer.inner``, with ``nested_in`` as in Python (pipeline/parser.py). One inside unnamed functions only, as in a
@@ -520,7 +552,7 @@ def _add_nested_symbols(
         inside, owner = around.of(node)[:2]
         if name is None or (not member and (not inside or (node.start_point[0] + 1, name) in at)):
             continue
-        path = name
+        path, export_line = name, None
         if member:
             names, holder = _object_place(node.parent)
             path = ".".join([*names, name])
@@ -528,13 +560,20 @@ def _add_nested_symbols(
                 if not is_test and _argument_with(node) is not None:
                     given.append(node)
                 continue
-            if holder.type != "variable_declarator":
+            if holder.type == "export_statement":
+                export_line = holder.start_point[0] + 1
+            elif holder.type != "variable_declarator":
                 owner = _holder_of(holder, at)
                 if owner is None:
                     continue
             else:
                 inside, owner = around.of(holder)[:2]
                 owner = owner if inside else constants.get(names[0])
+                declaration = holder.parent.parent if holder.parent is not None else None
+                if declaration is not None and declaration.type == "export_statement" and declaration.parent.type == "program":
+                    export_line = declaration.start_point[0] + 1
+                elif declaration is not None and declaration.type == "program":
+                    export_line = exported_at.get(names[0])
         if owner is not None and owner.kind != NodeKind.CONSTANT:
             qual = f"{owner.id.rsplit(':', 2)[1]}.{path}"
         else:
@@ -550,6 +589,8 @@ def _add_nested_symbols(
             symbol, methods, method_edges = _nested_function(node, function, name, qual, source, file_path, meta), [], []
         assert symbol is not None  # a definition the query finds has a name
         symbol.metadata = {**(symbol.metadata or {}), "nested_in": holder_id, **({"member": True} if member else {})}
+        if export_line is not None:
+            symbol.metadata["object_export_line"] = export_line
         nodes.extend((symbol, *methods))
         edges.extend((Edge(source_id=holder_id, target_id=symbol.id, type=EdgeType.DEFINES), *method_edges))
         for n in (symbol, *methods):
@@ -913,6 +954,8 @@ def _object_place(obj: Any) -> tuple[list[str], Any]:
         elif holder is not None and holder.type == "variable_declarator":
             name = holder.child_by_field_name("name")
             return ([_node_text(name), *names], holder) if name.type == "identifier" else ([], None)
+        elif holder is not None and holder.type == "export_statement" and _default_of(holder) == obj:
+            return ["default", *names], holder
         else:
             return names, _returned_by(obj)
 
