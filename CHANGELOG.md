@@ -512,6 +512,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- A graph of a review that was made without the search for unused code says so also where the other side of the same review starts from it, and is
+  completed for whoever asks for a whole one. Every command asks for both sides in the same way, so no review was wrong.
 - TypeScript reviews check known subtypes first after a member is removed, so they can start sooner when a linked subtype still provides it.
 - Repeat reviews avoid copying an entire commit when Git converts the line endings or encoding of a few files.
   Existing cached review graphs are rebuilt once.
