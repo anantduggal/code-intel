@@ -33,11 +33,10 @@ jobs:
         run: uv sync --locked --python 3.12
 
       - name: Generate reference pages and the code map
-        run: uv run --python 3.12 python tools/docs_gen.py --code-map
+        run: uv run --python 3.12 python tools/docs_gen.py --code-map-db "$RUNNER_TEMP/ci/graph.db"
 
       - name: Check the code map's facts against the source
         run: |
-          uv run --python 3.12 code-intel build --repo . --db "$RUNNER_TEMP/ci/graph.db"
           uv run --python 3.12 python eval/docs_facts.py --docs docs/code-map --src . --db "$RUNNER_TEMP/ci/graph.db" --json > "$RUNNER_TEMP/facts.json"
           python3 - "$RUNNER_TEMP/facts.json" <<'EOF'
           import json, sys

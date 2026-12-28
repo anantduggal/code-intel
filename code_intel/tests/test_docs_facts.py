@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import pytest
-from click.testing import CliRunner
+import json
 
-from code_intel.cli import cli
+import pytest
+
 from code_intel.freshness.revisions import resolve_graph
-from code_intel.graph_diff import load_graph
 from code_intel.synthesis.module_docs import generate_docs
 from code_intel.tests import test_module_docs
+from code_intel.tests.test_docs_site import _docs_gen
 from code_intel.tests.test_module_docs import _commit_change, _facts_module, _git
 
 pytestmark = pytest.mark.measuring
@@ -17,7 +17,7 @@ pytestmark = pytest.mark.measuring
 checkout = test_module_docs.shop  # the fixture
 
 
-def test_the_file_count_grader_counts_the_files_a_build_of_the_checkout_indexes(checkout, tmp_path):
+def test_the_file_count_grader_counts_the_files_a_build_of_the_checkout_indexes(checkout, tmp_path, monkeypatch):
     """A build of the checkout (as the docs CI runs it) parses its JavaScript too, at its real paths, and walks no
     ``.pyi`` stubs, ``.d.ts`` declarations or minified bundles: a script beside the shop's Python is a file of its page,
     a stub, a declaration and a bundle are not, and the grader counts the same files."""
@@ -31,10 +31,14 @@ def test_the_file_count_grader_counts_the_files_a_build_of_the_checkout_indexes(
     _git(root, "add", "-A")
     _git(root, "commit", "-q", "-m", "a replay script, its declaration, a stub and a bundle")
     db = tmp_path / "built" / "graph.db"
-    built = CliRunner().invoke(cli, ["build", "--repo", str(root), "--db", str(db)])
-    assert built.exit_code == 0, built.output
-    page = next(p for p in generate_docs(load_graph(resolve_graph(db)), root, tmp_path / "docs").pages if p.module == "shop")
-    claimed = next(f["value"] for f in page.facts if f["t"] == "count" and f["key"] == "files")
+    gen = _docs_gen()
+    monkeypatch.setattr(gen, "ROOT", root)
+    docs = tmp_path / "docs"
+    gen.code_map(docs, db=db)
+    assert resolve_graph(db).is_file()
+    manifest = json.loads((docs / "docs.json").read_text(encoding="utf-8"))
+    page = next(p for p in manifest["pages"] if p["page"] == "modules/shop.md")
+    claimed = next(f["value"] for f in page["facts"] if f["t"] == "count" and f["key"] == "files")
     folders = _facts_module().tracked_source_files(root)
     assert len(folders["shop"]) == claimed
     assert "shop/replay.mjs" in folders["shop"]
