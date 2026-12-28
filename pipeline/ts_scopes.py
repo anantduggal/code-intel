@@ -76,13 +76,24 @@ def extent(node: Node) -> Extent:
 
 
 def node_at(root: Node, place: Extent) -> Node:
-    """The named node of a file with this extent, in any tree of the same text."""
-    node = root.named_descendant_for_byte_range(place[1], place[2])
-    while node is not None and extent(node) != place:
-        node = node.parent
-    if node is None:
-        raise LookupError(f"no {place[0]} from {place[1]} to {place[2]}")
-    return node
+    """The named node of a file with this extent, in any tree of the same text. By the rules of the grammar no node is all of another one of its kind.
+    What the parser puts around broken code can be, an ``ERROR`` in an ``ERROR``: that is an error here, too, and nobody looks for one by its place."""
+    kind, start, end = place
+    found: list[Node] = []
+    if start < end:
+        node = root.named_descendant_for_byte_range(start, end)
+        while node is not None and (not found or (node.start_byte, node.end_byte) == (start, end)):
+            found += [node] if extent(node) == place else []
+            node = node.parent
+    else:  # a name that the parser puts into broken code, ``const x = ;``: the search from above steps over it
+        todo = [root]
+        while todo:
+            node = todo.pop()
+            found += [node] if extent(node) == place else []
+            todo += [c for c in node.named_children if c.start_byte <= start <= c.end_byte]
+    if len(found) != 1:
+        raise LookupError(f"{len(found)} of {kind} from {start} to {end}")
+    return found[0]
 
 
 # The parts of a statement or expression that run whenever it does; its other parts may not. (``do`` runs its body at least once.)

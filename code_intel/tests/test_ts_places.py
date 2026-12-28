@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple, cast
 
 import pytest
 from tree_sitter import Node
@@ -20,6 +21,7 @@ ODD = {
     "whole.ts": "'x'",
     "no value.ts": "const x = ;\nconst y = 1\n",
     "no bracket.ts": "function f(a { return a }\nclass A { m( {} }\n",
+    "invented.ts": "f(a.`${",
     "open.ts": "import { a from 'b'\nexport const c = (\n",
     "nested.tsx": "const a = `${`${b}`}`!, c = [[, ,], ,], d = <A><B /></A>\nimport('x').then(((y)))\n",
     "mended.ts": 'export type * from "./x"\ninterface A {\n  (): A\n  <T>(x: T): B\n}\nlet a: import("./shop").Order[] = []\n',
@@ -42,14 +44,34 @@ def test_each_node_is_found_in_the_next_tree(path: str) -> None:
     assert [node_at(two, extent(node)) for node in _named(one)] == there and len({extent(node) for node in there}) == len(there)
 
 
-def test_a_place_that_nobody_has_is_an_error() -> None:
-    """The parser puts a name of no width into broken code. Beside it stands another node, and that one is not meant."""
-    root = parse_file("frontend/a.ts", b"f(a.`${").tree.root_node
-    lost = [node for node in _named(root) if node.is_missing]
-    assert lost
-    for node in lost:
-        with pytest.raises(LookupError):
-            node_at(root, extent(node))
+class _Made(NamedTuple):
+    """A node of a made tree in which each is all of the one around it, the inmost first. No grammar gives a tree with one kind twice."""
+
+    kinds: tuple[str, ...]
+    start_byte: int = 0
+    end_byte: int = 2
+
+    @property
+    def type(self) -> str:
+        return self.kinds[0]
+
+    @property
+    def parent(self) -> _Made | None:
+        return _Made(self.kinds[1:]) if self.kinds[1:] else None
+
+    def named_descendant_for_byte_range(self, _start: int, _end: int) -> _Made:
+        return self
+
+
+def test_a_place_of_nobody_or_of_two_is_an_error() -> None:
+    root = parse_file("frontend/a.ts", b"f(a)").tree.root_node
+    for nobody in (("identifier", 0, 2), ("array", 0, 1), ("identifier", 2, 2)):
+        with pytest.raises(LookupError, match="0 of"):
+            node_at(root, nobody)
+    for kinds in (("array", "array"), ("array", "object", "array", "program")):  # also with one of another kind between them
+        with pytest.raises(LookupError, match="2 of"):
+            node_at(cast(Node, _Made(kinds)), ("array", 0, 2))
+    assert node_at(cast(Node, _Made(("object", "array", "program"))), ("array", 0, 2)).type == "array"
 
 
 def _nodes_in(held: object) -> int:
