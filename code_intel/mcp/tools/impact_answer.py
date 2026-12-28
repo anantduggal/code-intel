@@ -17,10 +17,20 @@ from typing import Any
 
 from code_intel.advanced.resolve import NodeInfo
 from code_intel.advanced.tests_for import file_id, is_fixture, is_rust_test, is_test_case
+from code_intel.constants import PYTHON_PROTOCOL_ENTRY
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import StoredFits, called_through
 from code_intel.mcp.code import Source
-from code_intel.mcp.formatting import ROOM_OF_LINES, EveryLine, counted, format_places, lines_left, qualified_name_of, stable_key
+from code_intel.mcp.formatting import (
+    ROOM_OF_LINES,
+    EveryLine,
+    counted,
+    format_places,
+    lines_left,
+    qualified_name_of,
+    stable_key,
+    stored_entry_source,
+)
 from code_intel.mcp.room import Place, Room
 from code_intel.mcp.serving import DECORATORS, METADATA, ServingGraph
 from code_intel.mcp.tools.impact import (
@@ -144,6 +154,7 @@ def format_impact_answer(
         return staleness_header + f"No symbol with id `{node_id}`."
     target = qualified_name_of(node_id, row[1])
     loc = f"{row[3]}:{row[4]}" if row[4] is not None else row[3]
+    entry = stored_entry_source(row[METADATA], row[3], row[4])
 
     affected, shape = who_reaches(node_id, adapter, max_depth)
     prod = [s for s in affected if not _is_test(s, symbols)]
@@ -164,6 +175,8 @@ def format_impact_answer(
     if not affected and not shape:
         users = "nobody found that sets or reads it" if is_aside(node_id) else "no callers found"
         parts.append(f"## Changing `{target}` [{loc}]: {users}\n")
+        if entry.startswith(PYTHON_PROTOCOL_ENTRY):
+            parts.append(entry)
         parts += beside.told()
         checked = f"No {'other ' if beside.inside_itself else ''}line of code{'' if beside.only_have_its_name else OF_SETTINGS} in the project names it, but for imports." if beside.whole else "Check with `grep -rn` before assuming it is safe."
         rest = (beside.lines_without_a_link, beside.lines_beside_the_code, beside.handed_on, beside.not_looked_at, beside.not_in_the_graph)
@@ -177,6 +190,8 @@ def format_impact_answer(
     possible = sum(s.get("possible", False) for s in prod)
     doubt = f", {possible} of them only possible" if possible else ""
     parts.append(f"## Changing `{target}` [{loc}] affects {counted(len(prod), 'symbol')} in {counted(len(files), 'file')}{doubt}, and {held}\n")
+    if entry.startswith(PYTHON_PROTOCOL_ENTRY):
+        parts.append(entry)
 
     tested = sorted(tests, key=lambda s: (order[s["file_path"]], stable_key(s)))
     are_cases = {s["id"] for s in cases}

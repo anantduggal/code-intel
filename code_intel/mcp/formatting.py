@@ -14,6 +14,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Self
 
+from code_intel.constants import PYTHON_PROTOCOL_ENTRY
 from code_intel.graph import CONFIDENT, Place
 from code_intel.models import is_unnamed
 
@@ -45,6 +46,8 @@ def entry_source(reason: str, file: str, line: int | None, export_line: int | No
             named = f"{actor.capitalize()} {why}"
             return named + (f" at {mark}" if " via " not in why else "")
         return f"Framework entry via {actor}{f' ({why})' if sep else ''} at {mark}"
+    if reason.startswith(f"alive_dunder: {PYTHON_PROTOCOL_ENTRY}"):
+        return reason.removeprefix("alive_dunder: ")
     if export_line is not None:
         return f"Available to importers through the object exported at {file}:{export_line}"
     return ""

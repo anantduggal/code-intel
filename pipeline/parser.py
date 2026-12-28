@@ -33,6 +33,7 @@ from pipeline.py_declared_types import (
 from pipeline.py_imports import bound_by_record, typing_name
 from pipeline.py_recover import Gap, recovered
 from pipeline.py_variables import set_at_top, variable_node
+from pipeline.python_protocols import mark_protocol_entries
 from pipeline.repo_files import noted
 from pipeline.source import Places, read_source
 from pipeline.symbol_table import SymbolTable
@@ -269,10 +270,14 @@ def _extract_symbols(
     if b"TYPE_CHECKING" in source:
         _mark_typing_only(nodes, typing_only_lines(tree.root_node))
 
+    assigned = set_at_top(tree.root_node)
+    if b"__" in source:
+        mark_protocol_entries(tree.root_node, source, nodes, imports, assigned)
+
     # The same def in two branches (``if WIN: def getchar() ... else: def getchar()``) is one symbol: keep the
     # last definition, as the graph's node store would, and one DEFINES edge per (owner, symbol).
     by_id = {n.id: n for n in nodes}
-    for name, statement in set_at_top(tree.root_node).items():
+    for name, statement in assigned.items():
         if not any(f"{file_path}:{name}:{kind}" in by_id for kind in (NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.CONSTANT)):
             variable = variable_node(name, statement, file_path, _qualified_name(module_path, name), is_test)
             by_id[variable.id] = variable  # no DEFINES edge: `ASIDE_KINDS`
