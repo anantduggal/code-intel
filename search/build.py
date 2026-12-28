@@ -94,6 +94,11 @@ def write_search_indexes(
 
         write_index(BODY_INDEX_FILE, render_body)
         _embed_locally(graph, output_dir, embedder, rendered, render_body, dirty=stale)
+    write_source_roots(output_dir, source_roots)
+
+
+def write_source_roots(output_dir: Path, source_roots: dict[str, Path] | None) -> None:
+    """Record the sources for literal search. Moving the same files leaves the index contents unchanged."""
     manifest = {
         "format": _MANIFEST_FORMAT,
         "tokenizer": TOKENIZER_VERSION,

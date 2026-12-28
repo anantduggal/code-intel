@@ -93,12 +93,25 @@ def _carried() -> list[str]:
     return save[0].replace("${{ inputs.graph-dir }}", INPUTS["${{ inputs.graph-dir }}"]).split()
 
 
-@pytest.mark.parametrize("carried", [True, False], ids=["the graph of the default branch", "a graph that the pull request brings"])
-def test_a_pull_request_is_built_on_the_graph_of_the_default_branch_alone(tmp_path: Path, carried: bool) -> None:
+@pytest.mark.parametrize(
+    ("carried", "shared"),
+    [(True, False), (False, False), (False, True)],
+    ids=["the graph of the default branch", "a graph that the pull request brings", "a build in a shared runner cache"],
+)
+def test_a_pull_request_is_built_on_the_graph_of_the_default_branch_alone(tmp_path: Path, carried: bool, shared: bool) -> None:
     repo = write_repo(tmp_path / "shop", SHOP)
     _commit(repo, "shop")
     bindir = _bin(tmp_path)
     assert _run_build_step(repo, bindir, tmp_path / "out1")["mode"] == "full"
+    if shared:
+        # A runner can share its user's cache with an ordinary build in another checkout.
+        subprocess.run(
+            [bindir / "code-intel", "build", "--repo", ".", "--db", ".code-intel/graph.db"],
+            cwd=repo,
+            env={**os.environ, **_GIT},
+            check=True,
+            timeout=300,
+        )
     if not carried:
         subprocess.run(["git", "add", "-f", ".code-intel"], cwd=repo, check=True, env={**os.environ, **_GIT})
     (repo / "shop" / "cart.py").write_text("def total(items):\n    return sum(items) + 0\n", encoding="utf-8")

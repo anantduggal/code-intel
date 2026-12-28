@@ -105,7 +105,10 @@ runs:
         # changed. The mode is the build's own report (--json), not a guess from files on disk: a build publishes its
         # files under graphs/<rev>/ behind CURRENT, so testing for graph-dir/manifest.json never built incrementally.
         start=$SECONDS
-        summary=$(code-intel build --repo . --db "${{ inputs.graph-dir }}/graph.db" --incremental --json ${{ inputs.build-args }})
+        # A shared runner may know other checkouts. Only the restored base graph may seed this build.
+        build_cache=$(mktemp -d)
+        trap 'rm -rf -- "$build_cache"' EXIT
+        summary=$(XDG_CACHE_HOME="$build_cache" code-intel build --repo . --db "${{ inputs.graph-dir }}/graph.db" --incremental --json ${{ inputs.build-args }})
         mode=$(python -P -c 'import json, sys; print(json.loads(sys.argv[1])["mode"])' "$summary")
         echo "mode=$mode" >> "$GITHUB_OUTPUT"
         echo "seconds=$((SECONDS - start))" >> "$GITHUB_OUTPUT"

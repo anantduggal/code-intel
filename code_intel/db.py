@@ -447,6 +447,25 @@ class GraphStore:
             for index in _INDEXES:
                 conn.execute(index)
 
+    def renew_coupling(self, couple: Callable[[KnowledgeGraph], KnowledgeGraph]) -> int:
+        """When only history changed, the coupling stage needs just the file nodes. Return the new link count."""
+        graph, numbers = KnowledgeGraph(), {}
+        for num, key, name, path, metadata in self.query(
+            "SELECT num, id, name, file_path, metadata FROM CodeNode WHERE kind = :file ORDER BY id", {"file": NodeKind.FILE}
+        ):
+            numbers[key] = num
+            graph.add_node(Node(key, name, NodeKind.FILE, path, metadata=json.loads(metadata) if metadata else None))
+        rows = _link_rows(couple(graph).iter_edges(), numbers)
+        with self._transaction(check_links=True) as conn:
+            conn.execute("DELETE FROM Link WHERE type = ?", (EdgeType.COUPLED_WITH,))
+            conn.executemany(_INSERT_LINK, rows)
+            return int(conn.execute("SELECT count(*) FROM Link").fetchone()[0])
+
+    def move_words(self, stamps: Iterable[tuple[str, str, str]]) -> None:
+        """Move word rows to another checkout only when they bear the stamp of the verified source."""
+        with self._transaction(check_links=False) as conn:
+            conn.executemany("UPDATE FileWords SET stamp = ? WHERE path = ? AND stamp = ?", stamps)
+
     def renew_words(self, rows: Iterable[tuple[str, str, str | None, bytes | None]], gone: Iterable[str]) -> None:
         """Store these rows of ``FileWords`` in place of those of the same files, and none of the files that are ``gone``."""
         with self._transaction(check_links=False) as conn:

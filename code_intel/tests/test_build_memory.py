@@ -109,6 +109,26 @@ _AT_THE_END = (
 )
 
 
+@pytest.mark.parametrize(("run", "collecting"), [(_as_the_program, False), (_as_a_host, True)])
+def test_a_first_question_sets_its_graph_aside_only_in_the_program(project, tmp_path, monkeypatch, run, collecting):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setattr(gc, "freeze", lambda: None)
+    assert _as_a_host("build", "--repo", str(project), "--db", str(project / ".code-intel/graph.db")) == 0
+    copy = tmp_path / "second"
+    subprocess.run(["git", "clone", "-q", str(project), str(copy)], check=True)
+    states = []
+    publish = code_intel.cli._publish_build
+
+    def check(*args, **kwargs):
+        states.append(gc.isenabled())
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(code_intel.cli, "_publish_build", check)
+    assert run("callers", "total", "--repo", str(copy)) == 0
+    assert states == [collecting]
+    assert gc.isenabled()
+
+
 @pytest.mark.parametrize(
     ("ends", "set_aside"),
     [("cli()", True), ("cli.main(standalone_mode=False)", False), ("CliRunner().invoke(cli, ['languages'])", False)],
