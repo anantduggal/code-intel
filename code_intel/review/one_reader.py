@@ -14,6 +14,10 @@ review, and the last line of the standard error says why; where the model was as
 from __future__ import annotations
 
 import json
+import os
+import signal
+import sys
+import threading
 import time
 from collections.abc import Callable, Collection, Sequence
 from concurrent.futures import Future
@@ -21,7 +25,7 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, NoReturn, TypeVar
 
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.review import alone, graph_tools, kept_answer
@@ -68,8 +72,9 @@ from code_intel.review.latency import DaemonWorkers, beside, wait_heard
 from code_intel.review.llm import AT_ONCE, _answer_object, in_parts, unread_in
 from code_intel.review.model import Report
 from code_intel.review.price import Use
-from code_intel.review.scratch import scratch_folder, stop_waits
+from code_intel.review.scratch import scratch_folder, stop_is_heard, stop_waits
 from code_intel.review.snapshot import WORKTREE
+from code_intel.review.sources import close_process_readers
 from code_intel.review.start import MOST_LEADS, Lead, altered, front, tried
 from code_intel.review.too_large import Read, is_too_large, most_lines, read_of
 from code_intel.review.ways.links import Around, one_line
@@ -527,5 +532,47 @@ def questions(
         return [_question(report.context, text, leads if n == 0 else [], list(read.unread))[0] for n, text in enumerate(asked.texts)]
 
 
+def _program() -> NoReturn:
+    status = 0
+    interrupted = False
+    try:
+        with stop_is_heard():
+            try:
+                main(None, review, questions, loading=set_aside_to_the_end)
+            finally:
+                with stop_waits():
+                    # A stop can arrive after a worker starts but before its executor records it.
+                    for worker in threading.enumerate():
+                        if worker is not threading.current_thread() and not worker.daemon:
+                            worker.join()
+                    close_process_readers()
+    except SystemExit as exc:
+        if isinstance(exc.code, int) or exc.code is None:
+            status = exc.code or 0
+        else:
+            status = 1
+            print(exc.code, file=sys.stderr)
+    except BaseException as exc:  # noqa: BLE001 -- report uncaught errors before bypassing Python shutdown
+        interrupted = isinstance(exc, KeyboardInterrupt)
+        status = 130 if interrupted else 1
+        sys.excepthook(type(exc), exc, exc.__traceback__)
+    finally:
+        for stream in (sys.stdout, sys.stderr):
+            if stream is None:  # the caller may have closed this descriptor before starting Python
+                continue
+            try:
+                stream.flush()
+            except OSError:
+                status = 120  # Python also reports a nonzero exit when it cannot flush its output.
+            except KeyboardInterrupt:
+                interrupted = True
+                status = 130
+        if interrupted:
+            # Preserve the signal exit that an uncaught KeyboardInterrupt gives to subprocess callers.
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGINT)
+        os._exit(status)
+
+
 if __name__ == "__main__":
-    main(None, review, questions, loading=set_aside_to_the_end)  # this program ends with its review
+    _program()

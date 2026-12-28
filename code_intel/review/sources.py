@@ -379,4 +379,13 @@ def _drop(repo: Path, sha: str, reader: _Blobs) -> None:
     reader.kill()
 
 
-atexit.register(lambda: [r.close() for r in list(_READERS.values())])
+def close_process_readers() -> None:
+    """Close readers owned by the process, outside a single review's Children context."""
+    with _READERS_LOCK:
+        readers = tuple(_READERS.values())
+        _READERS.clear()
+    for reader in readers:
+        reader.close()
+
+
+atexit.register(close_process_readers)
