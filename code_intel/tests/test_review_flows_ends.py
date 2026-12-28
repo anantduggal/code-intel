@@ -19,6 +19,7 @@ import pytest
 from code_intel.review.around import GRACE
 from code_intel.review.issues import OLDER
 from code_intel.review.scratch import LOCK, _held, sweep
+from code_intel.tests.test_review_scratch import wait_for_snapshot_deletion
 
 HERE = Path(__file__).resolve().parents[2]
 ISSUE = {"path": "pay.py", "line": 5, "what": "Paying nothing fails.", "severity": "high", "confidence": 9, "chain": "a -> b -> c"}
@@ -88,23 +89,32 @@ def program(git_repo, tmp_path, monkeypatch):
         stop_trace: Path | None = None,
         setup: str = "",
         terminal: tuple[str, ...] | None = None,
+        entry_point: bool = False,
+        closed_at_start: int | None = None,
     ) -> subprocess.Popen[str]:
         codex = tmp_path / "bin" / "codex"
         codex.parent.mkdir(exist_ok=True)
         codex.write_text(f"#!{sys.executable}\n{PLAYED}{played}")
         codex.chmod(0o755)
         asked = ["--repo", str(repo.path), "--base", "HEAD~1", "--head", "HEAD", "--model", "m", "--out", str(tmp_path / "kept"), *more]
-        how = "import sys; import code_intel.review.flows as f, code_intel.review.one_reader as one"
+        how = "import sys; import code_intel.review.flows as f"
+        if not entry_point:
+            how += "; import code_intel.review.one_reader as one"
         if stop_trace is not None:
             how = "import faulthandler; faulthandler.dump_traceback_later(4, repeat=True); " + how
         if setup:
             how += f"; exec({setup!r})"
-        how += f"; one.WRITING = {writing if writing is not None else 'one.WRITING'}; f.main({asked!r} + sys.argv[1:], one.review, one.questions)"
+        if entry_point:
+            how += f"; sys.argv[1:1] = {asked!r}; import runpy; runpy.run_module('code_intel.review.one_reader', run_name='__main__')"
+        else:
+            how += f"; one.WRITING = {writing if writing is not None else 'one.WRITING'}; f.main({asked!r} + sys.argv[1:], one.review, one.questions)"
         command = [sys.executable, "-P", "-c", how]
         if terminal is not None:
             argv = ["review", "HEAD~1..HEAD", "--repo", str(repo.path), "--backend", "codex", *terminal]
             outer = f"from code_intel.cli import cli; from code_intel.review import around; around._command = lambda *_: {command!r}; cli.main({argv!r})"
             command = [sys.executable, "-P", "-c", outer]
+        if closed_at_start is not None:
+            command = ["/bin/sh", "-c", f'exec {closed_at_start}>&-; exec "$@"', "sh", *command]
 
         def launch(stderr: int | IO[str]) -> subprocess.Popen[str]:
             return subprocess.Popen(
@@ -129,6 +139,207 @@ def _end(process: subprocess.Popen[str]) -> tuple[int, str, str]:
     assert process.stdout is not None and process.stderr is not None
     out, err = process.stdout.read(), process.stderr.read()
     return process.wait(60), out, err
+
+
+_HOLD_GRAPH_DESTRUCTION = """
+import atexit, os, time
+from pathlib import Path
+from code_intel.review import sources
+from code_intel.review.snapshot import SnapshotBuilder
+
+snapshot_at, main = SnapshotBuilder.at, f.main
+
+class SlowToRelease:
+    def __del__(self):
+        Path(destroying).touch()
+        with open(release_graph, 'rb', buffering=0) as gate:
+            gate.read(1)
+
+def at(self, *args, **kwargs):
+    snap = snapshot_at(self, *args, **kwargs)
+    snap.graph.test_lifetime = SlowToRelease()
+    return snap
+
+def start(argv, run, ask, **kwargs):
+    options = sys.argv[1:] if argv is None else argv
+    repo = Path(options[options.index('--repo') + 1])
+    sha = options[options.index('--head') + 1]
+    reader = sources._reader(repo, sha)
+    Path(reader_pid).write_text(str(reader.proc.pid))
+    module = getattr(run, 'func', run).__globals__
+
+    def model(*args):
+        f.say(module['ASKS'])
+        if stopping:
+            with open(asked_agent, 'wb') as ready:
+                ready.write(b'x')
+            children = args[-1]
+            while not children.is_set():
+                time.sleep(0.01)
+            children.check()
+        use = module['Use']('m')
+        if failure:
+            raise module['NoRun']('The fake model failed.', use)
+        issue = module['Issue']('breaks', 'pay.py', 5, 'Paying nothing fails.', severity='high')
+        return module['Run']('{"issues": []}', [issue], use, complete=True)
+
+    module['_run'] = model
+    return main(argv, run, ask, **kwargs)
+
+SnapshotBuilder.at = at
+f.main = start
+atexit.register(SlowToRelease().__del__)
+"""
+
+
+_STOP_DURING_WORKER_START = """
+import concurrent.futures.thread as workers
+import tempfile, threading
+from pathlib import Path
+
+start_thread, join_thread, main = threading.Thread.start, threading.Thread.join, f.main
+opened, block = threading.Event(), threading.Event()
+worker = None
+
+def notice(message):
+    with open(events_path, 'wb') as events:
+        events.write(message)
+
+def start(self):
+    global worker
+    start_thread(self)
+    if threading.current_thread() is threading.main_thread() and getattr(self, '_target', None) is workers._worker:
+        worker = self
+        assert opened.wait(10)
+        notice(b'started')
+        block.wait(30)  # the test signals this thread before ThreadPoolExecutor can register the worker
+
+def join(self, *args, **kwargs):
+    if self is worker:
+        notice(b'joining')
+    return join_thread(self, *args, **kwargs)
+
+def start_review(argv, run, ask, **kwargs):
+    def model(*args):
+        with tempfile.TemporaryDirectory(prefix='ci-gt-') as folder:
+            (Path(folder) / 's').touch()
+            opened.set()
+            with open(release_path, 'rb') as release:
+                release.read(1)
+        args[-1].check()
+        raise AssertionError('the review should have been stopped')
+
+    run.__globals__['_run'] = model
+    return main(argv, run, ask, **kwargs)
+
+threading.Thread.start, threading.Thread.join, f.main = start, join, start_review
+"""
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_stopping_while_the_agent_thread_starts_waits_for_its_cleanup(program, tmp_path, monkeypatch, signum):
+    event_path, release_path, scratch = (tmp_path / part for part in ("events", "release", "scratch"))
+    os.mkfifo(event_path)
+    os.mkfifo(release_path)
+    scratch.mkdir()
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    setup = f"events_path, release_path = {str(event_path)!r}, {str(release_path)!r}\n" + _STOP_DURING_WORKER_START
+    with ExitStack() as close, selectors.DefaultSelector() as events:
+        ready = os.open(event_path, os.O_RDWR | os.O_NONBLOCK)
+        release = os.open(release_path, os.O_RDWR | os.O_NONBLOCK)
+        close.callback(os.close, ready)
+        close.callback(os.close, release)
+        events.register(ready, selectors.EVENT_READ)
+        process = program("", "--stays", setup=setup, entry_point=True)
+        try:
+            assert events.select(20) and os.read(ready, 64) == b"started"
+            process.send_signal(signum)
+            assert events.select(8) and os.read(ready, 64) == b"joining", "the review did not join its started worker"
+            assert list(scratch.glob("ci-gt-*/s")) and process.poll() is None
+            os.write(release, b"x")
+            out, err = process.communicate(timeout=10)
+            assert not out and process.returncode == (-signum if signum == signal.SIGINT else 128 + signum), err
+            assert not list(scratch.glob("ci-gt-*"))
+            wait_for_snapshot_deletion(scratch)
+        finally:
+            os.write(release, b"x")
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=10)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["terminal", "json", "checks-only", "failed", "SIGINT", "SIGTERM", "closed-input", "closed-output", "no-stdout", "no-stderr"],
+)
+def test_the_reader_exits_without_taking_its_graphs_apart(program, tmp_path, monkeypatch, mode):
+    release, destroying, asked, reader = (tmp_path / part for part in ("release", "destroying", "asked", "reader"))
+    os.mkfifo(release)
+    os.mkfifo(asked)
+    scratch = tmp_path / "review-scratch"
+    scratch.mkdir()
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    stopping = mode in {"SIGINT", "SIGTERM", "closed-input"}
+    setup = (
+        f"release_graph, destroying, asked_agent, reader_pid = {str(release)!r}, {str(destroying)!r}, {str(asked)!r}, {str(reader)!r}\n"
+        f"stopping, failure = {stopping}, {mode == 'failed'}\n" + _HOLD_GRAPH_DESTRUCTION
+    )
+    terminal = () if mode == "terminal" else ("--format", "json") if mode in {"json", "failed"} else None
+    extra = ("--checks-only",) if mode in {"checks-only", "no-stdout", "no-stderr"} else ()
+    with ExitStack() as close, selectors.DefaultSelector() as events:
+        release_fd = os.open(release, os.O_RDWR | os.O_NONBLOCK)
+        asked_fd = os.open(asked, os.O_RDWR | os.O_NONBLOCK)
+        close.callback(os.close, release_fd)
+        close.callback(os.close, asked_fd)
+        events.register(asked_fd, selectors.EVENT_READ)
+        closed_at_start = {"no-stdout": 1, "no-stderr": 2}.get(mode)
+        process = program("", *extra, setup=setup, terminal=terminal, entry_point=True, closed_at_start=closed_at_start)
+        try:
+            input_pipe = process.stdin
+            assert input_pipe is not None and process.stdout is not None
+            if stopping:
+                assert events.select(20) and os.read(asked_fd, 1) == b"x"
+                if mode == "closed-input":
+                    input_pipe.close()
+                    process.stdin = None
+                else:
+                    process.send_signal(getattr(signal, mode))
+            if mode != "closed-input":
+                close.callback(os.close, os.dup(input_pipe.fileno()))
+            if mode == "closed-output":
+                process.stdout.close()
+                process.stdout = None
+
+            out, err = process.communicate(timeout=15)
+            assert not destroying.exists(), "the graph was released before process exit"
+            if stopping:
+                assert not out
+                assert process.returncode == (-signal.SIGINT if mode == "SIGINT" else 128 + signal.SIGTERM), err
+            elif mode == "closed-output":
+                assert process.returncode and process.returncode > 0, err
+            elif mode == "failed":
+                assert process.returncode == 2 and "The fake model failed." in err and json.loads(out)["problems"]
+            elif mode == "no-stdout":
+                assert process.returncode == 0 and not out, err
+            elif mode == "no-stderr":
+                # With stderr absent, Python's print(file=None) sends progress to stdout before the answer.
+                assert process.returncode == 0 and not err and json.loads(out.splitlines()[-1])["examined"] is not None
+            elif mode == "checks-only":
+                assert process.returncode == 0 and json.loads(out)["examined"] is not None, err
+            else:
+                assert process.returncode == 0 and ISSUE["what"] in out, err
+            with pytest.raises(ProcessLookupError):
+                os.kill(int(reader.read_text()), 0)
+            wait_for_snapshot_deletion(scratch)
+            assert not list(scratch.glob("code-intel-review-*"))
+        finally:
+            os.write(release_fd, b"xxxx")
+            if process.poll() is None:
+                try:
+                    process.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=10)
 
 
 _HOLD_CLEARING = """

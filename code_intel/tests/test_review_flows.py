@@ -593,13 +593,13 @@ def runs(phase, _info):
 def asked(report, *_):
     walked = {id(each) for each in gc.get_objects()}
     sides = (report.context.bix, report.context.hix)
+    print("MEANWHILE:", sorted(seen))
     print("LATER:", any(id(each) in walked for side in sides for each in (side.nodes, side.incoming, *side.nodes.values())))
 
 GraphReader.load, flows.examined = load, asked
 gc.set_threshold(20, 5, 10)  # so often that it would be seen in a small graph, too
 gc.callbacks.append(runs)
 runpy.run_module("code_intel.review.one_reader", run_name="__main__", alter_sys=True)
-print("MEANWHILE:", sorted(seen))
 """
 
 
