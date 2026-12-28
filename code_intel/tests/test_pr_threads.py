@@ -16,6 +16,7 @@ import pytest
 from code_intel.pr.github import graphql_url
 from code_intel.pr.review_post import ThreadPlan, checks_complete, plan_threads
 from code_intel.tests.review_fixture import build_head_db, make_shop_pr_repo
+from code_intel.tests.test_pr_report import invoke_pr, write_event
 from code_intel.tests.test_pr_review import FakeGitHubWithReviews, run_pr
 
 CHECKS = {"schema": "code-intel.review/1", "notes": []}
@@ -82,6 +83,28 @@ def push(shop, tmp_path, monkeypatch, fake, only=ALL, checks=CHECKS, *extra):
     res = run_pr(shop, tmp_path, monkeypatch, fake, "--post", *extra, only=only, checks=checks)
     assert res.exit_code == 0, res.output
     return res.output
+
+
+@pytest.mark.parametrize(
+    ("status", "reply"),
+    [
+        (200, {"errors": [{"message": "API rate limit exceeded"}]}),
+        (200, {"data": {"node": None}}),
+        (200, {"data": {"node": {}}}),
+        (502, {"message": "Bad Gateway"}),
+    ],
+)
+def test_unknown_comment_ownership_leaves_the_comment_but_posts_the_review_once(shop, tmp_path, monkeypatch, status, reply):
+    fake = FakeGitHubWithThreads()
+    event = write_event(tmp_path, shop[0])
+    assert invoke_pr(shop, event, fake, monkeypatch, "--post").exit_code == 0
+    before = [c["body"] for c in fake.comments]
+    fake.tells_nothing = httpx.Response(status, json=reply)
+    for note in ("new build", "next push"):
+        res = invoke_pr(shop, event, fake, monkeypatch, "--post", "--review", "--note", note)
+        assert res.exit_code == 0 and "the comment was not updated" in res.output, res.output
+        assert [c["body"] for c in fake.comments] == before
+        assert len(fake.reviews) == 1 and len(fake.review_comments) == 2
 
 
 def test_a_fixed_finding_s_thread_is_resolved_and_reopened_when_it_comes_back(shop, tmp_path, monkeypatch):

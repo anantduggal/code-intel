@@ -37,6 +37,10 @@ def graphql_url(api_url: str) -> str:
     return api[: -len("/v3")] + "/graphql" if api.endswith("/api/v3") else api + "/graphql"
 
 
+class GitHubUnavailable(RuntimeError):
+    """No usable reply, or an exhausted quota. Stop even if the request was for an optional step."""
+
+
 class GitHubError(RuntimeError):
     def __init__(self, status: int, message: str) -> None:
         super().__init__(f"GitHub API {status}: {message}")
@@ -98,14 +102,33 @@ class GitHub:
         self._found: dict[tuple[int, str], dict[str, Any] | None] = {}
 
     def _request(self, method: str, path: str, **kw: Any) -> Any:
-        resp = self._client.request(method, path, **kw)
+        try:
+            resp = self._client.request(method, path, **kw)
+        except httpx.TimeoutException as exc:
+            raise GitHubUnavailable("GitHub did not respond in time") from exc
+        except httpx.RequestError as exc:
+            raise GitHubUnavailable("the connection to GitHub failed") from exc
+        if resp.status_code == 429 or (
+            resp.status_code == 403 and (resp.headers.get("X-RateLimit-Remaining") == "0" or "Retry-After" in resp.headers)
+        ):
+            raise GitHubUnavailable(f"GitHub rate limit reached (HTTP {resp.status_code})")
         if resp.status_code >= 400:
             try:
-                msg = resp.json().get("message", resp.text)
+                data = resp.json()
             except ValueError:
-                msg = resp.text
+                data = None
+            msg = data.get("message", resp.text) if isinstance(data, dict) else resp.text
             raise GitHubError(resp.status_code, msg)
-        return resp.json() if resp.content else None
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise GitHubUnavailable("GitHub did not return valid JSON") from exc
+        # An empty page of comments is []. An absent or malformed page must never authorize a create.
+        if not isinstance(data, list if method == "GET" else dict) or (
+            isinstance(data, list) and not all(isinstance(row, dict) for row in data)
+        ):
+            raise GitHubUnavailable("GitHub returned an unexpected response")
+        return data
 
     def find_comment(self, number: int, marker: str) -> dict[str, Any] | None:
         """The first comment of this token's own account on the pull request whose body carries ``marker`` (paginated;
