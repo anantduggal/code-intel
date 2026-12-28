@@ -410,4 +410,101 @@ def test_an_update_follows_what_entering_gives(tmp_path: Path) -> None:
     found = [
         {t.split(":")[1] for s, t in call_pairs(step.incremental) if s.split(":")[1] == "use" and t.endswith(":Method")} for step in steps
     ]
-    assert found == [{"A.run"}, {"B.run"}]
+    assert found == [{"A.run", "Opens.__enter__"}, {"B.run", "Opens.__enter__"}]
+
+
+def test_context_manager_protocol_methods_have_callers(tmp_path: Path) -> None:
+    source = """\
+class Manager:
+    def __enter__(self): return self
+    def __exit__(self, typ, value, trace): pass
+    async def __aenter__(self): return self
+    async def __aexit__(self, typ, value, trace): pass
+
+def factory() -> Manager:
+    return Manager()
+
+with factory():
+    pass
+
+def use():
+    manager = factory()
+    with manager as same:
+        pass
+
+async def use_async():
+    async with factory():
+        pass
+"""
+    graph = build_python_graph(tmp_path, {"item.py": source})
+    calls = {(source.split(":")[1], target.split(":")[1]) for source, target in call_pairs(graph)}
+    assert {
+        ("item.py", "Manager.__enter__"),
+        ("item.py", "Manager.__exit__"),
+        ("use", "Manager.__enter__"),
+        ("use", "Manager.__exit__"),
+        ("use_async", "Manager.__aenter__"),
+        ("use_async", "Manager.__aexit__"),
+    } <= calls
+    assert ("use", "Manager.__aenter__") not in calls
+    assert ("use_async", "Manager.__enter__") not in calls
+
+
+@pytest.mark.parametrize(
+    ("header", "statement"),
+    [
+        ("from lib import shared", "with shared: pass"),
+        ("import lib", "with lib.shared: pass"),
+        ("from lib import Manager", "with Manager() if flag else Manager(): pass"),
+        ("from lib import Manager", "with Manager() or Manager(): pass"),
+        ("from lib import Manager", "if isinstance(value, Manager):\n        with value: pass"),
+    ],
+    ids=["imported", "qualified", "conditional", "or", "guard"],
+)
+def test_context_manager_uses_the_same_receiver_as_a_written_call(
+    tmp_path: Path,
+    header: str,
+    statement: str,
+) -> None:
+    files = {
+        "lib.py": """\
+class Manager:
+    def __enter__(self): return self
+    def __exit__(self, typ, value, trace): pass
+
+shared = Manager()
+""",
+        "use.py": f"{header}\n\ndef use(flag, value):\n    {statement}\n",
+    }
+    calls = call_pairs(build_python_graph(tmp_path, files))
+    assert ("use.py:use:Function", "lib.py:Manager.__enter__:Method") in calls
+    assert ("use.py:use:Function", "lib.py:Manager.__exit__:Method") in calls
+
+
+@pytest.mark.parametrize(
+    ("statement", "enter", "exit_"),
+    [
+        ("with", "__enter__", "__exit__"),
+        ("async with", "__aenter__", "__aexit__"),
+    ],
+)
+def test_context_management_uses_a_parameter_after_it_is_reassigned(tmp_path: Path, statement: str, enter: str, exit_: str) -> None:
+    prefix = "async " if statement == "async with" else ""
+    source = f"""\
+class Item:
+    {prefix}def {enter}(self): return self
+    {prefix}def {exit_}(self, typ, value, trace): pass
+
+class Other:
+    {prefix}def {enter}(self): return self
+    {prefix}def {exit_}(self, typ, value, trace): pass
+
+{prefix}def use(manager: Item):
+    manager = Other()
+    {statement} manager: pass
+"""
+    calls = call_pairs(build_python_graph(tmp_path, {"app.py": source}))
+    assert {target for caller, target in calls if caller == "app.py:use:Function" and target.endswith(":Method")} == {
+        f"app.py:Other.{enter}:Method",
+        f"app.py:Other.{exit_}:Method",
+    }
