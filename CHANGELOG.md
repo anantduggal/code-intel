@@ -162,6 +162,8 @@ list is under [Unreleased](#unreleased).
   build again.
 
 ### Added
+- If you have built the project on this machine, the first question in a new clone or worktree can now answer
+  without building the whole project again. It includes edits you have yet to commit.
 - The Codex graph reviewer reuses a finished review of the same inputs in the same clone. Each invocation applies its own output format and exit gate. Use `--refresh-review` to ask again or `--no-cache` to skip the cache.
 - **A constant that a change takes away while a file still imports it is a finding in TypeScript and JavaScript, too** (`removed-still-referenced`), as in Python and Go: in `code-intel review`, `pr` and `prepush`, with the places. They said nothing.
   It is raised where the names in the code show that nothing gives the constant any more. Where something else can give the name now, such as a package or an object, nothing is raised, and neither where the project's `.gitignore` leaves the file out: an install step can make it.
