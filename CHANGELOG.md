@@ -514,6 +514,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Building a C or C++ project with many macros in its headers no longer rebuilds a search pattern for every macro body.
 - Review keeps both roles when a single line reads and writes a field, so an increment appears when the review looks for other writers and when it looks for readers.
 - After a TypeScript or JavaScript edit, a question no longer copies the whole TypeScript graph just to check which files belong to the project.
 - Dead-code reports describe the symbol's export mark, including exports that no package exposes.
