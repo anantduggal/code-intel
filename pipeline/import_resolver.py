@@ -12,7 +12,7 @@ import hashlib
 import logging
 import sys
 from collections import defaultdict
-from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Set
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -187,7 +187,7 @@ def resolve_imports(
                 ]
             yield _Lead(imp if nth == 0 else replace(imp, branch=True), found, modules.files.get(module), certain)
 
-    by_stars: dict[str, set[str]] = defaultdict(set)  # file -> those that its star imports take names from, near and far
+    by_stars: _ByStars = defaultdict(dict)
 
     def of_another(node: Node) -> list[_Lead]:
         """What the imports of a file lead to that is not resolved now."""
@@ -254,7 +254,7 @@ def resolve_imports(
     for path, own in choices.record_own().items():  # without their lines: a line more above them changes nothing for a reader
         bound[path].append(repr([rest for _, *rest in own]))
     for path, read in sources.items():
-        read |= by_stars.get(path, set())
+        read.update(*by_stars.get(path, {}).values())
     _keep_import_sources(graph, sources)
     for path, seen in bound.items():
         graph.set_import_digest(path, hashlib.sha256("\n".join(sorted(seen)).encode()).hexdigest()[:16])
@@ -262,7 +262,7 @@ def resolve_imports(
     return graph
 
 
-def _with_star_names(imports: list[RawImport], modules: ModuleFiles, repo_path: Path, by_stars: dict[str, set[str]]) -> Iterator[RawImport]:
+def _with_star_names(imports: list[RawImport], modules: ModuleFiles, repo_path: Path, by_stars: _ByStars) -> Iterator[RawImport]:
     """The imports, a star import at module scope with the names it binds, so that it is a choice for each like a named
     import. One whose module cannot be read may bind any name that another star import of the file does. Where every
     import on the way runs there is no choice: the names are looked up when one is used."""
@@ -271,8 +271,9 @@ def _with_star_names(imports: list[RawImport], modules: ModuleFiles, repo_path: 
     unsure: set[str] = set()  # the files in which one of them may not bind what its text says
     for imp in imports:
         if imp.is_star and not imp.deferred:
-            given = star_names.of(modules.find(imp.source_file, imp.dot_count, imp.module_path))
-            by_stars[imp.source_file] |= given.read
+            given = star_names.of(module := modules.find(imp.source_file, imp.dot_count, imp.module_path))
+            if module is not None:
+                by_stars[imp.source_file][module] = given.read
             _, certain = modules.options(imp.source_file, imp.dot_count, imp.module_path)
             if imp.branch or given.branched or not given.all_known or not certain:
                 unsure.add(imp.source_file)
@@ -355,6 +356,8 @@ class _Lead(NamedTuple):
     certain: bool
 
 
+#: File -> each module that it has a star import of -> that and all those that give it names by star imports of their own.
+_ByStars = dict[str, dict[str, frozenset[str]]]
 #: What an import binds a name to, and the (file, name) it takes there when that is in the repository.
 _Taken = tuple[ImportChoice, tuple[str, str] | None]
 
@@ -370,7 +373,7 @@ class _ImportChoices:
     of these has a star import of (*by_stars*), which can give the name after an edit: else nobody behind them is asked about it."""
 
     def __init__(
-        self, graph: KnowledgeGraph, read: dict[str, set[str]], of_another: Callable[[Node], list[_Lead]], by_stars: Mapping[str, Set[str]]
+        self, graph: KnowledgeGraph, read: dict[str, set[str]], of_another: Callable[[Node], list[_Lead]], by_stars: _ByStars
     ) -> None:
         self._graph, self._here, self._read, self._of_another, self._by_stars = graph, read.keys(), read, of_another, by_stars
         self._looked_into = set(read)
@@ -453,7 +456,7 @@ class _ImportChoices:
         way is only possibly the module. *through* gets the files on the way."""
         found: dict[str, ImportChoice] = {}
         unsure = False
-        todo, seen = [(choice["target"], taken)], {taken}
+        todo, seen = [(choice["target"], taken)], {taken: None}
         while todo:
             target, key = todo.pop()
             further, maybe = self._last(key) if key is not None else ([], False)
@@ -462,9 +465,15 @@ class _ImportChoices:
                 found.setdefault(target or choice["module"], ImportChoice(target=target, module=choice["module"]))
             for there, after in reversed(further):
                 if after is None or after not in seen:
-                    seen.add(after)
+                    seen[after] = None
                     todo.append((there["target"] or (target if len(further) == 1 else None), after))
-        through.update(*({key[0], *self._by_stars.get(key[0], ())} for key in seen if key is not None))
+        by_stars = set[str]()
+        for path in (key[0] for key in seen if key is not None):
+            through.add(path)
+            for module, read in self._by_stars.get(path, {}).items():
+                if module not in by_stars:  # else all behind it came with it
+                    by_stars |= read
+        through |= by_stars
         return list(found.values()) or [choice], unsure
 
     def _last(self, key: tuple[str, str]) -> tuple[list[_Taken], bool]:
