@@ -1,134 +1,19 @@
 name: Tests
 
+# Isolated owner-PR timing trial. Every job checks out the same B workload.
 on:
-  workflow_call:
-    outputs:
-      docs_attempt:
-        description: Run attempt that built and uploaded the verified site
-        value: ${{ jobs.docs.outputs.run_attempt }}
-  pull_request:
   workflow_dispatch:
     inputs:
-      base_sha:
-        description: Parent commit of the candidate to compare with the full build
+      timing_run:
+        description: GitHub run with the exact test-seconds artifact to use
         type: string
+        required: true
+        default: "52304656227"
 
 permissions:
   contents: read
 
-# A pull request's run is replaced by the run of its next push: only its newest commit matters. A run on main is never
-# cancelled: every merged commit gets its own group (its sha) and runs to the end. Keyed by ref with cancelling on, the
-# next merge (one every ~5 min) cancelled main's run, and 10 runs in a row on main ended cancelled, unverified. A shared
-# group without cancelling would not help: GitHub keeps one pending run per group and drops the older one.
-concurrency:
-  group: tests-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  lint:
-    # Config lives in pyproject.toml ([tool.ruff]). The version is pinned here and in the dev extra: bump both together.
-    name: ruff (lint + format ratchet)
-    permissions:
-      contents: read
-      pull-requests: read
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
-
-      - name: Check the pull request's changelog entry
-        if: github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" --jq '.[].head.sha' |
-            python3 tools/changelog.py --pull-request
-
-      - uses: astral-sh/setup-uv@v6
-
-      - name: ruff check
-        run: uvx ruff@0.14.14 check --output-format=github .
-
-      - name: ruff format --check
-        run: uvx ruff@0.14.14 format --check .
-
-  types:
-    # basedpyright is pyright plus a baseline: config in pyproject.toml [tool.basedpyright] (basic everywhere, strict on
-    # the core data modules). It fails only on type errors that are not already in .basedpyright/baseline.json.
-    name: basedpyright (type ratchet)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
-
-      - name: Install (locked)
-        run: uv sync --locked --extra dev --python 3.12
-
-      - name: basedpyright
-        run: uvx basedpyright@1.40.2
-
-  page:
-    # The explorer's page lies in the repository as it was built, so that code-intel needs no Node to be installed. Whoever
-    # changes its source builds it again and commits both; this job makes the same files or says that they are missing.
-    # A PR without the page ends after the first question. The question is a step and no `if:` on the job: GitHub calls
-    # a job that it leaves out "skipped", and a release counts a run only when each of its jobs ended with "success".
-    name: explorer page (tests, built from its source)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: code_intel/explorer/frontend
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Is the page in this change?
-        id: page
-        # A candidate can supply the result for main, so both must build and test the page.
-        run: |
-          files=(:/code_intel/explorer/frontend :/code_intel/explorer/static :/.github/workflows/test.yml)
-          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
-            changed="full run"
-          else
-            git fetch --quiet --depth=1 origin main
-            changed=$(git diff --name-only FETCH_HEAD HEAD -- "${files[@]}")
-          fi
-          echo "${changed:-The page is not in this change: nothing to test or build.}"
-          echo "changed=$([ -z "$changed" ] || echo yes)" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/setup-node@v4
-        if: steps.page.outputs.changed
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: code_intel/explorer/frontend/package-lock.json
-
-      - name: Install (locked)
-        if: steps.page.outputs.changed
-        run: npm ci --ignore-scripts --no-audit --no-fund
-
-      - name: Run tests
-        if: steps.page.outputs.changed
-        run: npm test
-
-      - name: Build
-        if: steps.page.outputs.changed
-        run: npm run build
-
-      - name: The committed page is the built one
-        if: steps.page.outputs.changed
-        run: |
-          changed=$(git status --porcelain -- ../static)
-          [ -z "$changed" ] || { echo "::error::code_intel/explorer/static is not what its source builds. Run npm ci && npm run build in code_intel/explorer/frontend and commit it:"; echo "$changed"; exit 1; }
-
-  # The tests run on five machines for each Python. One job says who runs what, five run it, and one, which has the name that the tests
-  # have always had, is green only when all five were and every test file ran in one of them, once (.github/scripts/test_parts.py).
   divide:
     name: divide the tests
     runs-on: ubuntu-latest
@@ -138,32 +23,62 @@ jobs:
       contents: read
     outputs:
       parts: ${{ steps.divide.outputs.parts }}
+      count: ${{ steps.divide.outputs.count }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: 23677a4ca2230b68c9a393b32e421edae5c6048a
 
       - id: divide
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/test_parts.py divide 5
+          TIMING_RUN: ${{ inputs.timing_run }}
+          PART_COUNT: "10"
+        run: |
+          python3 - "$PART_COUNT" <<'PY'
+          import io
+          import json
+          import os
+          import sys
+          import zipfile
+
+          sys.path.insert(0, ".github/scripts")
+          import test_parts
+
+          run_id = os.environ["TIMING_RUN"]
+          if not run_id.isascii() or not run_id.isdecimal():
+              raise ValueError("timing_run must be a GitHub run number")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          get = test_parts._get(os.environ["GH_TOKEN"])
+          listing = json.loads(get(f"/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100"))
+          if listing["total_count"] != len(listing["artifacts"]):
+              raise ValueError("incomplete artifact list for timing run")
+          [artifact] = [item for item in listing["artifacts"] if item["name"] == test_parts.SECONDS and not item["expired"]]
+          with zipfile.ZipFile(io.BytesIO(get(f"/repos/{repo}/actions/artifacts/{artifact['id']}/zip"))) as archive:
+              times = json.loads(archive.read(f"{test_parts.SECONDS}.json"))
+          revision = artifact["workflow_run"]["head_sha"]
+          test_parts.seconds_of_main = lambda *_: (times, f"run {run_id} of {revision[:8]}, artifact {artifact['id']}")
+          raise SystemExit(test_parts.main(["divide", sys.argv[1]]))
+          PY
+          echo "count=$PART_COUNT" >> "$GITHUB_OUTPUT"
 
   tests:
-    name: tests (Python ${{ matrix.python }}, part ${{ matrix.part }} of 5)
+    name: tests (Python ${{ matrix.python }}, part ${{ matrix.part }} of ${{ matrix.count }})
     needs: divide
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        python: >-
-          ${{ fromJSON(github.event_name == 'pull_request' &&
-              github.event.pull_request.user.login == github.repository_owner &&
-              github.event.pull_request.head.repo.full_name == github.repository &&
-              '["3.11"]' || '["3.11", "3.12", "3.13"]') }}
-        part: ["1", "2", "3", "4", "5"]
+        python: ["3.11"]
+        part: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
+        count: ["10"]
     env:
       TEST_FILES: ${{ fromJSON(needs.divide.outputs.parts)[matrix.part] }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: 23677a4ca2230b68c9a393b32e421edae5c6048a
 
       - uses: astral-sh/setup-uv@v6
         with:
@@ -180,9 +95,11 @@ jobs:
         # guard fails any test that changes the environment, by name.
         env:
           UV_NO_SYNC: "1"
-        run: >-
-          uv run --python ${{ matrix.python }} python -m pytest -q -n auto --no-loadscope-reorder
-          --junitxml=${{ runner.temp }}/tests.xml -o junit_family=xunit1 -o junit_duration_report=total code_intel/tests
+        run: |
+          trap "awk '/^cpu[0-9]+[[:space:]]/ { print \"OPT_CI_CPU_AFTER\", \$0 }' /proc/stat" EXIT
+          awk '/^cpu[0-9]+[[:space:]]/ { print "OPT_CI_CPU_BEFORE", $0 }' /proc/stat
+          uv run --python ${{ matrix.python }} python -m pytest -q -n auto --no-loadscope-reorder \
+            --junitxml=${{ runner.temp }}/tests.xml -o junit_family=xunit1 -o junit_duration_report=total code_intel/tests
 
       - name: What ran
         if: ${{ !cancelled() }}
@@ -205,11 +122,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        python: >-
-          ${{ fromJSON(github.event_name == 'pull_request' &&
-              github.event.pull_request.user.login == github.repository_owner &&
-              github.event.pull_request.head.repo.full_name == github.repository &&
-              '["3.11"]' || '["3.11", "3.12", "3.13"]') }}
+        python: ["3.11"]
     permissions:
       actions: read  # the reports of the parts, those of an earlier attempt too
       contents: read
@@ -223,6 +136,8 @@ jobs:
           [ "$PARTS" = success ]
 
       - uses: actions/checkout@v4
+        with:
+          ref: 23677a4ca2230b68c9a393b32e421edae5c6048a
         if: ${{ !cancelled() }}
 
       # "Re-run failed jobs" leaves the green parts out, and their reports belong to the attempt before. Without a token this step lists
@@ -236,98 +151,12 @@ jobs:
 
       - name: Every test file ran, once
         if: ${{ !cancelled() }}
-        run: python3 .github/scripts/test_parts.py gather 5 ${{ runner.temp }}/parts ${{ runner.temp }}/test-seconds.json
+        env:
+          PART_COUNT: ${{ needs.divide.outputs.count }}
+        run: python3 .github/scripts/test_parts.py gather "$PART_COUNT" ${{ runner.temp }}/parts ${{ runner.temp }}/test-seconds.json
 
       - uses: actions/upload-artifact@v4  # by these the next runs divide their files, once this commit is on main
-        if: matrix.python == '3.13'
         with:
           name: test-seconds
           path: ${{ runner.temp }}/test-seconds.json
-          retention-days: 14
-
-  dogfood:
-    # code-intel on its own repository (eval/dogfood.py): full build + `code-intel check` (fails on any violation). On a
-    # dispatch the release line supplies the candidate parent. Its graph is updated to the candidate and compared
-    # with the full build. Dead code and graph stats go to the job summary.
-    name: dogfood (code-intel on itself)
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0  # coupling reads git history; the candidate comparison needs its parent
-
-      - uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
-
-      - name: Install (locked, core only)
-        run: uv sync --locked --python 3.12
-
-      - name: Build, check and report
-        shell: bash
-        env:
-          BASE_REF: ${{ inputs.base_sha }}
-          BEFORE_PUSH: ${{ github.event.before }}
-        run: |
-          if [ -z "$BASE_REF" ] && [ -n "$BEFORE_PUSH" ] && git cat-file -e "$BEFORE_PUSH^{commit}" 2>/dev/null; then
-            BASE_REF=$(git merge-base "$BEFORE_PUSH" HEAD)
-          fi
-          if [ -n "$BASE_REF" ] && { [[ ! "$BASE_REF" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$BASE_REF" HEAD; }; then
-            echo "::error::The comparison base must be an ancestor commit of the candidate."
-            exit 1
-          fi
-          rc=0
-          uv run --python 3.12 python eval/dogfood.py ${BASE_REF:+--base "$BASE_REF"} --summary "$RUNNER_TEMP/dogfood.md" || rc=$?
-          cat "$RUNNER_TEMP/dogfood.md" >> "$GITHUB_STEP_SUMMARY" || true
-          exit $rc
-
-  install-smoke:
-    # What a new user does: plain pip, no lock file, no API keys.
-    name: fresh pip install + structural build
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
-      - name: pip install .
-        run: |
-          python -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install .
-
-      - name: CLI starts
-        run: '"$RUNNER_TEMP/venv/bin/code-intel" --help'
-
-      - name: Structural build of this repository (no API keys)
-        run: |
-          "$RUNNER_TEMP/venv/bin/code-intel" build --repo . --db "$RUNNER_TEMP/state/graph.db"
-          # A build publishes graphs/<rev>/ and points CURRENT at it; graph_dir() is how every reader finds it.
-          "$RUNNER_TEMP/venv/bin/python" -c "import sys; from code_intel.freshness.revisions import graph_dir; m = graph_dir(sys.argv[1]) / 'manifest.json'; print(m); sys.exit(not (m.is_file() and m.stat().st_size))" "$RUNNER_TEMP/state/graph.db"
-
-  docs:
-    name: Docs facts and strict site
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    outputs:
-      run_attempt: ${{ github.run_attempt }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: ./.github/actions/build-docs-site
-      - uses: actions/upload-artifact@v4
-        with:
-          name: docs-site-${{ github.sha }}-${{ github.run_attempt }}
-          path: site
-          include-hidden-files: true
-          if-no-files-found: error
           retention-days: 14
