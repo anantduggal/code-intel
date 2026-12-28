@@ -148,6 +148,7 @@ class RawCall:
     local_defs: dict[str, str] | None = None  # Nested defs and classes visible from the caller: name -> node
     on_own: bool = False  # The receiver is proven to be the method's own object, or its class (``_own_object``)
     at: tuple[int, int] | None = None  # The place of the called name: line from 1, column from 0 in bytes
+    value_at: tuple[int, int] | None = None  # The place of the value, for a method that Python itself calls on it: no name is written there
     span: Span | None = None  # The whole call expression; of an attribute that is taken without a call, its own (``x.run``)
     unread: bool = False  # Our rules cannot tell what it is called on (``(a or b).run()``): only a checker can
     for_def: str | None = None  # The def or class whose decorators or header the call is in: it runs with that statement
@@ -2249,9 +2250,9 @@ def _or_written(value: tuple[str, str] | None, written: tuple[str, str]) -> tupl
 def _hints_there(func_ts: Any, rebound: dict[str, _Rebound], raw: RawCall) -> dict[str, tuple[str, str]]:
     """The hints of the names in ``rebound`` that the expression around one call has, at its place: where the method was taken for ``run``
     after ``run = x.run``, and at each place that may have taken it."""
-    if raw.at is None:
+    if (place := raw.at or raw.value_at) is None:
         return {}
-    found = [_hints_around(func_ts, rebound, at) for at in (raw.at, *raw.also_at)]
+    found = [_hints_around(func_ts, rebound, at) for at in (place, *raw.also_at)]
     several = {name: _one_of(each.get(name) for each in found) for name in dict.fromkeys(name for each in found for name in each)}
     return {name: hint for name, hint in several.items() if hint is not None}
 
@@ -2390,7 +2391,7 @@ def _walk_scope_calls(
         if kind in _DEFINITIONS and _collect_nested_def(node, nested):
             continue
         stands_in = stands.enter(node, kind)
-        if kind == "call":
+        if kind in ("call", "with_item"):
             _walk_for_calls(node, out, source_node_id, file_path, enclosing_class_id, aliases, descend=False)
         elif kind in _VALUE_NODES:
             _add_value_ref(node, out, source_node_id, file_path, enclosing_class_id, stands_in)
@@ -2465,6 +2466,9 @@ def _walk_scope_statement(
             raw = _parse_call_node(node, owner_id or file_node_id, file_path, None)
             if raw is not None:
                 out.append(raw)
+        elif kind == "with_item":
+            owner_id = _existing(graph, class_node_id) if class_name else None
+            out.extend(_context_manager_calls(node, owner_id or file_node_id, file_path, None))
         elif kind in _VALUE_NODES:
             owner_id = _existing(graph, class_node_id) if class_name else None
             start = len(out)
@@ -2508,6 +2512,8 @@ def _walk_for_calls(
                 raw = _parse_call_node(node, source_node_id, file_path, enclosing_class_id)
                 raws = [raw] if raw is not None else []
             out.extend(raws)
+        elif kind == "with_item":
+            out.extend(_context_manager_calls(node, source_node_id, file_path, enclosing_class_id))
         elif descend and kind in _VALUE_NODES:
             _add_value_ref(node, out, source_node_id, file_path, enclosing_class_id, stands_in)
         if not descend:
@@ -3321,11 +3327,45 @@ def _entered_hint(item: SyntaxNode, value: SyntaxNode | None) -> tuple[str, str]
     """``with value as x``: what ``value.__enter__()`` gives, in ``async with`` what ``value.__aenter__()`` does (Python
     reference, 8.5 "The with statement")."""
     base = _receiver_expr_hint(value)
+    enter, _ = _context_manager_methods(item)
+    return ("returns_of", f"{enter}|{_pack(base)}") if base is not None else None
+
+
+def _context_manager_methods(item: SyntaxNode) -> tuple[str, str]:
     statement = item.parent
     while statement is not None and statement.type != "with_statement":
         statement = statement.parent
-    waits = statement is not None and any(c.type == "async" for c in statement.children)
-    return ("returns_of", f"{'__aenter__' if waits else '__enter__'}|{_pack(base)}") if base is not None else None
+    if statement is not None and any(child.type == "async" for child in statement.children):
+        return "__aenter__", "__aexit__"
+    return "__enter__", "__exit__"
+
+
+def _context_manager_calls(
+    item: SyntaxNode, source_node_id: str, file_path: str, enclosing_class_id: str | None,
+) -> Iterator[RawCall]:
+    """A with item invokes the type's context manager methods, even without an as binding."""
+    value = item.child_by_field_name("value")
+    if value is not None and value.type == "as_pattern":
+        value = value.named_children[0]
+    if value is None:
+        return
+    enter, exit_ = _context_manager_methods(item)
+    line = value.start_point.row + 1
+    for name, arguments in ((enter, 0), (exit_, 3)):
+        raw = _narrowed_call(item, value, name, line, arguments, source_node_id, file_path, enclosing_class_id)
+        if raw is None:
+            raw = _typed_receiver_call(
+                value, _chain_receiver(value), name, line, arguments, source_node_id, file_path, enclosing_class_id,
+            )
+        if raw is None and value.type in ("conditional_expression", "boolean_operator"):
+            hint = _one_of(_alternative_hints(value, _receiver_expr_hint))
+            if hint is not None:
+                raw = _typed_receiver_call(
+                    value, "<expr>", name, line, arguments, source_node_id, file_path, enclosing_class_id, hint,
+                )
+        if raw is not None:
+            raw.value_at = (line, value.start_point.column)
+            yield raw
 
 
 def _subscript_hint(node: Any, depth: int) -> tuple[str, str] | None:
