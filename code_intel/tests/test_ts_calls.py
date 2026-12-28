@@ -634,6 +634,9 @@ export function typed(app: App) { app.find().get("/") }
     methods = {n.name for n in g.iter_nodes() if n.kind == NodeKind.METHOD}
     assert methods == {"get", "missing", "find"}  # a field that holds data is no method
     assert _metadata(_node(g, "app.ts:App.get:Method"))["dead_status"] == "alive"
+    assert {(e.source_id, e.target_id) for e in g.get_edges(EdgeType.REFERENCES)} >= {
+        ("app.ts:App.find:Method", "app.ts:match:Function")
+    }
 
 
 def test_a_call_through_an_interface_links_the_member_it_declares(tmp_path: Path) -> None:
@@ -659,6 +662,17 @@ export class Disk implements Store {
     assert _metadata(_node(g, "store.ts:Store.load:Method"))["dead_status"] == "alive"
     owners = {e.source_id for e in g.iter_edges() if e.type == EdgeType.DEFINES and e.target_id == "store.ts:Store.save:Method"}
     assert owners == {"store.ts:Store:Interface"}
+
+
+def test_destructuring_in_an_abstract_signature_belongs_to_the_method(tmp_path: Path) -> None:
+    graph = build_graph(
+        tmp_path,
+        {"shop.ts": "export interface Shop { name: string }\n"
+                    "export abstract class Store { abstract label({ name }: Shop): string }\n"},
+    )
+    assert {(e.source_id, e.target_id) for e in graph.get_edges(EdgeType.READS)} == {
+        ("shop.ts:Store.label:Method", "shop.ts:Shop.name:Field"),
+    }
 
 
 def test_functions_and_classes_inside_functions_are_symbols(tmp_path: Path) -> None:
@@ -834,7 +848,7 @@ export function other() { let run; run = async (p) => p.files.undo(); return run
     users = {user.split("#")[0] for user, used in _calls(tmp_path, files, "types.ts").items() if "Files.undo" in used}
     ways = ("constructor", "later", "empty", "entry", "named")
     assert {user.removesuffix(".run").removesuffix(".handler") for user in users} == {
-        *(f"App.{way}" for way in ways), "member", "inside", "ofFile", "local", "given",
+        *(f"App.{way}" for way in ways), "member", "inside", "handler", "local", "given",
     }  # fmt: skip
 
 
@@ -947,7 +961,8 @@ def test_a_loop_with_a_variable_of_the_same_name_assigns_nothing_to_that_of_the_
     }
     assert _calls(tmp_path / "a", files, "one.ts")["f"] == {"real"}
     files["one.ts"] = files["one.ts"].replace("const go = real", "let go = real").replace("for (const go of", "for (go of")
-    assert "f" not in _calls(tmp_path / "b", files, "one.ts")
+    # The import still names the mutable binding. The loop supplies no additional callable body.
+    assert _calls(tmp_path / "b", files, "one.ts")["f"] == {"go"}
 
 
 @pytest.mark.parametrize(
@@ -2050,13 +2065,14 @@ export function changed() { changing() }
             links[e.type].setdefault(e.source_id.split(":")[1], set()).add(e.target_id.split(":")[1])
     insert = {"insert"}
     assert links[EdgeType.CALLS] == {
-        "second": insert, "third": insert, "space": insert, "built": {"Row"}, "Sub.size": {"Row.width"}, "held": insert,
-        "declared": {"insert", "typed"}, "cast": {"insert", "casted"},  # a constant with a type of its own is what the call names
+        "second": insert, "third": insert, "space": insert, "built": {"Row"}, "Sub.size": {"Row.width"},
+        "held": {"insert", "loose"}, "declared": {"insert", "typed"}, "cast": {"insert", "casted"},
+        "changed": {"changing", "changing#1"},
     }  # fmt: skip
     assert links[EdgeType.REFERENCES] == {
         "second": {"add"}, "third": {"append"}, "space": {"add"}, "built": {"Line"}, "append": {"add"}, "Sub": {"Line"},
         "add": insert, "typed": insert, "casted": insert, "Line": {"Row"},  # what they are made of
-        "one.ts": insert, "changed": insert,  # by the two `let`, which are no symbols
+        "loose": insert, "one.ts": insert, "changed": insert,
     }  # fmt: skip
     assert not [n.id for n in g.iter_nodes() if n.name in ("add", "append", "Line") and (n.metadata or {}).get("dead_status") == "dead"]
 

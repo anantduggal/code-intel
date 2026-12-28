@@ -112,23 +112,57 @@ def pattern_names(p: Node | None, out: set[str]) -> None:
             pattern_names(c, out)
 
 
-def block_names(block: Node) -> set[str]:
-    """Names a block binds for itself: its ``let``, ``const``, function and class declarations."""
+def array_binding_value(pattern: Node, name: str, values: Node) -> Node | None:
+    """The value of a written list that a name of ``[x, y]`` takes; None when a spread or a default may give another."""
+    place = 0
+    for c in pattern.children:
+        if c.type == "identifier" and _text(c) == name:
+            break
+        place += c.type == ","
+    else:
+        return None
+    for c in values.children:
+        if c.type == "spread_element" or place < 0:
+            return None
+        if place == 0 and c.is_named and c.type != "comment":
+            return c
+        place -= c.type == ","
+    return None
+
+
+def _declaration_names(declaration: Node, out: set[str], ready_at: dict[str, int] | None) -> None:
+    name = declaration.child_by_field_name("name")
+    if ready_at is None:
+        pattern_names(name, out)
+        return
+    names: set[str] = set()
+    pattern_names(name, names)
+    end = declaration.end_byte
+    for bound in names:
+        ready_at[bound] = min(ready_at.get(bound, end), end)
+    out.update(names)
+
+
+def block_names(block: Node, ready_at: dict[str, int] | None = None) -> set[str]:
+    """Names a block binds, optionally with the end of each variable and function declaration."""
     out: set[str] = set()
     for c in block.named_children:
         if c.type == "export_statement":  # in a namespace
             c = c.child_by_field_name("declaration") or c
         if c.type in ("switch_case", "switch_default"):
-            out |= block_names(c)
+            out |= block_names(c, ready_at)
         elif c.type in DECLARATIONS:
-            out.add(_text(c.child_by_field_name("name")))
+            name = _text(c.child_by_field_name("name"))
+            out.add(name)
+            if ready_at is not None and c.type in FUNCTIONS:
+                ready_at[name] = min(ready_at.get(name, c.end_byte), c.end_byte)
         elif c.type == "lexical_declaration":
             for d in c.named_children:
-                pattern_names(d.child_by_field_name("name"), out)
+                _declaration_names(d, out, ready_at)
     return out
 
 
-def var_names(body: Node) -> set[str]:
+def var_names(body: Node, ready_at: dict[str, int] | None = None) -> set[str]:
     """Names a function body declares with ``var``, in any block of it but not in nested functions."""
     out: set[str] = set()
     if b"var" not in (body.text or b""):  # nearly always: then its tree has none
@@ -141,7 +175,7 @@ def var_names(body: Node) -> set[str]:
                 continue  # declarations are never leaves and never sit in type syntax (same filter as the walk)
             if t == "variable_declaration":
                 for d in c.named_children:
-                    pattern_names(d.child_by_field_name("name"), out)
+                    _declaration_names(d, out, ready_at)
             elif t == "for_in_statement" and _text(c.child_by_field_name("kind")) == "var":
                 pattern_names(c.child_by_field_name("left"), out)
             stack.append(c)

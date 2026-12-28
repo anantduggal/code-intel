@@ -2846,16 +2846,6 @@
                 }
             }
         ],
-        "./pipeline/languages/ts_calls.py": [
-            {
-                "code": "reportArgumentType",
-                "range": {
-                    "startColumn": 39,
-                    "endColumn": 49,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./pipeline/process_detector.py": [
             {
                 "code": "reportArgumentType",

@@ -16,6 +16,7 @@ steps to each method that fits it (an ``interface`` hop, confidence 0.6 at most)
 from __future__ import annotations
 
 import heapq
+import json
 import time
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
@@ -32,12 +33,13 @@ from code_intel.advanced.resolve import (
     resolution_note,
     resolve,
 )
-from code_intel.constants import ASIDE_EDGES, MAY_RUN
+from code_intel.constants import ASIDE_EDGES, INSTALLED_FUNCTION_BODY, MAY_RUN, EdgeType
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import StoredFits, groups_through, may_run
-from code_intel.graph import Place, joined_places, places_at, sure_places
+from code_intel.graph import Place, each_call, joined_places, places_at, places_of, sure_places
 from code_intel.mcp.formatting import format_places, qualified_name_of
 from code_intel.mcp.tools.impact import NESTED_KINDS, dependent_weight, no_surer
+from code_intel.models import Edge
 
 DEFAULT_MAX_HOPS = 6
 DEFAULT_MAX_PATHS = 5
@@ -52,6 +54,7 @@ _CLASS_KINDS = ("Class", "Interface")
 _CONSTRUCTS = "constructs"
 _OVERRIDE = "override"
 _NESTED = "nested"
+_INSTALLED = "installed function"
 #: One step for two links: a call to an interface's method, which may run this method of a type that fits it.
 _INTERFACE = "interface"
 #: A CALLS edge of tier override_dispatch: the call may run this subclass's method, or build the class that an attribute
@@ -174,16 +177,28 @@ def _expand(
     if not ids:
         return []
     near, far = ("a", "b") if forward else ("b", "a")
+    types = f"r.type {among('types')}"
+    params: dict[str, Any] = {"ids": list(ids), "types": list(edge_types)}
+    if "CALLS" in edge_types and "REFERENCES" not in edge_types:
+        types = f"({types} OR (r.type = 'REFERENCES' AND r.metadata LIKE :installed))"
+        params["installed"] = f'%"{INSTALLED_FUNCTION_BODY}"%'
     rows = adapter.query(
         f"SELECT a.id, b.id, r.type, r.confidence, r.metadata, {far}.kind FROM {LINKS} "
-        f"WHERE {near}.id {among('ids')} AND r.type {among('types')}",
-        {"ids": list(ids), "types": list(edge_types)},
+        f"WHERE {near}.id {among('ids')} AND {types}",
+        params,
     )
     out: list[tuple[str, str, EdgeInfo]] = []
     for src, dst, etype, conf, meta, far_kind in rows:
         kinds[dst if forward else src] = far_kind or ""
-        via = _call_via(etype, meta)
-        out.append((src, dst, EdgeInfo(via, 1.0 if conf is None else float(conf), places_at(conf, meta))))
+        confidence = 1.0 if conf is None else float(conf)
+        if etype in edge_types:
+            out.append((src, dst, EdgeInfo(_call_via(etype, meta), confidence, places_at(conf, meta))))
+            continue
+        edge = Edge(src, dst, EdgeType.REFERENCES, confidence, json.loads(meta))
+        installed = [place for use in each_call(edge) if use.metadata.get(INSTALLED_FUNCTION_BODY) for place in places_of(use.metadata)]
+        if installed:
+            weight = dependent_weight("DEFINES")
+            out.append((src, dst, EdgeInfo(_INSTALLED, weight, joined_places(sure_places(weight, installed)))))
 
     # A method reaches the same-named methods of its class's direct subclasses (dynamic dispatch).
     if "CALLS" in edge_types:
@@ -560,6 +575,8 @@ def _hop_lines(path: TracePath) -> list[str]:
             notes.append(f"override of {prev.qualified}: dynamic dispatch")
         elif hop.via == _NESTED:
             notes.append(f"nested def in {prev.qualified}")
+        elif hop.via == _INSTALLED:
+            notes.append(f"function installed at {prev.file_path}:{format_places(hop.called_at or [])}")
         elif hop.via == _INTERFACE:
             runs = "may run" if hop.confidence <= MAY_RUN else "runs"
             notes.append(f"called at {prev.file_path}:{format_places(hop.called_at or [])} as {qualified_name_of(hop.through or '')}, {runs} this one")
@@ -568,7 +585,7 @@ def _hop_lines(path: TracePath) -> list[str]:
             notes.append(f"called at {prev.file_path}:{format_places(hop.called_at or [])}, may {may}")
         elif hop.called_at:
             notes.append(f"called at {prev.file_path}:{format_places(hop.called_at)}")
-        if hop.via and hop.via not in ("CALLS", _CONSTRUCTS, _OVERRIDE, _NESTED, _DISPATCH, _INTERFACE):
+        if hop.via and hop.via not in ("CALLS", _CONSTRUCTS, _OVERRIDE, _NESTED, _INSTALLED, _DISPATCH, _INTERFACE):
             notes.append(f"via {hop.via}")
         if hop.confidence < 0.999 and hop.via != _OVERRIDE:
             notes.append(f"conf {hop.confidence:.2f}")

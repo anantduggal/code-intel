@@ -42,7 +42,8 @@ _WRAPS = frozenset({"parenthesized_expression", "non_null_expression", "as_expre
 
 class Held(NamedTuple):
     """One thing a variable can hold. ``set``: the value *node*; ``declared``: what the declarator *node* gives it; ``taken``: a part of
-    what the assignment *node* takes apart; ``own``: what the parameter, function, class or loop that declares it says; ``nothing``;
+    what the assignment *node* takes apart; ``iterated``: an element from a ``for...of`` *node*; ``own``: what the parameter, function,
+    class or loop that declares it says; ``nothing``;
     ``changed``: something else, ``x += 1``."""
 
     how: str
@@ -272,6 +273,7 @@ class Flow:
         self.inside: _Later | None = None
         self.declarations: list[Node] = []  # the declarators and typed parameters that bind it
         self.values = 0  # one: it keeps what its declaration gives it
+        self.track_iterated = False
         self.done = False
         self.spots: list[int] = []  # where it stands
         self._find(binds)
@@ -557,7 +559,8 @@ class Flow:
             return self._put(_OWN)
         if node.child_by_field_name("kind") is None and left is not None and left.type != "identifier":
             state = self._run(left, state)
-        return self._put(_CHANGED) if self._binds(left) else state
+        held = Held("iterated", node) if self.track_iterated and any(c.type == "of" for c in node.children) else _CHANGED
+        return self._put(held) if self._binds(left) else state
 
     def _switch(self, node: Node, state: State) -> State:
         """The body of a ``switch``. The tests run one after the other until one fits, wherever ``default`` stands: that comes last. A
