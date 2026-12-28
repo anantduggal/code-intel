@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import json
 import os
+import selectors
 import signal
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import IO
 
@@ -16,6 +18,7 @@ import pytest
 
 from code_intel.review.around import GRACE
 from code_intel.review.issues import OLDER
+from code_intel.review.scratch import LOCK, _held, sweep
 
 HERE = Path(__file__).resolve().parents[2]
 ISSUE = {"path": "pay.py", "line": 5, "what": "Paying nothing fails.", "severity": "high", "confidence": 9, "chain": "a -> b -> c"}
@@ -78,21 +81,34 @@ def program(git_repo, tmp_path, monkeypatch):
     monkeypatch.setenv("PYTHONPATH", str(HERE))
 
     def start(
-        played: str, *more: str, writing: float | None = None, own_group: bool = False, stop_trace: Path | None = None, setup: str = ""
+        played: str,
+        *more: str,
+        writing: float | None = None,
+        own_group: bool = False,
+        stop_trace: Path | None = None,
+        setup: str = "",
+        terminal: tuple[str, ...] | None = None,
     ) -> subprocess.Popen[str]:
         codex = tmp_path / "bin" / "codex"
         codex.parent.mkdir(exist_ok=True)
         codex.write_text(f"#!{sys.executable}\n{PLAYED}{played}")
         codex.chmod(0o755)
         asked = ["--repo", str(repo.path), "--base", "HEAD~1", "--head", "HEAD", "--model", "m", "--out", str(tmp_path / "kept"), *more]
-        how = "import code_intel.review.flows as f, code_intel.review.one_reader as one"
+        how = "import sys; import code_intel.review.flows as f, code_intel.review.one_reader as one"
+        if stop_trace is not None:
+            how = "import faulthandler; faulthandler.dump_traceback_later(4, repeat=True); " + how
         if setup:
             how += f"; exec({setup!r})"
-        how += f"; one.WRITING = {writing if writing is not None else 'one.WRITING'}; f.main({asked!r}, one.review, one.questions)"
+        how += f"; one.WRITING = {writing if writing is not None else 'one.WRITING'}; f.main({asked!r} + sys.argv[1:], one.review, one.questions)"
+        command = [sys.executable, "-P", "-c", how]
+        if terminal is not None:
+            argv = ["review", "HEAD~1..HEAD", "--repo", str(repo.path), "--backend", "codex", *terminal]
+            outer = f"from code_intel.cli import cli; from code_intel.review import around; around._command = lambda *_: {command!r}; cli.main({argv!r})"
+            command = [sys.executable, "-P", "-c", outer]
 
         def launch(stderr: int | IO[str]) -> subprocess.Popen[str]:
             return subprocess.Popen(
-                [sys.executable, "-P", "-c", how],
+                command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=stderr,
@@ -102,7 +118,6 @@ def program(git_repo, tmp_path, monkeypatch):
 
         if stop_trace is None:
             return launch(subprocess.PIPE)
-        how = "import faulthandler; faulthandler.dump_traceback_later(4, repeat=True); " + how
         with stop_trace.open("w") as trace:
             return launch(trace)
 
@@ -114,6 +129,124 @@ def _end(process: subprocess.Popen[str]) -> tuple[int, str, str]:
     assert process.stdout is not None and process.stderr is not None
     out, err = process.stdout.read(), process.stderr.read()
     return process.wait(60), out, err
+
+
+_HOLD_CLEARING = """
+import json, os, shutil, signal, subprocess, sys
+from pathlib import Path
+from code_intel.review.snapshot import SnapshotBuilder
+
+start_builder, start_process, remove_tree = SnapshotBuilder.__init__, subprocess.Popen, shutil.rmtree
+folder = None
+
+def begin_builder(self, *args, **kwargs):
+    global folder
+    start_builder(self, *args, **kwargs)
+    folder = self._scratch.path
+
+def removing(*args, **kwargs):
+    if args[0] == folder:
+        with open(ready, 'w') as notice:
+            notice.write(json.dumps([str(folder), str(folder), os.getpid()]))
+        with open(release, 'rb') as gate:
+            gate.read(1)
+    return remove_tree(*args, **kwargs)
+
+def begin_process(command, *args, **kwargs):
+    if command[0] != '/bin/rm':
+        return start_process(command, *args, **kwargs)
+    assert command[1:3] == ['-rf', '--'] and Path(command[-1]).parent == folder.parent
+    helper = '''import json, os, subprocess, sys
+from pathlib import Path
+ready, release, original, first, *rest = sys.argv[1:]
+assert first != rest[-1] and Path(first).name != '.lock' and Path(first).exists()
+subprocess.run(['/bin/rm', '-rf', '--', first], check=True)
+with open(ready, 'w') as notice:
+    notice.write(json.dumps([original, rest[-1], os.getpid()]))
+with open(release, 'rb') as gate:
+    gate.read(1)
+os.execv('/bin/rm', ['/bin/rm', '-rf', '--', *rest])'''
+    return start_process([sys.executable, '-c', helper, ready, release, str(folder), *map(str, command[3:])], *args, **kwargs)
+
+def model(*args, **kwargs):
+    f.say(one.ASKS)
+    if interrupt:
+        os.kill(os.getpid(), interrupt)
+    use = one.Use('m')
+    if failed:
+        raise one.NoRun('The fake model failed.', use)
+    issue = one.Issue('breaks', 'pay.py', 5, 'Paying nothing fails.', severity='high')
+    return one.Run('{"issues": []}', [issue], use, complete=True)
+
+SnapshotBuilder.__init__ = begin_builder
+shutil.rmtree = removing
+subprocess.Popen = begin_process
+one._run = model
+"""
+
+
+@pytest.mark.parametrize("mode", ["terminal", "json", "failed", "checks-only", "killed", "SIGINT", "SIGTERM"])
+def test_the_review_ends_while_its_locked_snapshot_is_still_being_removed(program, tmp_path, monkeypatch, mode):
+    ready, release = tmp_path / "clearing-ready", tmp_path / "clearing-release"
+    os.mkfifo(ready)
+    os.mkfifo(release)
+    scratch = tmp_path / "review-scratch"
+    scratch.mkdir()
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    interrupt = getattr(signal, mode) if mode in ("SIGINT", "SIGTERM") else 0
+    setup = f"ready, release, failed, interrupt = {str(ready)!r}, {str(release)!r}, {mode == 'failed'}, {int(interrupt)}\n" + _HOLD_CLEARING
+    cli = None if interrupt or mode == "checks-only" else () if mode == "terminal" else ("--format", "json")
+    more = ("--checks-only",) if mode == "checks-only" else ()
+    with ExitStack() as close, selectors.DefaultSelector() as events:
+        notice = os.open(ready, os.O_RDWR | os.O_NONBLOCK)
+        gate = os.open(release, os.O_RDWR | os.O_NONBLOCK)
+        close.callback(os.close, notice)
+        close.callback(os.close, gate)
+        events.register(notice, selectors.EVENT_READ)
+        process = program("", *more, setup=setup, terminal=cli)
+        assert process.stdin is not None
+        # Keep the reader's input open while communicate bounds both output pipes.
+        close.callback(os.close, os.dup(process.stdin.fileno()))
+        try:
+            assert events.select(20), "snapshot removal did not start"
+            original, path, cleaner = json.loads(os.read(notice, 4096))
+            folder = Path(path)
+            out, err = process.communicate(timeout=8)
+            assert not Path(original).exists(), "the old snapshot path must be gone before deletion"
+            assert _held(folder / LOCK), "the snapshot is still held after the review ends"
+            expected = {2} if mode == "failed" else {0}
+            if interrupt:
+                expected = {128 + interrupt, -interrupt} if interrupt == signal.SIGINT else {128 + interrupt}
+            assert process.returncode in expected, err
+            if interrupt:
+                assert out == ""
+            elif mode == "terminal":
+                assert ISSUE["what"] in out
+            elif mode == "checks-only":
+                assert json.loads(out)["examined"] is not None
+            elif mode == "failed":
+                assert "The fake model failed." in err
+                assert json.loads(out)["problems"]
+            else:
+                assert ISSUE["what"] in out and json.loads(out)
+            if mode == "killed":
+                assert any(entry.name != LOCK for entry in folder.iterdir())
+                os.kill(cleaner, signal.SIGKILL)
+                deadline = time.monotonic() + 10
+                while _held(folder / LOCK) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert (folder / LOCK).is_file() and not _held(folder / LOCK)
+                assert sweep(folder.parent, now=folder.stat().st_mtime + 61) == [folder]
+            else:
+                os.write(gate, b"x")
+                deadline = time.monotonic() + 10
+                while folder.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            assert not folder.exists()
+        finally:
+            os.write(gate, b"x")
+            if process.poll() is None:
+                process.communicate(timeout=20)
 
 
 def test_it_ends_by_itself_while_its_input_stays_open(program):

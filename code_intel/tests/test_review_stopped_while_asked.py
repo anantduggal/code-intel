@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from code_intel.review.around import GRACE
+from code_intel.tests.test_review_scratch import wait_for_snapshot_deletion
 
 HERE = Path(__file__).resolve().parents[2]
 #: codex and claude, played. Each question is a file named after who was asked and by which process; one with *hangs* in it is never answered, or fails.
@@ -124,6 +125,7 @@ def test_nothing_that_a_stopped_review_asked_goes_on(git_repo, tmp_path, request
             with pytest.raises(ProcessLookupError):
                 os.kill(pid, 0)
         assert sorted(asked.iterdir()) == before  # no unit that waited for its turn, no second try, no other model in its place
+        wait_for_snapshot_deletion(temp)
         assert list(temp.iterdir()) == []
     finally:
         service.shutdown()

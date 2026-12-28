@@ -28,6 +28,7 @@ from code_intel.review.scratch import scratch_folder, stop_waits
 from code_intel.review.snapshot import WORKTREE
 from code_intel.review.sources import read_blob
 from code_intel.tests.test_review_flows_ends import ANSWER, STOP, program  # noqa: F401
+from code_intel.tests.test_review_scratch import wait_for_snapshot_deletion
 
 
 @pytest.mark.parametrize(("pickaxe", "frozen"), [(False, False), (True, False), (True, True)])
@@ -107,6 +108,7 @@ def test_stopping_tool_probe_cancels_a_git_history_read(program, tmp_path, monke
                 for pid in pids:
                     with pytest.raises(ProcessLookupError):
                         os.kill(pid, 0)
+                wait_for_snapshot_deletion(temp)
                 assert not list(temp.iterdir())
                 assert len(started.read_text().splitlines()) == held
             verified = True
@@ -269,6 +271,7 @@ def test_the_review_hears_a_stop_sent_to_the_input_thread(program, tmp_path, mon
             assert process.wait(GRACE) in (-signum, 128 + signum), trace.read_text()
             with pytest.raises(ProcessLookupError):
                 os.kill(pid, 0)
+            wait_for_snapshot_deletion(temp)
             assert not list(temp.iterdir())
         finally:
             if process.poll() is None:
@@ -433,6 +436,7 @@ one.candidates = lambda _ctx: together(lambda: None, lambda: in_order([calculate
                     )
             with pytest.raises(ProcessLookupError):
                 os.kill(probe, 0)
+            wait_for_snapshot_deletion(temp)
             assert not list(temp.iterdir())
         finally:
             if process.poll() is None:
