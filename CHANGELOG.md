@@ -512,6 +512,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- `callers` and `impact` find a TypeScript constant that is exported below its declaration, as in `const api = make()` followed by `export { api }` or `export default api`. Before, they said that there is no such symbol.
 - Callers and impact identify framework entries and show where an exported TypeScript object makes a member available.
   Storybook results point to the matching story configuration, and members of anonymous default object exports can be queried directly.
 - Callers, impact and sites omit discard expressions from the uses of unnamed Go declarations and Rust constants.
