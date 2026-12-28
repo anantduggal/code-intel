@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.models import Node
-from code_intel.review.checks import is_test_path, qual_of, span
+from code_intel.review.checks import TEST_SEARCH_EXCLUDES, is_test_path, qual_of, span
 from code_intel.review.cited import RUN
 from code_intel.review.users_outside import UsedOutside, User, _code
 from code_intel.review.ways import OVERRIDES, READS, RELIES, SAYS, Place
@@ -162,9 +162,23 @@ _QUOTED = re.compile(r"""(?P<q>["'`])(?P<text>[^"'`\n]{3,120})(?P=q)""")
 _LETTERS = re.compile(r"[A-Za-z]{3}")
 _OPEN = re.compile(r"[<{$:*]")  # begins what is put in, in the text of an address: ``/orders/<id>``, ``/orders/${id}``
 #: What no person wrote, or wrote for readers alone: locked versions, data, pictures, documents. A name with "lock" or "doc" in it is none by that.
+_IGNORED_SUFFIXES = ("md", "rst", "svg", "csv", "snap", "map", "lock", "sum", "lockb")
+_LOCK_SUFFIXES = ("json", "yaml", "yml")
+_DOC_FOLDERS = ("doc", "docs")
+_DOC_PREFIXES = ("CHANGELOG", "LICENSE")
+_SHRINKWRAP = "npm-shrinkwrap.json"
 NO_SETTINGS = re.compile(
-    r"(?:\.(?:md|rst|svg|csv|snap|map|lock|sum|lockb|min\.\w+)|(?:^|/)(?:[^/]*-lock\.(?:json|ya?ml)|npm-shrinkwrap\.json))$|(?:^|/)(?:docs?/|CHANGELOG|LICENSE)",
+    rf"(?:\.(?:{'|'.join(_IGNORED_SUFFIXES)}|min\.\w+)|(?:^|/)(?:[^/]*-lock\.(?:{'|'.join(_LOCK_SUFFIXES)})|{re.escape(_SHRINKWRAP)}))$"
+    rf"|(?:^|/)(?:{'|'.join(f'{name}/' for name in _DOC_FOLDERS)}|{'|'.join(_DOC_PREFIXES)})",
     re.I,
+)
+SETTINGS_SEARCH_EXCLUDES = (
+    *TEST_SEARCH_EXCLUDES,
+    *(f":(exclude,glob,icase)**/*.{ending}" for ending in _IGNORED_SUFFIXES),
+    *(f":(exclude,glob,icase)**/*-lock.{ending}" for ending in _LOCK_SUFFIXES),
+    f":(exclude,glob,icase)**/{_SHRINKWRAP}",
+    *(f":(exclude,glob,icase)**/{folder}/**" for folder in _DOC_FOLDERS),
+    *(f":(exclude,glob,icase)**/{prefix}*{suffix}" for prefix in _DOC_PREFIXES for suffix in ("", "/**")),
 )
 #: A line that gives a name its value, also one that the graph has no node for, in a block under a condition.
 _GIVES = re.compile(r"\s*(?:(?:export|const|let|var|type|static|pub|final)\s+)*([A-Za-z_]\w*)\s*(?::[^=]+)?=(?!=)")
