@@ -512,6 +512,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Large reviews count common removed names without keeping every matching line, so they can report exact counts with less work.
 - Large reviews search settings faster by looking for names the review uses, counting family evidence by block, and batching related-type searches.
 - Review reports when a TypeScript class lacks a newly required member after the old member is removed, or keeps an explicit override after every base loses the member. The finding names the missing member and points to the class or override.
 - Large projects spend less time checking which symbols settings files and Next.js keep alive and finding Next.js routes.
