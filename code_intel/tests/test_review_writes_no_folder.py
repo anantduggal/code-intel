@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from code_intel.review import snapshot, ts_member_uses
+from code_intel.review import snapshot, sources, ts_member_uses
 from code_intel.review.engine import review
 from code_intel.review.snapshot import SnapshotBuilder, _load, laid_out, parsed_languages
 from code_intel.review.sources import SnapshotFiles
@@ -359,3 +359,173 @@ def test_nothing_is_written_outside_whatever_the_archive_says(tmp_path, monkeypa
     snapshot.extract(tmp_path, "0" * 40, tmp_path / "out", links=links)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["archive.tar", "beside", "out"] and not list((tmp_path / "beside").iterdir())
     assert (tmp_path / "out/sub/h.py").read_text() == "x" and (tmp_path / "out/sub/a.py").read_text() == ""
+
+
+CONVERTED = ("scripts/run[1].bat", "notes[wide].wide")
+ATTRIBUTES = "*.bat text eol=crlf\n*.wide text working-tree-encoding=UTF-16LE\n_version.py export-subst\n"
+
+
+def _conversion_inputs(root: Path) -> None:
+    (root / ".gitattributes").write_text(ATTRIBUTES)
+    (root / "scripts").mkdir()
+    (root / CONVERTED[0]).write_bytes(b"@echo off\nrem a quoted line\n")
+    (root / "scripts/run1.bat").write_bytes(b"decoy")
+    (root / CONVERTED[1]).write_bytes("café\n".encode("utf-16-le"))
+    (root / "_version.py").write_text("VERSION = '$Format:%h$'\n")
+
+
+@pytest.fixture
+def archives(monkeypatch):
+    """The literal pathspecs sent to each real archive. An empty tuple means the whole tree."""
+    found = []
+    real = snapshot.subprocess.Popen
+
+    def opened(argv, *args, **kwargs):
+        if "archive" in argv:
+            paths = tuple(argv[argv.index("--") + 1 :]) if "--" in argv else ()
+            found.append((paths, "--literal-pathspecs" in argv))
+        return real(argv, *args, **kwargs)
+
+    monkeypatch.setattr(snapshot.subprocess, "Popen", opened)
+    return found
+
+
+def test_a_warm_review_writes_just_its_converted_files(git_repo, tmp_path, archives, monkeypatch):
+    repo = git_repo("shop")
+    before, after = PROJECTS["python"]
+    for path, text in before.items():
+        repo.write(path, text)
+    _conversion_inputs(repo.path)
+    base = repo.commit("before")
+    for path, text in after.items():
+        repo.write(path, text)
+    head = repo.commit("after")
+
+    expected_paths = set(CONVERTED)
+    cache = tmp_path / "cache"
+    with SnapshotBuilder(repo.path, cache_dir=cache) as builds:
+        cold = builds.pair(base, head)[:2]
+        cold_bytes = [{path: (side.root / path).read_bytes() for path in CONVERTED} for side in cold]
+        cold_lines = [{path: side.lines(path) for path in (*CONVERTED, "_version.py")} for side in cold]
+    assert cold_bytes[0][CONVERTED[0]] == b"@echo off\r\nrem a quoted line\r\n"
+    assert cold_bytes[0][CONVERTED[1]] == "café\n".encode("utf-16-le")
+    cold_report = _said(repo, base, head, tmp_path / "cold-report")
+    archives.clear()
+
+    checked = []
+    read = sources.read_file
+
+    def disk(root, path):
+        checked.append(path)
+        return read(root, path)
+
+    monkeypatch.setattr(sources, "read_file", disk)
+    with SnapshotBuilder(repo.path, cache_dir=cache) as builds:
+        warm = builds.pair(base, head)[:2]
+        assert len(archives) == 2 and all(set(paths) == expected_paths and literal for paths, literal in archives)
+        assert all(not side.root.exists() for side in warm)
+        for side, bytes_, lines in zip(warm, cold_bytes, cold_lines, strict=True):
+            assert {path: side.source(path) for path in CONVERTED} == bytes_
+            assert {path: side.lines(path) for path in (*CONVERTED, "_version.py")} == lines
+            assert side.lines("_version.py") == ["VERSION = '$Format:%h$'"]
+            assert side.source("shop/api.py") == before["shop/api.py"].encode()
+        assert checked == list(CONVERTED) * 4
+    assert _said(repo, base, head, cache) == cold_report
+
+
+def test_warm_typescript_member_recheck_keeps_the_selective_archives(git_repo, tmp_path, archives):
+    repo = git_repo("shop")
+    repo.write("order.ts", "export interface Order { id: string; total: number }\n")
+    repo.write("pay.ts", 'import type { Order } from "./order";\nexport function price(order: Order) { return order.total; }\n')
+    _conversion_inputs(repo.path)
+    base = repo.commit("before")
+    repo.write("order.ts", "export interface Order { id: string }\n")
+    head = repo.commit("after")
+    cache = tmp_path / "cache"
+    cold = _said(repo, base, head, cache)
+    findings = cold["findings"]
+    assert isinstance(findings, list) and any("total" in finding["title"] for finding in findings)
+    archives.clear()
+
+    assert _said(repo, base, head, cache) == cold
+    assert len(archives) == 2
+    assert all(set(paths) == set(CONVERTED) and literal for paths, literal in archives)
+    archives.clear()
+
+    with SnapshotBuilder(repo.path, cache_dir=cache) as builds:
+        for side in builds.pair(base, head)[:2]:
+            assert not side.root.exists()
+            assert side.source(CONVERTED[0]) == b"@echo off\r\nrem a quoted line\r\n"
+            root = laid_out(side)
+            assert laid_out(side) == root
+            assert (root / "pay.ts").is_file() and (root / "order.ts").is_file()
+    assert sum(not paths for paths, _ in archives) == 2
+    assert len(archives) == 4
+    assert all(set(paths) == set(CONVERTED) and literal for paths, literal in archives if paths)
+
+
+def test_a_selective_archive_includes_export_ignored_paths(git_repo, tmp_path, archives):
+    repo = git_repo("shop")
+    _conversion_inputs(repo.path)
+    attrs = repo.path / ".gitattributes"
+    attrs.write_text(ATTRIBUTES + "*.wide export-ignore\n")
+    sha = repo.commit("base")
+    out = tmp_path / "snapshot"
+    written = snapshot.extract(repo.path, sha, out, paths=CONVERTED)
+    assert set(written) == set(CONVERTED)
+    assert (out / CONVERTED[1]).read_bytes() == "café\n".encode("utf-16-le")
+    assert sorted(path.relative_to(out).as_posix() for path in out.rglob("*") if path.is_file()) == sorted(CONVERTED)
+    assert archives == [(tuple(sorted(CONVERTED)), True), ((CONVERTED[1],), True)]
+
+
+def test_a_cache_entry_without_the_conversion_list_is_rebuilt(git_repo, tmp_path, written):
+    repo, base, _head = _project(git_repo, "python")
+    cache = tmp_path / "cache"
+    with SnapshotBuilder(repo.path, cache_dir=cache) as builds:
+        builds.at(base)
+    (saved,) = cache.glob("*.pickle")
+    value = _load(saved, repo.path)
+    assert value is not None
+    # A file of the old format under the new version must still be rejected.
+    saved.write_bytes(pickle.dumps(tuple(value)[:4], protocol=5))
+    written.clear()
+    with SnapshotBuilder(repo.path, cache_dir=cache) as builds:
+        assert builds.at(base).root.is_dir()
+    assert written == [base]
+
+
+@pytest.mark.parametrize("layout_requested", [False, True])
+def test_finishing_an_unjudged_graph_keeps_its_converted_paths(git_repo, tmp_path, archives, layout_requested):
+    repo = git_repo("shop")
+    repo.write(".gitattributes", "*.bat text eol=crlf\n")
+    repo.write("run.bat", "@echo off\n")
+    repo.write("order.py", "def total():\n    return 3\n")
+    sha = repo.commit("order")
+    cache = tmp_path / "cache"
+    with SnapshotBuilder(repo.path, cache_dir=cache) as builds:
+        builds.at(sha, judged=False)
+    (saved,) = cache.glob("*.pickle")
+    unjudged = _load(saved, repo.path)
+    assert unjudged is not None and not unjudged.judged and unjudged.converted == ["run.bat"]
+
+    archives.clear()
+    with SnapshotBuilder(repo.path, cache_dir=cache) as builds:
+        if layout_requested:
+            warm = builds.at(sha, judged=False)
+            assert archives == [(("run.bat",), True)]
+            laid_out(warm)
+        finished = builds.at(sha)
+        assert finished.root.is_dir() and finished.converted is None
+        assert sum(not paths for paths, _ in archives) == 1
+    judged = _load(saved, repo.path)
+    assert judged is not None and judged.judged and judged.converted == ["run.bat"]
+    assert judged.files == unjudged.files
+
+    archives.clear()
+    with SnapshotBuilder(repo.path, cache_dir=cache) as builds:
+        warm = builds.at(sha)
+        assert not warm.root.exists()
+        assert warm.source("run.bat") == b"@echo off\r\n"
+        assert warm.source("order.py") == b"def total():\n    return 3\n"
+    assert archives == [(("run.bat",), True)]
+    assert _load(saved, repo.path) is not None
