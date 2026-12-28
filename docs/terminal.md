@@ -169,9 +169,9 @@ Tests that reach it: tests/test_cart.py
 Files most likely to change with it: shop/checkout.py, tests/test_cart.py, shop/__init__.py
 ```
 
-`dead` says why it calls something dead. Nothing calls `bulk_discount`, nothing reads its name, and the package does
-not export it. If `__init__.py` did not import and export `quick_buy`, it would be dead too, and `Cart` would be
-reported as used only by a test:
+`dead` says why it calls something dead. Nothing calls `bulk_discount`, nothing reads its name, and it is not an entry
+point. If `__init__.py` did not import and export `quick_buy`, it would be dead too, and `Cart` would be reported as used
+only by a test:
 
 ```console
 $ code-intel dead shop/ --possibly
@@ -180,8 +180,8 @@ Dead code under shop: 1 confirmed, 0 possibly dead
 Confirmed dead (1)
 symbol        ┃ kind     ┃ where             ┃ why
 ━━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-bulk_discount │ Function │ shop/pricing.py:5 │ 0 callers; 0 name reads outside its definition; not exported, not an
-              │          │                   │ entry point; no registry / framework decorator
+bulk_discount │ Function │ shop/pricing.py:5 │ 0 callers; 0 name reads outside its definition; not an entry point; no
+              │          │                   │ registry / framework decorator
 ```
 
 ## Naming a symbol
