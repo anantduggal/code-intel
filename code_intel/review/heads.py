@@ -103,11 +103,17 @@ ASKED = Differs((IS_NEW,), is_new=True, is_asked=True)
 
 
 def head_of(
-    root: Any, path: str, name: str, first: int, last: int, members: Collection[tuple[int, int]] = (), handed: int | None = None
+    root: Any,
+    path: str,
+    name: str,
+    first: int,
+    last: int,
+    members: Collection[tuple[int, int]] = (),
+    function_at: tuple[int, int] | None = None,
 ) -> Head | None:
     """The head of what is declared as *name* in these lines; None where nothing is found there, or it cannot be read. *members*: the lines of
-    those that are told by themselves. *handed*: the column of a function that has no name, ``app.get("/x", (c) => ...)``."""
-    node = _declaration(root, name, first, last) if handed is None else _function_at(root, (first - 1, handed))
+    those that are told by themselves. *function_at*: the syntax point of a supplied function, such as ``exports.run = (x) => ...``."""
+    node = _declaration(root, name, first, last, function_at)
     if node is None:
         return None
     holder = next(_functions(node), None) or function_type(node) or node  # an interface declares a method without a body
@@ -297,9 +303,11 @@ def function_type(node: Any) -> Any | None:
     return kind if kind is not None and kind.type == "function_type" else None
 
 
-def _declaration(root: Any, name: str, first: int, last: int) -> Any | None:
+def _declaration(root: Any, name: str, first: int, last: int, function_at: tuple[int, int] | None = None) -> Any | None:
     """The outermost node in these lines that declares *name*; one that only begins there where none is in them. A Java constructor has the name of
     the class around it."""
+    if function_at is not None:
+        return _function_at(root, function_at)
     todo, begins = deque([root]), None
     while todo:
         node = todo.popleft()

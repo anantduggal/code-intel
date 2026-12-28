@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from code_intel.advanced.graphview import as_view
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import MEMBER_INSTALLATIONS, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore
 from code_intel.graph import KnowledgeGraph, Place, SurePlace, each_call, places_of, sure_places
 from code_intel.mcp.serving import ServingGraph
@@ -557,7 +557,12 @@ class Judge:
         if ending == ".go":
             found = [*(self._of_go(one, row["file_path"], place) for place in calls), *(_NAMED for _ in names)]
         else:
-            found = [said for place in (*calls, *names) for said in self._of_count(one, row["file_path"], place)]
+            metadata = one.node.metadata or {}
+            implicit_args = {"get": 0, "set": 1}.get(metadata.get("accessor", "")) if MEMBER_INSTALLATIONS in metadata else None
+            found = [
+                *(said for place in calls for said in self._of_count(one, row["file_path"], place, implicit_args=implicit_args)),
+                *(said for place in names for said in self._of_count(one, row["file_path"], place)),
+            ]
         worst = _worst(found or [Verdict(_TIER_MAY_NOT_FIT, _in_words(what))])
         if (takes_other or gives_other) and not one.differs.is_of_names:
             worst = _unless_known(worst)
@@ -565,15 +570,21 @@ class Judge:
         is_told = worst.tier == _TIER_WILL_BREAK or ((takes_other or gives_other) and worst.tier != _TIER_USES_IT)
         return Verdict(_TIER_MAY_NOT_FIT, _in_words(rest)) if rest and not is_told else worst
 
-    def _of_count(self, one: TouchedSymbol, path: str, place: Place) -> list[Verdict]:
+    def _of_count(self, one: TouchedSymbol, path: str, place: Place, *, implicit_args: int | None = None) -> list[Verdict]:
         if one.node.id not in self._declared:
             of = self.bases.as_written
             before, now = one.before, one.node
             self._declared[now.id] = (
-                declared(of(before.file_path, before=True), self._tree(before.file_path, before=True), before.name, *_span(before))
+                declared(
+                    of(before.file_path, before=True),
+                    self._tree(before.file_path, before=True),
+                    before.name,
+                    *_span(before),
+                    one.before_function_at,
+                )
                 if before
                 else None,
-                declared(of(now.file_path), self._tree(now.file_path), now.name, *_span(now)),
+                declared(of(now.file_path), self._tree(now.file_path), now.name, *_span(now), one.function_at),
             )
         old, new = self._declared[one.node.id]
         if new is None or (old is None and one.before is not None):
@@ -584,7 +595,12 @@ class Judge:
             self._types[one.node.id] = Types(self._sides, (one.before or one.node).file_path, one.node.file_path, had, has, for_a_call=True)
         types = self._types[one.node.id]
         found = []
-        for call in self._calls(one, path, [place]):
+        calls = (
+            self._calls(one, path, [place])
+            if implicit_args is None
+            else [Given(implicit_args, place[0], place[0], spreads=False, is_unread=False, by_type=False)]
+        )
+        for call in calls:
             if call is None:
                 found.append(_NAMED)
                 continue

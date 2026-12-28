@@ -75,6 +75,67 @@ export function use() { return new Child().open(); }
     assert calls == {("lib.js:Base.prototype.open:Function", MAY_RUN), ("lib.js:Other.prototype.open:Function", MAY_RUN)}
 
 
+@pytest.mark.parametrize(
+    "writes",
+    [
+        "var f = function () { return right() };\nfunction f() { return wrong() }\nEXPORT",
+        "function f() { return right() }\nEXPORT\nvar f = function () { return wrong() };",
+    ],
+)
+@pytest.mark.parametrize(
+    "publish,use",
+    [
+        ("exports.run = f;", "lib.run()"),
+        ("const api = {}; api.run = f; module.exports = api;", "lib.run()"),
+        ("function Lib() {} Lib.prototype.run = f; module.exports = new Lib();", "lib.run()"),
+        ("const api = {}; api.tool = { run: f }; module.exports = api;", "lib.tool.run()"),
+        ("const api = {}; Object.assign(api, { run: f }); module.exports = api;", "lib.run()"),
+        (
+            "const api = {}; function put(o, key, v) { Object.defineProperty(o, key, { value: v }) } put(api, 'run', f); module.exports = api;",
+            "lib.run()",
+        ),
+    ],
+)
+def test_a_shared_declaration_id_never_gives_only_the_wrong_body(tmp_path, writes, publish, use):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"members"}',
+            "lib.js": "function right() {}\nfunction wrong() {}\n" + writes.replace("EXPORT", publish),
+            "use.js": f"const lib = require('./lib');\nexport function page() {{ return {use}; }}\n",
+        },
+    )
+    links = {}
+    for edge in graph.get_edges(edge_type=EdgeType.CALLS):
+        links.setdefault(edge.source_id, set()).add(edge.target_id)
+    invoked = {target for body in links.get("use.js:page:Function", ()) for target in links.get(body, ())}
+    assert "lib.js:wrong:Function" not in invoked or "lib.js:right:Function" in invoked
+
+
+@pytest.mark.parametrize("initial", ["let K = class { run() { return 1 } };", "class K { run() { return 1 } }"])
+def test_a_javascript_class_reassignment_is_read_at_construction(tmp_path, initial):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"members"}',
+            "lib.js": initial
+            + """
+const before = new K();
+K = class { run() { return 2 } };
+module.exports = { before, after: new K() };
+""",
+            "use.js": "const lib = require('./lib');\nexport function before() { return lib.before.run() }\n"
+            "export function after() { return lib.after.run() }\n",
+        },
+    )
+    calls = {
+        (edge.source_id, edge.target_id)
+        for edge in graph.get_edges(edge_type=EdgeType.CALLS)
+        if edge.source_id.startswith("use.js:") and edge.target_id.endswith(".run:Method")
+    }
+    assert calls == {("use.js:before:Function", "lib.js:K.run:Method"), ("use.js:after:Function", "lib.js:K#2.run:Method")}
+
+
 def test_javascript_assignments_keep_types_from_an_imported_typescript_module(tmp_path):
     graph = build_graph(
         tmp_path,

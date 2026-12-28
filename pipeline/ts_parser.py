@@ -1174,6 +1174,8 @@ def _add_member_assignments(
     by_value: dict[SyntaxNode, Node] = {}
     inline_names: dict[SyntaxNode, set[str]] = defaultdict(set)
     inactive_exports = None
+    stored = {node.id: node for node in nodes} if writers else {}
+    declarations_at = Counter((node.id, node.start_line) for node in nodes) if writers else Counter()
     for writer in writers:
         if writer.keys:
             inline_names[writer.value].add(writer.keys[-1])
@@ -1224,6 +1226,23 @@ def _add_member_assignments(
             row.append(alias_at)
         original = None if written else around.holder_of(function)
         if original is not None:
+            # A var initializer and a hoisted function can share an ID. Only the last node of that ID is stored.
+            if stored.get(original.id, original) is not original or declarations_at[original.id, original.start_line] > 1:
+                if function not in by_value:
+                    original_qual = by_turn(original.id.rsplit(":", 2)[1], taken, turns, 1)
+                    taken.add(original_qual)
+                    outer = around.of(function.parent).owner if function.parent is not None else None
+                    owner = outer.id if outer is not None and outer.id != original.id else file_id
+                    exact = _nested_function(
+                        function, function, original_qual.rsplit(".", 1)[-1], original_qual, source, file_path,
+                        {"exported": False, "default_export": False, "repo": "fe", "nested_in": owner,
+                         ASSIGNED_FUNCTION_AT: [function.start_point.row + 1, function.start_point.column]},
+                    )
+                    nodes.append(exact)
+                    around.remember_assigned(exact)
+                    edges.append(Edge(source_id=owner, target_id=exact.id, type=EdgeType.DEFINES))
+                    by_value[function] = exact
+                original = by_value[function]
             original.metadata = {
                 **(original.metadata or {}),
                 ASSIGNED_FUNCTION_AT: [function.start_point.row + 1, function.start_point.column],
