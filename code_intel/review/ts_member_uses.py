@@ -629,13 +629,15 @@ def _unread_parent(tracer: TsCallTracer, module: Module, syntax: Node | None) ->
     bindings: set[tuple[str, ...]] = set()
     required: set[tuple[str, str, str]] = set()
     tokens: list[str] = []
+    maps_members = syntax.type == "generic_type" and tracer.library_type(module, syntax)[0] in _MEMBER_MAPPERS
     pending = [(syntax, False)]
     while pending:
         part, argument = pending.pop()
         if part.type == "comment":
             continue
         if part.child_count:
-            pending.extend((child, argument or part.type == "type_arguments") for child in reversed(part.children))
+            member_argument = argument or (maps_members and part.type == "type_arguments")
+            pending.extend((child, member_argument) for child in reversed(part.children))
         else:
             tokens.append(_text(part))
         if part.type not in ("identifier", "type_identifier", "nested_type_identifier", "member_expression"):

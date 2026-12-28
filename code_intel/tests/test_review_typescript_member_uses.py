@@ -775,16 +775,20 @@ def test_only_a_new_requirement_reaches_the_implementing_class(tmp_path: Path, t
 
 
 @pytest.mark.parametrize(
-    ("keeps_replacement", "reformatted"),
-    [(False, False), (True, False), (False, True)],
-    ids=("member-removed", "class-has-replacement", "parent-reformatted"),
+    ("keeps_replacement", "reformatted", "argument_gains_member"),
+    [(False, False, False), (True, False, False), (False, True, False), (False, False, True)],
+    ids=("member-removed", "class-has-replacement", "parent-reformatted", "library-argument-gains-member"),
 )
 def test_an_unread_parent_of_its_own_type_does_not_rearm_the_old_check(
     tmp_path: Path,
     keeps_replacement: bool,
     reformatted: bool,
+    argument_gains_member: bool,
 ) -> None:
     contract = 'import { Box } from "external";\nexport interface Order extends Box<Order>'
+    if argument_gains_member:
+        contract = contract.replace("export interface Order", "export interface Item { a: number }\nexport interface Order")
+        contract = contract.replace("Box<Order>", "Box<Item>")
     replacement = " sum() { return 1; }" if keeps_replacement else ""
     root = write_repo(
         tmp_path / "repo",
@@ -798,6 +802,8 @@ def test_an_unread_parent_of_its_own_type_does_not_rearm_the_old_check(
     git(root, "commit", "-qm", "base")
     requirement = "sum(): number" if keeps_replacement else "extra?: number"
     head_contract = contract.replace("Box<Order>", "Box< Order >") if reformatted else contract
+    if argument_gains_member:
+        head_contract = head_contract.replace("a: number", "a: number; b: number")
     (root / "order.ts").write_text(f"{head_contract} {{ {requirement} }}\n", encoding="utf-8")
     git(root, "commit", "-qam", "change the contract with the same library parent")
 
