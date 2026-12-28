@@ -41,6 +41,9 @@ from code_intel.review.heads import CLASS, DECLARES, LESS_TO_SET, MODULE, OUTSID
 from code_intel.review.linemap import Diff
 from code_intel.review.made_constructor import given_to_post_init
 from code_intel.review.parameters import JS, TS
+from code_intel.review.py_names import Module
+from code_intel.review.py_names import Place as PythonPlace
+from code_intel.review.removed_uses import _Head, head_in_database
 from code_intel.review.signatures import (
     SIGNATURE_KEEPING_DECORATORS,
     CallSite,
@@ -754,35 +757,59 @@ class Judge:
             return Verdict(_TIER_MAY_NOT_FIT, "its parameters changed")
         site, call = found
         is_new = self._is_new(path, call.lineno, call.end_lineno or call.lineno)
-        ways = self._ways(one, path, call)
+        ordered = self._ways(one, path, call)
+        ways = ordered or [False, True]
         was_there = old is not None and one.before is not None
         asked, node = (old, one.before) if was_there and not is_new else (new, one.node)
         assert asked is not None and node is not None
         fitted = [way for way in ways if not bind(_seen(asked, node, way), site)]
         if not fitted and asked is not new:
             return Verdict(_TIER_MAY_NOT_FIT, "its parameters changed, and this call, as it reads, did not fit before")
-        by_class = (fitted or ways)[0]
-        was = _seen(old, one.before, by_class) if old is not None and one.before is not None else None
-        now = _seen(new, one.node, by_class)
-        if problems := bind(now, site):
-            return Verdict(_TIER_WILL_BREAK, "; ".join(problems))
-        if site.star or site.dstar:
-            return Verdict(_TIER_MAY_NOT_FIT, "its parameters changed, and what this call spreads is not known")
-        if was is None or is_new:
+        if not ordered:
+            on_object, on_class = (bind(_seen(new, one.node, way), site) for way in ways)
+            if on_object and on_class:
+                shared = [problem for problem in on_object if problem in on_class]
+                why = (
+                    ", and ".join(shared)
+                    if shared
+                    else (f"{', and '.join(on_object)} when taken from an object, and {', and '.join(on_class)} when taken from the class")
+                )
+                return Verdict(_TIER_WILL_BREAK, why)
+            answers = [_bound_call(one, old, new, site, is_new, way) for way in ways]
+            if any(answer != USES_IT for answer in answers):
+                return Verdict(_TIER_MAY_NOT_FIT, "its parameters changed, and this name may hold a method from the class or an object")
             return USES_IT
-        for a, b in zip_longest(was.positional[: site.n_positional], now.positional[: site.n_positional]):
-            if b is not None and (a is None or a.name != b.name):  # what no parameter took went to ``*args``
-                gives = f"for `{a.name}`" if a is not None else "beside its parameters"
-                return Verdict(_TIER_MAY_NOT_FIT, f"what this call gives {gives} goes to `{b.name}` now")
-        return USES_IT
+        return _bound_call(one, old, new, site, is_new, (fitted or ways)[0])
 
     def _ways(self, one: TouchedSymbol, path: str, call: ast.Call) -> list[bool]:
-        """Whether the call goes by the class, ``Mid.fill(box, 1)``, the likelier answer first: that names a class between, or says it by another
-        name, and what fits tells. Not where the class itself is called, ``lib.Cart(1)``, nor after ``super()``: there the object is given."""
-        of = call.func.value if isinstance(call.func, ast.Attribute) else None
+        """Whether the method is taken from the class, preferred way first. An empty list means its bindings disagree."""
+        if isinstance(call.func, ast.Name) and any(_way(node) == "instance" for node in (one.node, one.before) if node is not None):
+            return self._ways_of_a_name(one.node.name, path, call)
+        return self._ways_of_an_expression(one.node.name, path, call.func)
+
+    def _ways_of_a_name(self, method: str, path: str, call: ast.Call) -> list[bool]:
+        module = self._python_names.module(path)
+        found = module.call_at(call) if module is not None else None
+        if module is None or found is None or not isinstance(found[0].func, ast.Name):
+            return [False]
+        choices = [way for value, at in module.values_at(found[0].func) for way in self._ways_of_a_binding(method, module, value, at)]
+        if len({way[0] for way in choices}) > 1:
+            return []
+        return max(choices, key=len, default=[False])
+
+    def _ways_of_a_binding(self, method: str, module: Module, value: ast.AST | None, at: PythonPlace) -> list[list[bool]]:
+        if isinstance(value, ast.IfExp):
+            return self._ways_of_a_binding(method, module, value.body, at) + self._ways_of_a_binding(method, module, value.orelse, at)
+        if not isinstance(value, ast.Attribute) or value.attr != method:
+            return [[False]]
+        by_class = self._python_names._taken_from(module, value, at, by_an_object=False)
+        return [[by_class]] if by_class is not None else [self._ways_of_an_expression(method, module.path, value)]
+
+    def _ways_of_an_expression(self, method: str, path: str, value: ast.AST) -> list[bool]:
+        of = value.value if isinstance(value, ast.Attribute) else None
         is_super = isinstance(of, ast.Call) and isinstance(of.func, ast.Name) and of.func.id == "super"
-        if isinstance(call.func, ast.Attribute) and not is_super and (one.node.name not in _BUILDS or call.func.attr == one.node.name):
-            is_class = self._is_class(path, call.func.value)
+        if isinstance(value, ast.Attribute) and not is_super and (method not in _BUILDS or value.attr == method):
+            is_class = self._is_class(path, value.value)
             return [is_class, not is_class]
         return [False]
 
@@ -790,8 +817,16 @@ class Judge:
         """Whether a call gives something, or may, to a parameter whose type does not take all that it took."""
         assert one.differs is not None
         site, call = found
-        ways = [_seen(new, one.node, by_class) for by_class in self._ways(one, path, call)]
-        return not one.differs.retyped.isdisjoint(filled(next((seen for seen in ways if not bind(seen, site)), ways[0]), site))
+        ordered = self._ways(one, path, call)
+        ways = [_seen(new, one.node, by_class) for by_class in (ordered or [False, True])]
+        fitting = [seen for seen in ways if not bind(seen, site)] or ways
+        if ordered:
+            fitting = fitting[:1]
+        return any(not one.differs.retyped.isdisjoint(filled(seen, site)) for seen in fitting)
+
+    @cached_property
+    def _python_names(self) -> _Head:
+        return self.bases.head if self.bases.head is not None else head_in_database(self.adapter, self.repo, self.diff)
 
     def _is_class(self, path: str, value: ast.expr) -> bool:
         """Whether what stands before the dot is a class of the project: by its name, or by the one under which the file imports it."""
@@ -912,6 +947,23 @@ def _way(node: Node) -> str:
     """How a Python function gets its first parameter: ``static`` and a plain function get it from the call."""
     bases = {decorator_base(d) for d in node.decorators or ()}
     return "static" if "staticmethod" in bases or node.kind != NodeKind.METHOD else "class" if "classmethod" in bases else "instance"
+
+
+def _bound_call(one: TouchedSymbol, old: Signature | None, new: Signature, site: CallSite, is_new: bool, by_class: bool) -> Verdict:
+    """Check the arguments with one binding of the method's receiver."""
+    was = _seen(old, one.before, by_class) if old is not None and one.before is not None else None
+    now = _seen(new, one.node, by_class)
+    if problems := bind(now, site):
+        return Verdict(_TIER_WILL_BREAK, "; ".join(problems))
+    if site.star or site.dstar:
+        return Verdict(_TIER_MAY_NOT_FIT, "its parameters changed, and what this call spreads is not known")
+    if was is None or is_new:
+        return USES_IT
+    for a, b in zip_longest(was.positional[: site.n_positional], now.positional[: site.n_positional]):
+        if b is not None and (a is None or a.name != b.name):  # what no parameter took went to ``*args``
+            gives = f"for `{a.name}`" if a is not None else "beside its parameters"
+            return Verdict(_TIER_MAY_NOT_FIT, f"what this call gives {gives} goes to `{b.name}` now")
+    return USES_IT
 
 
 def _seen(signature: Signature, node: Node, by_class: bool) -> Signature:

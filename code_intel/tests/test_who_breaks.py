@@ -166,6 +166,29 @@ def _python(tmp_path: Path, before: str, after: str, use: str) -> tuple[str, str
         ),
         ("def fill(self, n, m):", "def fill(self, m, n):", "return b.fill(m=1, n=2)", "uses_it", ""),
         ("def fill(self, n: int):", "def fill(self, n: str):", "return b.fill(1)", "may_not_fit", "its type of a parameter changed"),
+        ("def fill(self, n=0):", "def fill(self):", "kept = Box.fill\n    return kept(b)", "may_not_fit", ""),
+        (
+            "def fill(self):",
+            "def fill(self, n):",
+            "kept = Box.fill\n    return kept(b)",
+            "will_break",
+            "missing required argument 'n'",
+        ),
+        ("def fill(self, n=0):", "def fill(self):", "kept = Box().fill\n    return kept(1)", "will_break", "1 were given"),
+        (
+            "@classmethod\n    def fill(cls, n=0):",
+            "@classmethod\n    def fill(cls):",
+            "kept = Box.fill\n    return kept(1)",
+            "will_break",
+            "1 were given",
+        ),
+        (
+            "@staticmethod\n    def fill(n=0):",
+            "@staticmethod\n    def fill():",
+            "kept = Box.fill\n    return kept(1)",
+            "will_break",
+            "1 were given",
+        ),
         ("def fill(self):", "@property\n    def fill(self):", "return b.fill()", "will_break", "it is a property now"),
         ("@property\n    def fill(self):", "def fill(self):", "return b.fill", "will_break", "it is no property any more"),
         ("def fill(self):", "@staticmethod\n    def fill():", "return b.fill()", "may_not_fit", "its decorators"),
@@ -177,6 +200,112 @@ def _python(tmp_path: Path, before: str, after: str, use: str) -> tuple[str, str
 def test_a_python_method_and_who_calls_it(tmp_path: Path, before: str, after: str, use: str, tier: str, why: str) -> None:
     said = _python(tmp_path, before, after, use)
     assert said[0] == tier and why in said[1], said
+
+
+@pytest.mark.parametrize(
+    ("use", "caller", "tier"),
+    [
+        ("kept = lib.Box.fill\n\ndef use(b):\n    return kept(b)\n", "use", "uses_it"),
+        (
+            "def use(b):\n    kept = lib.Box.fill\n    def inside():\n        return kept(b)\n    return inside()\n",
+            "inside",
+            "uses_it",
+        ),
+        (
+            "def use(b: lib.Box, choose):\n    kept = lib.Box.fill if choose else b.fill\n    return kept(b)\n",
+            "use",
+            "may_not_fit",
+        ),
+        (
+            "def use(b: lib.Box, choose):\n    kept = lib.Box.fill\n    if choose:\n        kept = b.fill\n    return kept(b)\n",
+            "use",
+            "may_not_fit",
+        ),
+        (
+            "def use(b: lib.Box):\n    kept = lib.Box.fill\n    kept = b.fill\n    return kept(1)\n",
+            "use",
+            "will_break",
+        ),
+    ],
+)
+def test_where_a_kept_method_gets_its_receiver(tmp_path: Path, use: str, caller: str, tier: str) -> None:
+    files = {
+        "lib.py": "class Box:\n    def fill(self, n=0):\n        return 1\n",
+        "use.py": f"import lib\n\n{use}",
+    }
+    _, report = _changed(tmp_path, files, "lib.py", ("fill(self, n=0)", "fill(self)"))
+    assert _users(report)[caller][0] == tier
+
+
+def test_a_kept_method_breaks_when_neither_binding_fits(tmp_path: Path) -> None:
+    caller = "def use(b: Box, choose):\n    kept = Box.fill if choose else b.fill\n    return kept(b)\n"
+    before = "class Box:\n    def fill(self, n=0):\n        return 1\n"
+    old, new = "fill(self, n=0)", "fill(self, n, extra)"
+    for choose in (True, False):
+        scope: dict[str, Any] = {}
+        exec(before + caller, scope)
+        assert scope["use"](scope["Box"](), choose) == 1
+        exec(before.replace(old, new) + caller, scope)
+        with pytest.raises(TypeError, match="extra"):
+            scope["use"](scope["Box"](), choose)
+
+    files = {"lib.py": before, "use.py": f"from lib import Box\n\n{caller}"}
+    _, report = _changed(tmp_path, files, "lib.py", (old, new))
+    assert _users(report)["use"] == ("will_break", "`fill`: missing required argument 'extra'")
+
+
+@pytest.mark.parametrize(("before", "after", "tier"), [(", n=0", "", "uses_it"), ("", ", n", "will_break")])
+def test_a_kept_init_takes_the_receiver_from_the_call(tmp_path: Path, before: str, after: str, tier: str) -> None:
+    files = {
+        "lib.py": f"class Box:\n    def __init__(self, path{before}):\n        self.path = path\n",
+        "use.py": "from lib import Box\n\nkept = Box.__init__\n\ndef use(box):\n    kept(box, 'here')\n",
+    }
+    _, report = _changed(tmp_path, files, "lib.py", (f"self, path{before})", f"self, path{after})"))
+    assert _users(report)["use"][0] == tier
+
+
+@pytest.mark.parametrize("after", ["self", "self, n, extra"])
+def test_a_constructor_kept_in_a_name_still_supplies_the_instance(tmp_path: Path, after: str) -> None:
+    files = {
+        "lib.py": "class Box:\n    def __init__(self, n=0):\n        self.n = n\n",
+        "use.py": (
+            "try:\n    from lib import Box\nexcept ImportError:\n    Box = None\n"
+            "\ndef imported():\n    return Box(1)\n"
+            "\ndef unpacked():\n    first, second = Box, object\n    return first(1)\n"
+        ),
+    }
+    _, report = _changed(tmp_path, files, "lib.py", ("self, n=0", after))
+    users = _users(report)
+    assert {users[name][0] for name in ("imported", "unpacked")} == {"will_break"}
+
+
+def test_a_method_from_a_field_or_loop_item_stays_bound(tmp_path: Path) -> None:
+    files = {
+        "lib.py": "class Box:\n    def fill(self, n=0):\n        return n\n",
+        "use.py": (
+            "from lib import Box\n\nclass Shelf:\n    def __init__(self):\n        self.box = Box()\n"
+            "\n    def from_field(self):\n        kept = self.box.fill\n        return kept(1)\n"
+            "\ndef in_loop(boxes: list[Box]):\n    for box in boxes:\n        kept = box.fill\n        kept(1)\n"
+        ),
+    }
+    _, report = _changed(tmp_path, files, "lib.py", ("fill(self, n=0)", "fill(self)"))
+    users = _users(report)
+    assert {users[name][0] for name in ("from_field", "in_loop")} == {"will_break"}
+
+
+def test_a_kept_method_binds_only_the_parameter_it_actually_gets(tmp_path: Path) -> None:
+    files = {
+        "lib.py": "class Box:\n    def fill(self, n: int = 1):\n        return 1\n",
+        "use.py": (
+            "from lib import Box\n\nkept = Box.fill\n"
+            "\ndef leaves_default(box):\n    return kept(box)\n"
+            "\ndef gives_parameter(box):\n    return kept(box, 1)\n"
+        ),
+    }
+    _, report = _changed(tmp_path, files, "lib.py", ("n: int", "n: str"))
+    users = _users(report)
+    assert users["leaves_default"] == ("uses_it", "")
+    assert users["gives_parameter"] == ("may_not_fit", "`fill`: its type of a parameter changed")
 
 
 #: By the form of a call: a file that declares something, and one that uses it. ``PARAMETERS`` and ``CALL`` stand for what a row says.

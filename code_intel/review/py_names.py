@@ -17,6 +17,7 @@ from functools import cached_property
 from typing import TypeGuard
 
 from code_intel.review.listed import DEFS
+from pipeline.py_definitions import Definitions
 
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 _COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
@@ -359,11 +360,29 @@ class Module:
 
     def place_of(self, call: ast.Call) -> Place | None:
         """Where *call* stands, which can come from another parse of the same text."""
-        return self._call_places.get(_span(call))
+        found = self.call_at(call)
+        return found[1] if found is not None else None
+
+    def call_at(self, call: ast.Call) -> tuple[ast.Call, Place] | None:
+        """The call and its place in this tree, given a call from any parse of the same text."""
+        return self._calls_at.get(_span(call))
 
     @cached_property
-    def _call_places(self) -> dict[tuple[int, int, int | None, int | None], Place]:
-        return {_span(node): at for node, at in self._nodes if isinstance(node, ast.Call)}
+    def _calls_at(self) -> dict[tuple[int, int, int | None, int | None], tuple[ast.Call, Place]]:
+        return {_span(node): (node, at) for node, at in self._nodes if isinstance(node, ast.Call)}
+
+    @cached_property
+    def _definitions(self) -> Definitions:
+        return Definitions(self.tree)
+
+    @cached_property
+    def _places(self) -> dict[ast.AST, Place]:
+        return dict(self._nodes)
+
+    def values_at(self, name: ast.Name) -> list[tuple[ast.AST | None, Place]]:
+        """Which values can reach this read of a name, with the scope where each is evaluated."""
+        at = self._places[name]
+        return [(value, self._places.get(value, at) if value is not None else at) for value, *_ in self._definitions.of(name)]
 
     # -- the attributes of its classes
 
