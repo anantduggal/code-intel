@@ -75,7 +75,6 @@ from pipeline.parse_cache import release_build_trees
 from pipeline.parser import extract_file_symbols, parse_repo, parse_tree
 from pipeline.process_detector import detect_processes
 from pipeline.py_field_links import names_declared
-from pipeline.py_fields import add_fields
 from pipeline.py_imports import records
 from pipeline.references import collect_name_reads
 from pipeline.repo_files import LookedFor, RepoReads, noted, noting_reads
@@ -1187,8 +1186,6 @@ def _reresolve(
         cascade = cascade | (python - changes.be_paths)
         stage("trace_calls")
         work.graph = trace_calls(work.graph, work.symbols, repo_path, changed_files=python, answers=answers)
-        if answers is not None:
-            add_fields(work.graph, repo_path, answers, python)
         work.graph = collect_name_reads(work.graph, repo_path, changed_files=python)
     if (changes.ts_settings or not changes.fe.is_empty) and frontend_root:
         log("Re-resolving TypeScript imports and calls...")

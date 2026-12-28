@@ -19,6 +19,7 @@ unknown means no edge).
 
 from __future__ import annotations
 
+import functools
 import re
 import sys
 from collections.abc import Callable, Collection, Iterator, Set
@@ -292,10 +293,17 @@ def scope_statements(scope: Any) -> list[tuple[Any, bool]]:
     return out
 
 
+@functools.lru_cache(maxsize=16)
+def runtime_condition(root: SyntaxNode) -> Callable[[SyntaxNode], bool | None]:
+    """What can be determined at runtime about conditions in this module, including TYPE_CHECKING."""
+    values = _type_checking_names(root)
+    return lambda condition: _when_it_runs(condition, values)
+
+
 def typing_only_lines(root: Any) -> list[range]:
     """The lines of a file that Python never runs, as they are for type checkers alone: under ``if TYPE_CHECKING:``, in the
     ``else`` of ``if not TYPE_CHECKING:``."""
-    values = _type_checking_names(root)
+    holds_at_runtime = runtime_condition(root)
     found, stack = [], [root]
     while stack:
         node = stack.pop()
@@ -305,7 +313,7 @@ def typing_only_lines(root: Any) -> list[range]:
         decided = False  # a condition before this one always holds
         for clause in (node, *node.children_by_field_name("alternative")):
             condition = clause.child_by_field_name("condition")
-            holds = _when_it_runs(condition, values) if condition is not None else True
+            holds = holds_at_runtime(condition) if condition is not None else True
             block = clause.child_by_field_name("consequence" if condition is not None else "body")
             if block is not None and (decided or holds is False):
                 found.append(range(block.start_point[0] + 1, block.end_point[0] + 2))

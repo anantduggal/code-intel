@@ -1,0 +1,1 @@
+In Python a bare name in the statements of a class body, `default = staticmethod(ready)`, is the function that the body has bound above, and no function of the module with that name.

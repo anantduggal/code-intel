@@ -122,12 +122,17 @@ class EdgeType(_Stored):
 
 
 #: What is in the graph for one question only: these symbols, and the edges that lead to them. No search, no list of members, no
-#: callers, no group and no dead code meets them. So such a symbol has no other edge: a field has no DEFINES edge from its class
-#: (its metadata ``owner`` names it). A further kind goes in here with its edges, and nowhere else.
+#: callers as a target, no group and no dead code meets them. A field has no DEFINES edge from its class
+#: (its metadata ``owner`` names it). A field can refer to a callable it holds.
 ASIDE_KINDS = frozenset({NodeKind.FIELD, NodeKind.VARIABLE})
 #: What can be run from where it was handed to; a type is only named there, and a constant is a value like any other.
 CAN_BE_RUN = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK})
 ASIDE_EDGES = (EdgeType.READS, EdgeType.WRITES)
+
+#: Metadata on links from fields that hold Python callables, and on possible runtime routes to them.
+CLASS_FIELD_OWNER = "class_field_owner"
+FIELD_RUNTIME_FALLBACK = "field_runtime_fallback"
+FIELD_OVERRIDE_READ = "field_override_read"
 
 #: On a file of Rust: what its modules give out. In it, by module: the names for everybody, those for its own crate alone, and what the
 #: crate calls another one that ``Cargo.toml`` renames. On an enum: the names of its variants (``pipeline/languages/rust_given_out.py``).

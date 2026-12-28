@@ -123,6 +123,7 @@ class Dependent(TypedDict):
     via: str
     is_test: bool
     constructs: bool
+    possible_field_route: NotRequired[bool]
     through: NotRequired[str]
 
 
