@@ -256,6 +256,124 @@ def test_macro_calls_in_macro_arguments_keep_their_source_scope(calls):
     assert ("shop/src/lib.rs:nested_arguments.run:Function", "shop/src/lib.rs:made!:Function") in calls
 
 
+def test_macro_block_types_shadow_outer_types_without_leaking(tmp_path):
+    source = """\
+pub struct Chair;
+impl Chair { fn show(&self) {} fn outer_only(&self) {} }
+
+macro_rules! named {
+    ($name:ident) => {{ struct $name; impl $name { fn show(&self) {} } $name }};
+}
+macro_rules! keeps { ($value:expr) => { $value }; }
+
+fn declared() { named!(Chair).show(); }
+fn captured() { keeps!({ struct Chair; impl Chair { fn show(&self) {} } Chair }).show(); }
+fn after() { named!(Chair).show(); keeps!(Chair).outer_only(); }
+"""
+    graph = build_graph(
+        tmp_path,
+        {
+            "Cargo.toml": '[package]\nname = "calls"\nversion = "0.1.0"\nedition = "2021"\n',
+            "src/lib.rs": source,
+        },
+    )
+    pairs = call_pairs(graph)
+    assert ("src/lib.rs:after:Function", "src/lib.rs:Chair.outer_only:Method") in pairs
+    assert not {
+        caller for caller in ("declared", "captured", "after") if (f"src/lib.rs:{caller}:Function", "src/lib.rs:Chair.show:Method") in pairs
+    }
+
+
+@pytest.mark.parametrize(
+    ("block", "target"),
+    [
+        ("{ use crate::a::B as Chair; Chair }", "a.B"),
+        ("{ fn pick() -> crate::a::B { crate::a::B } pick() }", "a.B"),
+        ("{ const SEAT: crate::a::B = crate::a::B; SEAT }", "a.B"),
+        ("{ static FIXED: crate::a::B = crate::a::B; FIXED }", "a.B"),
+        ("{ type Seat = crate::a::B; let seat: Seat = crate::a::B; seat }", "a.B"),
+        ("{ use crate::a::B as Chair; { use crate::b::C as Chair; let _ = Chair; } Chair }", "a.B"),
+        ("{ use crate::a::B as Chair; { use crate::b::C as Chair; Chair } }", "b.C"),
+        ("{ use $crate::Desk; Desk }", "Desk"),
+        ("{ fn pick() -> $crate::Desk { $crate::Desk } pick() }", "Desk"),
+    ],
+)
+def test_macro_result_reads_its_block_items_and_imports(tmp_path, block, target):
+    source = """\
+pub struct Chair;
+pub struct Desk;
+impl Chair { fn show(&self) {} }
+impl Desk { pub fn show(&self) {} }
+mod a { pub struct B; impl B { pub fn show(&self) {} } }
+mod b { pub struct C; impl C { pub fn show(&self) {} } }
+fn pick() -> Chair { Chair }
+const SEAT: Chair = Chair;
+static FIXED: Chair = Chair;
+type Seat = Chair;
+
+macro_rules! inside { () => { $BLOCK }; }
+mod caller {
+    use crate::Chair;
+    pub struct Desk;
+    impl Desk { fn show(&self) {} }
+    fn render() { inside!().show(); }
+    fn after() { Desk.show(); Chair.show(); }
+    macro_rules! function_item { () => {{ fn pick() -> Desk { Desk } pick }}; }
+    fn clone_function_item() { let _ = function_item!().clone(); }
+}
+""".replace("$BLOCK", block)
+    graph = build_graph(
+        tmp_path,
+        {
+            "Cargo.toml": '[package]\nname = "calls"\nversion = "0.1.0"\nedition = "2021"\n',
+            "src/lib.rs": source,
+        },
+    )
+    pairs = call_pairs(graph)
+    assert {callee for caller, callee in pairs if caller == "src/lib.rs:caller.render:Function" and ".show:" in callee} == {
+        f"src/lib.rs:{target}.show:Method"
+    }
+    assert ("src/lib.rs:caller.after:Function", "src/lib.rs:caller.Desk.show:Method") in pairs
+    assert ("src/lib.rs:caller.after:Function", "src/lib.rs:Chair.show:Method") in pairs
+
+
+def test_a_macro_result_keeps_the_possible_call_to_a_derived_trait(tmp_path):
+    graph = build_graph(
+        tmp_path,
+        {
+            "Cargo.toml": '[package]\nname = "callers"\nversion = "0.1.0"\nedition = "2021"\n'
+            '[dependencies]\npaint_derive = { path = "paint_derive" }\n',
+            "paint_derive/Cargo.toml": '[package]\nname = "paint_derive"\nversion = "0.1.0"\nedition = "2021"\n[lib]\nproc-macro = true\n',
+            "paint_derive/src/lib.rs": """
+use proc_macro::TokenStream;
+#[proc_macro_derive(Paint)]
+pub fn derive(_input: TokenStream) -> TokenStream {
+    "impl Paint for Surface {}".parse().unwrap()
+}
+""",
+            "src/lib.rs": """
+use paint_derive::Paint;
+trait Paint { fn paint(&self) {} }
+impl Paint for String {}
+#[derive(Paint)]
+struct Surface;
+macro_rules! surface { () => { Surface }; }
+fn render() { surface!().paint(); }
+""",
+        },
+    )
+    edges = [
+        edge
+        for edge in graph.iter_edges()
+        if edge.source_id == "src/lib.rs:render:Function"
+        and edge.target_id == "src/lib.rs:Paint.paint:Method"
+        and edge.metadata
+        and edge.metadata.get("receiver") == "unknown"
+    ]
+    assert len(edges) == 1
+    assert edges[0].confidence == 0.6
+
+
 def test_macro_lookup_parses_a_definition_file_once_and_keeps_only_each_macro(tmp_path, monkeypatch):
     definitions = "// The definition file contains other source.\n" + "".join(
         f"#[macro_export]\nmacro_rules! {name} {{ () => {{ $crate::Value }}; }}\n" for name in ("first", "second", "third")

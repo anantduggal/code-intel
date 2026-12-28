@@ -42,6 +42,7 @@ from code_intel.graph import KnowledgeGraph, in_order, joined_places
 from code_intel.models import Edge
 from pipeline.languages.rust import (
     _EXTERN_PRELUDE,
+    _TYPE_ITEMS,
     _TYPE_KINDS,
     Borrows,
     Crate,
@@ -723,6 +724,8 @@ class CallTracer:
         self.unplaced: dict[str, set[UnplacedCall]] = defaultdict(set)  # by the name called: the calls with no link (rust_unplaced.py)
         self.made_on = MadeOn()  # and the type of what they are made on
         self.macro_calls: dict[int, tuple[int, bytes]] = {}  # a macro's text that is read again, by its id -> where the call stands
+        # The resolver keys answers by module and import identity. Keep these scopes alive without keeping their syntax trees.
+        self.macro_blocks: list[Module] = []
         self.columns, self.line_starts = Places(b""), [0]  # of the file that is read
         self.read_from: dict[int, tuple[bytes, _Reread]] = {}  # the same text -> the text it is from
         self.in_a_likely = False  # a value whose type is only likely is taken apart: so are the types of its parts
@@ -2011,11 +2014,13 @@ class CallTracer:
                 self.stats["method_unknown_receiver"] += 1
             return unknown
         if recv.kind == "macro_conflict":
-            return _NO_CALL
+            return self._unknown_receiver(node, name, frame) if recv.macro_partial else _NO_CALL
         self.hint_closures(node, recv, name, cache)
         if recv.kind == "function":
             member = self._function_method(recv.definition, name, frame)
-            return (member, "receiver_method", {"callable_impl": True}) if member else _NO_CALL
+            if member is not None:
+                return member, "receiver_method", {"callable_impl": True}
+            return self._unknown_receiver(node, name, frame) if recv.macro_partial else _NO_CALL
         found = self.find_method(recv, name, frame=frame)
         found = self._by_the_arguments(found, node, src, frame, cache)
         if found is None:
@@ -2606,7 +2611,8 @@ class CallTracer:
         else:
             ty = Ty("item", item, args=resolved)
         # `type Id = String` beside `type Id = Uuid` or `struct Id`, each under a `cfg`
-        others = [one for one in item.module.items.get(item.name, ()) if one is not item and one.kind in _TYPE_KINDS]
+        items = item.module.own if item.module.within is not None else item.module.items
+        others = [one for one in items.get(item.name, ()) if one is not item and one.kind in _TYPE_KINDS]
         return _of_several(ty, any((one.kind, one.alias_of) != (item.kind, item.alias_of) for one in others))
 
     def bound_of(self, bounds: list[str], scope: Scope, depth: int) -> Ty:
@@ -2805,7 +2811,7 @@ class CallTracer:
 
     def _function_method(self, function: Item, name: str, frame: Frame) -> Item | None:
         node = self.graph.get_node(function.node_id)
-        if node.metadata.get("unsafe") or node.metadata.get("extern"):
+        if node is None or node.metadata.get("unsafe") or node.metadata.get("extern"):
             return None
         candidates = {}
         for method in self.function_impls.get(len(function.params), ()):
@@ -3692,7 +3698,9 @@ class CallTracer:
         self.macro_identifiers.update(identifiers)
         try:
             ty = self._infer_macro_text(value, written, expanded_frame, depth, at)
-            return Ty("macro_conflict") if ty is not None and ty.either else ty
+            if ty is None:
+                return None
+            return (Ty("macro_conflict") if ty.either else ty).as_partial_macro()
         finally:
             for name in active:
                 del self.macro_fragments[name]
@@ -4020,6 +4028,53 @@ class CallTracer:
         return None
 
     # -- bindings ----------------------------------------------------------------------------------------------------
+    def _macro_block_frame(self, block: Node, kids: list[Node], src: bytes, frame: Frame) -> Frame:
+        """Read the block's item declarations and imports, which have no source locations in the caller."""
+        kinds = {"function_item": "fn", "const_item": "const", "static_item": "static"}
+        declared = [node for node in kids if node.type in _TYPE_ITEMS or node.type in kinds or node.type == "use_declaration"]
+        if not declared:
+            return frame
+
+        scope = frame.scope
+        module = scope.module.inside_block()
+        holds = (block.start_byte, block.end_byte)
+        items: dict[str, list[Item]] = defaultdict(list)
+        imports: list[Use] = []
+        for node in declared:
+            if node.type == "use_declaration":
+                argument = node.child_by_field_name("argument")
+                if argument is not None:
+                    imports.extend(Use(name, path, glob, module, module.file, 0, block=holds)
+                                   for name, path, glob in _flatten_use(argument, src, ()))
+                continue
+            name = node.child_by_field_name("name")
+            if name is None:
+                continue
+            kind = _TYPE_ITEMS[node.type][1] if node.type in _TYPE_ITEMS else kinds[node.type]
+            item = Item(_t(name, src), kind, "", module, holds=holds)
+            said = node.child_by_field_name("return_type" if kind == "fn" else "type")
+            if said is not None:
+                if kind == "alias":
+                    item.alias_of = _t(said, src)
+                elif kind in ("const", "static") or (
+                    kind == "fn" and node.child_by_field_name("type_parameters") is None
+                    and not any(child.type == "function_modifiers" for child in node.children)
+                ):
+                    item.ret = _t(said, src)
+            items[item.name].append(item)
+
+        hidden = {*items, *(use.name for use in imports)}
+        locals_ = {name: held for name, held in scope.locals.items() if name not in hidden}
+        locals_.update({name: tuple(group) for name, group in items.items()})
+        module.own.update({name: list(group) for name, group in locals_.items()})
+        uses = [*imports, *(use for use in frame.uses if use.name not in hidden or use.glob)]
+        module.own_uses.extend(uses)
+        self.macro_blocks.append(module)
+        inner_scope = Scope(module, scope.generics, scope.self_ty, scope.subst, locals_, uses)
+        inner = Frame(frame.caller, frame.item, frame.module, inner_scope, uses, frame.end, frame.parent)
+        inner.env, inner.parts = frame.env, frame.parts
+        return inner
+
     def block_value(self, block, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         """A block's value: its tail expression, read with the block's own lets bound, and unbound after, since the
         tail may name one (``|| { let mut c = dir.command(); c.set(); c }``). ``unsafe { .. }``'s tail is the block it
@@ -4032,12 +4087,15 @@ class CallTracer:
             tail = tail.named_children[0]
         elif tail.type in _STATEMENTS:
             return None
+        if self.expanding and id(src) in self.macro_calls:
+            frame = self._macro_block_frame(block, kids, src, frame)
         saved: dict = {}
-        for let in (c for c in kids[:-1] if c.type == "let_declaration"):
-            self.bind_let(let, src, frame, cache, saved)
-        value = self.infer(tail, src, frame, cache, depth + 1)
-        _restore(frame, saved)
-        return value
+        try:
+            for let in (c for c in kids[:-1] if c.type == "let_declaration"):
+                self.bind_let(let, src, frame, cache, saved)
+            return self.infer(tail, src, frame, cache, depth + 1)
+        finally:
+            _restore(frame, saved)
 
     def bind_let(self, let, src: bytes, frame: Frame, cache, saved: dict | None = None) -> None:
         pat = let.child_by_field_name("pattern")
@@ -4344,8 +4402,6 @@ def _macro_branch_type(branches: list[Ty | None]) -> Ty | None:
         return None
     if any(ty.kind == "macro_conflict" for ty in known) or len({id(ty.item) for ty in known if ty.kind == "item"}) > 1:
         return Ty("macro_conflict")
-    if len(known) != len(branches) or any(ty.macro_partial for ty in known):
-        return known[0].as_partial_macro()
     return known[0]
 
 
@@ -4454,7 +4510,7 @@ def _type_name(ty: Ty | None) -> str | None:
 
 def _is_hidden(ty: Ty | None) -> TypeGuard[Ty]:
     """Whether a macro writes this type, so that nothing here says what else it has than its `impl`s."""
-    return ty is not None and ty.kind == "item" and ty.item is not None and not ty.item.node_id
+    return ty is not None and ty.kind == "item" and ty.item is not None and not ty.item.node_id and ty.item.holds is None
 
 
 def _is_named(written: Ty | None, ty: Ty | None) -> bool:
