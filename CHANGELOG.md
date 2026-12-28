@@ -512,6 +512,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Callers, impact and sites omit discard expressions from the uses of unnamed Go declarations and Rust constants.
+  Go preserves the calls and constant reads inside blank declarations for dead-code analysis.
 - **A review by Codex on a Mac can no longer fail because one of its Git programs is just ending.** macOS refuses to stop a program that is ending: the
   review then ended with an error, or, while another of its Git programs still ran, waited for it: for 16 minutes, after which its answer was lost, or for
   5 seconds after Ctrl-C. A temporary folder could stay behind. A real refusal is still told, once the others have been ended.
