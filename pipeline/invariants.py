@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import SUBCLASS_HOOK, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 
 # "scip": an edge an external compiler-grade index resolved (precise mode, `code-intel build --scip`; code_intel/scip).
@@ -34,7 +34,7 @@ from code_intel.graph import KnowledgeGraph
 # A step that adds a new tier registers it here, or `code-intel check` fails every graph that has one.
 CALL_RESOLUTION_TIERS = frozenset(
     {"same_file", "import_resolved", "receiver_method", "override_dispatch", "global_fuzzy", "scip", "test_client",
-     "request", "unwrap", "constructor_init", "checker", "fixture", "used_on_value", "text_protocol", "click_parameter_conversion"}
+     "request", "unwrap", "constructor_init", "checker", "fixture", "used_on_value", "text_protocol", "click_parameter_conversion", SUBCLASS_HOOK}
 )
 
 # Node kinds that are not tied to a source file.
