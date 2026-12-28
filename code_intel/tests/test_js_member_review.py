@@ -142,6 +142,21 @@ def test_installation_does_not_make_an_edited_call_look_outside_the_diff(tmp_pat
     assert {row["name"] for row in report["outside_callers"]} == {"page"}
 
 
+@pytest.mark.parametrize(
+    "source,use",
+    [
+        ("function run(x) { return x + 1 }\nexports.run = run\n", _USE),
+        ("function run(x) { return x + 1 }\nmodule.exports.run = run\n", _USE),
+        ("const run = (x) => x + 1\nexports.run = run\n", _USE),
+        ("function run(x) { return x + 1 }\nmodule.exports = run\n", _USE.replace("lib.run(1)", "lib(1)")),
+    ],
+)
+@pytest.mark.parametrize("before_text,after_text", [("x + 1", "x + 2"), ("(x)", "(x, y)")])
+def test_commonjs_exporting_a_named_function_is_not_its_caller(tmp_path, source, use, before_text, after_text):
+    _, report = _report(tmp_path, source, source.replace(before_text, after_text), use)
+    assert {row["name"] for row in report["outside_callers"]} == {"page"}
+
+
 @pytest.mark.parametrize("edit", ["default", "rename", "remove", "move"])
 def test_two_commit_changes_to_an_installed_export(tmp_path, edit):
     before = _FORMS["exports"] % {"params": "(x)", "n": 1}

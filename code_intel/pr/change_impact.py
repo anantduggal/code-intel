@@ -199,7 +199,7 @@ def _without_installations(
                     kept = {place[:2] for place in own[key]}
                     places = [place for place in places if place[:2] in kept]
                 own[key] = places
-                if not named:
+                if not places:
                     installed.add(link)
                     continue
         used.add(link)
