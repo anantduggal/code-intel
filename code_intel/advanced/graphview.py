@@ -251,6 +251,7 @@ class MemoryView:
 
     def __init__(self, graph: KnowledgeGraph) -> None:
         self._nodes: dict[str, Node] = {n.id: n for n in graph.iter_nodes()}
+        self._infos: dict[str, NodeInfo] = {}
         best: dict[tuple[str, str, str], Edge] = {}
         for e in graph.iter_edges():
             if e.source_id not in self._nodes or e.target_id not in self._nodes:
@@ -277,9 +278,11 @@ class MemoryView:
         """See :meth:`GraphView.infos`."""
         out = {}
         for i in ids:
-            n = self._nodes.get(i)
-            if n is not None:
-                out[i] = NodeInfo(
+            if (info := self._infos.get(i)) is None:
+                n = self._nodes.get(i)
+                if n is None:
+                    continue
+                info = self._infos[i] = NodeInfo(
                     id=n.id,
                     name=n.name or "",
                     kind=_value(n.kind) or "",
@@ -288,6 +291,7 @@ class MemoryView:
                     end_line=n.end_line,
                     is_test=bool(n.is_test),
                 )
+            out[i] = info
         return out
 
     def _field(self, n: Node, name: str) -> Any:

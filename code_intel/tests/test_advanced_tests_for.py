@@ -925,6 +925,24 @@ def test_mention_groups_scan_the_words_of_a_file_once(monkeypatch: pytest.Monkey
     assert _Mentions(view, source).referrers([counter, dollar]) == [(caller.id, dollar.id)]
 
 
+def test_memory_view_constructs_each_node_info_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    graph = KnowledgeGraph()
+    root = Node("shop.py:shop.py:File", "shop.py", NodeKind.FILE, "shop.py")
+    graph.add_node(root)
+    constructed: Counter[str] = Counter()
+
+    def counted(**fields) -> NodeInfo:
+        constructed[fields["id"]] += 1
+        return NodeInfo(**fields)
+
+    monkeypatch.setattr(graphview, "NodeInfo", counted)
+    view = MemoryView(graph)
+    saved = view.infos([root.id])
+    expected = saved.pop(root.id)
+    assert view.infos([root.id, "missing", root.id]) == {root.id: expected}
+    assert constructed == {root.id: 1}
+
+
 def test_links_that_are_kept_are_given_as_they_were_found(shop_both) -> None:
     """With the kinds of who calls, in the order of the first answer, and whatever was done to that one."""
     _, view, graph, _ = shop_both
