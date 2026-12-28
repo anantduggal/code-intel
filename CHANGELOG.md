@@ -2205,6 +2205,8 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Graph builds and updates skip unused work.** The explorer now finds callers and process names in the graph when asked.
+  New revisions no longer store or inherit `hot_graph.json`. Older graphs remain readable.
 - **`impact` answers sooner about a symbol with many users.** It looks for each name only in the files that have it, and no longer reads pages of
   docs, of which it tells nothing. The answers stay the same but for one case: a second name that only a page of docs gives, `import X as Y`, is not
   looked for in the code any more. `callers` and `sites` still count the lines in docs.
