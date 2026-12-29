@@ -1,0 +1,1 @@
+Rust calls can use explicit type arguments of a function or method to resolve a later call on its result.

@@ -3481,9 +3481,9 @@ class CallTracer:
             return ty
         return self._holder(self.deref_target(ty), callee, depth + 1) or ty
 
-    def ret(self, callee, recv: Ty | None) -> Ty | None:
+    def ret(self, callee, recv: Ty | None, given: dict[str, Ty] | None = None) -> Ty | None:
         """The type a call of ``callee`` returns, read in its impl with ``Self`` and the type parameters the
-        receiver gives; None when the callee declares none."""
+        receiver and explicit call arguments give; None when the callee declares none."""
         if not callee.ret:
             return None
         recv = self._holder(recv, callee)
@@ -3492,6 +3492,13 @@ class CallTracer:
         self_ty = recv if on_item or owner is None or owner.kind == "trait" else Ty("item", owner)
         self_ty = self_ty.as_borrowed(borrows(callee.self_text)) if self_ty is not None else None
         subst = self._receiver_subst(callee, recv)
+        # In impl<A> Input<A>, a method's own T shadows the T of struct Input<T>, even when inferred.
+        if subst:
+            for name in callee.call_slots:
+                if name is not None:
+                    subst.pop(name, None)
+        if given:
+            subst.update(given)
         ty = self.ty_text(callee.ret, Scope(callee.module, callee.generics, self_ty, subst))
         return _of_several(ty, said_twice((one.module, one.ret) for one in self._alike(callee)))
 
@@ -3868,7 +3875,10 @@ class CallTracer:
                 recv = self._path_receiver(fn, src, frame)
             elif (holder := self._holder(recv, callee)) is not None and holder.likely:
                 self.on_a_likely = True
-            result = self.ret(callee, recv)
+            given = None
+            if callee.call_slots and callee.ret:
+                given = self._call_bindings(node, src, frame, callee, (_extra or {}).get("beside", ()))
+            result = self.ret(callee, recv, given)
             definition = self.graph.get_node(callee.node_id)
             return Ty("future", args=(result,)) if definition is not None and definition.is_async else result
         args = node.child_by_field_name("arguments")
@@ -4034,12 +4044,22 @@ class CallTracer:
         it = self.infer(fn.child_by_field_name("value"), src, frame, cache)
         return _collect_into(target, it)
 
-    def turbofish(self, call, src: bytes, frame: Frame) -> Ty | None:
-        fn = call.child_by_field_name("function")
-        if fn is None or fn.type != "generic_function":
+    def _call_bindings(self, call, src: bytes, frame: Frame, callee: Item, beside: Iterable[Item]) -> dict[str, Ty] | None:
+        """Resolve explicit arguments in the caller. A const or inferred argument still occupies its slot."""
+        args = _type_arguments(call)
+        if not args:
             return None
-        targs = fn.child_by_field_name("type_arguments")
-        kids = targs.named_children if targs is not None else []
+        slots = callee.call_slots
+        if any(other.call_slots != slots for other in self._alike(callee)) or any(other.call_slots != slots for other in beside):
+            return None
+        given = {}
+        for name, arg in zip(slots, args):
+            if name is not None and (text := _t(arg, src)) != "_" and (ty := self.ty_text(text, frame.scope)) is not None:
+                given[name] = ty
+        return given
+
+    def turbofish(self, call, src: bytes, frame: Frame) -> Ty | None:
+        kids = _type_arguments(call)
         return self.ty_text(_t(kids[0], src), frame.scope) if kids else None
 
     def hint_from_signature(self, call, callee, recv: Ty | None, cache) -> None:
@@ -4753,6 +4773,12 @@ def _by_place(parts, size: int | None) -> list[tuple]:
 def _first_arg(args):
     """A call's first argument, or None."""
     return args.named_children[0] if args is not None and args.named_children else None
+
+
+def _type_arguments(call):
+    fn = call.child_by_field_name("function")
+    args = fn.child_by_field_name("type_arguments") if fn is not None and fn.type == "generic_function" else None
+    return [arg for arg in args.named_children if arg.type not in ("lifetime", "line_comment", "block_comment")] if args is not None else []
 
 
 def _callee_of(call):

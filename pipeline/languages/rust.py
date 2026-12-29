@@ -203,6 +203,7 @@ class Item(metaclass=Sealed):
     gates: tuple[str, ...] = ()  # the `cfg`s of its attributes
     # signature data for call resolution (L3); type texts are resolved in `module`
     ret: str | None = None  # return type text
+    call_slots: tuple[str | None, ...] = ()  # own type parameters in declaration order, None for a const slot
     params: list[tuple[str | None, str | None]] = field(default_factory=list)  # (binding name, type text)
     generics: dict[str, list[str]] = field(default_factory=dict)  # type parameter -> bound texts (impl + own)
     fields: dict[str, str] = field(default_factory=dict)  # structs: field (or tuple index) -> type text
@@ -2604,7 +2605,7 @@ class _Emitter:
             return None
         return _segs(ty, self.src)
 
-    def _generics(self, decl) -> dict[str, list[str]]:
+    def _generics(self, decl, slots: list[str | None] | None = None) -> dict[str, list[str]]:
         """Type parameters with their bounds, from ``<T: A + B>`` and ``where T: C``, and const parameters, which have none."""
         out: dict[str, list[str]] = {}
         tps = decl.child_by_field_name("type_parameters")
@@ -2613,6 +2614,8 @@ class _Emitter:
                 name = tp.child_by_field_name("name") or tp.child_by_field_name("left")
                 if name is None:
                     continue
+                if slots is not None:
+                    slots.append(None if tp.type == "const_parameter" else self.t(name))
                 bounds = tp.child_by_field_name("bounds")
                 out[self.t(name)] = [self.t(b) for b in bounds.named_children] if bounds is not None else []
         where = next((c for c in decl.named_children if c.type == "where_clause"), None)
@@ -2625,7 +2628,9 @@ class _Emitter:
     def _signature(self, decl, item: Item, outer: dict[str, list[str]]) -> None:
         ret = decl.child_by_field_name("return_type")
         item.ret = self.t(ret) if ret is not None else None
-        item.generics = {**outer, **self._generics(decl)}
+        slots: list[str | None] = []
+        item.generics = {**outer, **self._generics(decl, slots)}
+        item.call_slots = tuple(slots)
         params = decl.child_by_field_name("parameters")
         for prm in (params.named_children if params is not None else []):
             if prm.type == "self_parameter":
