@@ -263,6 +263,8 @@ def parse_ts_repo(
     graph: KnowledgeGraph,
     frontend_root: Path,
     changed_files: set[str] | None = None,
+    *,
+    with_file_uses: bool = True,
 ) -> tuple[KnowledgeGraph, SymbolTable]:
     """Parse all TypeScript files in the graph and extract symbol nodes.
 
@@ -277,6 +279,7 @@ def parse_ts_repo(
         frontend_root: Absolute path to the Frontend repository root.
         changed_files: When provided, only parse files in this set (incremental mode).
             When None, parse all files (full build, backward compatible).
+        with_file_uses: Include the file surface and reads of names for graph consumers.
 
     Returns:
         Tuple of (enriched KnowledgeGraph, SymbolTable).
@@ -299,19 +302,21 @@ def parse_ts_repo(
         source, tree = parsed.source, parsed.tree
 
         found = found_in(tree, member_writes=True, typed=parsed.typed)
-        _update_file_metadata(node, tree, source, found, component=parsed.code is not None)
+        _update_file_metadata(node, tree, source, found, component=parsed.code is not None, with_file_uses=with_file_uses)
         symbol_nodes, defines_edges = _extract_ts_symbols(tree, source, file_path, found, typed=parsed.typed)
         _of_a_program(file_path, symbol_nodes)
-        own: dict[str, bool] = {}
-        for sym_node in symbol_nodes:
-            own[sym_node.name] = own.get(sym_node.name, False) or sym_node.id != f"{file_path}:{sym_node.name}:{sym_node.kind}"
-        kinds: dict[str, set[str]] = defaultdict(set)
-        for sym_node in symbol_nodes:
-            kinds[sym_node.name].add(sym_node.kind)
         if parsed.code is not None:  # to whoever imports the file it is its component
             node.metadata = {**(node.metadata or {}), GIVES_DEFAULT: True}
-        reads, idle = names_read(tree, source, own, found, kinds)
-        facts = {"name_reads": reads, IDLE_LINES: idle, "shared_lines": shared_lines(tree.root_node), "script": parsed.code is None and is_script(tree.root_node)}
+        facts: dict[str, object] = {"shared_lines": shared_lines(tree.root_node), "script": parsed.code is None and is_script(tree.root_node)}
+        if with_file_uses:
+            own: dict[str, bool] = {}
+            for sym_node in symbol_nodes:
+                own[sym_node.name] = own.get(sym_node.name, False) or sym_node.id != f"{file_path}:{sym_node.name}:{sym_node.kind}"
+            kinds: dict[str, set[str]] = defaultdict(set)
+            for sym_node in symbol_nodes:
+                kinds[sym_node.name].add(sym_node.kind)
+            reads, idle = names_read(tree, source, own, found, kinds)
+            facts = {"name_reads": reads, IDLE_LINES: idle, **facts}
         kept = {key: held for key, held in (node.metadata or {}).items() if key not in facts}
         node.metadata = {**kept, **{key: held for key, held in facts.items() if held or key == "name_reads"}}
         for field in _of_a_program(file_path, fields_of(tree, source, file_path, symbol_nodes, typed=parsed.typed)):
@@ -373,17 +378,18 @@ def _of_a_program(file_path: str, symbols: Iterable[Node]) -> list[Node]:
     return found
 
 
-def _update_file_metadata(node: Node, tree: Tree, source: bytes, found: _Found, *, component: bool) -> None:
+def _update_file_metadata(node: Node, tree: Tree, source: bytes, found: _Found, *, component: bool, with_file_uses: bool) -> None:
     # Valid declarations around a syntax error remain useful. Keep them and
     # expose the partial parse to callers that check the file's completeness.
     if tree.root_node.has_error:
         node.metadata = {**(node.metadata or {}), "parse_error": True}
     if any(_default_of(child) is not None for child in tree.root_node.children):
         node.metadata = {**(node.metadata or {}), GIVES_DEFAULT: True}
-    node.metadata = {**(node.metadata or {}), "shown": ts_shown.digest(tree, source, component=component)}
+    if with_file_uses:
+        node.metadata = {**(node.metadata or {}), "shown": ts_shown.digest(tree, source, component=component)}
     imports = _extract_imports(tree, source, found)
     if imports:
-        node.metadata["imports"] = imports
+        node.metadata = {**(node.metadata or {}), "imports": imports}
 
 
 #: On a File that has a default export

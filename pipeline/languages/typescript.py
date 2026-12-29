@@ -78,7 +78,7 @@ class TypeScriptPlugin(BaseLanguagePlugin):
         from pipeline.ts_parser import parse_ts_repo
 
         ctx.log("Parsing TypeScript files...")
-        graph, own = parse_ts_repo(graph, ctx.root)
+        graph, own = parse_ts_repo(graph, ctx.root, with_file_uses=ctx.with_file_uses)
         symtab.merge(own)
         ctx.log(f"Parsed {graph.node_count} total nodes (including TS)")
         return graph

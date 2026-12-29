@@ -120,8 +120,8 @@ def touched_symbols(repo: Path, diff: Diff) -> Touched:
     never added: nothing says they are new."""
     scratch = ScratchDir.create()
     try:
-        base = _side(repo, diff.base, [f.old_path for f in diff.files if f.old_path], scratch.path / "base")
-        head = _side(repo, diff.head, [f.new_path for f in diff.files if f.new_path], scratch.path / "head")
+        base = _side(repo, diff.base, [f.old_path for f in diff.files if f.old_path], scratch.path / "base", with_file_uses=False)
+        head = _side(repo, diff.head, [f.new_path for f in diff.files if f.new_path], scratch.path / "head", with_file_uses=False)
         unread = coverage(diff, base, head)
         had, has = _variables(base), _variables(head)
         sides, go = Sides(repo, diff), GoTypes(repo, diff)
@@ -628,7 +628,9 @@ def _place(n: Node) -> str:
     return f":{qual_of(n.id)}:{kind}"
 
 
-def _side(repo: Path, sha: str, paths: list[str], root: Path, read: Callable[[str], bytes | None] | None = None) -> Index:
+def _side(
+    repo: Path, sha: str, paths: list[str], root: Path, read: Callable[[str], bytes | None] | None = None, *, with_file_uses: bool = True
+) -> Index:
     """One side of the changed files, parsed: the working tree where it is, and copied under *root* a commit's files, or those of a
     working tree where the user hides changes from git."""
     listed = WorkingFiles(())
@@ -637,7 +639,7 @@ def _side(repo: Path, sha: str, paths: list[str], root: Path, read: Callable[[st
         files = [p for p in paths if (repo / p).is_file() and p not in gone]
         listed = WorkingFiles(files, hidden_files(repo))
         if all(listed.is_hidden(repo, p) is None for p in files):  # a link can lead to a hidden one
-            return Index.of(Snapshot(sha, sha, repo, parsed_files(repo, files), files))
+            return Index.of(Snapshot(sha, sha, repo, parsed_files(repo, files, with_file_uses=with_file_uses), files))
     files = []
     root.mkdir()
     for path in paths:
@@ -650,13 +652,18 @@ def _side(repo: Path, sha: str, paths: list[str], root: Path, read: Callable[[st
             target.write_bytes(source)
             files.append(path)
     copied = repo if sha == WORKTREE else None
-    return Index.of(Snapshot(sha, sha, root, parsed_files(root, files), files, copied=copied, hidden=listed.hidden))
+    return Index.of(
+        Snapshot(sha, sha, root, parsed_files(root, files, with_file_uses=with_file_uses), files, copied=copied, hidden=listed.hidden)
+    )
 
 
 @with_parse_session
-def parsed_files(root: Path, files: list[str]) -> KnowledgeGraph:
+def parsed_files(root: Path, files: list[str], *, with_file_uses: bool = True) -> KnowledgeGraph:
     """The symbols of *files*, with the ids a build of the whole repository gives them."""
     ts, plans = _plans(root, files)
+    if not with_file_uses:  # The two sides compare declarations and fields, never the file's uses of names.
+        for plan in plans:
+            plan.ctx.with_file_uses = False
     return ts.build_languages([replace(p, plugins=[_ParseOnly(plugin) for plugin in p.plugins]) for p in plans]).graph
 
 
