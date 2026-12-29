@@ -183,6 +183,32 @@ def test_an_update_finds_new_macro_names_through_reexports(tmp_path: Path) -> No
     assert not stored_db_diff(updated, fresh)
 
 
+def test_an_update_retraces_a_derive_whose_function_gains_a_cfg_twin(tmp_path: Path) -> None:
+    repo = Repo(tmp_path / "repo")
+    macros = MACROS.replace("#[proc_macro_derive(Show", "#[cfg(not(test))]\n#[proc_macro_derive(Show")
+    files = {
+        **FILES,
+        "macros/src/lib.rs": macros,
+        "app/src/lib.rs": "pub mod model;\n",
+        "app/src/model.rs": "#[derive(two::Show)]\npub struct Model;\n",
+    }
+    for path, text in files.items():
+        repo.write(path, text)
+    repo.commit("one function implements the derive")
+    updated, fresh = tmp_path / "updated/graph.db", tmp_path / "fresh/graph.db"
+    build(repo.path, updated, incremental=False)
+    assert _users(load(updated))["app/src/model.rs"] == [("Model", "derive_show", 1)]
+
+    repo.write("macros/src/lib.rs", macros + "\n#[cfg(test)]\nfn derive_show() {}\n")
+    repo.commit("add a function of the same name under a different cfg")
+    output = build(repo.path, updated, incremental=True)
+    assert "files read, the links of the others taken over" in output
+    before = load(updated)
+    assert set(_users(before)["app/src/model.rs"]) == {("Model", "derive_show", 1), ("Model", "derive_show#2", 1)}
+    build(repo.path, fresh, incremental=False)
+    assert not stored_db_diff(updated, fresh)
+
+
 @pytest.mark.skipif(shutil.which("cargo") is None, reason="needs cargo")
 def test_cargo_takes_the_workspace(tmp_path: Path) -> None:
     root = write_repo(tmp_path / "repo", FILES)

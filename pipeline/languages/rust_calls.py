@@ -1442,6 +1442,7 @@ class CallTracer:
         target = _macro_of(self.res.resolve(use.module, ("", *segs) if use.path.startswith("::") else segs, macro="#"))
         if target is None:
             return
+        self.st.reads.now.add((of_a_module(target.module.real), target.name))  # edge() also looks up the function's cfg twins
         user = use.on if isinstance(use.on, str) else None
         if user is None:
             of = self.res.resolve(use.module, use.on, ns="type") if use.on else None
