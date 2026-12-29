@@ -1246,3 +1246,26 @@ def test_tests_only_scope_deletion_prompt(committed_repo, monkeypatch, capsys, t
     lead = seen["prompts"][0].split("## LEADS")[-1]
     assert "price.py:b2" in lead and '"quote"' in lead and '"issue":' not in lead
     assert result["issues"][0]["side"] == "LEFT"
+
+
+def test_tests_only_scope_lists_every_changed_item_before_the_verdict(changed_shop, monkeypatch, capsys, tmp_path):  # noqa: F811
+    words = tmp_path / "pr.md"
+    for text, why, holds in (
+        ("Only tests and cart logic changed.", "The list includes cart logic, which covers the new exception.", False),
+        ("Only tests for carts and tests for orders changed.", "Both items are tests but the cart now raises.", True),
+        (
+            "This patch only changes tests because carts can be empty.",
+            "Only tests changed according to the author. The reason names no other edit.",
+            True,
+        ),
+    ):
+        words.write_text(text)
+        row = {"n": 1, "quote": text, "why": why, "at": "shop/cart.py:12", "code": "raise ValueError('empty')", "holds": holds}
+        ask, seen = _model(json.dumps({"issues": [], "leads": [row]}))
+        result = _run(changed_shop, monkeypatch, capsys, ask, "--says", str(words), "--source=pr.md")
+        lead = seen["prompts"][0].split("## LEADS")[-1]
+        assert "every item" in lead and "whole list" in lead
+        lead = lead.split("For the description lead,")[1]
+        assert lead.index('"quote"') < lead.index('"why"') < lead.index('"holds"')
+        assert [answer["holds"] for answer in result["leads"]] == [holds]
+        assert bool(result["issues"]) == holds

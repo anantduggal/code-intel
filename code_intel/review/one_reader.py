@@ -212,9 +212,10 @@ def _question(ctx: Context | None, text: str, leads: Sequence[Lead], missing: Co
         questions += f"{len(leads)}. {scope.what}\n"
         answers += (
             f' For the description lead, include this row in "leads" for either verdict, without a separate issue or found call: '
-            f'{{"n": {len(leads)}, "holds": <true only for a contradiction, otherwise false>, '
-            '"quote": "<complete sentence verbatim from the description>", "why": "<what the restriction applies to and how the code bears on it>", '
-            '"at": "<file:line for added or file:bLINE for removed>", "code": "<exact changed non-test operation>"}.'
+            f'{{"n": {len(leads)}, "quote": "<complete sentence verbatim from the description>", '
+            '"why": "<name every item the author says changed, explain what only covers, then compare with the cited operation>", '
+            '"at": "<file:line for added or file:bLINE for removed>", "code": "<exact changed non-test operation>", '
+            '"holds": <true only if the author limits the entire patch to tests and the cited operation contradicts that limit, otherwise false>}.'
         )
     asked = text + LOOK.format(
         most=graph_tools.MOST_AT_ONCE,
@@ -510,7 +511,9 @@ def _asked(
             where = ", ".join(f"{p}:{'' if ctx.added_by_file.get(p) else 'b'}{line}" for p, line in places[:PLACES])
             leads.append(
                 _Scope(
-                    "Does the author say this entire patch changes only tests? Check the description in context. "
+                    "Does the author say this entire patch changes only tests? Read the whole list governed by ‘only’. "
+                    "If it includes anything besides tests, answer false even if the code differs from the description in another way. "
+                    "Several kinds of tests still count as tests. A reason for changing them is not another edit. "
                     "A purpose, a denial or a test title alone does not say so. Check the changes outside tests at " + where,
                     places,
                 )
