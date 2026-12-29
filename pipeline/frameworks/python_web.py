@@ -177,12 +177,9 @@ class _RouterFramework(BaseFrameworkPlugin):
         fixture = next((one for one in ctx.fixtures_of(node.id) if one.name == name), None) if node is not None else None
         if fixture is not None:
             return self._returned(ctx, fixture, steps - 1)
-        found: list[Found | None] = []
-        for caller, lines in ctx.calls_to(node.id).items() if node is not None else ():
-            for line, by_place, by_name in ctx.note(caller, pynotes.handed).get(function.rpartition(".")[2], ()):
-                given = by_name.get(name) or (by_place[place] if place < len(by_place) else None)
-                if line in lines:
-                    found.append(self._object_for(ctx, caller, given, steps - 1) if given else None)
+        calls = ctx.calls_to(node.id) if node is not None else {}
+        found = [self._object_for(ctx, caller, given, steps - 1) if given else None
+                 for caller, _, given in router_arguments(ctx, calls, function, name, place)]
         return _one_of((file, name), found)
 
     # -- mounts --------------------------------------------------------------------------------------------
@@ -284,6 +281,14 @@ def _one_of(name: tuple[str, str], found: Iterable[Found | None]) -> Found | Non
     if len(objects) == 1:
         return known[0]
     return (name, RouterObj("app", "?", "")) if all(obj.kind == "app" and not obj.dynamic for obj in objects.values()) else None
+
+
+def router_arguments(ctx: FrameworkCtx, calls: Mapping[str, set[int]], function: str, name: str, place: int) -> Iterable[tuple[str, int, str | None]]:
+    """The argument passed to one parameter at each known call to a router helper."""
+    for caller, lines in calls.items():
+        for line, by_place, by_name in ctx.note(caller, pynotes.handed).get(function.rpartition(".")[2], ()):
+            if line in lines:
+                yield caller, line, by_name.get(name) or (by_place[place] if place < len(by_place) else None)
 
 
 class FastAPIPlugin(_RouterFramework):

@@ -26,6 +26,7 @@ from pipeline import repo_files
 from pipeline.frameworks import EndpointHit, FrameworkPlugin, load_frameworks
 from pipeline.frameworks.click_parameters import link_click_parameters
 from pipeline.frameworks.context import FileCache, FrameworkCtx, PreviousNotes
+from pipeline.frameworks.flask_references import link_flask_references
 from pipeline.frameworks.test_clients import link_test_clients
 from pipeline.frameworks.wrapped_calls import link_wrapped_calls
 from pipeline.parse_cache import let_go_of_typescript
@@ -156,6 +157,7 @@ def detect_framework_endpoints(
     _note_path_texts(graph, path_texts)
     t0 = time.perf_counter()
     linked = link_test_clients(graph, ctx)  # tests that request a route reach its handler
+    linked += link_flask_references(graph, ctx, hits)
     linked += link_wrapped_calls(graph, ctx)  # and those that call it past its decorators
     linked += link_click_parameters(graph, ctx)
     ctx.keep_notes()

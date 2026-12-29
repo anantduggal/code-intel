@@ -1,0 +1,1 @@
+Resolve URL builders in nested lexical scopes while attributing references to their enclosing graph symbols.

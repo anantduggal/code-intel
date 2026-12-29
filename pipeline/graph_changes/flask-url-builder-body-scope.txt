@@ -1,0 +1,1 @@
+Resolve Flask URL builders only in scopes whose function or lambda body contains the use.

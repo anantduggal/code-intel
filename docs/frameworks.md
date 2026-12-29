@@ -47,6 +47,11 @@ plug-ins (`pipeline/frameworks/`) add two kinds of facts to the graph:
 
   So `callers` of a handler and `tests-for` of it name these tests. Every build replaces both kinds of edge.
 
+- **Flask URL references.** A call to an imported Flask `url_for` with a literal endpoint name can appear under references in
+  `callers` of the view. The call must be inside a view. Every known registration of that view must resolve the
+  endpoint to the same target. An unread blueprint registration makes the reference possible. Hooks and standalone helpers
+  are excluded. Blueprint views can use relative names like `.index`. Building a URL leaves the direct call count and `tests-for` unchanged.
+
 Why it works this way, and what lost: [decision 0065](decisions/0065-framework-plugins.md).
 
 Rules that match base classes and names run only when the repository uses the plug-in's packages. A base class

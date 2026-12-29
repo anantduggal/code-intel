@@ -475,12 +475,20 @@ class FrameworkCtx:
         outside may have a reader of the same name."""
         asked, reader = self._asked[graph_path], _reader_name(read)
         if reader not in asked:
-            kept = self.noted(graph_path).get(FRAMEWORK_NOTES, {})
+            metadata = self.noted(graph_path)
+            kept = metadata.get(FRAMEWORK_NOTES, {})
             if reader in kept:
                 asked[reader] = kept[reader]
             else:
                 tree = partial(self.tree, graph_path, "python")
-                asked[reader] = read(PyFile(graph_path, self.source(graph_path) or b"", lambda: t.root_node if (t := tree()) else None))
+                asked[reader] = read(
+                    PyFile(
+                        graph_path,
+                        self.source(graph_path) or b"",
+                        lambda: t.root_node if (t := tree()) else None,
+                        metadata.get("py_imports", ()),
+                    )
+                )
         return asked[reader]
 
     def replace_notes(self, path: str, reader: str) -> tuple[Mapping[str, str], dict[str, str]]:
