@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 from code_intel.constants import MAY_RUN, EdgeType
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph import KnowledgeGraph, places_of
 from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph, write_repo
 from pipeline.call_tracer import trace_calls
@@ -67,7 +67,14 @@ def test_our_rules_go_on_where_it_is_silent_or_names_no_symbol(tmp_path):
 
 def test_a_parameter_is_not_the_function_on_its_line(tmp_path):
     app = "def use(f): f(); use(f)\n"
-    assert _calls(tmp_path / "repo", Answers({("app.py", 1, 12): [Declaration("app.py", 1, 8)]}), app) == {}
+    root = tmp_path / "repo"
+    graph = build_python_graph(root, {"app.py": app}, dead_code=False)
+    graph.remove_edges(list(graph.get_edges(edge_type=EdgeType.CALLS)))
+    answers = Answers({("app.py", 1, 12): [Declaration("app.py", 1, 8)]})
+    trace_calls(graph, SymbolTable(), root, answers=answers)
+    use = "app.py:use:Function"
+    calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id=use)
+    assert [(edge.target_id, places_of(edge.metadata)) for edge in calls] == [(use, [[1, 17]])]
 
 
 def test_a_method_that_calls_itself_keeps_its_link(tmp_path):
