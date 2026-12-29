@@ -109,6 +109,36 @@ def test_nested_self_proof_respects_the_scope_of_a_same_named_import(tmp_path: P
     assert edge is not None and edge.confidence == 1.0 and edge.metadata["call_line"] == 9
 
 
+def test_nested_global_uses_the_module_binding_and_nonlocal_can_recurse(tmp_path: Path) -> None:
+    source = (
+        "def walk(n):\n"
+        "    global walk\n"
+        "    return walk(n - 1) if n else 42\n"
+        "def module_name():\n"
+        "    def walk(n):\n"
+        "        global walk\n"
+        "        return walk(n - 1) if n else 5\n"
+        "    return walk\n"
+        "def closure_name():\n"
+        "    def walk(n):\n"
+        "        nonlocal walk\n"
+        "        return walk(n - 1) if n else 0\n"
+        "    return walk\n"
+    )
+    namespace = {}
+    exec(compile(source, "fixture.py", "exec"), namespace)
+    assert namespace["module_name"]()(3) == 42
+    assert namespace["closure_name"]()(3) == 0
+    assert namespace["walk"](3) == 42
+    graph = build_python_graph(tmp_path, {TREE: source}, dead_code=False)
+    redirected = f"{TREE}:module_name.walk:Function"
+    assert call_edge(graph, redirected, redirected) is None
+    for name in ("walk", "closure_name.walk"):
+        own = f"{TREE}:{name}:Function"
+        edge = call_edge(graph, own, own)
+        assert edge is not None and edge.confidence == 1.0
+
+
 def test_module_rebinding_is_not_certain_recursion(tmp_path: Path) -> None:
     graph = build_python_graph(
         tmp_path,

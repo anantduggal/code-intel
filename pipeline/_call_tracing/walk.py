@@ -233,10 +233,13 @@ def _recursive_binding(
     definition = definitions.get((fn.start_line, fn.name)) if fn.start_line is not None else None
     if definition is None:
         return None
-    own = definition.child_by_field_name("body")
-    if own is not None and any(node.type in _IMPORTS for node in _binding_sites(own, reads, scopes).get(fn.name, ())):
-        return None
     owner = _around(definition)
+    own = definition.child_by_field_name("body")
+    if own is not None and any(
+        node.type in _IMPORTS or (owner is not None and node.type == "global_statement")
+        for node in _binding_sites(own, reads, scopes).get(fn.name, ())
+    ):
+        return None
     body = owner.child_by_field_name("body") if owner is not None else root
     if body is None:
         return None
