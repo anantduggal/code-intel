@@ -1,0 +1,1 @@
+Rebuild graphs that could lose Python files under frontend/ or count their calls a second time as TypeScript.

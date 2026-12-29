@@ -34,7 +34,7 @@ from code_intel.profiling import no_op, stage
 from code_intel.skills.words import Directory, move_words, renew
 from pipeline import checker, py_shown, ts_shown
 from pipeline.api_client_mapper import match_api_calls, unlink_requests
-from pipeline.build import RepoPlan, language_phases, legacy_plans
+from pipeline.build import RepoPlan, language_phases, legacy_plans, merge_walk
 from pipeline.call_tracer import is_fuzzy, trace_calls
 from pipeline.community import detect_communities
 from pipeline.coupling import BuildHistory, detect_coupling
@@ -85,7 +85,7 @@ from pipeline.source import leaving, read_source, read_source_text
 from pipeline.structure_sync import sync_file_structure
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import is_ts, walk_ts_repo
-from pipeline.ts_files import frontend_files
+from pipeline.ts_files import frontend_files, ts_mount
 from pipeline.ts_import_resolver import (
     imports_that_move,
     passes_everything_on,
@@ -95,7 +95,7 @@ from pipeline.ts_import_resolver import (
     unknown_packages,
 )
 from pipeline.ts_parser import parse_file, parse_ts_repo, read_symbols
-from pipeline.ts_real_paths import ts_alone, ts_file_paths
+from pipeline.ts_real_paths import skeleton_at_real_paths, ts_alone, ts_file_paths
 from pipeline.type_analyzer import analyze_types
 from search.bm25 import build_bm25_index
 from search.build import default_source_roots, write_search_indexes, write_source_roots
@@ -206,11 +206,6 @@ class _Changes:
     @property
     def count(self) -> int:
         return len(self.paths)
-
-
-def in_backend_tree(path: str) -> bool:
-    """True for paths of the main repo; the sibling frontend tree lives under ``frontend/``."""
-    return path != "frontend" and not path.startswith("frontend/")
 
 
 # ── the refresh ──────────────────────────────────────────────────────────────────────────────────────────────────
@@ -377,7 +372,11 @@ def _update_sources(
     ts_root = repo_path if ts_real_paths else frontend_root
     if ts_root and (changes.ts_settings or not changes.fe.is_empty):
         stage("walk")
-        ts_walk = walk_ts_repo(ts_root, **scan.walk_kwargs("fe", ts_root), counted=_counted(work) if ts_real_paths else None)
+        ts_walk = walk_ts_repo(
+            ts_root,
+            **scan.walk_kwargs("fe", ts_root),
+            counted=_counted(work) if ts_real_paths else _frontend_counts(work.graph, _counted(work)),
+        )
         moved, asked = _moved_imports(work.graph, changes, ts_walk, ts_root, ts_real_paths)
         typescript = _ts_importers(work.graph, changes, moved, ts_root if ts_real_paths else None)
         typescript = replace(typescript, importers=typescript.importers | asked - changes.fe_paths)
@@ -1002,7 +1001,7 @@ def _reparse(
 ) -> None:
     """Update the file skeleton and parse only files whose definitions were invalidated."""
     # Also without a changed source file: the sizes of the other files change too.
-    walk = _resync_structure(work, changes, repo_path, scan, log, disabled, ts_real_paths, ts_walk if ts_real_paths else None)
+    walk = _resync_structure(work, changes, repo_path, frontend_root, scan, log, disabled, ts_real_paths, ts_walk)
     if changes.whole.files:
         _redo_whole(work, changes.whole, before, walk, repo_path, scan, log, disabled)
     if not changes.be.is_empty:
@@ -1011,31 +1010,43 @@ def _reparse(
         work.graph, symbols = parse_repo(work.graph, repo_path, changed_files=python)
         work.symbols.merge(symbols)
     if ts_walk is not None and frontend_root:
-        _reparse_frontend(work, changes, cascade, frontend_root, ts_walk, log)
+        _reparse_frontend(work, changes, cascade, frontend_root, log)
 
 
 def _resync_structure(
     work: SourceState,
     changes: _Changes,
     repo_path: Path,
+    frontend_root: Path | None,
     scan: ScanContext,
     log: Log,
     disabled: AbstractSet[str],
-    ts_real_paths: bool = False,
-    ts_walk: KnowledgeGraph | None = None,
+    ts_real_paths: bool,
+    ts_walk: KnowledgeGraph | None,
 ) -> KnowledgeGraph:
-    """Returns the root repository's walk, as a full build has it before its language phases."""
+    """Reconcile once, after both walks. A real frontend/ folder and the TS mount can share folder nodes and links."""
     log("Refreshing tracked files and folders...")
     stage("walk")
     counted = _counted(work)
-    root_walk = _root_walk(repo_path, scan, disabled, counted)  # the enabled plug-ins' files, as a full build walks
-    fresh_walk, covered = _root_skeleton(root_walk, repo_path, scan, counted, ts_real_paths, ts_walk)
+    plan, *frontend = legacy_plans(repo_path, frontend_root, load_plugins(), disabled=set(disabled), scan=scan)
+    language = language_of(repo_path, plan.plugins)
+    root_walk = walk_repo(repo_path, extensions=plan.walk_extensions, counted=counted, language=language, **plan.ctx.walk_kwargs())
+    fresh_walk = root_walk
+    if ts_real_paths:
+        if ts_walk is None:
+            ts_walk = walk_ts_repo(repo_path, **scan.walk_kwargs("fe", repo_path), counted=counted)
+        fresh_walk = skeleton_at_real_paths(root_walk, ts_walk)
+    elif frontend:
+        ctx = frontend[0].ctx
+        if ts_walk is None:
+            ts_walk = walk_ts_repo(ctx.root, **ctx.walk_kwargs(), counted=_frontend_counts(work.graph, counted))
+        merge_walk(fresh_walk, ts_walk)
     fresh_walk.remove_nodes({node.id for node in fresh_walk.iter_nodes() if node.file_path in changes.left})
     for node in fresh_walk.iter_nodes():
         if node.file_path in changes.be_paths:
             work.graph.add_node(node)
     # Folder/File skeleton: rebuild from the walk (new folders, deleted files, non-source files).
-    sync_stats = sync_file_structure(work.graph, fresh_walk, in_scope=lambda path: covered(path) and path not in changes.left)
+    sync_stats = sync_file_structure(work.graph, fresh_walk, in_scope=lambda path: path not in changes.left)
     log(f"File structure synced: {sync_stats}")
     return root_walk
 
@@ -1096,36 +1107,16 @@ def _counted(work: SourceState) -> dict[str, tuple[int, int]]:
     }
 
 
-def _root_skeleton(
-    walk: KnowledgeGraph,
-    repo_path: Path,
-    scan: ScanContext,
-    counted: Mapping[str, tuple[int, int]],
-    ts_real_paths: bool,
-    ts_walk: KnowledgeGraph | None,
-) -> tuple[KnowledgeGraph, Callable[[str], bool]]:
-    """The File/Folder skeleton for the root repository's ``walk``, and the part of the graph it covers: all but a ``--frontend`` tree, or,
-    when the graph holds the root's own TS/JS at real paths, all of it (that TS/JS walked, unless ``ts_walk`` is that already, and
-    moved there too)."""
-    if not ts_real_paths:
-        return walk, in_backend_tree
-    from pipeline.ts_real_paths import skeleton_at_real_paths
-
-    if ts_walk is None:
-        ts_walk = walk_ts_repo(repo_path, **scan.walk_kwargs("fe", repo_path), counted=counted)
-    return skeleton_at_real_paths(walk, ts_walk), lambda _path: True
+def _frontend_counts(graph: KnowledgeGraph, counted: Mapping[str, tuple[int, int]]) -> dict[str, tuple[int, int]]:
+    """Verified sizes and line counts of the mounted TS/JS files, relative to the directory the walker reads."""
+    mount = ts_mount(graph)
+    return {
+        node.file_path.removeprefix(mount): counted[node.file_path] for node in frontend_files(graph, None) if node.file_path in counted
+    }
 
 
-def _root_walk(repo_path: Path, scan: ScanContext, disabled: AbstractSet[str], counted: Mapping[str, tuple[int, int]]) -> KnowledgeGraph:
-    """The root skeleton with the files of every enabled plug-in, as a full build walks it: a Python edit must not
-    drop the files another language owns."""
-    plan = legacy_plans(repo_path, None, load_plugins(), disabled=set(disabled), scan=scan)[0]
-    language = language_of(repo_path, plan.plugins)
-    return walk_repo(repo_path, extensions=plan.walk_extensions, counted=counted, language=language, **scan.walk_kwargs("be", repo_path))
-
-
-def _frontend_reprocess(changes: _Changes, cascade: set[str]) -> set[str]:
-    return (changes.fe_paths | {f for f in cascade if f.startswith("frontend/")}) - set(changes.fe.removed)
+def _frontend_reprocess(changes: _Changes, cascade: set[str], graph: KnowledgeGraph) -> set[str]:
+    return {node.file_path for node in frontend_files(graph, changes.fe_paths | cascade)}
 
 
 def _reparse_frontend(
@@ -1133,16 +1124,11 @@ def _reparse_frontend(
     changes: _Changes,
     cascade: set[str],
     frontend_root: Path,
-    ts_walk: KnowledgeGraph,
     log: Log,
 ) -> None:
     log("Re-parsing changed TypeScript files...")
-    files = _frontend_reprocess(changes, cascade)
     graph = work.graph
-    for node in ts_walk.iter_nodes():
-        if node.file_path in changes.fe_paths:
-            graph.add_node(node)
-    sync_file_structure(graph, ts_walk, in_scope=lambda path: not in_backend_tree(path))
+    files = _frontend_reprocess(changes, cascade, graph)
     stage("parse")
     _forget_symbols(graph, files)
     work.graph, symbols = parse_ts_repo(graph, frontend_root, changed_files=files)
@@ -1247,7 +1233,7 @@ def _reresolve(
         work.graph = collect_name_reads(work.graph, repo_path, changed_files=python)
     if (changes.ts_settings or not changes.fe.is_empty) and frontend_root:
         log("Re-resolving TypeScript imports and calls...")
-        typescript = _frontend_reprocess(changes, cascade)
+        typescript = _frontend_reprocess(changes, cascade, work.graph)
         stage("resolve_imports")
         work.graph = resolve_ts_imports(work.graph, work.symbols, frontend_root, changed_files=typescript)
         stage("ts_trace_calls")  # its own mark, so --profile shows the tracer's cost apart from Python's

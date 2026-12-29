@@ -85,7 +85,8 @@ def select_plugins(
     return out
 
 
-def _merge(graph: KnowledgeGraph, part: KnowledgeGraph) -> None:
+def merge_walk(graph: KnowledgeGraph, part: KnowledgeGraph) -> None:
+    """Add a plan's files and folder links in build order. Two plans can share a folder."""
     for node in part.iter_nodes():
         graph.add_node(node)
     for edge in part.iter_edges():
@@ -132,12 +133,12 @@ def language_phases(
     stage("walk")
     for plan in plans:
         if plan.full_walk:
-            _merge(graph, walk_root(plan))
+            merge_walk(graph, walk_root(plan))
         else:
             for plugin in plan.plugins:
                 part = plugin.walk(plan.ctx)
                 if part is not None:
-                    _merge(graph, part)
+                    merge_walk(graph, part)
     if after_walk is not None:
         graph = after_walk(graph)
     for phase in PHASES:

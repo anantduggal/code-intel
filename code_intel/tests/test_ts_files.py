@@ -22,9 +22,10 @@ def _file(path: str) -> Node:
 def test_full_selection_preserves_walker_order_and_skips_other_mounts():
     graph = KnowledgeGraph()
     inputs = [_file("frontend/view.tsx"), _file("frontend/cart.ts")]
-    for node in [*inputs, _file("cart.py")]:
+    for node in [*inputs, _file("cart.py"), _file("frontend/cart.py")]:
         graph.add_node(node)
     assert frontend_files(graph, None) == inputs
+    assert frontend_files(graph, {"frontend/cart.py", "frontend/cart.ts"}) == inputs[1:]
     assert frontend_files(graph, set()) == []
 
 
