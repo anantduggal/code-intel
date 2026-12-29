@@ -263,7 +263,7 @@ def repositories(
 ) -> dict[str, Path]:
     """:func:`mounts` of a build with these options."""
     try:
-        return mounts(_inputs(repo_path, frontend, exclude, exclude_file, config, no_language)[0], repo_path, frontend)
+        return mounts(build_inputs(repo_path, frontend, exclude, exclude_file, config, no_language)[0], repo_path, frontend)
     except (ConfigError, subprocess.CalledProcessError):
         return {"": repo_path}
 
@@ -369,13 +369,13 @@ def git_answers(
     if status is not None:
         return True
     try:
-        scan, _ = _inputs(repo_path, frontend, exclude, exclude_file, config, no_language)
+        scan, _ = build_inputs(repo_path, frontend, exclude, exclude_file, config, no_language)
     except ConfigError:
         return True
     return _lists_several(scan) and all(worktree_status(repo.path) is not None for repo in scan.config.repos)
 
 
-def _inputs(
+def build_inputs(
     repo_path: Path,
     frontend: str,
     exclude: tuple[str, ...],
@@ -383,10 +383,13 @@ def _inputs(
     config: Path | None,
     no_language: tuple[str, ...],
     scanner: Scanner | None = None,
+    *,
+    relative_to: Path | None = None,
 ) -> tuple[ScanContext, str]:
     """How a build with these options reads the project, and the digest of what it reads beside the code."""
     scan = build_scan_context(repo_path, exclude, exclude_file, config, scanner)
-    return scan, inputs_digest(scan, Path(frontend) if frontend and not _lists_several(scan) else None, no_language)
+    source = Path(frontend) if frontend and not _lists_several(scan) else None
+    return scan, inputs_digest(scan, source, no_language, relative_to=relative_to)
 
 
 def has_same_inputs(
@@ -403,7 +406,8 @@ def has_same_inputs(
     manifest = BuildManifest.load(graph)
     try:
         return (
-            manifest is not None and manifest.inputs_digest == _inputs(repo_path, frontend, exclude, exclude_file, config, no_language)[1]
+            manifest is not None
+            and manifest.inputs_digest == build_inputs(repo_path, frontend, exclude, exclude_file, config, no_language)[1]
         )
     except (ConfigError, subprocess.CalledProcessError):
         return False
@@ -422,7 +426,7 @@ def goes_by(
 ) -> bool:
     """Whether a build would now have these ``names`` from git (:func:`~pipeline.fingerprint.listed`), and the settings and, where a
     question waits for one, the commit of the build that ``manifest`` is of. ``scanner``: what has listed them for this."""
-    scan, digest = _inputs(repo_path, frontend, exclude, exclude_file, config, no_language)
+    scan, digest = build_inputs(repo_path, frontend, exclude, exclude_file, config, no_language)
     if digest != manifest.inputs_digest or names != listed(scanner, mounts(scan, repo_path, frontend).values()):
         return False
     if waited_for(manifest) is not None:
@@ -474,7 +478,7 @@ def matching_revision(
     if not candidates:  # nothing built yet
         return None
     try:
-        scan, digest = _inputs(repo_path, frontend, exclude, exclude_file, config, no_language, scanner)
+        scan, digest = build_inputs(repo_path, frontend, exclude, exclude_file, config, no_language, scanner)
         if _lists_several(scan):
             found = _matching_workspace(repo_path, scan, candidates, digest, left)
             if found is not None and names is not None:
