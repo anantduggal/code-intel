@@ -2216,6 +2216,8 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- Builds and updates do less work when checking for unused code, especially in projects with large settings files
+  or file patterns that cover many folders.
 - After an edit to a NestJS service, incremental builds can reuse the routes and framework entry points of unchanged files.
   Existing graphs rebuild once to record the new information.
 - `code-intel pr` and `code-intel prepush` release the graph used to select tests
