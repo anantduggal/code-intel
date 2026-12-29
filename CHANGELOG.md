@@ -514,6 +514,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **The test commands that a report suggests run the tests they name.** This covers test scripts of several steps, tests in a nested
+  package, Go build tags, Cargo test targets and features, and a pull request that changes a test alone.
 - A review no longer flags a new function as possibly unused when its caller makes a definite call
   and then another call that only looks like a match. The order of the calls no longer matters.
 - Reviews name the callers of unreachable code and link to their call sites.
