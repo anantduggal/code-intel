@@ -15,10 +15,14 @@ no tuples, and mappings by text.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Callable, Iterator
 from functools import cached_property
 from typing import Any
 
+from tree_sitter import Node as SyntaxNode
+
+from pipeline._call_tracing.scope_syntax import _IMPORTS, _binding_nodes, _body_bindings, _collect_local_bindings
 from pipeline.dead_code import is_test_path
 from pipeline.frameworks import pyast
 
@@ -252,13 +256,14 @@ def _fastapi_route(verb: str, call: pyast.Call) -> list[list[str]]:
     return [["WS", path]] if verb in ("websocket", "websocket_route") else []
 
 
-def _flask_route(verb: str, call: pyast.Call) -> list[list[str]]:
-    path = pyast.string_value(call.arg(0, "rule"))
-    if path is None:
+def _flask_route(verb: str, call: pyast.Call, *, name_only: bool = False) -> list[list[str]]:
+    rule = call.arg(0, "rule")
+    path = pyast.string_value(rule)
+    if path is None and (not name_only or rule is None):
         return []
     if verb == "route":
-        return [[m.upper(), path] for m in _methods(call) or ["GET"]]
-    return [[verb.upper(), path]] if verb in ("get", "post", "put", "delete", "patch") else []
+        return [[m.upper(), path or ""] for m in _methods(call) or ["GET"]]
+    return [[verb.upper(), path or ""]] if verb in ("get", "post", "put", "delete", "patch") else []
 
 
 def _fastapi(file: PyFile) -> dict[str, list[Any]]:
@@ -355,7 +360,7 @@ def _nested_assignments(root: Any) -> Iterator[tuple[str, Any]]:
                 yield name, right
 
 
-def _mounts(file: PyFile, mount: str, child_kw: str, prefix_kw: str) -> list[Any]:
+def _mounts(file: PyFile, mount: str, child_kw: str, prefix_kw: str, *, registration_name: bool = False) -> list[Any]:
     """[what it is mounted on, what is mounted, the prefix, whether there is one, the function around it] of each
     ``app.include_router(orders.router, prefix="/orders")``, and in a loop over names of each that it goes through."""
     out, functions = [], None
@@ -372,8 +377,122 @@ def _mounts(file: PyFile, mount: str, child_kw: str, prefix_kw: str) -> list[Any
             mounted = pyast.dotted(each.get(held)) if held in each else held
             given = each.get(pyast.txt(prefix), prefix) if prefix is not None else None
             if mounted is not None:
-                out.append([on, f"{mounted}.{rest}" if rest else mounted, said(given), prefix is not None, around.local if around else ""])
+                row = [on, f"{mounted}.{rest}" if rest else mounted, said(given), prefix is not None, around.local if around else ""]
+                if registration_name:
+                    row.extend(_written_name(call.kwargs.get(key)) for key in ("name", "name_prefix"))
+                    row.append(_line(node))
+                out.append(row)
     return out
+
+
+def _written_name(node: Any) -> str | None:
+    """None for an omitted argument, an empty string for a supplied name that is unknown."""
+    return (pyast.string_value(node) or "") if node is not None else None
+
+
+def module_bindings(file: PyFile) -> list[str]:
+    """Module names bound by code other than imports, also in an intermediate re-export."""
+    bound, _, _ = _body_bindings(file.root, None)
+    return sorted(bound)
+
+
+def _url_use_scope(
+    node: SyntaxNode,
+    ref: str,
+    functions: dict[int, str],
+    lambda_bindings: dict[int, frozenset[str]],
+) -> str | None:
+    """A function binds its body. Its defaults and annotation expressions use the surrounding scope."""
+    name = ref.partition(".")[0]
+    while (parent := node.parent) is not None:
+        if parent.type in ("function_definition", "lambda") and parent.child_by_field_name("body") == node:
+            if parent.type == "function_definition":
+                return functions.get(parent.id)
+            if parent.id not in lambda_bindings:
+                local, _ = _collect_local_bindings(parent)
+                lambda_bindings[parent.id] = local
+            if name in lambda_bindings[parent.id]:
+                return None
+        node = parent
+    return ""
+
+
+def flask_link_names(file: PyFile) -> dict[str, list]:
+    """Facts for Flask endpoint references, cached independently of the HTTP test-request notes."""
+    has_uses = file.has(b"url_for")
+    has_objects = file.has(b"Flask", b"Blueprint", b"Quart")
+    has_routes = _has_routes(file, _FLASK) or (file.has(b"@") and file.has(b".route", b".get", b".post", b".put", b".delete", b".patch"))
+    if not (has_uses or has_objects or file.has(b"register_blueprint", b"add_url_rule") or has_routes) or file.root is None:
+        return {}
+    functions = [d for d in pyast.iter_definitions(file.root) if d.kind == "function"]
+    bound, _, _ = _body_bindings(file.root, None)
+    objects = []
+    if has_objects:
+        assigned: Counter[tuple[str, str]] = Counter()
+        for name, value in _assignments(file):
+            around = pyast.innermost(functions, value)
+            owner = around.local if around else ""
+            assigned[owner, name] += 1
+            call = pyast.as_call(value)
+            if call is not None and call.func:
+                objects.append([name, call.func, _written_name(call.arg(0, "name")), owner, _line(value)])
+        objects = [item for item in objects if assigned[item[3], item[0]] == 1]
+    use_sites = []
+    rules = []
+    for node, call in file.calls() if has_uses or file.has(b"add_url_rule") else ():
+        if not call.func:
+            continue
+        if call.func.endswith(".add_url_rule"):
+            endpoint = _written_name(call.arg(1, "endpoint"))
+            made = pyast.as_call(call.arg(2, "view_func"))
+            if endpoint is None and made is not None and (made.func or "").endswith(".as_view"):
+                endpoint = _written_name(made.arg(0, "name")) or ""
+            around = pyast.innermost(functions, node)
+            rules.append([_line(node), endpoint, around.local if around else ""])
+        if has_uses:
+            endpoint = _written_name(call.arg(0, "endpoint"))
+            if endpoint:
+                owner = pyast.innermost(functions, node)
+                if owner is not None:
+                    use_sites.append((call.func, endpoint, owner, node))
+
+    def endpoint_name(call: pyast.Call) -> dict[str, str]:
+        name = _written_name(call.kwargs.get("endpoint"))
+        return {"name": name} if name is not None else {}
+
+    decorations = _decorated_routes(
+        file, _FLASK, lambda verb, call: _flask_route(verb, call, name_only=True), endpoint_name, look=has_routes
+    )
+    rules.extend([line, more.get("name"), local.rpartition(".")[0]] for _, _, local, line, more in decorations)
+    named = [[recv, local, line] for recv, _, local, line, _ in decorations]
+    mounts = _mounts(file, "register_blueprint", "blueprint", "url_prefix", registration_name=True)
+    scope_functions = (
+        [d for d in pyast.iter_definitions(file.root, functions=True) if d.kind == "function"] if mounts or use_sites else functions
+    )
+    scopes_by_id = {function.node.id: function.local for function in scope_functions}
+    lambda_bindings: dict[int, frozenset[str]] = {}
+    uses = []
+    for ref, endpoint, owner, node in use_sites:
+        if (scope := _url_use_scope(node, ref, scopes_by_id, lambda_bindings)) is not None:
+            uses.append([ref, endpoint, owner.local, scope, _line(node)])
+    affected = {row[4] for row in mounts} | {owner for _, _, owner in rules}
+    affected.update(row[3] for row in objects)
+    affected.update(row[3] for row in uses)
+    scopes = []
+    for function in scope_functions:
+        if any(owner == function.local or owner.startswith(function.local + ".") for owner in affected):
+            local, imported = _collect_local_bindings(function.node)
+            body = function.node.child_by_field_name("body")
+            imports = (
+                [[_line(statement), statement.parent == body] for statement in _binding_nodes(body, None) if statement.type in _IMPORTS]
+                if body is not None
+                else []
+            )
+            scopes.append([function.local, sorted(local), sorted(imported), imports])
+    ranges = [[f.local, f.node.start_point.row + 1, f.node.end_point.row + 1] for f in functions] if objects else []
+    return _without_empty(
+        objects=objects, uses=uses, rules=rules, mounts=mounts, scopes=scopes, bound=sorted(bound), named=named, ranges=ranges
+    )
 
 
 def _each_time(file: PyFile, node: Any) -> list[dict[str, Any]]:
@@ -408,10 +527,14 @@ def _decorated_routes(
     markers: tuple[bytes, ...],
     route: Callable[[str, pyast.Call], list[list[str]]],
     more: Callable[[pyast.Call], dict[str, str]],
+    *,
+    look: bool | None = None,
 ) -> list[Any]:
     """[receiver, [[METHOD, path]], the function's local name, line, what else its endpoint holds] of each ``@router.get("/x")``."""
     out = []
-    for d in pyast.iter_definitions(file.root, functions=True) if _has_routes(file, markers) else ():
+    if look is None:
+        look = _has_routes(file, markers)
+    for d in pyast.iter_definitions(file.root, functions=True) if look else ():
         for dec in d.decorators if d.kind == "function" else ():
             name, call = pyast.decorator_call(dec)
             receiver, dot, verb = (name or "").rpartition(".")

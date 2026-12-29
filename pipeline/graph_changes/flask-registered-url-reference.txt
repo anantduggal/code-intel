@@ -1,0 +1,1 @@
+Persist references from Flask URL builders to their exact registered views without treating URL generation as dispatch.

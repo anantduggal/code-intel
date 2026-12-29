@@ -7,12 +7,19 @@ Each test builds a small shop repo through the real pipeline (graph_fixture.buil
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from textwrap import indent
+
+import pytest
+from click.testing import CliRunner
 
 from code_intel.advanced.graphview import MemoryView
 from code_intel.advanced.tests_for import select_tests
+from code_intel.cli import cli
 from code_intel.constants import EdgeType
-from code_intel.tests.graph_fixture import build_python_graph
+from code_intel.tests.differential import Repo, build, load, stored_db_diff
+from code_intel.tests.graph_fixture import build_graph, build_python_graph
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.test_clients import TIER, link_test_clients
 from pipeline.frameworks.wrapped_calls import TIER as UNWRAP
@@ -268,6 +275,462 @@ def test_a_path_built_by_url_for_or_url_path_for_reaches_its_handler(tmp_path: P
     graph = build_python_graph(tmp_path, files)
     # url_for's "cart.remove" is found by its last part, the handler's function name
     assert _links(graph) == {("test_remove_by_name", "remove"), ("test_read_by_name", "read_item")}
+
+
+FLASK_LINKS = {
+    "requirements.txt": "flask\n",
+    "shop.py": """from flask import Blueprint, Flask, url_for as build_url
+
+app = Flask(__name__)
+public = Blueprint("public", __name__)
+
+@public.get("/open", endpoint="manual")
+def get_manual():
+    return "manual"
+
+@public.get("/copy")
+def landing():
+    return "main"
+
+@public.get("/relative")
+def relative_view():
+    return build_url(".manual")
+
+app.register_blueprint(public)
+
+@app.get("/links")
+def links():
+    return build_url("public.manual"), build_url("public.landing")
+
+def shadow(build_url):
+    return build_url("public.manual")
+
+def dynamic(name):
+    return build_url(name)
+
+def relative():
+    return build_url(".manual")
+""",
+    "other.py": """from flask import Blueprint, Flask, url_for
+
+other = Flask(__name__)
+same_name = Blueprint("public", __name__)
+
+@same_name.get("/copy")
+def landing():
+    return "other"
+
+other.register_blueprint(same_name)
+
+@other.get("/foreign")
+def foreign():
+    return url_for("public.manual")
+""",
+    "lookalike.py": """def url_for(name):
+    return name
+
+def link():
+    return url_for("public.manual")
+""",
+    "tests/test_shop.py": """from shop import app
+
+def test_manual():
+    return app.test_client().get("/open")
+""",
+}
+
+
+def test_a_flask_url_reference_resolves_a_registered_name_without_calling_it(tmp_path: Path) -> None:
+    graph = build_graph(tmp_path, FLASK_LINKS)
+    found = {
+        (edge.source_id, edge.target_id, edge.type)
+        for edge in graph.iter_edges()
+        if edge.target_id in {"shop.py:get_manual:Function", "shop.py:landing:Function", "other.py:landing:Function"}
+        and edge.type in {EdgeType.CALLS, EdgeType.REFERENCES}
+    }
+    assert found == {
+        ("shop.py:links:Function", "shop.py:get_manual:Function", EdgeType.REFERENCES),
+        ("shop.py:links:Function", "shop.py:landing:Function", EdgeType.REFERENCES),
+        ("shop.py:relative_view:Function", "shop.py:get_manual:Function", EdgeType.REFERENCES),
+        ("tests/test_shop.py:test_manual:Function", "shop.py:get_manual:Function", EdgeType.CALLS),
+    }
+    result = CliRunner().invoke(
+        cli,
+        ["callers", "shop.py:get_manual:Function", "--repo", str(tmp_path / "repo"), "--db", str(tmp_path / "out" / "graph.db"), "--json"],
+    )
+    assert result.exit_code == 0, result.output
+    stated = json.loads(result.output)
+    assert {row["id"] for row in stated["references"]} == {"shop.py:links:Function", "shop.py:relative_view:Function"}
+    assert {row["id"] for row in stated["callers"]} == {"tests/test_shop.py:test_manual:Function"}
+
+
+def test_a_flask_view_can_use_its_app_name_even_when_a_test_app_uses_it(tmp_path: Path) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "app.py": """from flask import Flask, url_for
+
+app = Flask(__name__)
+
+@app.get("/")
+def index():
+    return "production"
+
+@app.get("/link")
+def link():
+    return url_for("index")
+""",
+            "tests/test_app.py": """from flask import Flask
+
+app = Flask(__name__)
+
+@app.get("/")
+def index():
+    return "test"
+""",
+        },
+    )
+    assert {
+        (edge.source_id, edge.target_id)
+        for edge in graph.get_edges(EdgeType.REFERENCES)
+        if (edge.metadata or {}).get("reference_kind") == "flask_url_for"
+    } == {("app.py:link:Function", "app.py:index:Function")}
+
+
+def test_an_update_drops_a_flask_reference_when_the_registered_name_changes(tmp_path: Path) -> None:
+    repo = Repo(tmp_path / "repo")
+    for path, text in FLASK_LINKS.items():
+        repo.write(path, text)
+    repo.commit("start")
+    kept, fresh = (tmp_path / name / "graph.db" for name in ("kept", "fresh"))
+    build(repo.path, kept, incremental=False)
+
+    def references() -> set[str]:
+        return {
+            edge.target_id
+            for edge in load(kept).get_edges(EdgeType.REFERENCES, source_id="shop.py:links:Function")
+            if (edge.metadata or {}).get("reference_kind") == "flask_url_for"
+        }
+
+    assert references() == {"shop.py:get_manual:Function", "shop.py:landing:Function"}
+    repo.write("shop.py", FLASK_LINKS["shop.py"].replace('endpoint="manual"', 'endpoint="guide"'))
+    repo.commit("rename the registered endpoint")
+    assert "Incremental:" in build(repo.path, kept, incremental=True)
+    build(repo.path, fresh, incremental=False)
+    assert references() == {"shop.py:landing:Function"}
+    assert not stored_db_diff(kept, fresh)
+
+
+def test_a_flask_factory_passes_its_app_to_a_blueprint_with_a_computed_path(tmp_path: Path) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "requirements.txt": "flask\n",
+            "registry.py": 'from flask import Blueprint\nbp = Blueprint("shop", __name__)\n',
+            "bridge.py": "from registry import bp\n",
+            "shadowed.py": "from registry import bp\n\nclass Local:\n    def get(self, rule):\n        return lambda f: f\n\nbp = Local()\n",
+            "local_views.py": 'from shadowed import bp\n\n@bp.get("/forged")\ndef forged():\n    return "local"\n',
+            "views.py": """from flask import url_for
+from bridge import bp
+
+def scoped(rule):
+    return "/org/<org>" + rule
+
+@bp.get(scoped("/cart"))
+def cart(org):
+    return org
+
+@bp.get(scoped("/link"))
+def link(org):
+    url_for("shop.forged")
+    return url_for("shop.cart", org=org)
+
+def install(app):
+    app.register_blueprint(bp)
+""",
+            "factory.py": """from flask import Flask
+import views
+
+class Shop(Flask):
+    pass
+
+def create_app():
+    app = Shop(__name__)
+    views.install(app)
+    return app
+""",
+        },
+    )
+    assert {
+        (edge.source_id, edge.target_id)
+        for edge in graph.get_edges(EdgeType.REFERENCES)
+        if (edge.metadata or {}).get("reference_kind") == "flask_url_for"
+    } == {("views.py:link:Function", "views.py:cart:Function")}
+
+
+def test_flask_factory_local_imports_name_the_blueprints_used_to_build_urls(tmp_path: Path) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "app/__init__.py": """
+def create_app():
+    from flask import Flask
+    from . import auth as auth_views, blog
+    app = Flask(__name__)
+    app.register_blueprint(auth_views.bp)
+    app.register_blueprint(blog.bp)
+    return app
+
+def other_app():
+    from flask import Flask
+    from . import auth as views
+    views = object()
+    app = Flask(__name__)
+    app.register_blueprint(views.bp, name="shadowed")
+    return app
+""",
+            "app/auth.py": """
+from flask import Blueprint
+
+bp = Blueprint("auth", __name__)
+
+@bp.route("/login")
+def login():
+    return "login"
+
+@bp.route("/register")
+def register():
+    from flask import url_for as make_url
+    return make_url("auth.login")
+
+@bp.route("/switch")
+def switch():
+    from flask import url_for
+    url_for = lambda endpoint: endpoint
+    return url_for("auth.login")
+
+@bp.route("/pick")
+def pick(use_custom):
+    from flask import url_for
+    if use_custom:
+        from custom import url_for
+    return url_for("auth.login")
+""",
+            "app/blog.py": """
+from flask import Blueprint, url_for
+
+bp = Blueprint("blog", __name__)
+
+@bp.route("/")
+def index():
+    return "index"
+
+@bp.route("/write")
+def write():
+    return url_for("blog.index")
+
+@bp.route("/edit")
+def edit():
+    return url_for("blog.index")
+
+@bp.route("/signin")
+def signin():
+    return url_for("auth.login")
+
+@bp.route("/join")
+def join():
+    return url_for("auth.register")
+
+def fake():
+    return url_for("shadowed.login")
+""",
+        },
+    )
+    assert {
+        (edge.source_id, edge.target_id)
+        for edge in graph.get_edges(EdgeType.REFERENCES)
+        if (edge.metadata or {}).get("reference_kind") == "flask_url_for"
+    } == {
+        ("app/auth.py:register:Function", "app/auth.py:login:Function"),
+        ("app/blog.py:write:Function", "app/blog.py:index:Function"),
+        ("app/blog.py:edit:Function", "app/blog.py:index:Function"),
+        ("app/blog.py:signin:Function", "app/auth.py:login:Function"),
+        ("app/blog.py:join:Function", "app/auth.py:register:Function"),
+    }
+
+
+@pytest.mark.parametrize(
+    ("module", "factory", "registers_auth"),
+    [
+        (
+            "from . import auth\ndef reg(app, auth):\n    app.register_blueprint(auth.bp)",
+            "from . import blog\nreg(app, blog)",
+            False,
+        ),
+        ("from . import auth", "from . import blog\ndef reg(auth):\n    app.register_blueprint(auth.bp)\nreg(blog)", False),
+        ("", "def reg():\n    from . import auth\n    app.register_blueprint(auth.bp)\nreg()", True),
+        ("", "from . import auth\ndef reg():\n    from . import blog as auth\n    app.register_blueprint(auth.bp)\nreg()", False),
+        ("", "from . import auth, blog\ndef reg():\n    auth = blog\n    app.register_blueprint(auth.bp)\nreg()", False),
+        ("", "from . import auth\ndef reg():\n    app.register_blueprint(auth.bp)\nreg()", True),
+    ],
+    ids=("module-helper", "nested-param", "nested-import", "nested-import-shadows", "nested-local-shadows", "closure"),
+)
+def test_flask_blueprint_registration_uses_its_lexical_scope(tmp_path: Path, module: str, factory: str, registers_auth: bool) -> None:
+    blueprint = """
+from flask import Blueprint
+
+bp = Blueprint({name!r}, __name__)
+
+@bp.route("/login")
+def login():
+    return "login"
+"""
+    graph = build_graph(
+        tmp_path,
+        {
+            "shop/__init__.py": (
+                f"from flask import Flask\n{module}\n\ndef create_app():\n    app = Flask(__name__)\n"
+                f"{indent(factory, '    ')}\n    return app\n"
+            ),
+            "shop/auth.py": blueprint.format(name="auth"),
+            "shop/blog.py": blueprint.format(name="blog"),
+            "shop/site.py": """
+from flask import url_for
+
+def go():
+    def build_link():
+        return url_for("auth.login")
+    return build_link()
+""",
+        },
+    )
+    edges = {
+        (edge.source_id, edge.target_id)
+        for edge in graph.get_edges(EdgeType.REFERENCES)
+        if (edge.metadata or {}).get("reference_kind") == "flask_url_for"
+    }
+    assert edges == ({("shop/site.py:go:Function", "shop/auth.py:login:Function")} if registers_auth else set())
+
+
+def test_a_nested_url_builder_uses_its_own_binding_and_keeps_the_enclosing_symbol(tmp_path: Path) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "app.py": """
+from flask import Flask
+app = Flask(__name__)
+
+@app.route("/login")
+def login():
+    return "login"
+""",
+            "views.py": """
+from flask import url_for
+
+def assigned():
+    def inner():
+        url_for = str
+        return url_for("login")
+    return inner()
+
+def parameter():
+    def inner(url_for):
+        return url_for("login")
+    return inner(str)
+
+def closure():
+    def inner():
+        return url_for("login")
+    return inner()
+
+def shadow_lambda():
+    return (lambda url_for: url_for("login"))(str)
+
+def plain_lambda():
+    return (lambda: url_for("login"))()
+
+def lambda_default():
+    return (lambda url_for=url_for("login"): url_for)()
+
+def nested_default():
+    def inner(url_for=url_for("login")):
+        return url_for
+    return inner()
+
+def direct_default(url_for=url_for("login")):
+    return url_for
+
+def local_import():
+    def inner():
+        from flask import url_for as build_url
+        return build_url("login")
+    return inner()
+""",
+        },
+    )
+    edges = {
+        (edge.source_id, edge.target_id)
+        for edge in graph.get_edges(EdgeType.REFERENCES)
+        if (edge.metadata or {}).get("reference_kind") == "flask_url_for"
+    }
+    assert edges == {
+        ("views.py:closure:Function", "app.py:login:Function"),
+        ("views.py:local_import:Function", "app.py:login:Function"),
+        ("views.py:plain_lambda:Function", "app.py:login:Function"),
+        ("views.py:lambda_default:Function", "app.py:login:Function"),
+        ("views.py:nested_default:Function", "app.py:login:Function"),
+        ("views.py:direct_default:Function", "app.py:login:Function"),
+    }
+
+
+@pytest.mark.parametrize(("distribution", "expected"), [("Flask", True), ("shop-tools", False)])
+def test_a_local_flask_package_must_belong_to_the_flask_distribution(tmp_path: Path, distribution: str, expected: bool) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "pyproject.toml": f'[project]\nname = "{distribution}"\nversion = "1"\n',
+            "src/flask/__init__.py": """
+class Flask:
+    def register_blueprint(self, blueprint):
+        pass
+
+class Blueprint:
+    def route(self, path):
+        return lambda fn: fn
+
+def url_for(endpoint):
+    return endpoint
+""",
+            "examples/shop/__init__.py": """
+from flask import Flask
+
+def create_app():
+    from . import auth
+    app = Flask(__name__)
+    app.register_blueprint(auth.bp)
+    return app
+""",
+            "examples/shop/auth.py": """
+from flask import Blueprint, url_for
+
+bp = Blueprint("auth", __name__)
+
+@bp.route("/login")
+def login():
+    return "login"
+
+@bp.route("/next")
+def next_page():
+    return url_for("auth.login")
+""",
+        },
+    )
+    edges = {
+        (e.source_id, e.target_id)
+        for e in graph.get_edges(EdgeType.REFERENCES)
+        if (e.metadata or {}).get("reference_kind") == "flask_url_for"
+    }
+    assert edges == ({("examples/shop/auth.py:next_page:Function", "examples/shop/auth.py:login:Function")} if expected else set())
 
 
 def test_a_route_whose_prefix_is_not_readable_is_reached_by_the_end_of_the_path(tmp_path: Path) -> None:

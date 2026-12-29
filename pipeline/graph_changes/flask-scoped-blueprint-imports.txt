@@ -1,0 +1,1 @@
+Resolve Flask endpoint references through proven function-local imports and blueprint registrations.
