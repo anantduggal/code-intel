@@ -119,7 +119,7 @@ def test_stopping_tool_probe_cancels_a_git_history_read(program, tmp_path, monke
         for args in (["add", "."], ["commit", "--amend", "--no-edit", "-q"]):
             subprocess.run([git, *args], cwd=repo, check=True, capture_output=True)
     started = tmp_path / "history-started"
-    match = "any(arg.startswith('-S') for arg in sys.argv[1:])" if pickaxe else "'--format=%s' in sys.argv[1:]"
+    match = "any(arg.startswith('-G') for arg in sys.argv[1:])" if pickaxe else "'--format=%s' in sys.argv[1:]"
     held = MAX_WORKERS if pickaxe else 1
     fake_git = tmp_path / "bin" / "git"
     fake_git.parent.mkdir(exist_ok=True)

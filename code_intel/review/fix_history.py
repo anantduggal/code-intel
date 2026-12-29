@@ -1,11 +1,9 @@
 """``readds-fixed-code``: a change brings back code that an earlier bug fix removed.
 
 The reverse of ``undoes-recent-fix`` (:mod:`code_intel.qa.history`): there a change removes what a fix wrote; here it
-re-adds what a fix took out, so the fixed bug can come back ("code added, removed by a fix, re-added now = a
-regression"). For each distinctive line the change adds that its file does not hold at the base, ``git log -S`` at the
-base finds the last commit of that file that changed how often the text occurs. When that commit removed the text
-and is a code fix (the test ``undoes-recent-fix`` uses; a revert is not a fix, even of one), the finding cites the
-fix and the tests it changed. One finding per fix and file.
+re-adds what a fix took out at the same location. Patch history finds candidates even when a fix moved a statement
+without changing its count. A finding needs the inverse of the old edit at the position carried forward from the
+fixed revision. One finding per fix and file.
 
 Only the base's history is read, so no later commit can leak in. The check is bounded and never fails a review: at
 most ``MAX_SEARCHES`` lines (modified files first, each text once), each git call at most ``SEARCH_TIMEOUT`` seconds; a
@@ -19,7 +17,6 @@ import logging
 import re
 import subprocess
 import time
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path, PurePosixPath
@@ -29,16 +26,19 @@ from code_intel.qa.history import is_code_fix
 from code_intel.review.checks import Context, is_test_path
 from code_intel.review.describe import Reason
 from code_intel.review.latency import in_order
+from code_intel.review.linemap import FileDiff, parse_unified
 from code_intel.review.model import Evidence, Finding
 from code_intel.review.snapshot import git
+from code_intel.review.sources import as_lines
 from code_intel.review.whole import LOCK_FILES
+from pipeline.languages.grammars import syntax_tree
+from pipeline.source import source_utf8
 
 RULE = "readds-fixed-code"
 MAX_SEARCHES = 12  # pickaxe searches per review; each walks one file's history
 MAX_WORKERS = 4  # cap simultaneous git walks even on a wide machine
 MAX_FINDINGS = 3
 LINES_PER_HUNK = 2  # the most distinctive lines of each added hunk
-MIN_CHARS = 16  # shorter lines (`return None`, `else:`) recur everywhere and tell no history apart
 MAX_CHARS = 240  # longer lines are data or minified code, and a search argument has a size limit
 SEARCH_TIMEOUT = 10.0  # one git call
 GUARD_SECONDS = 300.0  # a hard safety only, never a budget (MAX_SEARCHES is): past it no git call starts, logged
@@ -61,6 +61,7 @@ class _Fix:
     subject: str
     time: float
     path: str  # the head file the change re-adds the removed text to
+    patch: FileDiff
     readded: list[tuple[int, str]] = field(default_factory=list)  # (head line, text) this change brings back
 
 
@@ -73,10 +74,20 @@ def check_readds_fixed_code(ctx: Context) -> list[Finding]:
     deadline = time.monotonic() + GUARD_SECONDS
     candidates = _candidates(ctx)[:MAX_SEARCHES]
     matches = _search(repo, ctx.base.sha, candidates, deadline)
-    for (new_path, _, line, text), found in zip(candidates, matches, strict=True):
-        if found is not None:
-            fix = fixes.setdefault((found.sha, new_path), _Fix(found.sha, found.subject, found.time, new_path))
-            fix.readded.append((line, text))
+    files = ctx.diff.by_new()
+    verified: dict[tuple[str, str], set[int]] = {}
+    for (new_path, old_path, _, text), history in zip(candidates, matches, strict=True):
+        for found in history:
+            key = found.sha, new_path
+            if key not in verified:
+                verified[key] = _restored_lines(ctx, repo, found, files[new_path], old_path, deadline)
+            lines = verified[key]
+            restored = [(line, ctx.head.line(new_path, line).strip()) for line in sorted(lines)]
+            if any(line_text == text for _, line_text in restored):
+                found.path = new_path
+                found.readded = restored
+                fixes.setdefault(key, found)
+                break
     if not fixes:
         return []
     now = time.time() if ctx.head.repo is None else _commit_time(repo, ctx.head.sha, deadline)
@@ -85,20 +96,17 @@ def check_readds_fixed_code(ctx: Context) -> list[Finding]:
 
 
 def _candidates(ctx: Context) -> list[tuple[str, str, int, str]]:
-    """(head path, base path, head line, stripped text) of the distinctive added lines the file does not hold at the
-    base, at most LINES_PER_HUNK per hunk of two or more non-blank lines, each text once: files that existed first
-    (a new file has no history to search), longest lines first."""
-    found: dict[str, tuple[bool, str, str, int]] = {}
+    """Search each added text once per file, in priority order and with a cap per hunk."""
+    found: dict[tuple[str, str], tuple[bool, str, int]] = {}
     for fd in ctx.diff.files:
         if fd.new_path is None or not _source(fd.new_path):
             continue
         old_path = fd.old_path
-        at_base = _lazy_lines(ctx, old_path)
         for hunk in fd.hunks:
-            for ln, t in _hunk_lines(hunk.added, at_base):
-                found.setdefault(t, (old_path is None, fd.new_path, old_path or fd.new_path, ln))
-    ranked = sorted(found.items(), key=lambda kv: (kv[1][0], -len(kv[0])))
-    return [(new, old, ln, t) for t, (_new_file, new, old, ln) in ranked]
+            for ln, text in _hunk_lines(hunk.added):
+                found.setdefault((fd.new_path, text), (old_path is None, old_path or fd.new_path, ln))
+    ranked = sorted(found.items(), key=lambda item: (item[1][0], -len(item[0][1])))
+    return [(new, old, ln, text) for (new, text), (_new_file, old, ln) in ranked]
 
 
 def _source(path: str) -> bool:
@@ -107,60 +115,125 @@ def _source(path: str) -> bool:
     return not is_test_path(path) and p.suffix.lower() not in _NOT_SOURCE and p.name.lower() not in LOCK_FILES
 
 
-def _lazy_lines(ctx: Context, old_path: str | None) -> Callable[[], set[str]]:
-    """The stripped lines of a base file, read once and only when a hunk needs them (most files never do)."""
-    cache: list[set[str]] = []
-
-    def get() -> set[str]:
-        if not cache:
-            cache.append({line.strip() for line in ctx.base.lines(old_path)} if old_path else set())
-        return cache[0]
-
-    return get
-
-
-def _hunk_lines(added: dict[int, str], at_base: Callable[[], set[str]]) -> list[tuple[int, str]]:
-    """The LINES_PER_HUNK longest distinctive lines of a hunk of two or more non-blank added lines that the file
-    does not hold at the base."""
-    lines = [(ln, t.strip()) for ln, t in sorted(added.items()) if t.strip()]
-    keep = [(ln, t) for ln, t in lines if _distinctive(t)] if len(lines) >= 2 else []
-    keep = [(ln, t) for ln, t in keep if t not in at_base()] if keep else []
+def _hunk_lines(added: dict[int, str]) -> list[tuple[int, str]]:
+    keep = [(line, text.strip()) for line, text in sorted(added.items()) if _distinctive(text.strip())]
     return sorted(keep, key=lambda lt: -len(lt[1]))[:LINES_PER_HUNK]
 
 
 def _distinctive(text: str) -> bool:
     """A line a pickaxe can find again: of a usable length, not a comment, holding a name."""
-    usable = MIN_CHARS <= len(text) <= MAX_CHARS and "\x00" not in text
+    usable = len(text) <= MAX_CHARS and "\x00" not in text
     return usable and not _COMMENT.match(text) and bool(_WORDS.search(text))
 
 
-def _search(repo: Path, base: str, candidates: list[tuple[str, str, int, str]], deadline: float) -> list[_Fix | None]:
+def _search(repo: Path, base: str, candidates: list[tuple[str, str, int, str]], deadline: float) -> list[list[_Fix]]:
     """Search independently, retaining candidate order for evidence, anchors and ties."""
 
-    def lookup(candidate: tuple[str, str, int, str]) -> _Fix | None:
+    def lookup(candidate: tuple[str, str, int, str]) -> list[_Fix]:
         _, path, _, text = candidate
         return _fix_that_removed(repo, base, path, text, deadline)  # each git call gets SEARCH_TIMEOUT of its own
 
     return in_order([partial(lookup, candidate) for candidate in candidates], MAX_WORKERS)
 
 
-def _fix_that_removed(repo: Path, base: str, path: str, text: str, deadline: float) -> _Fix | None:
-    """The last commit at *base* that changed how often *text* occurs in *path*, when it removed the text and is a
-    code fix; None otherwise, and on any git error."""
-    out = _git_text(repo, deadline, "--literal-pathspecs", "log", f"-S{text}", "--format=%H%x1f%ct%x1f%s", "-n", "1", base, "--", path)
-    parts = out.strip().split("\x1f", 2)
-    if len(parts) != 3:
-        return None
-    sha, ct, subject = parts
-    if not _is_fix(subject):
-        return None
-    before = _count(repo, f"{sha}^", path, text, deadline)
-    if not before:
-        return None
-    after = _count(repo, sha, path, text, deadline)
-    if after is None or before <= after:
-        return None
-    return _Fix(sha, subject, float(ct), path)
+def _fix_that_removed(repo: Path, base: str, path: str, text: str, deadline: float) -> list[_Fix]:
+    """Find literal removed lines in the recent patches that mention the added text."""
+    pattern = "^[[:blank:]]*" + re.escape(text) + "[[:blank:]]*$"
+    out = _git_text(
+        repo,
+        deadline,
+        "--literal-pathspecs",
+        "log",
+        f"-G{pattern}",
+        "--format=%x1e%H%x1f%ct%x1f%s",
+        "--no-ext-diff",
+        "--no-renames",
+        "-U0",
+        "-n",
+        str(MAX_SEARCHES),
+        base,
+        "--",
+        path,
+    )
+    fixes = []
+    for entry in out.split("\x1e")[1:]:
+        header, _, patch = entry.partition("\n")
+        parts = header.split("\x1f", 2)
+        if len(parts) != 3 or not parts[1].isdigit() or not _is_fix(parts[2]):
+            continue
+        sha, at, subject = parts
+        for file in parse_unified(patch).files:
+            if file.old_path == path and any(line.strip() == text for hunk in file.hunks for line in hunk.removed.values()):
+                fixes.append(_Fix(sha, subject, float(at), path, file))
+    return fixes
+
+
+def _restored_lines(ctx: Context, repo: Path, fix: _Fix, change: FileDiff, path: str, deadline: float) -> set[int]:
+    old = _read(repo, deadline, "show", f"{fix.sha}^:{path}")
+    fixed = _read(repo, deadline, "show", f"{fix.sha}:{path}") if fix.patch.new_path else b""
+    if old is None or fixed is None or change.new_path is None:
+        return set()
+    base_lines = ctx.base.lines(path) if change.old_path else []
+    head_lines = ctx.head.lines(change.new_path)
+    old_lines = as_lines(source_utf8(path, old).decode("utf-8", errors="replace"))
+    if fix.patch.new_path is None:
+        return change.added_lines if change.old_path is None and old_lines == head_lines else set()
+    intervening = _read(repo, deadline, "--literal-pathspecs", "diff", "--no-ext-diff", "-U0", fix.sha, ctx.base.sha, "--", path)
+    if intervening is None or change.old_path is None:
+        return set()
+    carried = parse_unified(intervening.decode("utf-8", errors="replace")).by_old().get(path)
+    fixed_lines = as_lines(source_utf8(path, fixed).decode("utf-8", errors="replace"))
+    restored = set[int]()
+    for earlier in fix.patch.hunks:
+        if not earlier.removed:
+            continue
+        first, last = _range(earlier.new_start, earlier.new_len)
+        for proposed in change.hunks:
+            if tuple(proposed.added.values()) != tuple(earlier.removed.values()) or tuple(proposed.removed.values()) != tuple(
+                earlier.added.values()
+            ):
+                continue
+            p_first, p_last = _range(proposed.old_start, proposed.old_len)
+            if _carry(first - 1, carried, len(fixed_lines), len(base_lines)) != p_first - 1:
+                continue
+            if _carry(last, carried, len(fixed_lines), len(base_lines)) != p_last:
+                continue
+            o_first, o_last = _range(earlier.old_start, earlier.old_len)
+            h_first, h_last = _range(proposed.new_start, proposed.new_len)
+            if old_lines[o_first - 1 : o_last - 1] != head_lines[h_first - 1 : h_last - 1]:
+                continue
+            if _scope(path, old_lines, o_first) == _scope(change.new_path, head_lines, h_first):
+                restored.update(proposed.added)
+    return restored
+
+
+def _range(start: int, length: int) -> tuple[int, int]:
+    first = start if length else start + 1
+    return first, first + length
+
+
+def _carry(line: int, diff: FileDiff | None, old_size: int, new_size: int) -> int | None:
+    if line == old_size + 1:
+        return new_size + 1
+    return diff.map_line(line) if diff is not None and line else line
+
+
+def _scope(path: str, lines: list[str], line: int) -> tuple[tuple[str, bytes, bytes], ...]:
+    tree = syntax_tree(path, "\n".join(lines).encode(), in_part=True)
+    if tree is None:
+        return ()  # Configuration without a grammar still has exact matching text and mapped boundaries.
+    column = len(lines[line - 1].encode()) - len(lines[line - 1].lstrip().encode())
+    place = tree.root_node.named_descendant_for_point_range((line - 1, column), (line - 1, column + 1))
+    scope = []
+    while place is not None:
+        name = place.child_by_field_name("name")
+        condition = place.child_by_field_name("condition")
+        if name is not None or condition is not None or place.type in ("block", "statement_block", "else_clause", "finally_clause"):
+            scope.append(
+                (place.type, (name.text or b"") if name is not None else b"", (condition.text or b"") if condition is not None else b"")
+            )
+        place = place.parent
+    return tuple(scope)
 
 
 def _is_fix(subject: str) -> bool:
@@ -189,15 +262,6 @@ def _read(repo: Path, deadline: float, *args: str) -> bytes | None:
     except _GIT_ERRORS:
         return None
     return out if isinstance(out, bytes) else None
-
-
-def _count(repo: Path, rev: str, path: str, text: str, deadline: float = float("inf")) -> int | None:
-    """Only a confirmed missing path counts as zero when its blob could not be read."""
-    blob = _read(repo, deadline, "show", f"{rev}:{path}")
-    if blob is not None:
-        return blob.count(text.encode())
-    entry = _read(repo, deadline, "--literal-pathspecs", "ls-tree", "-z", rev, "--", path)
-    return 0 if entry == b"" else None
 
 
 def _git_text(repo: Path, deadline: float, *args: str) -> str:
@@ -238,7 +302,7 @@ def _finding(ctx: Context, repo: Path, fix: _Fix, now: float, deadline: float) -
                 "added line, removed earlier by the fix",
                 text[:160],
                 "RIGHT",
-                f"git log -S at base: {fix.sha[:8]} removed it",
+                f"{fix.sha[:8]} removed it at this position",
                 True,
             )
             for ln, text in fix.readded[:3]
