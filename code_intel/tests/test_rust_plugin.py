@@ -17,6 +17,7 @@ from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import GraphStore
 from code_intel.dispatch import only_possible
+from code_intel.graph_diff import load_graph
 from code_intel.mcp.tools.impact import _batch_query_callers
 from code_intel.models import Edge
 from code_intel.tests.graph_fixture import build_graph
@@ -1872,6 +1873,169 @@ def test_glob_visibility_depends_on_the_requesting_module(tmp_path: Path, restri
         ("consumer.local", "exposed.select"),
         ("group.sibling.within", "hidden.select"),
         ("client.beyond", "exposed.select"),
+    }
+
+
+LOCAL_GLOB_VISIBILITY = """
+    mod hidden {
+        fn select() -> u32 { 1 }
+        const COUNT: u32 = 3;
+        pub mod child {
+            pub fn from_parent() -> u32 {
+                use super::*;
+                select()
+            }
+        }
+    }
+    mod visible {
+        pub fn select() -> u32 { 2 }
+        pub const COUNT: u32 = 4;
+    }
+    fn private_first() -> u32 {
+        use crate::hidden::*;
+        use crate::visible::*;
+        select()
+    }
+    fn public_first() -> u32 {
+        use crate::visible::*;
+        use crate::hidden::*;
+        select()
+    }
+    fn read_constant() -> u32 {
+        use crate::hidden::*;
+        use crate::visible::*;
+        COUNT
+    }
+    mod fallback {
+        use crate::visible::*;
+        pub fn with_local() -> u32 {
+            use crate::hidden::*;
+            select()
+        }
+    }
+    mod module_globs {
+        use crate::hidden::*;
+        use crate::visible::*;
+        pub fn at_module() -> u32 { select() }
+    }
+    fn main() {
+        assert_eq!(private_first(), 2);
+        assert_eq!(public_first(), 2);
+        assert_eq!(read_constant(), 4);
+        assert_eq!(fallback::with_local(), 2);
+        assert_eq!(hidden::child::from_parent(), 1);
+        assert_eq!(module_globs::at_module(), 2);
+    }
+"""
+
+
+def test_local_globs_use_only_items_visible_to_the_caller(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_rust")
+    repo = _repo(tmp_path, {
+        "Cargo.toml": '[package]\nname = "paths"\nversion = "0.1.0"\nedition = "2021"\n',
+        "src/main.rs": LOCAL_GLOB_VISIBILITY,
+    })
+    db = tmp_path / "out" / "graph.db"
+    result = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)])
+    assert result.exit_code == 0, result.output
+    graph = load_graph(db.parent)
+    calls = {(src.split(":")[1], dst.split(":")[1]) for src, dst in _calls(graph) if dst.endswith(".select:Function")}
+    assert calls == {
+        ("private_first", "visible.select"),
+        ("public_first", "visible.select"),
+        ("fallback.with_local", "visible.select"),
+        ("hidden.child.from_parent", "hidden.select"),
+        ("module_globs.at_module", "visible.select"),
+    }
+    reads = {
+        edge.target_id
+        for edge in graph.get_edges(edge_type=EdgeType.REFERENCES, source_id="src/main.rs:read_constant:Function")
+    }
+    assert reads == {"src/main.rs:visible.COUNT:Constant"}
+
+
+SHARED_LOCAL_GLOBS = {
+    "Cargo.toml": '[package]\nname = "shared-globs"\nversion = "0.1.0"\nedition = "2021"\n',
+    "tests/common/mod.rs": """
+        pub(crate) fn crate_helper() {}
+        pub(super) fn parent_helper() {}
+        pub fn public_helper() {}
+    """,
+    "tests/one.rs": """
+        mod common;
+        #[test] fn first() {
+            use common::*;
+            crate_helper(); parent_helper(); public_helper();
+        }
+    """,
+    "tests/two.rs": """
+        mod common;
+        #[test] fn second() {
+            use common::*;
+            crate_helper(); parent_helper(); public_helper();
+        }
+        mod at_module {
+            use crate::common::*;
+            #[test] fn module_glob() { crate_helper(); parent_helper(); public_helper(); }
+        }
+    """,
+    "src/util.rs": "pub(crate) fn util_helper() {}\npub(super) fn parent_scope() {}\nfn answer() -> i32 { 100 }\n",
+    "src/lib.rs": "mod util;\nfn answer() -> i32 { 1 }\npub fn library() { use util::*; util_helper(); assert_eq!(answer(), 1); }\n",
+    "src/main.rs": """
+        mod util;
+        mod wrapper;
+        fn answer() -> i32 { 1 }
+        fn parent_scope() {}
+        fn bare() { use util::*; util_helper(); assert_eq!(answer(), 1); }
+        fn qualified() { use crate::util::*; util_helper(); }
+        fn outside_wrapper() { use crate::wrapper::mapped::*; parent_scope(); }
+        fn main() { bare(); qualified(); outside_wrapper(); wrapper::inside_wrapper(); }
+    """,
+    "src/wrapper.rs": """
+        #[path = "util.rs"] pub(crate) mod mapped;
+        pub(crate) fn inside_wrapper() { use mapped::*; parent_scope(); }
+    """,
+}
+
+
+def test_local_globs_in_every_crate_see_shared_modules(tmp_path: Path) -> None:
+    graph = build_graph(tmp_path, SHARED_LOCAL_GLOBS)
+    calls = {(src, dst) for src, dst in _calls(graph) if dst.endswith("_helper:Function")}
+    assert calls == {
+        (f"tests/{name}:Function", f"tests/common/mod.rs:{helper}:Function")
+        for name in ("one.rs:first", "two.rs:second", "two.rs:at_module.module_glob")
+        for helper in ("crate_helper", "parent_helper", "public_helper")
+    } | {
+        (f"src/{name}:Function", "src/util.rs:util_helper:Function")
+        for name in ("lib.rs:library", "main.rs:bare", "main.rs:qualified")
+    }
+    assert {(src, dst) for src, dst in _calls(graph) if dst.endswith(":answer:Function")} == {
+        ("src/lib.rs:library:Function", "src/lib.rs:answer:Function"),
+        ("src/main.rs:bare:Function", "src/main.rs:answer:Function"),
+    }
+    assert {(src, dst) for src, dst in _calls(graph) if dst.endswith(":parent_scope:Function")} == {
+        ("src/main.rs:outside_wrapper:Function", "src/main.rs:parent_scope:Function"),
+        ("src/wrapper.rs:inside_wrapper:Function", "src/util.rs:parent_scope:Function"),
+    }
+
+
+NESTED_SHARED_GLOBS = {
+    "Cargo.toml": '[package]\nname = "nested-shared"\nversion = "0.1.0"\nedition = "2021"\n',
+    "src/lib.rs": """
+        #[path = "atom.rs"] mod atom;
+        mod shared;
+        pub fn read() -> i32 { use shared::inner::*; visible() }
+    """,
+    "src/main.rs": "mod shared;\nfn main() { use shared::inner::*; assert_eq!(visible(), 3); }\n",
+    "src/shared.rs": '#[path = "atom.rs"] pub(crate) mod inner;\n',
+    "src/atom.rs": "pub(crate) fn visible() -> i32 { 3 }\n",
+}
+
+
+def test_local_globs_compose_nested_shared_module_bindings(tmp_path: Path) -> None:
+    graph = build_graph(tmp_path, NESTED_SHARED_GLOBS)
+    assert {src for src, dst in _calls(graph) if dst == "src/atom.rs:visible:Function"} == {
+        "src/lib.rs:read:Function", "src/main.rs:main:Function",
     }
 
 

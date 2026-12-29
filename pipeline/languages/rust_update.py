@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from pipeline.languages.rust_records import Declared, Head
 
 #: To be raised when what is kept means something else, or when the tracer gives other links for the same code: then all files are read once.
-VERSION = 7
+VERSION = 8
 #: The links that reading a function gives (rust_calls.py). No other stage writes one of these from a Rust file.
 _FROM_BODIES = frozenset({EdgeType.CALLS, EdgeType.READS, EdgeType.WRITES, EdgeType.USES_TYPE, EdgeType.REFERENCES})
 #: And those of a macro to what its rules name.

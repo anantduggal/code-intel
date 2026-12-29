@@ -54,6 +54,7 @@ _SHARED = (
     "uses",
     "public_children",
     "child_scopes",
+    "child_scope_paths",
     "doubles",
 )  # of a module: a block in it has the same ones (`Module.inside_block`)
 
@@ -74,6 +75,7 @@ class _ModuleAdditions(NamedTuple):
     doubles: dict[str, list[Module]]
     public: set[str]
     scopes: dict[str, tuple[str, ...]]
+    scope_paths: dict[str, tuple[str, ...]]
     gates: tuple[str, ...]
     macro_use: bool
 
@@ -326,6 +328,7 @@ class _Place:
                 more(m.doubles, doubles),
                 {*m.public_children},
                 {**m.child_scopes},
+                {**m.child_scope_paths},
                 m.gates,
                 m.macro_use,
             )
@@ -334,7 +337,9 @@ class _Place:
         return [*of_modules, (more(self.root.items, before[-1][0]) if self.root is not self.modules[0] else {},)]
 
     def put(self, added: list[tuple]) -> None:
-        for module, (items, uses, children, doubles, public, scopes, gates, macro_use) in zip(self.modules, added, strict=False):
+        for module, (items, uses, children, doubles, public, scopes, scope_paths, gates, macro_use) in zip(
+            self.modules, added, strict=False
+        ):
             for name, of in items.items():
                 module.items[name].extend(of)
             module.uses.extend(uses)
@@ -343,6 +348,7 @@ class _Place:
                 module.doubles.setdefault(name, []).extend(of)
             module.public_children |= public
             module.child_scopes.update(scopes)
+            module.child_scope_paths.update(scope_paths)
             module.gates, module.macro_use = gates, macro_use
         for name, of in added[-1][0].items():
             self.root.items[name].extend(of)
@@ -421,12 +427,12 @@ def said_to_others(data: bytes, known: Callable[[int], object]) -> Said:
     names: dict[object, Entry] = {word: of_a_type(word) for word in words}
     gates = []
     for at, of in enumerate(added[:-1]):
-        bindings, _uses, children, doubles, public, scopes, *more = of
+        bindings, _uses, children, doubles, public, scopes, scope_paths, *more = of
         module = known(at + 1)
         module_key = of_a_module(cast("Module", module))
         gates.append(more)
         for name in {*children, *doubles, *public, *scopes}:
-            names[at, name, name in public, scopes.get(name), len(doubles.get(name, ()))] = module_key, name
+            names[at, name, name in public, scopes.get(name), scope_paths.get(name), len(doubles.get(name, ()))] = module_key, name
         for binding, targets in bindings.items():
             if binding.endswith("#"):  # `#[proc_macro_derive(Show)] fn make` binds `Show` separately from `make`
                 names[at, binding, tuple(item.node_id for item in targets)] = module_key, binding[:-1]

@@ -125,6 +125,7 @@ class Module(metaclass=Sealed):
     macro_use: bool = False  # declared `#[macro_use] mod x`: its macros stay visible after the declaration
     public_children: set[str] = field(default_factory=set)  # visibility belongs to the binding, not the file
     child_scopes: dict[str, tuple[str, ...]] = field(default_factory=dict)  # of each `mod x` that is not `pub`: the module that sees it
+    child_scope_paths: dict[str, tuple[str, ...]] = field(default_factory=dict)  # written restrictions, before resolving their path
     within: Module | None = None  # of the items in a block of a function: what stands around them (`inside_block`)
     own: dict[str, list[Item]] = field(default_factory=dict)  # those items
     own_uses: list[Use] = field(default_factory=list)  # and the `use`s beside them
@@ -222,6 +223,7 @@ class Item(metaclass=Sealed):
     for_outside: bool = False  # traits: one of its impls is for a type of another crate or for a type parameter
     assoc_bounds: dict[str, list[str]] = field(default_factory=dict)  # traits: `type X: B + C;` -> bound texts
     scope: tuple[str, ...] | None = None  # not `pub`: the module that sees it, with all below, relative to the crate root
+    scope_path: tuple[str, ...] = ()  # the written restriction, interpreted at each placement of a shared file
     maybe_pub: bool = False  # a macro writes it, or gets its words, and nobody says whether it has a `pub` then
     ext_key: str | None = None  # methods of impls on types outside the workspace: their key in st.ext_impls
     is_macro: bool = False  # functions of a crate of macros: `#[proc_macro]`, `#[proc_macro_attribute]`, `#[proc_macro_derive(..)]`
@@ -1311,6 +1313,45 @@ _Answer = tuple[tuple | None, dict[_Name, set[int]]]  # what a lookup gave, and 
 _Asker = tuple[str | None, tuple]  # the crate whose test asks, and the package and the `cfg`s of the code that does
 
 
+class _Mount(NamedTuple):
+    original: Module
+    parent: Module
+    name: str
+    outer: _Mount | None = None
+
+    def holds(self, module: Module) -> bool:
+        current: Module | None = module.real
+        while current is not None and current is not self.original:
+            current = current.parent
+        return current is not None
+
+    @property
+    def crate(self) -> Crate:
+        return self.parent.crate if self.outer is None else self.outer.crate
+
+    def path_of(self, module: Module) -> tuple[str, ...]:
+        parent_path = self.parent.path if self.outer is None else self.outer.path_of(self.parent)
+        return (*parent_path, self.name, *module.path[len(self.original.path):])
+
+    def under(self, outer: _Mount) -> _Mount:
+        """Interpret this binding inside an already mounted containing file, including nested re-exports."""
+        if self.outer is not None:
+            return self._replace(outer=self.outer.under(outer))
+        return self._replace(outer=outer) if outer.holds(self.parent) else self
+
+
+def _scope_from(module_path: tuple[str, ...], restriction: tuple[str, ...]) -> tuple[str, ...]:
+    """Resolve a written visibility restriction in the module where the declaration stands."""
+    for segment in restriction:
+        if segment == "crate":
+            module_path = ()
+        elif segment == "super":
+            module_path = module_path[:-1]
+        elif segment != "self":
+            module_path = (*module_path, segment)
+    return module_path
+
+
 def _same(one: tuple, other: tuple) -> bool:
     return one[0] == other[0] and (one[1] == other[1] if one[0] == "external" else one[1] is other[1]) and one[2:] == other[2:]
 
@@ -1329,16 +1370,15 @@ def _around_both(asker: Module, module: Module) -> Module:
     return around
 
 
-def _in_a_shared_file(module: Module | None) -> bool:
-    """Whether several `mod` lines bring in the file of a module, `tests/common/mod.rs`, or one around it. Who sees what is not `pub` there is
-    known for the first line alone, so nothing is left out for it."""
+def _shared_home(module: Module | None) -> Module | None:
+    """The nearest enclosing module declared by several `mod` lines, such as `tests/common/mod.rs`."""
     while module is not None and not module.is_shared:
         module = module.parent
-    return module is not None
+    return module
 
 
-def _home(found: tuple) -> Module | None:
-    return found[1].module if found[0] == "item" else found[1].parent if found[0] == "module" else None
+def _in_a_shared_file(module: Module | None) -> bool:
+    return _shared_home(module) is not None
 
 
 class _UsesOf(NamedTuple):
@@ -1653,7 +1693,7 @@ class Resolver:
     def resolve(self, module: Module, segs: tuple[str, ...], *, macro: str = "", ns: str = "any"):
         return self._run(self._path(module, segs, macro=macro, ns=ns))
 
-    def _path(self, module: Module, segs: tuple[str, ...], *, macro: str = "", ns: str = "any") -> _Steps:
+    def _path(self, module: Module, segs: tuple[str, ...], *, macro: str = "", ns: str = "any", glob: bool = False) -> _Steps:
         """Resolve a path. ``ns`` is the namespace of the last segment: "type", "value" or "any" (a ``use``); every
         earlier segment names a module or a type (``search::run()`` is the module ``search``, not ``fn search``). ``macro``: "!" for the name
         of a `name!(..)`, "#" for that of an attribute or a derive, which are two namespaces of their own (Rust Reference, namespaces)."""
@@ -1676,13 +1716,19 @@ class Resolver:
             if cur is None:
                 return None
             if seg == "super" and cur[0] == "module":
-                cur = ("module", cur[1].parent or cur[1])
+                _, current, *mounts = cur
+                assert isinstance(current, Module)
+                mount = mounts[0] if mounts else None
+                if glob and mount is not None and current is mount.original:
+                    cur = ("module", mount.parent, mount.outer) if mount.outer is not None else ("module", mount.parent)
+                else:
+                    cur = ("module", current.parent or current, *mounts)
                 continue
             if seg == "self":
                 continue
             last = i == len(rest) - 1
             cur = yield from self._member(cur, seg, module, macro=macro if last else "", ns=ns if last else "type")
-        return cur
+        return cur[:2] if cur is not None and cur[0] == "module" and not glob else cur
 
     def member(self, target, seg: str, requester: Module, *, macro: str = "", ns: str = "any"):
         return self._run(self._member(target, seg, requester, macro=macro, ns=ns))
@@ -1690,7 +1736,13 @@ class Resolver:
     def _member(self, target, seg: str, requester: Module, *, macro: str, ns: str) -> _Steps:
         kind = target[0]
         if kind == "module":
-            return (yield target[1], seg, requester, macro, ns)
+            found = yield target[1], seg, requester, macro, ns
+            if len(target) > 2 and found is not None and found[0] == "module":
+                if len(found) > 2:
+                    return (*found[:2], found[2].under(target[2]))
+                if len(found) == 2 and target[2].holds(found[1]):
+                    return (*found, target[2])
+            return found
         if kind == "external":
             return ("external", (*target[1], seg))
         if kind == "item":
@@ -1739,12 +1791,16 @@ class Resolver:
                 if uses or any(item.kind == "alias" for item in (pick, *types)):
                     found += [(("item", item), item) for item in types]
         if not macro and ns != "value":
-            found += [(("module", child), child) for child in module.named(name)]
+            for child in module.named(name):
+                binding: tuple = ("module", child)
+                if child.is_shared and (child.parent is not module or child.path[-1:] != (name,)):
+                    binding = (*binding, _Mount(child, module, name))
+                found.append((binding, child))
         several = len(found) + len(uses) > 1 and any(by.gates for by in (*(by for _target, by in found), *uses))
         for use in uses:
             if found and not several:
                 break
-            t = yield from self._path(use.module, use.path, macro=macro, ns=ns)
+            t = yield from self._path(use.module, use.path, macro=macro, ns=ns, glob=True)
             if t is not None:
                 found.append((t, use))
         if not found and not macro and ns == "any":
@@ -1755,11 +1811,11 @@ class Resolver:
         asked = (use for use in globs.to_ask(name) if self._counts(use, module.crate) and use.visible_from(requester))
         for use in self._globs_beside(found, asked, module.crate):
             before = len(found)
-            t = yield from self._path(use.module, use.path, ns="type")
+            t = yield from self._path(use.module, use.path, ns="type", glob=True)
             if t is not None and t[0] == "module":
                 around = requester if _in_a_shared_file(module) else _around_both(requester, module)
                 member = yield t[1], name, around, macro, ns
-                if member is not None and (_in_a_shared_file(_home(member)) or self._may_see(t[1], member, name, around)):
+                if member is not None and self._glob_may_see(t, member, name, around):
                     found.append((member, use))
             elif t is not None and t[0] == "item" and t[1].kind == "enum" and ns != "type" and name in t[1].variants:
                 found.append((("variant", t[1], name), use))
@@ -1849,21 +1905,21 @@ class Resolver:
         return self._run(self._by_uses(uses, segs, requester, macro=macro, ns=ns))
 
     def _by_uses(self, uses: list[Use], segs: tuple[str, ...], requester: Module, *, macro: str, ns: str) -> _Steps:
-        """What the `use`s of one block in a function say of a path: the ones that name its first segment, then the globs. A type or module
-        that ``requester`` may not see is not brought in by a glob, and what a glob of another crate brings in is not known."""
+        """What the `use`s of one block in a function say of a path: the ones that name its first segment, then the globs.
+        A glob brings in only names visible to ``requester``. What a glob of another crate brings in is not known."""
         uses = self._built(uses, requester.crate)
         name = (id(uses[0]), segs[0]) if uses else (0, "")
         named = [use for use in uses if not use.glob and use.name == segs[0]]
         several = len(named) > 1 and any(use.gates for use in named)
         every: list[tuple[tuple, Item | Module | Use]] = []
         for use in named:
-            found = yield from self._path(use.module, (*use.path, *segs[1:]), macro=macro, ns=ns)
+            found = yield from self._path(use.module, (*use.path, *segs[1:]), macro=macro, ns=ns, glob=True)
             if found is not None:
                 every.append((found, use))
                 if not several:
                     break
         for use in self._globs_beside(every, (use for use in uses if use.glob), requester.crate):
-            within = yield from self._path(use.module, use.path, ns="type")
+            within = yield from self._path(use.module, use.path, ns="type", glob=True)
             if within is None or within[0] == "external":
                 continue
             if within[0] == "item":
@@ -1871,7 +1927,7 @@ class Resolver:
                     every.append((("variant", within[1], segs[0]), use))
                 continue
             found = yield within[1], segs[0], requester, macro, ns if len(segs) == 1 else "type"
-            if ns == "type" and found is not None and not self._may_see(within[1], found, segs[0], requester):
+            if found is not None and not self._glob_may_see(within, found, segs[0], requester):
                 continue
             for i, segment in enumerate(segs[1:], 2):
                 found = (yield from self._member(found, segment, requester, macro=macro, ns=ns if i == len(segs) else "type")) if found is not None else None
@@ -1880,18 +1936,37 @@ class Resolver:
         return self._of_globs(name, requester.crate, every)
 
     @staticmethod
-    def _sees(item: Item, requester: Module) -> bool:
+    def _sees(item: Item, requester: Module, mount: _Mount | None) -> bool:
         """Whether an item can be seen from a module. A `macro_rules!` has no `pub`: where a path to it holds, its `use` says. Of several of one
         name, each under a `cfg`, one stands for all: a build has the one that can be seen."""
         twins = [one for one in item.module.items.get(item.name, ()) if one.gates] if item.gates else [item]
-        return any(one.scope is None or one.maybe_pub or one.kind == "macro" or one.module.lets_see(one.scope, requester) for one in (item, *twins))
+        return any(
+            one.scope is None or one.maybe_pub or one.kind == "macro"
+            or Resolver._in_glob_scope(one.module, one.scope, one.scope_path, requester, mount)
+            for one in (item, *twins)
+        )
 
-    def _may_see(self, within: Module, found: tuple, name: str, requester: Module) -> bool:
+    def _glob_may_see(self, target: tuple, found: tuple, name: str, requester: Module) -> bool:
+        within = target[1]
+        mount = target[2] if len(target) > 2 else None
         if found[0] == "item":
-            return self._sees(found[1], requester)
+            return self._sees(found[1], requester, mount)
         if found[0] == "module" and any(child is found[1] for child in within.named(name)):
-            return name in within.public_children or within.lets_see(within.child_scopes.get(name, ()), requester)
+            return name in within.public_children or self._in_glob_scope(
+                within, within.child_scopes.get(name, ()), within.child_scope_paths.get(name, ()), requester, mount,
+            )
         return True
+
+    @staticmethod
+    def _in_glob_scope(module: Module, scope: tuple[str, ...], written: tuple[str, ...], requester: Module, mount: _Mount | None) -> bool:
+        """Check privacy at the selected placement of a shared module, using the original crate when no other binding was traversed."""
+        if mount is not None and mount.holds(module):
+            bound = _scope_from(mount.path_of(module), written)
+            return requester.crate is mount.crate and requester.path[:len(bound)] == bound
+        if module.lets_see(scope, requester):
+            return True
+        shared = _shared_home(module)
+        return shared is not None and requester.crate is not module.crate and scope[:len(shared.path)] != shared.path
 
     def target_file(self, target) -> str | None:
         if target is None or target[0] == "external":
@@ -1974,14 +2049,17 @@ class _Emitter:
             self.items(body, inner, prefix=f"{prefix}{name}.", parent_id=parent_id, is_test=test)
         if name in module.children and self._vis(decl) == "pub":
             module.public_children.add(name)
-        elif (scope := self._scope(decl, module)) is not None:
-            module.child_scopes[name] = scope
+        elif (written := self._written_scope(decl)) is not None:
+            module.child_scopes[name] = _scope_from(module.path, written)
+            module.child_scope_paths[name] = written
 
     def _add(self, *, kind: NodeKind, symbol: str, name: str, qual: str, decl, parent_id: str, is_test: bool,
              meta: dict, item: Item | None, params: str | None = None, is_async: bool | None = None) -> Node:
         node_id, qual = self.ids.add(symbol, kind, qual)
         if item is not None:
-            item.scope = self._scope(decl, item.module)
+            written = self._written_scope(decl)
+            item.scope = _scope_from(item.module.path, written) if written is not None else None
+            item.scope_path = written or ()
             item.maybe_pub = "macro_generated" in meta or self.rf.macro_at(decl.start_byte) is not None
         attrs, doc = self._leading(decl)
         if item is not None:
@@ -2298,7 +2376,9 @@ class _Emitter:
                          is_test=is_test or test, meta=meta, item=item, params=params, is_async=is_async)
         if generated:  # what the macro writes is read: its `pub` is known
             reader._signature(signature, item, {})
-            item.scope, item.maybe_pub = reader._scope(signature, module), False
+            written = reader._written_scope(signature)
+            item.scope = _scope_from(module.path, written) if written is not None else None
+            item.scope_path, item.maybe_pub = written or (), False
         module.items[name].append(item)
         self._body(node.id, inv)
 
@@ -2407,22 +2487,19 @@ class _Emitter:
 
     def _scope(self, decl, module: Module) -> tuple[str, ...] | None:
         """The module that sees a declaration of ``module``, with all below it; None for `pub`."""
+        written = self._written_scope(decl)
+        return _scope_from(module.path, written) if written is not None else None
+
+    def _written_scope(self, decl) -> tuple[str, ...] | None:
+        """The written path of a visibility restriction, empty for private and None for `pub`."""
         visibility = next((c for c in decl.named_children if c.type == "visibility_modifier"), None)
         if visibility is None:
-            return module.path
+            return ()
         if self.t(visibility) == "pub":
             return None
         # Rust Reference vis.scoped: the restriction names the module itself or an ancestor.
-        scope = module.path
         path = next((c for c in visibility.named_children if not c.is_extra), None)
-        for segment in _segs(path, self.src):
-            if segment == "crate":
-                scope = ()
-            elif segment == "super":
-                scope = scope[:-1]
-            elif segment != "self":
-                scope = (*scope, segment)
-        return scope
+        return _segs(path, self.src)
 
     def _type_path(self, ty) -> tuple[str, ...] | None:
         """Path segments of a (self or trait) type: ``&mut foo::Bar<T>`` -> (foo, Bar); None for non-path types."""

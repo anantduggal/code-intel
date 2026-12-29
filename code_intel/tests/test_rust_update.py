@@ -123,6 +123,30 @@ def _shop(root: Path) -> Repo:
     return repo
 
 
+def test_shared_glob_visibility_is_rechecked_after_a_scope_edit(tmp_path: Path) -> None:
+    repo = _shop(tmp_path)
+    repo.write("src/lib.rs", PROJECT["src/lib.rs"] + "mod util;\n")
+    repo.write("src/util.rs", "pub(super) fn answer() -> u32 { 2 }\n")
+    repo.write("src/wrapper.rs", '#[path = "util.rs"] pub(crate) mod mapped;\n')
+    repo.write("src/main.rs", "mod wrapper;\nfn answer() -> u32 { 1 }\nfn main() { use wrapper::mapped::*; answer(); }\n")
+    before = repo.commit("share the library helper under a nested module")
+    inc = tmp_path / "incremental" / "graph.db"
+    build(repo.path, inc, incremental=False)
+
+    def calls() -> set[str]:
+        return {edge.target_id for edge in load(inc).get_edges(edge_type=EdgeType.CALLS, source_id="src/main.rs:main:Function")}
+
+    assert calls() == {"src/main.rs:answer:Function"}
+    repo.write("src/util.rs", "pub(crate) fn answer() -> u32 { 2 }\n")
+    after = repo.commit("make that helper visible throughout its crate")
+    assert len(repo.changed(before, after)) / len(repo.tracked()) < 0.3
+    _update(repo, inc)
+    assert calls() == {"src/util.rs:answer:Function"}
+    full = tmp_path / "full" / "graph.db"
+    build(repo.path, full, incremental=False)
+    assert not (difference := stored_db_diff(inc, full)), difference
+
+
 def _kept(db: Path) -> dict:
     """What is kept for the next update, each record as what it says: a text or a tuple that stands twice in it can be one object there, or two."""
 
