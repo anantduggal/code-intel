@@ -103,6 +103,8 @@ def _render(r: dict[str, Any], links: _Links, top: list[str], footer: str, limit
             (f"No changed functions, methods or classes found in the graph for this diff ({r['counts']['files']} files changed)."),
             "",
         ]
+        if r["tests"]:
+            lines += _tests(r, links, limit)
     if footer:
         lines.append(f"<sub>{footer}</sub>")
     return "\n".join(lines) + "\n"

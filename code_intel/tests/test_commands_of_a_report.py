@@ -154,6 +154,19 @@ def test_the_command_is_the_one_of_the_projects_own_runner(tmp_path: Path, capsy
     assert _said(report, capsys) == ([command], [command])
 
 
+@pytest.mark.parametrize("extension", ["js", "ts"])
+def test_only_an_edited_test_still_has_a_command(tmp_path: Path, capsys: pytest.CaptureFixture[str], extension: str) -> None:
+    path = f"src/pay.test.{extension}"
+    files = {
+        "package.json": '{"type": "module", "scripts": {"test": "node --test"}}',
+        path: "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('price', () => assert.equal(2 + 2, 4));\n",
+    }
+    _, report = _changed(tmp_path, files, path, ("2 + 2", "3 + 1"))
+    assert report["tests"] == [path] and report["changed"] == []
+    command = f"CI=true npm test -- {path}"
+    assert _said(report, capsys) == ([command], [command])
+
+
 def test_what_its_reader_has_to_know_stands_outside_of_what_is_copied(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     adapter, report = _changed(tmp_path, TS, "pay.ts", ("x * 2", "x * 3"))
     command, note = "npx vitest run pay.test.ts", "Or, if the project uses jest: `npx jest pay.test.ts`"

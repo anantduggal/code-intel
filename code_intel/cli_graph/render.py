@@ -309,6 +309,8 @@ def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
     out.line()
     if not r["changed"] and not r.get("removed") and not r.get("fields"):
         out.line("No changed functions, methods or classes in the graph (is the graph built at this commit?).", style="dim")
+        if r["tests"]:
+            _render_tests(out, r)
         return
     # Most-called first: what survives the row limit is what matters most.
     removed = [x for x in r.get("removed", []) if x["referenced_by"]]
@@ -365,6 +367,10 @@ def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
                   [[label(x), loc(x), x["callers"], "NONE" if x["untested"] else ", ".join(x["tests"][:2])]
                    for x in r["hubs"][:limit]],
                   styles=["bold red" if x["untested"] else None for x in r["hubs"][:limit]])
+    _render_tests(out, r)
+
+
+def _render_tests(out: Out, r: dict[str, Any]) -> None:
     if r["tests"]:
         run, by_hand, left_out = (r["test_commands"][key] for key in ("run", "by_hand", "left_out"))
         shown = r["tests"][:len(r["tests"]) - left_out]
