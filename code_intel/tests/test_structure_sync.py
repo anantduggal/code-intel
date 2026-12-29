@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.freshness.refresh import in_backend_tree
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.invariants import check_invariants
@@ -59,7 +58,7 @@ def test_new_folder_deleted_file_and_scope() -> None:
     _get(walk, "shop/cart/cart.py:cart.py:File").line_count = 57  # the file grew; the walk reads it from disk
     graph.remove_nodes_for_files({"shop/products/pricing.py"})
 
-    stats = sync_file_structure(graph, walk, in_scope=in_backend_tree)
+    stats = sync_file_structure(graph, walk, in_scope=lambda path: path.partition("/")[0] == "shop")
 
     assert graph.get_node("shop/invoice:invoice:Folder") is not None
     assert graph.get_node("shop/products:products:Folder") is None
