@@ -74,19 +74,20 @@ def ts_mount(graph: KnowledgeGraph) -> str:
 
 
 def frontend_files(graph: KnowledgeGraph, changed_files: set[str] | None) -> list[Node]:
-    """Snapshot frontend files before parsing adds new nodes to the same graph.
+    """Snapshot TS/JS files before parsing adds new nodes to the same graph.
 
-    A full build preserves walk order. An incremental build probes the canonical
-    file IDs in path order, skipping deleted files and paths outside the mount.
+    Other languages can share the mount. The walker records the language on
+    scripts without a suffix. Preserve walk order for a full build and probe
+    the canonical file IDs in path order for an update.
     """
     mount = ts_mount(graph)
     if changed_files is None:
-        return [node for node in graph.iter_nodes() if node.kind == NodeKind.FILE and node.file_path.startswith(mount)]
+        return [node for node in graph.iter_nodes() if node.kind == NodeKind.FILE and node.file_path.startswith(mount) and is_ts(node)]
 
     files = []
     for path in sorted(changed_files):
         if path.startswith(mount):
             node = graph.get_node(f"{path}:{Path(path).name}:File")
-            if node is not None:
+            if node is not None and is_ts(node):
                 files.append(node)
     return files

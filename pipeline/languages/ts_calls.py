@@ -483,21 +483,25 @@ class TsCallTracer:
         self.prototype_names: set[str] = set()
         self._initializer_shapes: dict[tuple[str, int], set[tuple[int, int]]] = {}
         self._callable_walkers: dict[str, _Walker] = {}
+        mounted = None
+        if not real_paths:
+            # Use the resolver's source files. A Python file may share the mount with a TS file.
+            self.resolver = tsr.LOADED.pop(Path(frontend_root).resolve(), None) or tsr.module_resolver(graph, frontend_root)
+            if self.mount:
+                mounted = {self.mount + path for path in self.resolver.files}
         source_files = []
         for node in graph.iter_nodes():
-            if node.kind == NodeKind.CONSTANT and not real_paths:
-                self.constants.add(node.id)
             if real_paths:
                 if node.kind == NodeKind.FOLDER or not node.id.startswith(f"{node.file_path}:") or not is_ts(node):
                     continue
                 if node.kind == NodeKind.FILE:
                     source_files.append(node.file_path)
-                elif node.kind == NodeKind.CONSTANT:
-                    self.constants.add(node.id)
-            elif not node.file_path.startswith(self.mount):
+            elif mounted is not None and node.file_path not in mounted:
                 continue
-            if node.id in self.constants and (node.metadata or {}).get(LATE_VALUE_EXPORT):
-                self.late_exports.add(node.id)
+            if node.kind == NodeKind.CONSTANT:
+                self.constants.add(node.id)
+                if (node.metadata or {}).get(LATE_VALUE_EXPORT):
+                    self.late_exports.add(node.id)
             self.nodes_by_file[node.file_path].append(node)
             for row in (node.metadata or {}).get(MEMBER_INSTALLATIONS, ()):
                 if len(row) > 5 and row[5]:
@@ -506,9 +510,6 @@ class TsCallTracer:
                     self.prototype_names.add(row[1][1])
         if real_paths:
             self.resolver = tsr.ModuleResolver(frontend_root, source_files, repository=repository, source=source)
-        else:
-            # A build hands over the resolver it just used to link imports.
-            self.resolver = tsr.LOADED.pop(Path(frontend_root).resolve(), None) or tsr.module_resolver(graph, frontend_root)
         # (file, name) -> each use in its value, how sure and where: of a symbol, or of a name that is none
         self.built: dict[tuple[str, str], list[_Use]] = defaultdict(list)
         self.behind: dict[tuple[tuple[str, str], bool], dict[str, float]] = {}  # the symbols a name is made with
@@ -520,7 +521,9 @@ class TsCallTracer:
         self.own_built: dict[str, set[tuple[int, int]]] = {}  # class -> the places where a field of its own builds one
         self.used: list[tuple[_Place, str, str, float]] = []  # (where, user, symbol, confidence) for a name used as a value
         for e in graph.iter_edges() if not real_paths else ():
-            if e.type in (EdgeType.CALLS, EdgeType.RENDERS, EdgeType.USES_HOOK) and e.source_id.startswith(self.mount):
+            if e.type in (EdgeType.CALLS, EdgeType.RENDERS, EdgeType.USES_HOOK):
+                if mounted is not None and ((source_node := graph.get_node(e.source_id)) is None or source_node.file_path not in mounted):
+                    continue
                 self.called[e.source_id, e.target_id] += places_of(e.metadata)
         self.guessed_ways = self._guessed_ways()
         self.stats: Counter = Counter()

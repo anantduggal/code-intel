@@ -97,6 +97,20 @@ def test_a_real_frontend_folder_keeps_its_python_and_its_ts_apart(shop: Knowledg
     assert {"frontend/tools.py:price:Function", "frontend/checkout.ts:pay:Function"} <= _ids(shop, NodeKind.FUNCTION)
 
 
+def test_a_mounted_frontend_does_not_trace_python_as_typescript(tmp_path: Path) -> None:
+    files = {
+        "frontend/server.py": "def encode():\n    return 1\n\n\ndef items():\n    return encode()\n",
+        "frontend/pay": "#!/usr/bin/env node\nfunction bill() { return 1 }\nexport function pay() { return bill() }\n",
+    }
+    repo = _git_repo(tmp_path / "shop", files)
+    graph, _ = _build(repo, tmp_path / "out" / "graph.db", "--frontend", str(repo / "frontend"))
+    encode = "frontend/server.py:encode:Function"
+    assert {source for source, target in _calls(graph) if target == encode} == {"frontend/server.py:items:Function"}
+    node = graph.get_node(encode)
+    assert node is not None and (node.metadata or {}).get("dead_status") == "dead"
+    assert ("frontend/pay:pay:Function", "frontend/pay:bill:Function") in _calls(graph)
+
+
 def test_an_api_call_links_to_the_route_and_sits_at_its_real_path(shop: KnowledgeGraph) -> None:
     calls = [n for n in shop.iter_nodes() if n.kind == NodeKind.API_CALL]
     assert [n.file_path for n in calls] == ["packages/app/src/api/orders.ts"]

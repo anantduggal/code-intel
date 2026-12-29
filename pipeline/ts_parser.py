@@ -33,7 +33,7 @@ from pipeline.symbol_names import DefinitionIds, by_turn
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_components import COMPONENT_EXTENSIONS, Code, code_of
 from pipeline.ts_fields import fields_of
-from pipeline.ts_file_walker import TS_ONLY_EXTENSIONS, is_ts, is_ts_test_path
+from pipeline.ts_file_walker import TS_ONLY_EXTENSIONS, is_ts_test_path
 from pipeline.ts_files import frontend_files, note_prefix, ts_mount
 from pipeline.ts_flow import Flow, Held, Marks
 from pipeline.ts_recover import modules_in_types, parse_ts
@@ -290,8 +290,6 @@ def parse_ts_repo(
 
     for node in frontend_files(graph, changed_files):
         file_path = node.file_path
-        if not is_ts(node):
-            continue
         real_path = frontend_root / file_path.removeprefix(ts_mount(graph))
 
         # Read file bytes
