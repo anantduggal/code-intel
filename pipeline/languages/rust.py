@@ -1759,7 +1759,7 @@ class Resolver:
             if t is not None and t[0] == "module":
                 around = requester if _in_a_shared_file(module) else _around_both(requester, module)
                 member = yield t[1], name, around, macro, ns
-                if member is not None and (_in_a_shared_file(_home(member)) or self._may_see(t[1], member, name, around)):
+                if member is not None and self._glob_may_see(t[1], member, name, around):
                     found.append((member, use))
             elif t is not None and t[0] == "item" and t[1].kind == "enum" and ns != "type" and name in t[1].variants:
                 found.append((("variant", t[1], name), use))
@@ -1871,7 +1871,7 @@ class Resolver:
                     every.append((("variant", within[1], segs[0]), use))
                 continue
             found = yield within[1], segs[0], requester, macro, ns if len(segs) == 1 else "type"
-            if found is not None and not self._may_see(within[1], found, segs[0], requester):
+            if found is not None and not self._glob_may_see(within[1], found, segs[0], requester):
                 continue
             for i, segment in enumerate(segs[1:], 2):
                 found = (yield from self._member(found, segment, requester, macro=macro, ns=ns if i == len(segs) else "type")) if found is not None else None
@@ -1892,6 +1892,10 @@ class Resolver:
         if found[0] == "module" and any(child is found[1] for child in within.named(name)):
             return name in within.public_children or within.lets_see(within.child_scopes.get(name, ()), requester)
         return True
+
+    def _glob_may_see(self, within: Module, found: tuple, name: str, requester: Module) -> bool:
+        """In a shared file only the visibility from the first declaring crate is known."""
+        return _in_a_shared_file(_home(found)) or self._may_see(within, found, name, requester)
 
     def target_file(self, target) -> str | None:
         if target is None or target[0] == "external":

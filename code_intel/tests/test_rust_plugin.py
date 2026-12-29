@@ -1954,6 +1954,55 @@ def test_local_globs_use_only_items_visible_to_the_caller(tmp_path: Path) -> Non
     assert reads == {"src/main.rs:visible.COUNT:Constant"}
 
 
+SHARED_LOCAL_GLOBS = {
+    "Cargo.toml": '[package]\nname = "shared-globs"\nversion = "0.1.0"\nedition = "2021"\n',
+    "tests/common/mod.rs": """
+        pub(crate) fn crate_helper() {}
+        pub(super) fn parent_helper() {}
+        pub fn public_helper() {}
+    """,
+    "tests/one.rs": """
+        mod common;
+        #[test] fn first() {
+            use common::*;
+            crate_helper(); parent_helper(); public_helper();
+        }
+    """,
+    "tests/two.rs": """
+        mod common;
+        #[test] fn second() {
+            use common::*;
+            crate_helper(); parent_helper(); public_helper();
+        }
+        mod at_module {
+            use crate::common::*;
+            #[test] fn module_glob() { crate_helper(); parent_helper(); public_helper(); }
+        }
+    """,
+    "src/util.rs": "pub(crate) fn util_helper() {}\n",
+    "src/lib.rs": "mod util;\npub fn library() { use util::*; util_helper(); }\n",
+    "src/main.rs": """
+        mod util;
+        fn bare() { use util::*; util_helper(); }
+        fn qualified() { use crate::util::*; util_helper(); }
+        fn main() { bare(); qualified(); }
+    """,
+}
+
+
+def test_local_globs_in_every_crate_see_shared_modules(tmp_path: Path) -> None:
+    graph = build_graph(tmp_path, SHARED_LOCAL_GLOBS)
+    calls = {(src, dst) for src, dst in _calls(graph) if dst.endswith("_helper:Function")}
+    assert calls == {
+        (f"tests/{name}:Function", f"tests/common/mod.rs:{helper}:Function")
+        for name in ("one.rs:first", "two.rs:second", "two.rs:at_module.module_glob")
+        for helper in ("crate_helper", "parent_helper", "public_helper")
+    } | {
+        (f"src/{name}:Function", "src/util.rs:util_helper:Function")
+        for name in ("lib.rs:library", "main.rs:bare", "main.rs:qualified")
+    }
+
+
 def test_glob_lookup_keeps_public_extern_crate_aliases(tmp_path: Path) -> None:
     pytest.importorskip("tree_sitter_rust")
     from code_intel.graph_diff import load_graph
