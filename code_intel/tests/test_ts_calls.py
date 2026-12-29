@@ -917,6 +917,54 @@ export function builtIn() { const xs: Array<A> = []; return xs[0].go() }
     assert {c: t for c, t in _calls(tmp_path, files, "two.ts").items() if "A.go" in t} == {"builtIn": {"A.go"}}
 
 
+def test_a_missing_commonjs_member_is_asked_once_per_receiver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    asked: Counter[tuple[bytes, str]] = Counter()
+    scoped: Counter[bytes] = Counter()
+    export, scope = _Walker.required_export, TsCallTracer.scope_of
+
+    def lookup(self: _Walker, obj: Node | None, ot: tuple | None, prop: str) -> tuple | None:
+        if obj is not None:
+            asked[obj.text or b"", prop] += 1
+        return export(self, obj, ot, prop)
+
+    def enclosing(self: TsCallTracer, module: Module, name: Node) -> Node | None:
+        if name.parent is not None and name.parent.type in ("call_expression", "member_expression"):
+            scoped[name.text or b""] += 1
+        return scope(self, module, name)
+
+    monkeypatch.setattr(_Walker, "required_export", lookup)
+    monkeypatch.setattr(TsCallTracer, "scope_of", enclosing)
+    graph = build_graph(tmp_path, {
+        "lib.js": "function run() {}\nmodule.exports = { run };",
+        "use.js": """const lib = require('./lib')
+const local = () => 1
+const alias = lib
+const go = alias['run']
+const { run } = lib
+function use(input) { input.skip(); local(); alias.run() }
+function chain() { go() }
+function named() { run() }
+function shadow(require) { require('./lib').run() }
+function hidden(alias) { alias.run() }
+function forward(x, y) { x.f.call(null); y.g.apply(null, []) }
+""",
+    })
+    links = {
+        e.source_id: (e.confidence, e.metadata["call_line"], e.metadata["resolution_tier"])
+        for e in graph.iter_edges()
+        if e.type == EdgeType.CALLS and e.target_id == "lib.js:run:Function"
+    }
+    assert links == {
+        "use.js:use:Function": (1.0, 6, "import_resolved"),
+        "use.js:chain:Function": (1.0, 7, "import_resolved"),
+        "use.js:named:Function": (0.8, 8, "receiver_method"),
+    }
+    assert asked[b"input", "skip"] == 1
+    # When f or g cannot be called, the receiver may have its own method called call or apply.
+    assert asked[b"x.f", "call"] == asked[b"y.g", "apply"] == 1
+    assert scoped[b"input"] == scoped[b"local"] == 0, scoped
+
+
 def test_what_a_name_of_a_module_is_is_worked_out_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Each use of a name asks."""
     asked: Counter[tuple[str, str]] = Counter()

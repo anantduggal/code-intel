@@ -205,6 +205,7 @@ _OF_A_TYPE = frozenset({"class", "elem", "map", "promise"})  # all values of it 
 _FURTHER = "...()"  # the way to a value of a package that a variable has got from itself, ``wait = wait.info()``: somewhere further on
 _NOTHING: tuple[Any, ...] = ("nothing",)  # of a variable before it is set, and of a value that only comes from itself: ``x = x.next``
 _ABSENT_MEMBER = ("absent member",)  # A property read gives undefined, so destructuring uses its initializer.
+_UNASKED = ("unasked",)  # None already answers the question of a required export for this call.
 _METHOD_SIGNATURES = frozenset({"method_signature", "abstract_method_signature"})
 _CALLED = _FUNCTIONS | _METHOD_SIGNATURES | {"call_signature", "function_signature", "function_type"}  # each call says what their T is
 _TYPE_DECLARATIONS = _CLASSES | {"interface_declaration", "type_alias_declaration", "enum_declaration"}
@@ -7247,7 +7248,7 @@ class _Walker:
             self.receiver = (obj, self.infer(obj))
         return self.receiver[1]
 
-    def _resolved(self, fn: Any, *, required: tuple | None = None) -> tuple[str | None, str]:
+    def _resolved(self, fn: Any, *, required: tuple | None = _UNASKED) -> tuple[str | None, str]:
         """Graph node and tier a callee expression names: a function, constant or class at module level."""
         self.names, self.typed_names = [], []
         if fn.type == "identifier":
@@ -7287,7 +7288,7 @@ class _Walker:
                 r = self.tr.method_of(ot[1].side(ot[0]), prop) if ot is not None else None
                 return (self.tr.of_that_name(r[1], static=ot[0] == "static"), "receiver_method") if ot is not None and r else (None, "")
             receiver = self.type_of_receiver(obj)
-            loaded = required if required is not None else self.required_export(obj, receiver, prop)
+            loaded = self.required_export(obj, receiver, prop) if required is _UNASKED else required
             if loaded is None:
                 return self.member(receiver, prop)
             selected = self.node_of(loaded)
@@ -7523,6 +7524,12 @@ class _Walker:
         if not self.m.required or obj.type != "identifier":
             return None
         name = _text(obj)
+        if name in self.m.assigned:
+            return None
+        if name not in self.m.imports:
+            value = _unwrap(self.m.variables.get(name, (None, None))[1])
+            if value is None or value.type != "identifier":
+                return None
         if self.tr.scope_of(self.m, obj) is not None:
             return None
         seen = set()
@@ -7545,19 +7552,22 @@ class _Walker:
         if not self.m.required or callee.type != "identifier":
             return None, ""
         name = _text(callee)
-        if name not in self.m.variables or self.tr.scope_of(self.m, callee) is not None:
+        if name not in self.m.variables:
             return None, ""
         seen: set[str] = set()
         while name not in seen and name not in self.m.assigned:
-            seen.add(name)
             value = _unwrap(self.m.variables.get(name, (None, None))[1])
             if value is None:
                 break
-            if (member := _taken(value)) is not None:
+            member = _taken(value)
+            if member is None and value.type != "identifier":
+                break
+            if not seen and self.tr.scope_of(self.m, callee) is not None:
+                break
+            if member is not None:
                 obj, prop = member
                 return self.required_member(obj, self.infer(obj), prop)
-            if value.type != "identifier":
-                break
+            seen.add(name)
             name = _text(value)
         return None, ""
 
