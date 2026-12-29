@@ -41,12 +41,13 @@ def test_a_function_that_imports_its_own_name_calls_the_imported_one(tmp_path: P
         "other.py": "def count(n):\n    return n\n",
     }
     graph = build_python_graph(tmp_path, files, dead_code=False)
-    pairs = {(a, b) for a, b in call_pairs(graph)}
+    pairs = call_pairs(graph)
     outer, inner = "shop/cart.py:rate:Function", "shop/tax.py:rate:Function"
-    assert (outer, inner) in pairs
+    count = "shop/cart.py:count:Function"
+    assert {target for caller, target in pairs if caller == outer} == {inner}
+    assert {target for caller, target in pairs if caller == count} == {count}
     assert ("shop/cart.py:bill:Function", outer) in pairs and ("shop/cart.py:bill:Function", inner) not in pairs
     assert ("app.py:run:Function", outer) in pairs
-    assert not [b for a, b in pairs if a == "shop/cart.py:count:Function"]
 
 
 def test_module_level_import_wins_over_a_function_local_one(tmp_path: Path) -> None:

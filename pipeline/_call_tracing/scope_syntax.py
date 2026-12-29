@@ -314,21 +314,27 @@ def _told(string: Any) -> str | None:
 _SCOPE_NODES = frozenset({"function_definition", "class_definition", "lambda"})
 
 
-def _value_alternatives(value: Any | None, kept: bool | None = None) -> list[tuple[Any, bool]]:
-    """The values an expression may be, ``None`` aside: each branch of ``a if c else b``, ``b`` of ``(x := b)``, ``a`` of ``a or b``
+def _value_alternatives(value: Any | None, kept: bool | None = None, *, include_none: bool = False) -> list[tuple[Any, bool]]:
+    """The values an expression may be: each branch of ``a if c else b``, ``b`` of ``(x := b)``, ``a`` of ``a or b``
     where it is truthy, else ``b``, ``a`` of ``a and b`` where it is falsy, else ``b``; the expression itself otherwise. Each
-    with whether it is that only when it is falsy. ``kept``: of these the truthy ones, or the falsy ones, alone."""
+    with whether it is that only when it is falsy. ``kept``: the truthy or falsy arms alone. Include a written ``None`` only when requested."""
     value = _unparenthesized(value)
-    if value is None or value.type == "none":
+    if value is None:
         return []
+    if value.type == "none":
+        return [(value, True)] if include_none and kept is not True else []
     if value.type == "conditional_expression":
-        return [v for branch in (value.named_children[0], value.named_children[-1]) for v in _value_alternatives(branch, kept)]
+        return [
+            v
+            for branch in (value.named_children[0], value.named_children[-1])
+            for v in _value_alternatives(branch, kept, include_none=include_none)
+        ]
     if value.type == "boolean_operator":
         settles = value.child_by_field_name("operator").type == "or"  # the left side is the value when it is truthy, for ``and`` falsy
-        left = [] if kept is (not settles) else _value_alternatives(value.child_by_field_name("left"), settles)
-        return [*left, *_value_alternatives(value.child_by_field_name("right"), kept)]
+        left = [] if kept is (not settles) else _value_alternatives(value.child_by_field_name("left"), settles, include_none=include_none)
+        return [*left, *_value_alternatives(value.child_by_field_name("right"), kept, include_none=include_none)]
     if value.type == "named_expression":
-        return _value_alternatives(value.child_by_field_name("value"), kept)
+        return _value_alternatives(value.child_by_field_name("value"), kept, include_none=include_none)
     return [(value, kept is False)]
 
 

@@ -22,9 +22,9 @@ from functools import partial
 from typing import Any, NamedTuple, NotRequired, TypedDict
 
 from code_intel.constants import ASIDE_EDGES, CONSTRUCTOR_INIT, MAY_RUN, RUNS, EdgeType, NodeKind
-from code_intel.db import LINKS, GraphStore, among
+from code_intel.db import DEPENDENCY_LINKS, LINKS, GraphStore, among
 from code_intel.dispatch import Dependent, Dependents, Fits, StoredFits, may_run, only_possible
-from code_intel.graph import CONFIDENT, Place, SurePlace, joined_places, places_of, sure_places
+from code_intel.graph import CONFIDENT, Place, SurePlace, joined_places, places_at, places_of, sure_places
 from code_intel.mcp.formatting import format_places, format_symbol_ref, qualified_name_of, stable_key, stored_entry_source
 from code_intel.mcp.hints import impact_hints
 from code_intel.mcp.scope import ScopeType, filter_results_by_scope
@@ -358,7 +358,7 @@ def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> li
     rows = adapter.query(
         "SELECT a.id, a.name, a.kind, a.file_path, a.start_line, r.confidence, b.id, r.type, a.is_test, "
         f"a.kind = 'Class' AND instr(r.metadata, '{CONSTRUCTOR_INIT}') > 0 "
-        f"FROM {LINKS} WHERE b.id {among('target_ids')} AND r.type {among('types')}",
+        f"FROM {DEPENDENCY_LINKS} WHERE b.id {among('target_ids')} AND r.type {among('types')}",
         {"target_ids": target_ids, "types": [*weights]},
     )
     rows = [r for r in rows if _is_dependent(r[7], r[2], r[6])]
@@ -430,6 +430,26 @@ def _stored_into(adapter: GraphStore | ServingGraph, targets: Collection[str], u
         f"SELECT a.id, b.id, r.type, r.confidence, r.metadata FROM {LINKS} WHERE b.id {among('ids')}{' AND a.id = :user' if user else ''}",
         {"ids": sorted(targets)} | ({"user": user} if user else {}),
     )
+
+
+def self_call_sites(adapter: GraphStore | ServingGraph, ids: Collection[str]) -> dict[str, list[Place]]:
+    """The sites of direct recursive calls, apart from each symbol's external callers."""
+    if not ids:
+        return {}
+    rows: Iterable[tuple[str, float | None, str]]
+    if isinstance(adapter, ServingGraph):
+        rows = adapter.self_call_links(ids)
+    else:
+        rows = adapter.query(
+            f"SELECT n.id, r.confidence, r.metadata FROM CodeNode n JOIN Link r ON r.source = n.num "
+            f"WHERE n.id {among('ids')} AND r.target = n.num AND r.type = 'CALLS'",
+            {"ids": list(ids)},
+        )
+    return {sid: places_at(confidence, meta) for sid, confidence, meta in rows}
+
+
+def self_calls(adapter: GraphStore | ServingGraph, node_id: str) -> list[Place]:
+    return self_call_sites(adapter, [node_id]).get(node_id, [])
 
 
 def no_surer(places: Iterable[SurePlace], most: float) -> list[SurePlace]:
@@ -543,7 +563,7 @@ def callee_rows(adapter: GraphStore | ServingGraph, seeds: list[str]) -> list[_C
         rows = adapter.callees(seeds)
     else:
         rows = adapter.query(
-            f"SELECT b.id, b.name, b.kind, b.file_path, b.start_line, r.confidence FROM {LINKS} WHERE a.id {among('ids')} AND r.type = 'CALLS'",
+            f"SELECT b.id, b.name, b.kind, b.file_path, b.start_line, r.confidence FROM {DEPENDENCY_LINKS} WHERE a.id {among('ids')} AND r.type = 'CALLS'",
             {"ids": seeds},
         )
     fits = fits_of(adapter)

@@ -312,7 +312,7 @@ def generate_body_representations(
     for edge in graph.iter_edges():
         if only is not None and edge.source_id not in only and edge.target_id not in only:
             continue
-        if edge.type == EdgeType.CALLS and edge.confidence >= _HEADER_MIN_CONFIDENCE:
+        if edge.type == EdgeType.CALLS and edge.source_id != edge.target_id and edge.confidence >= _HEADER_MIN_CONFIDENCE:
             callees.setdefault(edge.source_id, []).append((edge.confidence, edge.target_id))
             callers.setdefault(edge.target_id, []).append((edge.confidence, edge.source_id))
 

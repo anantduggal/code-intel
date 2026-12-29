@@ -32,7 +32,7 @@ from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, USED_ON_VALUE, EdgeTy
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.freshness.revisions import graph_dir
 from code_intel.freshness.seen import Seen
-from code_intel.graph import KnowledgeGraph, Place, places_at
+from code_intel.graph import CONFIDENT, KnowledgeGraph, Place, places_at
 from code_intel.mcp.formatting import doubtful_lines
 from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
 from code_intel.models import Node, can_be_run, is_aside, is_property, is_variable
@@ -140,6 +140,7 @@ class Kind(NamedTuple):
 #: Every class a hit can get, in print order (``calls-other`` is printed grouped by callee).
 KINDS: dict[str, Kind] = {
     "calls-target": Kind("CALLS THE TARGET (graph-confirmed)", evidence=True),
+    "calls-itself": Kind("CALLS ITSELF (graph-confirmed)", evidence=True),
     "decorator": Kind("DECORATES WITH IT (graph-confirmed)", evidence=True),
     "unresolved-call": Kind("UNRESOLVED CALLS: read each line; the receiver's type decides", open=True, evidence=True),
     "reference": Kind("OTHER CODE REFERENCES (passed, assigned, attribute): read for indirect calls", open=True, evidence=True),
@@ -596,6 +597,7 @@ class _Edges:
     at_line: dict[tuple[str, int], dict[str, set[int | None]]] = field(default_factory=lambda: defaultdict(lambda: defaultdict(set)))
     at_word: dict[tuple[str, int, int], set[str]] = field(default_factory=lambda: defaultdict(set))  # the same by the column of the name
     imports: set[tuple[str, int, int]] = field(default_factory=set)  # those of them where an import stands
+    recursive: dict[tuple[str, int, int | None], bool] = field(default_factory=dict)  # doubtful by site
     #: caller id -> same-name symbol it calls -> the edge's recorded lines
     by_caller: dict[str, dict[str, set[int]]] = field(default_factory=lambda: defaultdict(lambda: defaultdict(set)))
     into_target: dict[str, GraphOnly] = field(default_factory=dict)  # caller id -> its first edge into the target itself
@@ -682,6 +684,10 @@ class _Edges:
         for line, *more in named if path else ():
             column = more[0] if more else None
             self._stands_at(path, line, callee, column)
+            if caller == callee == self.target and user.via == EdgeType.CALLS:
+                key = path, line, column
+                doubtful = len(more) > 1 and more[1] < CONFIDENT
+                self.recursive[key] = self.recursive.get(key, True) and doubtful
             if column is not None and user.via == EdgeType.IMPORTS:
                 self.imports.add((path, line, column))
         for line in lines if path else ():
@@ -991,6 +997,8 @@ class _File:
         nested = scope is not None and bool(outer) and enclosing.startswith(outer + ".")
         theirs = self.theirs.get((m.line, m.col))
         use = _Use(lexical) if lexical else _code_use(m, graph_def, edges, by_line, outer if nested else "", theirs)
+        if use.cls == "calls-itself":
+            enclosing = short_name(edges.target)
         if use.cls in OPEN_CLASSES and edges.target and m.name in self.fields.get(m.line, ()) and first_on_line(m):
             use = _Use(
                 "definition"
@@ -1056,10 +1064,14 @@ def _code_use(
     if not res.reached or (shape is Shape.OTHER and not to_target and not res.exact):  # a bare mention beside an edge is not that edge
         return _Use("reference" if shape is Shape.OTHER else "unresolved-call", note=res.note)
     cls = ("decorator" if shape is Shape.DECORATOR else "calls-target") if to_target else "calls-other"
+    uncertain = to_target and (m.path, res.line) not in edges.certain
+    if cls == "calls-target" and shape is Shape.CALL and res.how == AT_LINE:
+        position = m.path, m.line, m.col if res.exact else None
+        if (res.exact or (graph_def == edges.target and len(by_line[m.line]) == 1)) and position in edges.recursive:
+            cls, uncertain = "calls-itself", edges.recursive[position]
     if shape is Shape.OTHER and not edges.target:  # asked for the word alone, the line is wanted, though the graph knows who is meant
         cls = "linked"
     note = f"the graph credits the outer def {outer}" if outer else ""
-    uncertain = to_target and (m.path, res.line) not in edges.certain
     return _Use(cls, edges.target if to_target else sorted(res.reached)[0], res.how, note, uncertain)
 
 

@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 from code_intel.constants import NodeKind
-from code_intel.db import _INSERT_LINK, _INSERT_NODE, LINKS, GraphStore, _link_rows, _node_row, kept_edges
+from code_intel.db import _INSERT_LINK, _INSERT_NODE, DEPENDENCY_LINKS, LINKS, GraphStore, _link_rows, _node_row, kept_edges
 from code_intel.mcp.tools.impact import _TIER_WILL_BREAK
 from code_intel.models import Edge, Node
 from code_intel.pr.change_impact import change_of, dependents
@@ -67,8 +67,9 @@ class _Asked(GraphStore):
         values = (
             value if isinstance(value, Collection) and not isinstance(value, str) else (value,) for value in (parameters or {}).values()
         )
-        words = {*re.findall(r"'(\w+)'", sql), *(word for value in values for word in value if isinstance(word, str))}
-        if (rows := _whose_rows(sql)) is None:  # half a table would answer it, and nobody would see that
+        selection = sql.replace(DEPENDENCY_LINKS, LINKS, 1)
+        words = {*re.findall(r"'(\w+)'", selection), *(word for value in values for word in value if isinstance(word, str))}
+        if (rows := _whose_rows(selection)) is None:  # half a table would answer it, and nobody would see that
             raise ValueError(
                 f"not a question for the symbols, or for one link, of a given name or a kind: nobody knows which rows it needs: {sql}"
             )

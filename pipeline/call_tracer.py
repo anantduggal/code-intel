@@ -129,6 +129,7 @@ def trace_calls(
     # we parse the next file. Override dispatch still needs all resolved edges.
     parser = Parser(PY_LANGUAGE)
     stats = _ResolutionStats()
+    recursive_sites: list[RawCall] = []
     value_stats = _ResolutionStats()  # names used as values, kept apart from the calls' counts
     fields = _FieldUses(graph, classes, changed_files) if answers is None else None  # a checker says it better: ``pipeline.py_fields``
     variables = _VariableUses(graph, classes)
@@ -152,6 +153,7 @@ def trace_calls(
         except RecursionError:  # an expression nested deeper than a helper's recursion: skip the file, keep the build
             too_deep += 1
             calls = []
+        recursive_sites.extend(call for call in calls if call.recursive)
         open_calls: dict[tuple[str, str | None], list[list[Any]]] = {}  # by caller and its class
         classes.open_text_calls.clear()
         linked: list[RawCall] = []  # and those that a checker says lead outside
@@ -303,6 +305,20 @@ def trace_calls(
     dispatched = _add_override_dispatch(graph, classes, class_method_index)
     inits = _add_constructor_inits(graph, classes)
     link_subclass_hooks(graph, classes)
+    for call in recursive_sites:
+        fn = graph.get_node(call.caller_node_id)
+        if fn is None:
+            continue
+        if fn.decorators:
+            # Ordinary resolution and its derived uses are already complete.
+            decorator_reads: set[str] = set()
+            classes.reads = decorator_reads
+            allowed, _ = classes._decorated_binding(fn, for_call=True)
+            graph.add_type_sources(fn.file_path, decorator_reads)
+            classes.reads = None
+            if not allowed:
+                continue
+        graph.add_edge(Edge(call.caller_node_id, call.caller_node_id, EdgeType.CALLS, 1.0, _build_edge_metadata(call, "same_file")))
 
     logger.info(
         "Override dispatch: %d edges; constructor __init__: %d edges; names read and resolved: %d", dispatched, inits, value_stats.resolved

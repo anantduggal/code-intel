@@ -2161,8 +2161,7 @@ def who_is_dead(ways: Ways) -> KnowledgeGraph:
         for target in targets:
             callers_of[target].add(loader)
             caller_confidence[(loader, target)] = 1.0
-    # A symbol's use of itself keeps nothing alive: a function only it calls (recursion) is as dead as one nothing
-    # calls. The Python tracer records no such edge; the C, C++ and Rust plug-ins do, as their compilers' indexes do.
+    # A symbol's use of itself keeps nothing alive. A function that only calls itself has no callers here.
     for nid, users in callers_of.items():
         users.discard(nid)
 

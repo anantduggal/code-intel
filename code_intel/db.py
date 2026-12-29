@@ -89,8 +89,9 @@ _INDEXES = (
     "CREATE INDEX links_into ON Link (target, type)",
 )
 
-#: Every link ``r`` with the symbols at its two ends: ``a`` where it starts, ``b`` where it leads. For ``FROM``.
+#: Stored links ``r`` with symbols ``a`` and ``b`` at their ends, including evidence of direct recursion.
 LINKS = "Link r JOIN CodeNode a ON a.num = r.source JOIN CodeNode b ON b.num = r.target"
+DEPENDENCY_LINKS = f"{LINKS} AND NOT (r.source = r.target AND r.type = 'CALLS')"
 
 _INSERT_NODE = f"INSERT INTO CodeNode VALUES ({', '.join('?' * (len(_COLUMNS) + 1))})"
 _UPDATE_NODE = f"UPDATE CodeNode SET {', '.join(f'{name} = ?' for name in _COLUMNS)} WHERE num = ?"

@@ -80,7 +80,7 @@ from code_intel.mcp.tools.detect_changes import format_detect_changes
 from code_intel.mcp.tools.diff_impact import format_diff_impact
 from code_intel.mcp.tools.explain import WHOLE, explain_topic, not_here, shorter
 from code_intel.mcp.tools.feature_context import register_feature_context_tool
-from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _batch_callees, name_places
+from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _batch_callees, name_places, self_calls
 from code_intel.mcp.tools.impact_answer import MAX_CALLEE_DEPTH, format_callees, format_impact_answer, impact_of_each
 from code_intel.mcp.tools.link_doc import register_link_doc_tool
 from code_intel.mcp.tools.list_features import register_list_features_tool
@@ -458,7 +458,7 @@ def register_tools(
             parts.append(format_impact_answer(r.node_id, graph, max_depth, staleness_header, index, include, files_now(), adapter))
         if direction != "callers":
             depth = MAX_CALLEE_DEPTH if max_depth is None else max_depth
-            parts.append(format_callees(r.node_id, graph, depth, "" if parts else staleness_header, roots=roots))
+            parts.append(format_callees(r.node_id, graph, depth, "" if parts else staleness_header, roots=roots, include_self=not parts))
         return marked(r.message + "\n\n".join(parts))
 
     if review is not None:
@@ -749,6 +749,7 @@ def impact_payload(adapter: GraphStore, symbol_id: str, max_depth: int = 3) -> d
         "total": len(ranked),
         "truncated": len(ranked) > IMPACT_MAX_SYMBOLS,
         "affected": ranked[:IMPACT_MAX_SYMBOLS],
+        "calls_itself": self_calls(adapter, symbol_id),
         "callees": _batch_callees(adapter, symbol_id),
     }
 

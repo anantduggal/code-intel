@@ -427,7 +427,7 @@ class _Index:
         self.members: dict[str, list[str]] = defaultdict(list)  # community -> symbols
         for e in graph.iter_edges():
             t = e.type
-            if t == EdgeType.CALLS:
+            if t == EdgeType.CALLS and e.source_id != e.target_id:
                 self.calls_in[e.target_id].append(e)
                 self.calls_out[e.source_id].append(e)
             elif t == EdgeType.DEFINES:

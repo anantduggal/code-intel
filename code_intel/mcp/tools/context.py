@@ -9,11 +9,11 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 from code_intel.constants import ASIDE_EDGES
-from code_intel.db import LINKS, GraphStore, among, by_place, surest_first
+from code_intel.db import DEPENDENCY_LINKS, LINKS, GraphStore, among, by_place, surest_first
 from code_intel.dispatch import called_through
 from code_intel.graph import Place, joined_places, places_at, sure_places
 from code_intel.mcp.code import Source
-from code_intel.mcp.formatting import format_symbol_ref, format_total_header, qualified_name_of, stable_key
+from code_intel.mcp.formatting import format_self_calls, format_symbol_ref, format_total_header, qualified_name_of, stable_key
 from code_intel.mcp.hints import context_hints
 from code_intel.mcp.scope import ScopeType, build_scope_clause, filter_results_by_scope
 from code_intel.mcp.serving import ServingGraph
@@ -27,6 +27,7 @@ from code_intel.mcp.tools.impact import (
     no_surer,
     places_between,
     places_of_users,
+    self_calls,
 )
 from code_intel.mcp.tools.users import users_of
 from code_intel.models import is_aside
@@ -135,6 +136,9 @@ def format_context(
     else:
         parts += _calls_section("Callers", callers, n_callers, "callers" in expanded, _ALL_OF_THEM)
         parts += _calls_section("Callees", callees, n_callees, "callees" in expanded, ".")
+        if not expanded.isdisjoint(("callers", "callees")):
+            if recursion := format_self_calls(row[3], self_calls(adapter, symbol_id)):
+                parts.append(recursion)
 
     # Q3: outgoing non-CALLS edges (processes, community, heritage parents, types)
     outgoing = _query_outgoing_edges(adapter, symbol_id, scope=scope)
@@ -310,9 +314,9 @@ def _query_callers_callees(
     callee_clause, callee_params = build_scope_clause("b", scope, param_name="scope_callee")
     sql = (
         "SELECT * FROM (SELECT a.id, a.name, a.kind, a.file_path, a.start_line, r.confidence, 'caller', r.metadata "
-        f"FROM {LINKS} WHERE b.id = :sid AND r.type = 'CALLS'{caller_clause} ORDER BY {surest_first('a')} LIMIT :lim) "
+        f"FROM {DEPENDENCY_LINKS} WHERE b.id = :sid AND r.type = 'CALLS'{caller_clause} ORDER BY {surest_first('a')} LIMIT :lim) "
         "UNION ALL SELECT * FROM (SELECT b.id, b.name, b.kind, b.file_path, b.start_line, r.confidence, 'callee', r.metadata "
-        f"FROM {LINKS} WHERE a.id = :sid AND r.type = 'CALLS'{callee_clause} ORDER BY {surest_first('b')} LIMIT :lim)"
+        f"FROM {DEPENDENCY_LINKS} WHERE a.id = :sid AND r.type = 'CALLS'{callee_clause} ORDER BY {surest_first('b')} LIMIT :lim)"
     )
     params: dict[str, Any] = {"sid": symbol_id, "lim": limit}
     params.update(caller_params)
@@ -407,11 +411,11 @@ def _count_callers_callees(adapter: GraphStore, symbol_id: str, scope: ScopeType
     caller_clause, caller_params = build_scope_clause("a", scope, param_name="scope_caller")
     callee_clause, callee_params = build_scope_clause("b", scope, param_name="scope_callee")
     n_callers = adapter.query(
-        f"SELECT count(DISTINCT a.id) FROM {LINKS} WHERE b.id = :sid AND r.type = 'CALLS'{caller_clause}",
+        f"SELECT count(DISTINCT a.id) FROM {DEPENDENCY_LINKS} WHERE b.id = :sid AND r.type = 'CALLS'{caller_clause}",
         {"sid": symbol_id, **caller_params},
     )[0][0]
     n_callees = adapter.query(
-        f"SELECT count(DISTINCT b.id) FROM {LINKS} WHERE a.id = :sid AND r.type = 'CALLS'{callee_clause}",
+        f"SELECT count(DISTINCT b.id) FROM {DEPENDENCY_LINKS} WHERE a.id = :sid AND r.type = 'CALLS'{callee_clause}",
         {"sid": symbol_id, **callee_params},
     )[0][0]
     return int(n_callers), int(n_callees)

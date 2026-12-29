@@ -559,8 +559,9 @@ def _call_sites(
             # its `@overload` stubs). Both start at the `def` line, so a decorator belongs to the scope around the
             # decorated definition, where it runs. A call in a nested function belongs to the function around it.
             caller = _innermost((*definitions.bodies[doc.path], *symbols.spans.get(doc.path, ())), line) or symbols.files[doc.path]
-            if caller != callee:  # recursion: the plug-ins do not link a symbol to itself either
-                sites[(caller, line)].add((callee, written[0] if written is not None else None))
+            if caller == callee and callee.endswith(f":{NodeKind.CLASS}"):
+                continue  # A class initializer constructing its class is not a recursive body.
+            sites[(caller, line)].add((callee, written[0] if written is not None else None))
     return sites
 
 

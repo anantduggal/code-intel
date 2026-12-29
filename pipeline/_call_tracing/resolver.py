@@ -92,6 +92,10 @@ class _ClassResolver:
         self._around_defs: dict[tuple[str, int], tuple[dict[str, tuple[str, str]], frozenset[str]]] = {}
         self._yielded_cache: dict[tuple[str, str | None], _Kept] = {}
         self._handed_on_cache: dict[str, _Kept] = {}
+        self._recursive_decorator_cache: dict[tuple[str, bool], _Kept] = {}
+        self._recursive_decorator_defs: dict[str, dict[tuple[int, str], list[SyntaxNode]]] = {}
+        self._decorator_statement_index: dict[SyntaxNode, list[SyntaxNode]] = {}
+        self._decoration_sites: dict[SyntaxNode, dict[str, list[SyntaxNode]]] = {}
         self._exact_cache: dict[tuple[str, str | None, _Exact], _Kept] = {}
         self._imports_by_file: dict[str, list[Edge]] | None = None
         self._import_names: dict[str, frozenset[str]] = {}
@@ -431,6 +435,11 @@ class _ClassResolver:
     _doubt_what_wraps = resolver_returns._doubt_what_wraps
     _is_handed_on = resolver_returns._is_handed_on
     _decorator_hands_on = resolver_returns._decorator_hands_on
+    _decorated_binding = resolver_returns._decorated_binding
+    _decorator_binding = resolver_returns._decorator_binding
+    _read_decorators = resolver_returns._read_decorators
+    _late_module_decorator = resolver_returns._late_module_decorator
+    _decorator_effect = resolver_returns._decorator_effect
     _held_in_a_module = resolver_returns._held_in_a_module
     _method_of_what_is_held = resolver_returns._method_of_what_is_held
     _each_def_of = resolver_returns._each_def_of

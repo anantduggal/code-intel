@@ -96,7 +96,7 @@ def test_a_symbol_without_a_line_comes_after_those_with_one(store: GraphStore) -
 
 def test_the_surest_link_comes_first_and_one_without_a_confidence_before_it(store: GraphStore) -> None:
     callers, callees = _query_callers_callees(store, _id("hub"), 10)
-    expected = ["unknown", "hub", "early", "late", "no_line", "unsure"]
+    expected = ["unknown", "early", "late", "no_line", "unsure"]
     assert [c["name"] for c in callers] == [c["name"] for c in callees] == expected
     served = ServingGraph(store)
     assert [n[1] for n, *_ in served.calls(_id("hub"), incoming=True)] == expected
@@ -155,11 +155,11 @@ def test_impact_and_the_page_name_the_links_that_are_stored(tmp_path: Path) -> N
 def test_yes_and_no_are_no_numbers(store: GraphStore) -> None:
     rows = _batch_query_callers(store, [_id("Child.__init__", M, "c.py"), _id("hub")])
     built = {r["id"]: r["constructs"] for r in rows}
-    assert built[_id("Child", C, "c.py")] is True and built[_id("hub")] is False
+    assert built[_id("Child", C, "c.py")] is True and built[_id("early", path="b.py")] is False
 
 
 def test_a_count_is_one_a_symbol_and_counts_links(store: GraphStore) -> None:
-    assert caller_counts(store, [_id("hub"), _id("late", path="b.py"), "nobody"]) == {_id("hub"): 6, _id("late", path="b.py"): 1}
+    assert caller_counts(store, [_id("hub"), _id("late", path="b.py"), "nobody"]) == {_id("hub"): 5, _id("late", path="b.py"): 1}
 
 
 def test_a_method_reaches_the_one_that_overrides_it_and_back(store: GraphStore) -> None:

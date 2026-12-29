@@ -20,7 +20,7 @@ from typing import Any
 from code_intel.advanced.resolve import NodeInfo
 from code_intel.advanced.tests_for import file_id, is_fixture, is_rust_test, is_test_case
 from code_intel.constants import PYTHON_PROTOCOL_ENTRY
-from code_intel.db import LINKS, GraphStore, among
+from code_intel.db import DEPENDENCY_LINKS, GraphStore, among
 from code_intel.dispatch import StoredFits, called_through
 from code_intel.mcp.code import Source
 from code_intel.mcp.formatting import (
@@ -28,6 +28,7 @@ from code_intel.mcp.formatting import (
     EveryLine,
     counted,
     format_places,
+    format_self_calls,
     lines_left,
     qualified_name_of,
     stable_key,
@@ -39,6 +40,7 @@ from code_intel.mcp.tools.impact import (
     _seed_members,
     _surest_and_nearest,
     callees_by_depth,
+    self_calls,
     through_text,
     who_reaches,
 )
@@ -92,7 +94,7 @@ def _more_callers_beyond(adapter: Any, frontier: list[str], seen: set[str]) -> b
         return adapter.more_callers(frontier, seen)
     frontier = [*frontier, *called_through(frontier, StoredFits(adapter))]
     rows = adapter.query(
-        f"SELECT DISTINCT a.id FROM {LINKS} WHERE b.id {among('ids')} AND r.type = 'CALLS'",
+        f"SELECT DISTINCT a.id FROM {DEPENDENCY_LINKS} WHERE b.id {among('ids')} AND r.type = 'CALLS'",
         {"ids": frontier},
     )
     return any(r[0] not in seen for r in rows)
@@ -179,11 +181,14 @@ def format_impact_answer(
 
     parts: list[str] = [staleness_header] if staleness_header else []
     beside = unexplained(node_id, affected, max_depth, adapter, source, store)
+    recursion = format_self_calls(row[3], self_calls(adapter, node_id))
     if not affected and not shape:
-        users = "nobody found that sets or reads it" if is_aside(node_id) else "no callers found"
+        users = "nobody found that sets or reads it" if is_aside(node_id) else "0 callers found" if recursion else "no callers found"
         parts.append(f"## Changing `{target}` [{loc}]: {users}\n")
         if entry.startswith(PYTHON_PROTOCOL_ENTRY):
             parts.append(entry)
+        if recursion:
+            parts.append(recursion)
         parts += beside.told()
         checked = f"No {'other ' if beside.inside_itself else ''}line of code{'' if beside.only_have_its_name else OF_SETTINGS} in the project names it, but for imports." if beside.whole else "Check with `grep -rn` before assuming it is safe."
         rest = (beside.lines_without_a_link, beside.lines_beside_the_code, beside.handed_on, beside.not_looked_at, beside.not_in_the_graph)
@@ -200,6 +205,8 @@ def format_impact_answer(
     if entry.startswith(PYTHON_PROTOCOL_ENTRY):
         parts.append(entry)
 
+    if recursion:
+        parts.append(recursion)
     tested = sorted(tests, key=lambda s: (order[s["file_path"]], stable_key(s)))
     are_cases = {s["id"] for s in cases}
     of_prod, of_tests = _by_file(_together(prod), {}), _by_file(tested, {}, are_cases)
@@ -331,6 +338,8 @@ def format_callees(
     max_depth: int = 2,
     staleness_header: str = "",
     roots: dict[str, Path] | None = None,
+    *,
+    include_self: bool = True,
 ) -> str:
     """What X calls, and what those call, up to *max_depth* (1 to :data:`MAX_CALLEE_DEPTH`) calls away, nearest
     first, each with file:line and the first lines of its code: the downstream half of a change's reach."""
@@ -342,14 +351,20 @@ def format_callees(
     depth = max(1, min(int(max_depth), MAX_CALLEE_DEPTH))
     found = callees_by_depth(adapter, node_id, depth)
     parts: list[str] = [staleness_header] if staleness_header else []
+    recursion = format_self_calls(row[3], self_calls(adapter, node_id)) if include_self else ""
     if not found:
-        parts.append(f"## `{target}` [{loc}] calls nothing in this index\n")
+        parts.append(f"## `{target}` [{loc}] calls no other symbol in this index\n" if recursion
+                     else f"## `{target}` [{loc}] calls nothing in this index\n")
+        if recursion:
+            parts.append(recursion)
         parts.append("Calls through dynamic dispatch, callbacks, strings or code outside this index are not seen.")
         return "\n".join(parts)
     per_depth = ", ".join(f"{sum(c['depth'] == d for c in found)} at depth {d}" for d in range(1, depth + 1))
     possible = sum(c["possible"] for c in found)
     more = f" and may run {possible} more" if possible else ""
     parts.append(f"## `{target}` [{loc}] calls {counted(len(found) - possible, 'symbol')}{more} within {depth} calls ({per_depth})\n")
+    if recursion:
+        parts.append(recursion)
     cache: dict[str, list[str]] = {}
     for c in found[:_CALLEES_SHOWN]:
         line = f":{c['start_line']}" if c["start_line"] is not None else ""

@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from code_intel.constants import ASIDE_EDGES, DEFINITION_KINDS, RUNS, SCOPE_KINDS
-from code_intel.db import LINKS, among, in_any_letters
+from code_intel.db import DEPENDENCY_LINKS, among, in_any_letters
 from code_intel.dispatch import StoredFits, groups_through
 from code_intel.mcp.resolve import also_fields, are_versions, by_path, elsewhere, fields_beside, fields_meant, in_file, with_versions
 from code_intel.models import is_nested_def
@@ -87,7 +87,7 @@ def caller_counts(adapter: Any, ids: list[str], types: tuple[str, ...] = RUNS) -
     if not ids:
         return {}
     rows = adapter.query(
-        f"SELECT b.id, count(DISTINCT a.id) FROM {LINKS} WHERE b.id {among('ids')} AND r.type {among('types')} GROUP BY b.id",
+        f"SELECT b.id, count(DISTINCT a.id) FROM {DEPENDENCY_LINKS} WHERE b.id {among('ids')} AND r.type {among('types')} GROUP BY b.id",
         {"ids": ids, "types": list(types)},
     )
     counts = {r[0]: r[1] for r in rows}
@@ -100,7 +100,7 @@ def caller_counts(adapter: Any, ids: list[str], types: tuple[str, ...] = RUNS) -
         own: dict[str, set[str]] = {x: set() for x in of}
         through: dict[str, set[str]] = {g: set() for g in run}
         for target, caller in adapter.query(
-            f"SELECT b.id, a.id FROM {LINKS} WHERE b.id {among('ids')} AND r.type {among('types')}",
+            f"SELECT b.id, a.id FROM {DEPENDENCY_LINKS} WHERE b.id {among('ids')} AND r.type {among('types')}",
             {"ids": sorted({*group, *of}), "types": list(types)},
         ):
             if target in group:

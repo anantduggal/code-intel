@@ -11,7 +11,7 @@ from __future__ import annotations
 import functools
 import logging
 import math
-from collections.abc import Callable, Container, Iterable, Iterator
+from collections.abc import Callable, Collection, Container, Iterable, Iterator
 from typing import Any, NamedTuple, TypeVar
 
 from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, CONSTRUCTOR_INIT, GIVES_OUT
@@ -161,7 +161,13 @@ class ServingGraph:
         return row
 
     def _edges(
-        self, sid: str, direction: _Adjacency, include: Container[str] | None = None, *, project: Callable[[int], _T]
+        self,
+        sid: str,
+        direction: _Adjacency,
+        include: Container[str] | None = None,
+        *,
+        project: Callable[[int], _T],
+        include_self_calls: bool = False,
     ) -> Iterator[tuple[_T, str, float | None, int]]:
         """Filter by relationship type before decoding the requested fields."""
         index = self.index.get(sid)
@@ -169,6 +175,8 @@ class ServingGraph:
             return
         for other, code, confidence, edge in direction.neighbors(index):
             kind = self.types[code]
+            if kind == "CALLS" and other == index and not include_self_calls:
+                continue
             if include is None or kind in include:
                 # Arrow exports nullable floats as NaN in a NumPy array.
                 yield project(other), kind, None if math.isnan(confidence) else confidence, edge
@@ -178,9 +186,18 @@ class ServingGraph:
         return [
             (source, sid, kind, confidence, self.metadata[edge].as_py())
             for sid in ids
-            for source, kind, confidence, edge in self._edges(sid, self.incoming, project=self.ids.__getitem__)
+            for source, kind, confidence, edge in self._edges(sid, self.incoming, project=self.ids.__getitem__, include_self_calls=True)
             if user in (None, source)
         ]
+
+    def self_call_links(self, ids: Collection[str]) -> Iterator[tuple[str, float | None, str]]:
+        """The same-ID CALLS records, omitted from dependency walks."""
+        for sid in ids:
+            index = self.index.get(sid)
+            if index is not None:
+                for other, code, confidence, edge in self.incoming.neighbors(index):
+                    if other == index and self.types[code] == "CALLS":
+                        yield sid, None if math.isnan(confidence) else confidence, self.metadata[edge].as_py()
 
     def find_node(self, node_id: str):
         """The node's row (``n.*``, as :meth:`GraphStore.find_node` returns it), or None for an id the graph does not

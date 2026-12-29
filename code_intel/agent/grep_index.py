@@ -111,7 +111,7 @@ def build_index(db: Path, repo: Path, out: Path | None = None) -> dict:
                     uncertain,
                 )
             )
-        if lines:
+        if lines and e.source_id != e.target_id:
             n_callers.setdefault(e.target_id, set()).add(e.source_id)
 
     # a path of another repository in the graph (--frontend, [[repos]]) need not be one under this folder

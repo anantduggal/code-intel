@@ -1,7 +1,6 @@
 """A symbol's call to itself keeps nothing alive.
 
-The C, C++ and Rust plug-ins record recursion as a CALLS edge from a function to itself, as their compilers' indexes
-do; the Python tracer records none. Dead code reads a function that only it calls as it reads one nothing calls.
+The graph records recursion as a CALLS edge. Dead-code analysis treats a function that only calls itself as unused.
 """
 
 from __future__ import annotations
@@ -10,7 +9,6 @@ from pathlib import Path
 
 from code_intel.constants import EdgeType
 from code_intel.graph import KnowledgeGraph
-from code_intel.models import Edge
 from code_intel.tests.graph_fixture import build_python_graph
 from pipeline.dead_code import detect_dead_code
 
@@ -33,10 +31,8 @@ COUNTDOWN, HELPER, WALK = (f"app/rec.py:{name}:Function" for name in ("countdown
 
 
 def _with_self_calls(tmp_path: Path) -> KnowledgeGraph:
-    """The fixture's graph with the self-calls a C or Rust plug-in would add, then dead code run on it."""
     graph = build_python_graph(tmp_path, {"app/rec.py": SOURCE}, dead_code=False)
-    for fn in (COUNTDOWN, WALK):
-        graph.add_edge(Edge(source_id=fn, target_id=fn, type=EdgeType.CALLS, metadata={"call_line": 2}))
+    assert {edge.source_id for edge in graph.get_edges(EdgeType.CALLS) if edge.source_id == edge.target_id} == {COUNTDOWN, WALK}
     return detect_dead_code(graph, tmp_path)
 
 

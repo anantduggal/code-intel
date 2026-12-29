@@ -221,7 +221,8 @@ def _build_calls_index(graph: KnowledgeGraph) -> dict[str, list[tuple[str, float
     """Build outgoing CALLS index: source_id -> list of (target_id, confidence)."""
     calls_from: dict[str, list[tuple[str, float]]] = defaultdict(list)
     for edge in graph.get_edges(edge_type=EdgeType.CALLS):
-        calls_from[edge.source_id].append((edge.target_id, edge.confidence))
+        if edge.source_id != edge.target_id:
+            calls_from[edge.source_id].append((edge.target_id, edge.confidence))
     return calls_from
 
 
@@ -229,7 +230,8 @@ def _build_callers_index(graph: KnowledgeGraph) -> dict[str, set[str]]:
     """Build inverted CALLS index: target_id -> set of source_ids."""
     callers_of: dict[str, set[str]] = defaultdict(set)
     for edge in graph.get_edges(edge_type=EdgeType.CALLS):
-        callers_of[edge.target_id].add(edge.source_id)
+        if edge.source_id != edge.target_id:
+            callers_of[edge.target_id].add(edge.source_id)
     return callers_of
 
 

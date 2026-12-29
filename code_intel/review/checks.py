@@ -244,6 +244,8 @@ class Index:
         if imported:
             ix.frameworks = frozenset(imported.difference(own_names(ix.walked)))
         for e in snap.graph.iter_edges():
+            if e.type == EdgeType.CALLS and e.source_id == e.target_id:
+                continue
             if (e.metadata or {}).get("resolution_tier") == USED_ON_VALUE:
                 may_call[e.target_id].append(e)
             elif e.type in refs:

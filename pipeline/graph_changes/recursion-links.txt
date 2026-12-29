@@ -1,0 +1,2 @@
+Emit CALLS at resolved recursive call sites in Python, JavaScript, TypeScript and SCIP.
+Keep their positions and exclude the self-links from external dependency and search counts.
