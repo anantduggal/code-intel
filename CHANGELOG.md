@@ -514,6 +514,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- When you edit TypeScript or JavaScript in your repository, the update now traces calls directly in the graph at the files’ own paths.
 - **The test commands that a report suggests run the tests they name.** This covers test scripts of several steps, tests in a nested
   package, Go build tags, Cargo test targets and features, and a pull request that changes a test alone.
 - A review no longer flags a new function as possibly unused when its caller makes a definite call
