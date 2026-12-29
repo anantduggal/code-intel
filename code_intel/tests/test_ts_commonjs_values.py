@@ -7,11 +7,18 @@ from click.testing import CliRunner
 
 from code_intel.commands import cli
 from code_intel.constants import EdgeType
-from code_intel.graph import places_of, sure_places
+from code_intel.graph import KnowledgeGraph, places_of, sure_places
 from code_intel.graph_diff import load_graph
 from code_intel.tests.differential import Repo, build, stored_db_diff
 from code_intel.tests.graph_fixture import build_graph
 from pipeline.ts_parser import MEMBER_BODY
+
+
+def _body(graph: KnowledgeGraph, target: str) -> str:
+    """The function that a symbol stands for, which can be one that was put on an object by its name."""
+    node = graph.get_node(target)
+    assert node is not None
+    return (node.metadata or {}).get(MEMBER_BODY, target).removeprefix("frontend/")
 
 
 @pytest.mark.parametrize(
@@ -36,9 +43,7 @@ def test_unknown_commonjs_export_preserves_the_original_binding(tmp_path, export
     graph = load_graph(db)
     for name in ("member.js", "named.js"):
         edges = graph.get_edges(edge_type=EdgeType.CALLS, source_id=f"{name}:use:Function")
-        assert {
-            (graph.get_node(edge.target_id).metadata or {}).get(MEMBER_BODY, edge.target_id).removeprefix("frontend/") for edge in edges
-        } == targets
+        assert {_body(graph, edge.target_id) for edge in edges} == targets
         assert all(edge.confidence == 1.0 for edge in edges)
 
 
@@ -74,9 +79,7 @@ def test_commonjs_forwarding_replaces_the_original_binding_only_when_known(tmp_p
     build(repo.path, db, incremental=False)
     graph = load_graph(db)
     calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id="use.js:use:Function")
-    assert {
-        (graph.get_node(edge.target_id).metadata or {}).get(MEMBER_BODY, edge.target_id).removeprefix("frontend/") for edge in calls
-    } == targets
+    assert {_body(graph, edge.target_id) for edge in calls} == targets
     assert all(edge.confidence == 1.0 for edge in calls)
 
 
@@ -691,10 +694,7 @@ def test_destructuring_default_uses_the_property_key(tmp_path, key, target):
     calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id="use.js:use:Function")
     if target:
         expected = f"lib.js:{target}:Function"
-        resolved = {
-            (graph.get_node(edge.target_id).metadata or {}).get(MEMBER_BODY, edge.target_id).removeprefix("frontend/"): edge.confidence
-            for edge in calls
-        }
+        resolved = {_body(graph, edge.target_id): edge.confidence for edge in calls}
         assert expected in resolved
         assert all(symbol == expected or confidence < 0.8 for symbol, confidence in resolved.items())
     else:
