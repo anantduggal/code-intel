@@ -33,6 +33,7 @@ from code_intel.mcp.tools.impact import (
 )
 from code_intel.models import Edge, Node, is_unnamed
 from code_intel.pr.bases import Bases, Built
+from code_intel.pr.property_values import Attributes
 from code_intel.review.call_fits import READ, Declared, Given, calls_at, declared, fits, is_no_use, named_at
 from code_intel.review.checks import Context, Index
 from code_intel.review.go_types_same import GoTypes
@@ -678,6 +679,14 @@ class Judge:
         both.go_sides = self._go_types.sides
         return both
 
+    @cached_property
+    def _base_attributes(self) -> Attributes:
+        return Attributes(self._read_before, lambda: tracked_at(self.repo, self.diff.base))
+
+    @cached_property
+    def _head_attributes(self) -> Attributes:
+        return Attributes(self._read, lambda: self._open if self.diff.head == WORKTREE else tracked_at(self.repo, self.diff.head))
+
     def _of_python(self, one: TouchedSymbol, row: Mapping[str, Any]) -> Verdict:
         assert one.differs is not None
         before, rest = one.before, [what for what in one.differs.what if what != "parameters"]
@@ -687,10 +696,13 @@ class Judge:
         if one.node.name == "__post_init__" and not is_said and (one.differs.parameters or one.differs.is_new):
             return self._of_post_init(one.node)
         handed_on = bool(self._places(row, EdgeType.REFERENCES))
-        if before is not None and _is_property(one.node) and not _is_property(before) and any(calls):
-            return Verdict(_TIER_WILL_BREAK, "it is a property now, and this calls what it gives")
-        if before is not None and _is_property(before) and not _is_property(one.node) and (handed_on or None in calls):
-            return Verdict(_TIER_WILL_BREAK, "it is no property any more, and this reads it as one")
+        if before is not None and before.decorators != one.node.decorators:
+            old_attribute = self._base_attributes.of(before)
+            new_attribute = self._head_attributes.of(one.node)
+            if old_attribute.descriptor is False and new_attribute.descriptor and new_attribute.callable_value is False and any(calls):
+                return Verdict(_TIER_WILL_BREAK, "it is a property now, and this calls what it gives")
+            if old_attribute.descriptor and new_attribute.descriptor is False and (handed_on or None in calls):
+                return Verdict(_TIER_WILL_BREAK, "it is no property any more, and this reads it as one")
         if LESS_TO_SET in rest:
             if (said := self._of_a_set(one.node, row)) != USES_IT:
                 return said
