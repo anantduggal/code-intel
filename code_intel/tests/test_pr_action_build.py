@@ -7,6 +7,7 @@ under graphs/<rev>/ behind CURRENT, so that file never existed and every pull re
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import stat
@@ -17,6 +18,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from code_intel.db import GraphStore
+from code_intel.freshness.revisions import resolve_graph
 from code_intel.tests.graph_fixture import write_repo
 from code_intel.tests.hermetic_git import GIT_SETTINGS
 
@@ -139,3 +142,123 @@ def test_a_later_build_runs_incrementally_on_the_cached_graph(tmp_path: Path) ->
 
     # Nothing changed since: the build says so instead of claiming a build it did not run.
     assert _run_build_step(repo, bindir, tmp_path / "out3")["mode"] == "current"
+
+
+def test_restore_prefers_the_fork_when_main_has_moved(tmp_path: Path) -> None:
+    steps = yaml.safe_load(ACTION.read_text(encoding="utf-8"))["runs"]["steps"]
+    checkout = next(s for s in steps if s.get("name", "").startswith("Check out the pull request head"))
+    restore = next(s["with"] for s in steps if s.get("id") == "cache")
+    (save,) = [s for s in steps if s.get("uses", "").startswith("actions/cache/save@")]
+    assert save["if"] == "github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+    bindir = _bin(tmp_path)
+    repo = write_repo(tmp_path / "shop", SHOP)
+    env = {**os.environ, **_GIT}
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=repo, env=env, text=True, timeout=30).strip()
+
+    def archive(name: str) -> str:
+        _commit(repo, name)
+        sha = git("rev-parse", "HEAD")
+        _run_build_step(repo, bindir, tmp_path / name)
+        for path in _carried():
+            shutil.move(repo / path, tmp_path / sha / path)
+        return sha
+
+    fork = archive("fork")
+    cart = repo / "shop/cart.py"
+    main = repo / "shop/refunds.py"
+    main.write_text("def target_only(): pass\n")
+    tip = archive("tip")
+    main.write_text("def newest_only(): pass\n")
+    newest = archive("newest")
+    git("checkout", "-q", "--detach", fork)
+    cart.write_text("def total(items): return sum(items) + 1\n")
+    _commit(repo, "head")
+    head = git("rev-parse", "HEAD")
+    git("checkout", "-q", "--detach", tip)
+    prefix = "code-intel-graph-Linux-"
+
+    def restore_keys(base: str) -> list[str]:
+        script = (
+            checkout["run"]
+            .replace("${{ github.event.pull_request.head.sha }}", head)
+            .replace("${{ github.event.pull_request.base.sha }}", base)
+        )
+        output = tmp_path / f"checkout-{base}"
+        output.touch()
+        subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", script],
+            cwd=repo,
+            check=True,
+            env={**env, "GITHUB_OUTPUT": str(output), "RUNNER_OS": "Linux"},
+            timeout=30,
+        )
+        assert git("rev-parse", "HEAD") == head
+        outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+        def expand(value: str) -> str:
+            value = value.replace("${{ runner.os }}", "Linux")
+            value = value.replace("${{ github.event.pull_request.base.sha || github.sha }}", base)
+            value = value.replace(
+                "${{ steps.checkout.outputs.fork || github.event.pull_request.base.sha || github.sha }}", outputs.get("fork", base)
+            )
+            return value.replace("${{ steps.checkout.outputs.tip }}", outputs.get("tip", ""))
+
+        return [expand(restore["key"]), *expand(restore["restore-keys"]).split()]
+
+    keys = restore_keys(tip)
+    assert keys == [prefix + fork, prefix + tip, prefix]
+
+    assert checkout["id"] == "checkout"
+    assert restore_keys(fork) == [prefix + fork, prefix]
+    # Both commits exist but have no visible common ancestor, as in a shallow checkout.
+    unrelated = git("commit-tree", "HEAD^{tree}", "-m", "unrelated")
+    assert restore_keys(unrelated) == [prefix + unrelated, prefix]
+
+    def rows(root: Path) -> tuple[list[str], list[str]]:
+        with GraphStore(resolve_graph(root / ".code-intel/graph.db")) as store:
+            store.init_db(read_only=True)
+            graph = store.read()
+            return sorted(map(str, graph.nodes())), sorted(map(str, graph.get_edges()))
+
+    def report(root: Path) -> dict[str, object]:
+        raw = subprocess.check_output(
+            [bindir / "code-intel", "pr", "--base", tip, "--head", head, "--json"],
+            cwd=root,
+            env={**env, "XDG_CACHE_HOME": str(root / ".git/cache")},
+            text=True,
+            timeout=120,
+        )
+
+        body = json.loads(raw)
+        assert "error" not in body["checks"]
+        del body["elapsed_ms"], body["checks"]["seconds"]
+        return body
+
+    assert _run_build_step(repo, bindir, tmp_path / "fresh")["mode"] == "full"
+    expected = rows(repo), report(repo)
+    # One edit out of five modules is incremental. Reverting main as well crosses the full-build threshold.
+    for case, available, selected in (
+        ("hit", [newest, tip, fork], fork),
+        ("miss", [newest, tip], tip),
+        ("prefix", [newest], newest),
+        ("refused", [fork], fork),
+        ("empty", [], None),
+    ):
+        runner = tmp_path / case
+        git("clone", "-q", str(repo), str(runner))
+        match = next((sha for key in keys for sha in available if (prefix + sha).startswith(key)), None)
+        assert match == selected
+        if match:
+            for path in _carried():
+                if case != "refused" or path != ".git/code-intel":
+                    shutil.copytree(tmp_path / match / path, runner / path)
+            assert rows(runner) == rows(tmp_path / match)
+            assert ("target_only" in str(rows(runner))) == (match == tip)
+            changed = git("diff", "--name-only", match, head).splitlines()
+            assert changed == (["shop/cart.py"] if match == fork else ["shop/cart.py", "shop/refunds.py"])
+        mode = _run_build_step(runner, bindir, tmp_path / f"{case}.out")["mode"]
+        assert mode == ("full" if case != "hit" else "incremental"), case
+        assert rows(runner) == expected[0], case
+        assert report(runner) == expected[1], case

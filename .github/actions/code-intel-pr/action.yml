@@ -74,16 +74,23 @@ runs:
       run: python -P -m pip install --quiet "${{ inputs.install }}"
 
     - name: Check out the pull request head (not the merge commit)
+      id: checkout
       if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
       shell: bash
       run: |
         head="${{ github.event.pull_request.head.sha }}"
+        base="${{ github.event.pull_request.base.sha }}"
         if [ "$(git rev-parse HEAD)" != "$head" ]; then
-          git fetch --quiet --no-tags origin "$head" "${{ github.event.pull_request.base.sha }}" || true
+          git fetch --quiet --no-tags origin "$head" "$base" || true
           git checkout --quiet --detach "$head"
         fi
-        git cat-file -e "${{ github.event.pull_request.base.sha }}^{commit}" \
+        git cat-file -e "$base^{commit}" \
           || { echo "::error::base commit missing: use actions/checkout with fetch-depth: 0"; exit 1; }
+        # A PR compares from its fork. If history is incomplete leave the original cache order alone.
+        if fork=$(git merge-base "$base" "$head") && [ "$fork" != "$base" ]; then
+          echo "fork=$fork" >> "$GITHUB_OUTPUT"
+          echo "tip=code-intel-graph-$RUNNER_OS-$base" >> "$GITHUB_OUTPUT"
+        fi
 
     - name: Restore the base graph
       id: cache
@@ -93,9 +100,11 @@ runs:
         path: |
           ${{ inputs.graph-dir }}
           .git/code-intel
-        # The default branch saves one graph per commit; a PR takes its base's, else the newest one.
-        key: code-intel-graph-${{ runner.os }}-${{ github.event.pull_request.base.sha || github.sha }}
-        restore-keys: code-intel-graph-${{ runner.os }}-
+        # Prefer the comparison graph, then the target tip, then the newest available graph.
+        key: code-intel-graph-${{ runner.os }}-${{ steps.checkout.outputs.fork || github.event.pull_request.base.sha || github.sha }}
+        restore-keys: |
+          ${{ steps.checkout.outputs.tip }}
+          code-intel-graph-${{ runner.os }}-
 
     - name: Build the graph
       id: build
