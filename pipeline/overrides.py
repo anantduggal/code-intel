@@ -98,18 +98,18 @@ class _Classes:
         self._files = {n.file_path: n for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
         self._module_files = _module_files(self._files)
         self._defined = _top_level_names(symbol_by_id)
-        self._parents: dict[str, set[str]] = defaultdict(set)
+        self._parents: dict[str, dict[str, None]] = defaultdict(dict)  # in the order of the links: that of a set hangs on the process
         for edge in graph.get_edges(edge_type=EdgeType.EXTENDS):
             target = symbol_by_id.get(edge.target_id)
             if target is not None and target.kind == NodeKind.CLASS:
-                self._parents[edge.source_id].add(edge.target_id)
+                self._parents[edge.source_id][edge.target_id] = None
         self._outside = {
             n.id: [_outside_base(base) for base in bases] for n in graph.iter_nodes() if (bases := (n.metadata or {}).get(OUTSIDE_BASES))
         }
         if self._outside:  # an interface can stand between a class and such a base
             for edge in chain(graph.get_edges(edge_type=EdgeType.EXTENDS), graph.get_edges(edge_type=EdgeType.IMPLEMENTS)):
                 if (edge.metadata or {}).get("language") == "typescript":
-                    self._parents[edge.source_id].add(edge.target_id)
+                    self._parents[edge.source_id][edge.target_id] = None
         self._bound: dict[str, dict[str, str]] = {}
         self._inherited: dict[str, list[_Base]] = {}
 
