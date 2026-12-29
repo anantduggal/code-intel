@@ -514,42 +514,83 @@ def _imported(path: str, text: str) -> set[str]:
 
 
 def only_values(path: str, text: str) -> bool:
-    """Recognize literal data declarations and exports. Keep anything that could run or define a test."""
-    root, _ = _tree(path, text)
+    """Data may refer to earlier data in this file. Imported values might be tests."""
+    root, language = _tree(path, text)
     if root.has_error:
         return False
-    pending = list(root.named_children)
+    names: set[str] = set()
+    types: set[str] | None = None
     value = False
+    pending = list(reversed(root.named_children))
     while pending:
         node = pending.pop()
-        if node.type == "export_statement" and node.child_by_field_name("source"):
-            return False
-        if node.type in {"comment", "empty_statement", "property_identifier"}:
+        kind = node.type
+        if kind in {"comment", "empty_statement", "interface_declaration", "type_alias_declaration"}:
             continue
-        if node.type in {"string", "number", "true", "false", "null", "object", "array"}:
-            value = True
-            if node.type not in {"object", "array"}:
-                continue
-        elif node.type == "variable_declarator":
-            if node.child_by_field_name("name").type != "identifier" or not node.child_by_field_name("value"):
+        if kind == "import_statement":
+            if not any(c.type == "import_clause" for c in node.named_children):
                 return False
-            pending.append(node.child_by_field_name("value"))
+            if not any(c.type == "type" for c in node.children):
+                if types is None:
+                    types = {_text(n) for n in walk(root, {"type_identifier"}, language)}
+                imported = {
+                    _text(n)
+                    for n in walk(node, {"identifier"}, language)
+                    if not n.parent.child_by_field_name("alias") or n == n.parent.child_by_field_name("alias")
+                }
+                if not imported or not imported <= types:
+                    return False
             continue
-        elif node.type == "assignment_expression" and _text(node.child_by_field_name("left")) == "module.exports":
+        if kind == "string" and node.parent.type == "expression_statement":
+            continue  # A directive such as "use strict" supplies no data.
+        if kind == "export_statement" and node.child_by_field_name("source"):
+            return False
+        if kind == "export_specifier":
+            if _text(node.child_by_field_name("name")) not in names:
+                return False
+            continue
+        if kind == "variable_declarator":
+            name = node.child_by_field_name("name")
+            if name.type != "identifier" or not _data(node.child_by_field_name("value"), names):
+                return False
+            names.add(_text(name))
+        elif kind == "assignment_expression":
+            left = _text(node.child_by_field_name("left"))
+            if left != "module.exports" and not re.fullmatch(r"exports\.[$\w]+", left):
+                return False
             pending.append(node.child_by_field_name("right"))
             continue
-        elif node.type not in {
-            "export_statement",
-            "lexical_declaration",
-            "variable_declaration",
-            "expression_statement",
-            "pair",
-            "parenthesized_expression",
-            "as_expression",
-        }:
+        elif kind in {"export_statement", "export_clause", "lexical_declaration", "variable_declaration", "expression_statement"}:
+            pending.extend(reversed(node.named_children))
+            continue
+        elif not _data(node, names):
             return False
-        pending.extend(node.named_children)
+        value = True
     return value
+
+
+def _data(node: Any, names: set[str]) -> bool:
+    """Only literal values, local data names and containers built from them."""
+    pending = [node]
+    while pending:
+        item = pending.pop()
+        if item is None:
+            return False
+        if item.type in {"number", "true", "false", "null", "undefined", "comment"} or string_value(item) is not None:
+            continue
+        if item.type in {"identifier", "shorthand_property_identifier"} and _text(item) in names:
+            continue
+        if item.type in {"array", "object", "parenthesized_expression"}:
+            pending.extend(item.named_children)
+        elif item.type == "pair" and item.child_by_field_name("key").type != "computed_property_name":
+            pending.append(item.child_by_field_name("value"))
+        elif item.type in {"as_expression", "satisfies_expression"}:
+            pending.append(next((c for c in item.named_children if c.type != "comment"), None))
+        elif item.type == "unary_expression" and item.children[0].type == "-" and item.child_by_field_name("argument").type == "number":
+            continue
+        else:
+            return False
+    return True
 
 
 def _tree(path: str, text: str) -> tuple[Any, Any]:
