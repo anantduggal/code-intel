@@ -255,6 +255,25 @@ def test_the_reviewer_reads_the_change_and_nothing_else_with_our_tools(catcher, 
     assert all("no file" in answer and "MARK" not in answer for answer in refused)
 
 
+def test_codex_names_the_failed_server_between_a_warning_and_a_long_transport_error(monkeypatch):
+    monkeypatch.setattr(backend, "_codex_login", lambda: True)
+    warning = (
+        "WARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries "
+        "because CODEX_HOME resolves to a folder under the system temporary directory. Set CODEX_HOME to an "
+        "existing directory outside the system temporary directory and try again."
+    )
+    error = (
+        "error creating thread: Fatal error: Failed to initialize session: required MCP servers failed to initialize: "
+        "code_intel_files: handshaking with MCP server failed: sending discover request: Send message error Transport "
+        "[codex_rmcp_client::tool_list_changes::ToolListChanges<codex_rmcp_client::ordered_byte_transport::"
+        "OrderedByteTransport<codex_rmcp_client::stdio_server_launcher::StdioServerTransport>>] error: Broken pipe "
+        "(os error 32), when send discover request (code -32603)"
+    )
+    proc = subprocess.CompletedProcess(["codex"], 1, stdout="", stderr=f"{warning}\n{error}")
+    message = str(backend._no_answer(proc))
+    assert "code_intel_files" in message and "Broken pipe" in message
+
+
 @needs_codex
 def test_no_model_reviews_when_its_tools_do_not_start(catcher, folder, monkeypatch):
     broken = folder_tools.server(_head(folder)) | {"command": "/usr/bin/false"}
