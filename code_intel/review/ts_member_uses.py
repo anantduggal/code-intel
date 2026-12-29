@@ -17,6 +17,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import places_of
 from code_intel.review.model import Evidence, Finding
 from code_intel.review.sources import WORKTREE, Snapshot, SnapshotFiles
+from code_intel.review.ts_declarations import Declarations
 from code_intel.review.ts_types import _is_optional
 from code_intel.review.word_search import lines_with
 from pipeline.languages.ts_calls import (
@@ -182,15 +183,31 @@ class _MemberFields(FieldUses):
 
 class _MemberTracer(TsCallTracer):
     def __init__(self, snapshot: Snapshot, type_sources: Callable[[], set[str]]) -> None:
-        repository = _source_files(snapshot)
+        self.declarations = Declarations(snapshot)
+        self._snapshot_files = _source_files(snapshot)
         super().__init__(
             snapshot.graph,
             snapshot.root,
             real_paths=True,
-            repository=repository,
-            source=repository.source if repository is not None else None,
+            repository=self._snapshot_files,
+            source=self._read_source,
         )
         self.type_sources = type_sources
+
+    def _read_source(self, name: str) -> bytes | None:
+        if name in self.declarations.sources:
+            return self.declarations.sources[name]
+        if self._snapshot_files is not None:
+            return self._snapshot_files.source(name)
+        return self.declarations.side.source(name) or None
+
+    def target(self, m: Module, spec: str, loaded_by: str | None = None) -> Module | None:
+        key = m.path, spec, loaded_by
+        if key not in self._targets and super().target(m, spec, loaded_by) is None:
+            path = self.declarations.resolve(self.resolver, m.path, spec)
+            if path is not None:
+                self._targets[key] = self.module(path)
+        return self._targets[key]
 
     @cached_property
     def _project_type_nodes(self) -> dict[str, GraphNode]:
@@ -478,15 +495,7 @@ class MemberRecheck:
 
     @cached_property
     def base(self) -> TsCallTracer:
-        snap = self.ctx.base
-        repository = _source_files(snap)
-        return TsCallTracer(
-            snap.graph,
-            snap.root,
-            real_paths=True,
-            repository=repository,
-            source=repository.source if repository is not None else None,
-        )
+        return _MemberTracer(self.ctx.base, set)
 
     @cached_property
     def head(self) -> TsCallTracer:
