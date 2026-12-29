@@ -1,0 +1,1 @@
+A function that a loop over a list brings from another TypeScript or JavaScript file is read with the names of the file that it is written in.

@@ -67,6 +67,24 @@ NO_CALLS = frozenset(
     }
 )
 
+#: The kind of a named node, and where it begins and ends: no two of a file have the same. A number, ``node.id``, is given again when a tree is gone.
+Extent = tuple[str, int, int]
+
+
+def extent(node: Node) -> Extent:
+    return node.type, node.start_byte, node.end_byte
+
+
+def node_at(root: Node, place: Extent) -> Node:
+    """The named node of a file with this extent, in any tree of the same text."""
+    node = root.named_descendant_for_byte_range(place[1], place[2])
+    while node is not None and extent(node) != place:
+        node = node.parent
+    if node is None:
+        raise LookupError(f"no {place[0]} from {place[1]} to {place[2]}")
+    return node
+
+
 # The parts of a statement or expression that run whenever it does; its other parts may not. (``do`` runs its body at least once.)
 _IN_A_PATH = re.compile(r"[^\s:#.\\]+\Z")  # a name that can stand in ``Outer.inner``
 _RUNS_ANYWAY = {
