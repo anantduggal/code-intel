@@ -58,7 +58,6 @@ from code_intel.models import Node as GraphNode
 from pipeline.api_client_mapper import ASKED_ANEW, OF_REQUESTS, place_requests, put_notes, put_requests
 from pipeline.frameworks.tsast import walk as walk_syntax
 from pipeline.languages import ts_builtins as builtin
-from pipeline.languages.of_file import suffix
 from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch, link_given_bases
 from pipeline.languages.ts_field_uses import MORE, OWN, FieldUses, set_anew
 from pipeline.languages.ts_given import Given
@@ -72,7 +71,7 @@ from pipeline.source import read_source
 from pipeline.ts_checks import REPEATS, Check, Use, checks_of, path_of
 from pipeline.ts_components import Code
 from pipeline.ts_fields import alias_of
-from pipeline.ts_file_walker import TS_ONLY_EXTENSIONS, is_ts
+from pipeline.ts_file_walker import is_ts
 from pipeline.ts_files import note_prefix, ts_mount
 from pipeline.ts_flow import Flow, Held, Marks
 from pipeline.ts_modules import below
@@ -81,11 +80,13 @@ from pipeline.ts_parser import (
     LATE_VALUE_EXPORT,
     MUTABLE_FUNCTION_AT,
     MUTABLE_FUNCTION_PARAMETERS,
+    NO_COMMONJS_RECEIVER,
     CommonJS,
     _installation_scope,
     _member_path,
     assignment_spine,
     commonjs_exports,
+    commonjs_receiver_source,
     handed_back,
     is_hook_name,
     member_body,
@@ -511,6 +512,7 @@ class TsCallTracer:
         self.constants: set[str] = set()
         self.late_exports: set[str] = set()
         self.nodes_by_file: dict[str, list] = defaultdict(list)
+        self.no_commonjs_receiver: set[str] = set()
         self.has_nested_installations = False
         self.prototype_names: set[str] = set()
         self._initializer_shapes: dict[tuple[str, int], set[tuple[int, int]]] = {}
@@ -535,6 +537,8 @@ class TsCallTracer:
                 if (node.metadata or {}).get(LATE_VALUE_EXPORT):
                     self.late_exports.add(node.id)
             self.nodes_by_file[node.file_path].append(node)
+            if node.kind == NodeKind.FILE and (node.metadata or {}).get(NO_COMMONJS_RECEIVER):
+                self.no_commonjs_receiver.add(node.file_path)
             for row in (node.metadata or {}).get(MEMBER_INSTALLATIONS, ()):
                 if len(row) > 5 and row[5]:
                     self.has_nested_installations = True
@@ -4173,7 +4177,7 @@ class TsCallTracer:
         """Function bodies installed on a JavaScript CommonJS export object."""
         if module.commonjs_receiver_bodies is None:
             bodies: dict[str, Node] = {}
-            if not module.typed and not module.has_esm and b"exports" in module.source and b"this" in module.source:
+            if not module.has_esm and commonjs_receiver_source(module.source, module.typed):
                 walker = _Walker(self, module)
                 for node in self.nodes_by_file.get(module.path, ()):
                     metadata = node.metadata or {}
@@ -4209,7 +4213,7 @@ class TsCallTracer:
             target = self.graph.get_node(edge.target_id)
             if target is None or target.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or not is_ts(target):
                 continue
-            if suffix(target.file_path) in TS_ONLY_EXTENSIONS:
+            if target.file_path in self.no_commonjs_receiver:
                 continue
             body = self._body_of_call(edge.target_id)
             target_module = self.module(target.file_path)

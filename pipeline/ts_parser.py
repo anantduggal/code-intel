@@ -308,7 +308,15 @@ def parse_ts_repo(
         _of_a_program(file_path, symbol_nodes)
         if parsed.code is not None:  # to whoever imports the file it is its component
             node.metadata = {**(node.metadata or {}), GIVES_DEFAULT: True}
-        facts: dict[str, object] = {"shared_lines": shared_lines(tree.root_node), "script": parsed.code is None and is_script(tree.root_node)}
+        facts: dict[str, object] = {
+            "shared_lines": shared_lines(tree.root_node),
+            "script": parsed.code is None and is_script(tree.root_node),
+            NO_COMMONJS_RECEIVER: (
+                not commonjs_receiver_source(source, parsed.typed)
+                or parsed.code is not None
+                or any(child.type == "export_statement" for child in tree.root_node.children)
+            ),
+        }
         if with_file_uses:
             own: dict[str, bool] = {}
             for sym_node in symbol_nodes:
@@ -397,6 +405,8 @@ def _update_file_metadata(node: Node, tree: Tree, source: bytes, found: _Found, 
 
 #: On a File that has a default export
 GIVES_DEFAULT = "gives_default"
+#: A parsed file that cannot supply a CommonJS receiver body.
+NO_COMMONJS_RECEIVER = "no_commonjs_receiver"
 #: On a File: name of a definition -> the lines where it stands and uses nothing (`names_read`)
 IDLE_LINES = "idle_lines"
 #: On the default export of a file that is exported by its name as well: ``export function Card() {}`` and ``export default Card``
@@ -406,6 +416,11 @@ MEMBER_BODY = "member_body"
 MUTABLE_FUNCTION_AT = "mutable_function_at"
 MUTABLE_FUNCTION_PARAMETERS = "mutable_function_parameters"
 LATE_VALUE_EXPORT = "late_value_export"
+
+
+def commonjs_receiver_source(source: bytes, typed: bool) -> bool:
+    """Whether the text might contain a receiver body installed in CommonJS exports."""
+    return not typed and b"exports" in source and b"this" in source
 
 
 def member_body(node: Node) -> str | None:

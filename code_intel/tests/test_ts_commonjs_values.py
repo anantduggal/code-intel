@@ -8,7 +8,7 @@ from tree_sitter import QueryCursor
 
 from code_intel.commands import cli
 from code_intel.constants import EdgeType
-from code_intel.graph import KnowledgeGraph, places_of, sure_places
+from code_intel.graph import KnowledgeGraph, each_call, places_of, sure_places
 from code_intel.graph_diff import diff_graphs, load_graph
 from code_intel.tests.differential import Repo, build, stored_db_diff
 from code_intel.tests.graph_fixture import build_graph
@@ -17,18 +17,19 @@ from pipeline.languages.ts_calls import TsCallTracer
 from pipeline.ts_parser import MEMBER_BODY
 
 
-def test_commonjs_receiver_replay_does_not_parse_untouched_typed_targets(tmp_path, monkeypatch):
+@pytest.mark.parametrize("extension", ["ts", "js"])
+def test_commonjs_receiver_replay_does_not_parse_ineligible_targets(tmp_path, monkeypatch, extension):
     repo = Repo(tmp_path / "repo")
-    repo.write("package.json", '{"name":"typed-calls"}')
-    repo.write("use.ts", "import { speak } from './target'; export function run() { return speak(); }")
-    repo.write("target.ts", 'export function speak() { return "hello"; }')
-    repo.write("edit.ts", "export function tick() { return 1; }")
+    repo.write("package.json", '{"name":"typed-calls","type":"module"}')
+    repo.write(f"use.{extension}", "import { speak } from './target'; export function run() { return speak(); }")
+    repo.write(f"target.{extension}", 'export function speak() { return "exports and this"; }')
+    repo.write(f"edit.{extension}", "export function tick() { return 1; }")
     for index in range(8):
-        repo.write(f"spare{index}.ts", f"export const spare{index} = {index};")
+        repo.write(f"spare{index}.{extension}", f"export const spare{index} = {index};")
     repo.commit("typed calls before the edit")
     db = tmp_path / "updated" / "graph.db"
     build(repo.path, db, incremental=False)
-    repo.write("edit.ts", "export function tick() { return 2; }")
+    repo.write(f"edit.{extension}", "export function tick() { return 2; }")
     repo.commit("change one unrelated function")
 
     parsed = set()
@@ -44,14 +45,52 @@ def test_commonjs_receiver_replay_does_not_parse_untouched_typed_targets(tmp_pat
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["mode"] == "incremental"
     updated = load_graph(db)
-    calls = updated.get_edges(edge_type=EdgeType.CALLS, source_id="use.ts:run:Function")
-    assert {edge.target_id for edge in calls} == {"target.ts:speak:Function"}
-    assert parsed == {"edit.ts"}
+    calls = updated.get_edges(edge_type=EdgeType.CALLS, source_id=f"use.{extension}:run:Function")
+    assert {edge.target_id for edge in calls} == {f"target.{extension}:speak:Function"}
+    assert parsed == {f"edit.{extension}"}
+    file = updated.get_node(f"target.{extension}:target.{extension}:File")
+    assert file is not None and (file.metadata or {}).get("no_commonjs_receiver") is True
 
     fresh = tmp_path / "fresh" / "graph.db"
     build(repo.path, fresh, incremental=False)
     difference = diff_graphs(updated, load_graph(fresh), all_columns=True)
     assert difference.identical, difference.to_dict(samples=5)
+
+
+@pytest.mark.parametrize("imports", ["", "import './base.js';\n"])
+def test_commonjs_receiver_eligibility_follows_an_export_edit(tmp_path, imports):
+    repo = Repo(tmp_path / "repo")
+    repo.write("package.json", '{"name":"commonjs-receiver-edit"}')
+    repo.write("base.js", "export const base = 1;")
+    repo.write("use.js", "const lib = require('./target'); function run() { lib.x?.(); }")
+    for index in range(8):
+        repo.write(f"spare{index}.js", f"function spare{index}() {{ return {index}; }}")
+    db = tmp_path / "updated" / "graph.db"
+    plain = imports + "exports.y = function y() {}\n"
+    eligible = plain + "exports.x = function x() { this.y(); }\n"
+    for step, source in enumerate((plain, eligible, plain)):
+        repo.write("target.js", source)
+        repo.commit(f"edit export {step}")
+        command = ["build", "--repo", str(repo.path), "--db", str(db), "--json"]
+        result = CliRunner().invoke(cli, command + (["--incremental"] if step else []))
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["mode"] == ("incremental" if step else "full")
+        graph = load_graph(db)
+        file = graph.get_node("target.js:target.js:File")
+        assert file is not None
+        assert bool((file.metadata or {}).get("no_commonjs_receiver")) == (step != 1)
+        receiver_calls = [
+            call
+            for edge in graph.get_edges(edge_type=EdgeType.CALLS)
+            if edge.source_id.startswith("target.js:")
+            for call in each_call(edge)
+            if (call.metadata or {}).get("commonjs_receiver")
+        ]
+        assert bool(receiver_calls) == (step == 1)
+        if step:
+            fresh = tmp_path / f"fresh-{step}" / "graph.db"
+            build(repo.path, fresh, incremental=False)
+            assert not (difference := stored_db_diff(db, fresh)), difference
 
 
 @pytest.mark.parametrize(

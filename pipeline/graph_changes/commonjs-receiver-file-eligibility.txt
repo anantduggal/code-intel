@@ -1,0 +1,1 @@
+JavaScript and TypeScript file nodes store whether CommonJS receiver replay can skip the file.
