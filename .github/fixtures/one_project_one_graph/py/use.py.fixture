@@ -1,0 +1,98 @@
+from py import lib
+from py.lib import *
+
+
+def u0():
+    lib.f0()
+    lib.run0()
+    return lib.K0().go()
+
+
+def u1():
+    lib.f1()
+    lib.run1()
+    return lib.K1().go()
+
+
+def u2():
+    lib.f2()
+    lib.run2()
+    return lib.K2().go()
+
+
+def u3():
+    lib.f3()
+    lib.run3()
+    return lib.K3().go()
+
+
+def u4():
+    lib.f4()
+    lib.run4()
+    return lib.K4().go()
+
+
+def u5():
+    lib.f5()
+    lib.run5()
+    return lib.K5().go()
+
+
+def u6():
+    lib.f6()
+    lib.run6()
+    return lib.K6().go()
+
+
+def u7():
+    lib.f7()
+    lib.run7()
+    return lib.K7().go()
+
+
+def u8():
+    lib.f8()
+    lib.run8()
+    return lib.K8().go()
+
+
+def u9():
+    lib.f9()
+    lib.run9()
+    return lib.K9().go()
+
+
+def u10():
+    lib.f10()
+    lib.run10()
+    return lib.K10().go()
+
+
+def u11():
+    lib.f11()
+    lib.run11()
+    return lib.K11().go()
+
+
+def u12():
+    lib.f12()
+    lib.run12()
+    return lib.K12().go()
+
+
+def u13():
+    lib.f13()
+    lib.run13()
+    return lib.K13().go()
+
+
+def u14():
+    lib.f14()
+    lib.run14()
+    return lib.K14().go()
+
+
+def u15():
+    lib.f15()
+    lib.run15()
+    return lib.K15().go()

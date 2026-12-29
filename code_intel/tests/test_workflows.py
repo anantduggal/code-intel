@@ -158,7 +158,11 @@ def test_hosted_macos_runs_the_same_suite_separately() -> None:
     divide, tests, proof = mac["jobs"]["divide"], mac["jobs"]["tests"], mac["jobs"]["pytest"]
     assert tests["runs-on"] == "macos-latest" and tests["timeout-minutes"] == linux["timeout-minutes"]
     assert tests["strategy"]["matrix"]["python"] == proof["strategy"]["matrix"]["python"] == [python]
-    linux_steps = [step for step in linux["steps"] if step.get("name") != "Assign this owner's part"]
+    [graph_check] = [step for step in linux["steps"] if step.get("name") == "Same project, same graph"]
+    assert graph_check["if"] == "matrix.python == '3.11' && matrix.part == '1'"
+    assert graph_check["env"] == {"UV_NO_SYNC": "1"}
+    assert graph_check["run"].endswith("python -m eval.one_project_one_graph")
+    linux_steps = [step for step in linux["steps"] if step is not graph_check and step.get("name") != "Assign this owner's part"]
     assert tests["steps"] == linux_steps  # the same way to run and to report after assigning files
     assert tests["env"] == {"TEST_FILES": "${{ fromJSON(needs.divide.outputs.parts)[matrix.part] }}"}
     # the whole suite no longer fits into one Mac's time: each runs a part, and one job proves that every file ran, once

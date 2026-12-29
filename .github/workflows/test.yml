@@ -192,6 +192,12 @@ jobs:
       - name: Install (locked)
         run: uv sync --locked --extra dev --python ${{ matrix.python }}
 
+      - name: Same project, same graph
+        if: matrix.python == '3.11' && matrix.part == '1'
+        env:
+          UV_NO_SYNC: "1"
+        run: uv run --python ${{ matrix.python }} python -m eval.one_project_one_graph
+
       - name: Run tests
         # -n auto: one worker per core; each test module stays on one worker (--dist loadfile in pyproject.toml), the longest first
         # (--no-loadscope-reorder: in the order of TEST_FILES, not by the number of tests). tests/conftest.py leaves out all others.

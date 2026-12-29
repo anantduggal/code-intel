@@ -1,0 +1,72 @@
+function help0(o, n, f) { o[n] = f; }
+function help0(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help0(exports, 'm0', function () { return 0; });
+function help1(o, n, f) { o[n] = f; }
+function help1(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help1(exports, 'm1', function () { return 1; });
+function help2(o, n, f) { o[n] = f; }
+function help2(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help2(exports, 'm2', function () { return 2; });
+function help3(o, n, f) { o[n] = f; }
+function help3(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help3(exports, 'm3', function () { return 3; });
+function help4(o, n, f) { o[n] = f; }
+function help4(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help4(exports, 'm4', function () { return 4; });
+function help5(o, n, f) { o[n] = f; }
+function help5(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help5(exports, 'm5', function () { return 5; });
+function help6(o, n, f) { o[n] = f; }
+function help6(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help6(exports, 'm6', function () { return 6; });
+function help7(o, n, f) { o[n] = f; }
+function help7(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help7(exports, 'm7', function () { return 7; });
+function help8(o, n, f) { o[n] = f; }
+function help8(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help8(exports, 'm8', function () { return 8; });
+function help9(o, n, f) { o[n] = f; }
+function help9(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help9(exports, 'm9', function () { return 9; });
+function help10(o, n, f) { o[n] = f; }
+function help10(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help10(exports, 'm10', function () { return 10; });
+function help11(o, n, f) { o[n] = f; }
+function help11(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help11(exports, 'm11', function () { return 11; });
+function help12(o, n, f) { o[n] = f; }
+function help12(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help12(exports, 'm12', function () { return 12; });
+function help13(o, n, f) { o[n] = f; }
+function help13(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help13(exports, 'm13', function () { return 13; });
+function help14(o, n, f) { o[n] = f; }
+function help14(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help14(exports, 'm14', function () { return 14; });
+function help15(o, n, f) { o[n] = f; }
+function help15(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help15(exports, 'm15', function () { return 15; });
+function help16(o, n, f) { o[n] = f; }
+function help16(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help16(exports, 'm16', function () { return 16; });
+function help17(o, n, f) { o[n] = f; }
+function help17(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help17(exports, 'm17', function () { return 17; });
+function help18(o, n, f) { o[n] = f; }
+function help18(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help18(exports, 'm18', function () { return 18; });
+function help19(o, n, f) { o[n] = f; }
+function help19(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help19(exports, 'm19', function () { return 19; });
+function help20(o, n, f) { o[n] = f; }
+function help20(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help20(exports, 'm20', function () { return 20; });
+function help21(o, n, f) { o[n] = f; }
+function help21(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help21(exports, 'm21', function () { return 21; });
+function help22(o, n, f) { o[n] = f; }
+function help22(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help22(exports, 'm22', function () { return 22; });
+function help23(o, n, f) { o[n] = f; }
+function help23(o, n, f) { Object.defineProperty(o, n, { value: f }); }
+help23(exports, 'm23', function () { return 23; });
