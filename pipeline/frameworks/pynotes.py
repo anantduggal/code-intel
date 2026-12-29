@@ -422,6 +422,8 @@ def _mounts(file: PyFile, mount: str, child_kw: str, prefix_kw: str, *, registra
                 if registration_name:
                     row.extend(_written_name(call.kwargs.get(key)) for key in ("name", "name_prefix"))
                     row.append(_line(node))
+                    if _conditional(node):
+                        row[6] = ""
                 out.append(row)
     return out
 
@@ -437,6 +439,25 @@ def module_bindings(file: PyFile) -> list[str]:
     return sorted(bound)
 
 
+def _conditional(node: SyntaxNode) -> bool:
+    while (parent := node.parent) is not None and parent.type not in ("function_definition", "module"):
+        if parent.type in (
+            "if_statement",
+            "for_statement",
+            "while_statement",
+            "try_statement",
+            "match_statement",
+            "conditional_expression",
+            "boolean_operator",
+        ):
+            return True
+        node = parent
+    return False
+
+
+_CONTEXT_SWITCH = re.compile(rb"\b(?:app_context|request_context|test_request_context|push)\b")
+
+
 def _url_use_scope(
     node: SyntaxNode,
     ref: str,
@@ -446,9 +467,12 @@ def _url_use_scope(
     """A function binds its body. Its defaults and annotation expressions use the surrounding scope."""
     name = ref.partition(".")[0]
     while (parent := node.parent) is not None:
+        if parent.type == "with_statement":
+            return None
         if parent.type in ("function_definition", "lambda") and parent.child_by_field_name("body") == node:
             if parent.type == "function_definition":
-                return functions.get(parent.id)
+                body = node.text
+                return None if body is None or _CONTEXT_SWITCH.search(body) else functions.get(parent.id)
             if parent.id not in lambda_bindings:
                 local, _ = _collect_local_bindings(parent)
                 lambda_bindings[parent.id] = local
@@ -495,7 +519,7 @@ def flask_link_names(file: PyFile) -> dict[str, list]:
             if endpoint is None and made is not None and (made.func or "").endswith(".as_view"):
                 endpoint = _written_name(made.arg(0, "name")) or ""
             around = pyast.innermost(file.functions, node)
-            rules.append([_line(node), endpoint, around.local if around else ""])
+            rules.append([_line(node), "" if _conditional(node) else endpoint, around.local if around else ""])
         elif endpoint := _written_name(call.arg(0, "endpoint")):
             owner = pyast.innermost(functions, node)
             if owner is not None:
@@ -522,7 +546,7 @@ def flask_link_names(file: PyFile) -> dict[str, list]:
         objects = [item for item in objects if assigned[item[3], item[0]] == 1]
 
     def endpoint_name(call: pyast.Call) -> dict[str, str]:
-        name = _written_name(call.kwargs.get("endpoint"))
+        name = "" if _conditional(call.node) else _written_name(call.kwargs.get("endpoint"))
         return {"name": name} if name is not None else {}
 
     decorations = _decorated_routes(

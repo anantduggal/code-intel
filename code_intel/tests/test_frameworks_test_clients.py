@@ -597,11 +597,11 @@ def login():
             "shop/blog.py": blueprint.format(name="blog"),
             "shop/site.py": """
 from flask import url_for
+from .auth import bp
 
+@bp.route("/go")
 def go():
-    def build_link():
-        return url_for("auth.login")
-    return build_link()
+    return url_for("auth.login")
 """,
         },
     )
@@ -627,40 +627,50 @@ def login():
 """,
             "views.py": """
 from flask import url_for
+from app import app
 
+@app.get("/assigned")
 def assigned():
     def inner():
         url_for = str
         return url_for("login")
     return inner()
 
+@app.get("/parameter")
 def parameter():
     def inner(url_for):
         return url_for("login")
     return inner(str)
 
+@app.get("/closure")
 def closure():
     def inner():
         return url_for("login")
     return inner()
 
+@app.get("/shadow_lambda")
 def shadow_lambda():
     return (lambda url_for: url_for("login"))(str)
 
+@app.get("/plain_lambda")
 def plain_lambda():
     return (lambda: url_for("login"))()
 
+@app.get("/lambda_default")
 def lambda_default():
     return (lambda url_for=url_for("login"): url_for)()
 
+@app.get("/nested_default")
 def nested_default():
     def inner(url_for=url_for("login")):
         return url_for
     return inner()
 
+@app.get("/default")
 def direct_default(url_for=url_for("login")):
     return url_for
 
+@app.get("/local_import")
 def local_import():
     def inner():
         from flask import url_for as build_url
@@ -675,12 +685,9 @@ def local_import():
         if (edge.metadata or {}).get("reference_kind") == "flask_url_for"
     }
     assert edges == {
-        ("views.py:closure:Function", "app.py:login:Function"),
-        ("views.py:local_import:Function", "app.py:login:Function"),
         ("views.py:plain_lambda:Function", "app.py:login:Function"),
         ("views.py:lambda_default:Function", "app.py:login:Function"),
         ("views.py:nested_default:Function", "app.py:login:Function"),
-        ("views.py:direct_default:Function", "app.py:login:Function"),
     }
 
 
@@ -806,10 +813,10 @@ def test_graphs_with_test_client_and_unwrap_links_pass_code_intel_check(tmp_path
 
 
 @pytest.mark.parametrize(
-    ("second", "option", "relative"),
-    [("second.py", "", "shop.done"), ("tests/test_app.py", "", "shop.done"), ("second.py", ', name="store"', ".done")],
+    ("second", "option"),
+    [("second.py", ""), ("tests/test_app.py", ""), ("second.py", ', name="store"')],
 )
-def test_two_apps_can_name_the_same_flask_view(tmp_path: Path, second: str, option: str, relative: str) -> None:
+def test_a_view_on_two_apps_has_no_single_request_context(tmp_path: Path, second: str, option: str) -> None:
     app = "from flask import Flask\nfrom views import bp\napp = Flask(__name__)\napp.register_blueprint(bp{})\n"
     graph = build_graph(
         tmp_path,
@@ -832,14 +839,7 @@ def letter():
 """,
         },
     )
-    assert sorted(
-        (edge.source_id, edge.target_id, edge.metadata["endpoint"], edge.metadata["source_line"])
-        for edge in graph.get_edges(EdgeType.REFERENCES)
-        if edge.metadata and edge.metadata.get("reference_kind") == "flask_url_for"
-    ) == [
-        ("views.py:cart:Function", "views.py:done:Function", relative, 6),
-        ("views.py:letter:Function", "views.py:cart:Function", "shop.cart", 13),
-    ]
+    assert not any((e.metadata or {}).get("reference_kind") == "flask_url_for" for e in graph.get_edges(EdgeType.REFERENCES))
 
 
 @pytest.mark.parametrize("other", ["", '@b.route("/done", endpoint="done")\ndef another(): return "other"'])
@@ -912,9 +912,11 @@ from flask import url_for as direct
 def cart():
     return "cart"
 
+@bp.get("/good")
 def good():
     return direct("shop.cart")
 
+@bp.get("/unknown")
 def unknown():
     return indirect("shop.cart")
 """,
@@ -956,14 +958,12 @@ bp = Blueprint("shop", __name__)
 def item():
     return "item"
 
+@bp.get("/home")
 def home():
-    def link():
-        return url_for("shop.item")
-    return link()
+    return url_for("shop.item")
 
-def install(app):
-    app.register_blueprint(bp)
-""",
+"""
+            + ("def install(app):\n    app.register_blueprint(bp)\n" if "install" in registration else ""),
             "factory.py": f"""from flask import Flask
 import views
 
@@ -1042,6 +1042,7 @@ def item():
 def page():
     return "page"
 
+@bp.get("/home")
 def home():
     return url_for("shop.item"), url_for("page")
 
@@ -1079,3 +1080,184 @@ def home():
         e.metadata and e.metadata.get("reference_kind") == "flask_url_for" and e.target_id == "app.py:home:Function"
         for e in graph.get_edges(EdgeType.REFERENCES)
     )
+
+
+@pytest.mark.parametrize(
+    ("setup", "receiver", "expected"),
+    [
+        ("from flask import Flask\napp = Flask(__name__)", "app", "admin/app.py:index:Function"),
+        ("from admin.base import Site\napp = Site(__name__)", "app", None),
+        ("from admin.base import Site\napp = Site(__name__)  # Flask", "app", "admin/app.py:index:Function"),
+        ("from admin.base import create_app\napp = create_app()", "app", None),
+        ("import connexion\napp = connexion.FlaskApp(__name__).app", "app", None),
+        ("from apiflask import APIFlask\napp = APIFlask(__name__)", "app", None),
+        ('from flask_smorest import Blueprint\napp = Blueprint("admin", __name__)', "app", None),
+        ("def add(app):", "app", None),
+        ("from admin.base import external as app", "app", None),
+        ("from admin.base import Site", "Site.app", None),
+        ("from admin.base import extension", "extension.app", None),
+    ],
+)
+@pytest.mark.parametrize("helper", [False, True])
+def test_only_a_proven_active_app_can_send_a_link_to_a_view(
+    tmp_path: Path, setup: str, receiver: str, expected: str | None, helper: bool
+) -> None:
+    views = f"""@{receiver}.route("/")
+def index():
+    return "admin"
+
+@{receiver}.route("/home")
+def home():
+    return url_for("index")
+"""
+    if helper:
+        views = views.replace(f'@{receiver}.route("/home")\n', "")
+        expected = None
+    if setup.endswith(":"):
+        views = indent(views, "    ")
+    graph = build_graph(
+        tmp_path,
+        {
+            "shop/app.py": 'from flask import Flask\napp = Flask(__name__)\n@app.route("/")\ndef index(): return "shop"\n',
+            "admin/__init__.py": "",
+            "admin/base.py": """from flask import Flask
+from apiflask import APIFlask
+class Site(Flask):
+    app = APIFlask(__name__)
+def create_app():
+    return Flask(__name__)
+external = APIFlask(__name__)
+extension = Site
+""",
+            "admin/app.py": f"from flask import url_for\n{setup}\n{views}",
+        },
+    )
+    targets = {e.target_id for e in graph.get_edges(EdgeType.REFERENCES) if (e.metadata or {}).get("reference_kind") == "flask_url_for"}
+    assert targets == ({expected} if expected else set())
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        'KEY = "index"\n@app.route("/", endpoint=KEY)\ndef index(): return "admin"',
+        'from external import index\napp.add_url_rule("/", view_func=index)',
+    ],
+)
+def test_an_unplaced_helper_does_not_inherit_another_app(tmp_path: Path, extra: str) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "shop.py": 'from flask import Flask\napp = Flask(__name__)\n@app.route("/")\ndef index(): return "shop"\n',
+            "make.py": "from flask import Flask\ndef create_app(): return Flask(__name__)\n",
+            "admin.py": f'from flask import url_for\nfrom make import create_app\napp = create_app()\n{extra}\ndef home(): return url_for("index")\n',
+        },
+    )
+    assert not any((e.metadata or {}).get("reference_kind") == "flask_url_for" for e in graph.get_edges(EdgeType.REFERENCES))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "with b.app_context():",
+        'with b.test_request_context("/"):',
+        "with b.test_client() as client:",
+        "called",
+        "conditional",
+        "unknown mount",
+        "missing target",
+    ],
+)
+def test_active_app_must_be_proven_for_every_registration(tmp_path: Path, change: str) -> None:
+    target = '@a.route("/shop")\ndef index(): return "shop"'
+    if change == "conditional":
+        target = """def one(): return "shop"
+def two(): return "other"
+if flag:
+    a.add_url_rule("/first", "index", one)
+else:
+    a.add_url_rule("/second", "".join(["in","dex"]), two)"""
+    body = 'return url_for("index")'
+    if change.startswith("with"):
+        body = change + "\n    " + body
+    other = {
+        "called": '@b.route("/admin", endpoint="index")\ndef admin(): return "admin"\n@b.route("/other")\ndef other(): return first()',
+        "unknown mount": "external.register_blueprint(bp)",
+        "missing target": "b.register_blueprint(bp)",
+    }.get(change, "")
+    graph = build_graph(
+        tmp_path,
+        {
+            "app.py": f"""from flask import Flask, Blueprint, url_for
+a = Flask(__name__)
+b = Flask(__name__)
+bp = Blueprint("source", __name__)
+{target}
+
+@bp.route("/first")
+def first():
+{indent(body, "    ")}
+
+a.register_blueprint(bp)
+{other}
+"""
+        },
+    )
+    assert not any((e.metadata or {}).get("reference_kind") == "flask_url_for" for e in graph.get_edges(EdgeType.REFERENCES))
+
+
+def test_hooks_and_decorators_are_not_views(tmp_path: Path) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "app.py": """from flask import Flask, url_for
+from functools import wraps
+app = Flask(__name__)
+
+def require_user(view):
+    @wraps(view)
+    def wrapped():
+        return url_for("index")
+    return wrapped
+
+@app.get("/")
+@require_user
+def index(): pass
+
+@app.before_request
+def prepare(): return url_for("index")
+
+@app.errorhandler(404)
+def missing(error): return url_for("index")
+
+def helper(): return url_for("index")
+"""
+        },
+    )
+    assert not any((e.metadata or {}).get("reference_kind") == "flask_url_for" for e in graph.get_edges(EdgeType.REFERENCES))
+
+
+@pytest.mark.parametrize(
+    "action", ['ctx = b.test_request_context("/admin")', "ctx = b.app_context()", "ctx = b.request_context(env)", "ctx.push()"]
+)
+def test_explicit_context_changes_rule_out_the_whole_view(tmp_path: Path, action: str) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "app.py": f"""from flask import Flask, url_for
+a = Flask("shop")
+b = Flask("admin")
+@a.get("/shop")
+def index(): pass
+@b.get("/admin", endpoint="index")
+def other(): pass
+@a.get("/home")
+def home(ctx, env):
+    {action}
+    try:
+        return url_for("index")
+    finally:
+        ctx.pop()
+"""
+        },
+    )
+    assert not any((e.metadata or {}).get("reference_kind") == "flask_url_for" for e in graph.get_edges(EdgeType.REFERENCES))

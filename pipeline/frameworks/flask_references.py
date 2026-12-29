@@ -66,6 +66,7 @@ class _FlaskNames:
         }
         self.rules: dict[str, dict[int, tuple[str | None, str]]] = {}
         self.objects: dict[_Object, tuple[str, str | None]] = {}
+        self.incomplete: set[_Object] = set()
         self.mounts: dict[_Object, set[tuple[_Object, str]]] = defaultdict(set)
         self.bound_imports: dict[tuple[str, str], dict[str, tuple[str, int]]] = {}
         self.local_packages: dict[tuple[str, str], bool] = {}
@@ -81,10 +82,12 @@ class _FlaskNames:
             for receiver, child, _, _, owner, override, prefix, line in note.get("mounts", ()):
                 parent_key = self.mounted_on(fp, owner, receiver, line)
                 child_key = self.object_at(fp, owner, child, line)
-                if parent_key is None or child_key is None or self.objects[child_key][0] != "blueprint":
+                if child_key is None or self.objects[child_key][0] != "blueprint":
                     continue
                 name = self.objects[child_key][1] if override is None else override
-                if name and prefix != "":
+                if parent_key is None or not name or prefix == "":
+                    self.incomplete.add(child_key)
+                else:
                     self.mounts[child_key].add((parent_key, f"{prefix}.{name}" if prefix else name))
 
     def constructor(self, fp: str, owner: str, ref: str, line: int) -> str | None:
@@ -226,65 +229,64 @@ class _FlaskNames:
             fp, ref, binding = target, name, None
         return None
 
-    def namespaces(self, obj: _Object, seen: frozenset[_Object] = frozenset()) -> Iterator[tuple[_Object, str]]:
-        if obj in seen:
-            return
+    def namespaces(self, obj: _Object, seen: frozenset[_Object] = frozenset()) -> set[tuple[_Object, str]]:
+        if obj in seen or obj in self.incomplete:
+            return set()
         if self.objects[obj][0] == "app":
-            yield obj, ""
-            return
-        for parent, own in sorted(self.mounts.get(obj, ())):
-            for app, above in self.namespaces(parent, seen | {obj}):
-                yield app, f"{above}.{own}" if above else own
+            return {(obj, "")}
+        result = set()
+        for parent, own in self.mounts.get(obj, ()):
+            parents = self.namespaces(parent, seen | {obj})
+            if not parents:
+                return set()
+            result.update((app, f"{above}.{own}" if above else own) for app, above in parents)
+        return result
 
     def edges(self, routes: Iterable[EndpointHit]) -> Iterator[Edge]:
-        names: dict[str, set[tuple[_Object, str]]] = defaultdict(set)
-        view_contexts: dict[str, set[tuple[_Object, str]]] = defaultdict(set)
-        known_apps = {key for key, (kind, _) in self.objects.items() if kind == "app"}
-        production_apps = {key for key in known_apps if not self.ctx.test(key[0])}
-        # Flask's endpoint producer stores the receiver name in the shared metadata map.
-        declared: set[tuple[str, int, str | None, str | None]] = {
-            (hit.file_path, hit.line, cast("str | None", hit.metadata.get("router")), hit.handler_id) for hit in routes
-        }
+        names: dict[tuple[_Object, str], set[str]] = defaultdict(set)
+        contexts: dict[tuple[str, str], set[tuple[_Object, str]]] = defaultdict(set)
+        unknown: set[tuple[str, str]] = set()
+        declared = {(hit.file_path, hit.line, cast("str | None", hit.metadata.get("router")), hit.handler_id): "" for hit in routes}
         for fp, note in self.notes.items():
             for receiver, local, line in note.get("named", ()):
-                if (handler := self.ctx.symbol(fp, local)) is not None:
-                    declared.add((fp, line, receiver, handler.id))
-        for fp, line, receiver, target in sorted(declared, key=lambda row: (row[0], row[1], row[2] or "", row[3] or "")):
+                symbol = self.ctx.symbol(fp, local)
+                declared[fp, line, receiver, symbol.id if symbol else None] = local
+        for (fp, line, receiver, target), local in declared.items():
             handler = self.ctx.graph.get_node(target) if target is not None else None
-            if handler is None or not receiver:
+            if not receiver or not (handler or local):
                 continue
-            name, owner = self.rules.get(fp, {}).get(line, ("", ""))
-            short = local_name(handler).rpartition(".")[2]
+            name, owner = self.rules.get(fp, {}).get(line, ("", local.rpartition(".")[0]))
             obj = self.object_at(fp, owner, receiver, line)
-            if obj is not None:
-                for app, space in self.namespaces(obj):
-                    view_contexts[handler.id].add((app, space))
-                    if name != "":
-                        endpoint = name or short
-                        names[f"{space}.{endpoint}" if space else endpoint].add((app, handler.id))
+            key = (handler.file_path, local_name(handler)) if handler else (fp, local)
+            if obj is None or not (places := self.namespaces(obj)):
+                unknown.add(key)
+                continue
+            if handler and self.ctx.calls_to(handler.id):
+                unknown.add(key)
+            contexts[key].update(places)
+            if handler and name != "":
+                endpoint = name or key[1].rpartition(".")[2]
+                for app, space in places:
+                    names[app, f"{space}.{endpoint}" if space else endpoint].add(handler.id)
+
         for fp, note in self.notes.items():
-            fallback = known_apps if self.ctx.test(fp) else production_apps
             for ref, endpoint, local, scope, line in note.get("uses", ()):
+                places = contexts.get((fp, scope))
+                if not places or (fp, scope) in unknown or len({app for app, _ in places}) != 1:
+                    continue
                 if self.framework_name(fp, scope, ref, line) not in _URL_BUILDERS or (owner := self.ctx.symbol(fp, local)) is None:
                     continue
-                contexts = view_contexts.get(owner.id, ())
-                if endpoint.startswith("."):
-                    # Each mount must resolve in its own app, even when a blueprint has aliases.
-                    resolved = {
-                        (app, space + endpoint): {target for registered, target in names.get(space + endpoint, ()) if registered == app}
-                        for app, space in contexts
-                    }
-                    if any(not space for _, space in contexts) or not all(resolved.values()):
-                        continue
-                    candidates = {target for targets in resolved.values() for target in targets}
-                    endpoints = {name for _, name in resolved}
-                    if len(endpoints) == 1:
-                        endpoint = next(iter(endpoints))
-                else:
-                    available = {app for app, _ in contexts} or fallback
-                    candidates = {target for app, target in names.get(endpoint, ()) if app in available}
+                if endpoint.startswith(".") and any(not space for _, space in places):
+                    continue
+                resolved = {(app, space + endpoint if endpoint.startswith(".") else endpoint) for app, space in places}
+                if not all(names.get(key) for key in resolved):
+                    continue
+                candidates = {target for key in resolved for target in names[key]}
                 if len(candidates) != 1:
                     continue
+                endpoints = {name for _, name in resolved}
+                if len(endpoints) == 1:
+                    endpoint = next(iter(endpoints))
                 target = next(iter(candidates))
                 yield Edge(
                     source_id=owner.id,
