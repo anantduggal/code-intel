@@ -14,6 +14,39 @@ from code_intel.tests.graph_fixture import build_graph
 from pipeline import ts_parser
 
 
+@pytest.mark.parametrize(
+    ("source", "receiver", "member", "line"),
+    [
+        (
+            "class Base { static set run(value) {} }\nclass Holder extends Base {}\nHolder.run = function () {};",
+            "Holder:Class",
+            "Holder.run:Function",
+            3,
+        ),
+        ("function Holder() {}\nHolder.run = function () {};", "Holder:Function", "Holder.run:Function", 2),
+        ("export const holder = {};\nholder.run = function () {};", "holder:Constant", "holder.run:Function", 2),
+        ("class Holder {}\nHolder.prototype['run'] = function () {};", "Holder:Class", "Holder.prototype.run:Function", 2),
+        ("class Holder {}\nHolder.run = function () {};\nmodule.exports = Holder;", "Holder:Class", "Holder.run:Function", 2),
+    ],
+)
+def test_member_installations_keep_the_use_of_the_receiver(tmp_path, source, receiver, member, line):
+    graph = build_graph(tmp_path, {"package.json": '{"name":"members"}', "lib.js": source})
+    references = {
+        edge.target_id
+        for edge in graph.get_edges(edge_type=EdgeType.REFERENCES)
+        if edge.source_id == "lib.js:lib.js:File"
+        and any(at == line and confidence == 1.0 for at, _, confidence in sure_places(edge.confidence, places_of(edge.metadata)))
+    }
+    assert {f"lib.js:{receiver}", f"lib.js:{member}"} <= references
+    if line == 3:
+        assert any(
+            edge.source_id == "lib.js:lib.js:File"
+            and edge.target_id.startswith("lib.js:Base.run")
+            and any(at == line for at, _, _ in sure_places(edge.confidence, places_of(edge.metadata)))
+            for edge in graph.get_edges(edge_type=EdgeType.CALLS)
+        )
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_member_installations_use_the_binding_at_the_assignment(tmp_path, monkeypatch, reverse):
     if reverse:
@@ -206,7 +239,7 @@ def test_commonjs_local_destructuring_reads_names_beside_an_unknown_whole_export
     assert calls == {"lib.js:f:Function": 0.8, "lib.js:K:Class": 1.0, "lib.js:K.go:Method": 0.8, "lib.js:K.make:Method": 1.0}
 
 
-def test_commonjs_destructuring_considers_the_default_when_only_the_module_names_the_member(tmp_path):
+def test_commonjs_destructuring_uses_the_default_for_a_member_missing_from_the_whole_export(tmp_path):
     graph = build_graph(
         tmp_path,
         {
@@ -218,7 +251,7 @@ def test_commonjs_destructuring_considers_the_default_when_only_the_module_names
     calls = {
         edge.target_id: edge.confidence for edge in graph.get_edges(edge_type=EdgeType.CALLS) if edge.source_id == "use.js:page:Function"
     }
-    assert calls == {"lib.js:f:Function": 0.6, "use.js:fallback:Function": 0.6}
+    assert calls == {"use.js:fallback:Function": 0.8}
 
 
 @pytest.mark.parametrize(
@@ -652,7 +685,7 @@ module.exports = use;
     assert confidence["assign.js:api.f:Function"] == 0.8
 
 
-def test_commonjs_export_keeps_the_legacy_target_when_installations_disagree(tmp_path):
+def test_commonjs_export_uses_the_last_assignment_on_each_path(tmp_path):
     repo = Repo(tmp_path / "repo")
     repo.write("package.json", '{"name":"members"}')
     functions = "function f(x) { return x; }\nfunction other(x) { return -x; }\n"
@@ -687,7 +720,9 @@ function make() { K.make(); }
     }
     assert {("ordered.js:f:Function", 6, True), ("ordered.js:f:Function", 8, True)} <= found
     assert not any(target == "ordered.js:other:Function" and line in (6, 8) for target, line, _ in found)
-    assert {("branched.js:f:Function", 7, True), ("branched.js:f:Function", 9, True)} <= found
+    assert {(f"branched.js:{name}:Function", line, False) for name in ("f", "other") for line in (7, 9)} == {
+        row for row in found if row[1] in (7, 9)
+    }
     assert any(
         edge.source_id == "use.js:make:Function" and edge.target_id == "classlast.js:K.make:Method" and edge.confidence == 1
         for edge in graph.get_edges(edge_type=EdgeType.CALLS)
@@ -1021,3 +1056,49 @@ function use() {
         for edge in graph.get_edges(edge_type=EdgeType.CALLS)
         if edge.source_id.endswith(":use:Function") and edge.confidence > MAY_RUN
     } >= {"Middleware.apply", "Middleware.call", "Middleware.ready"}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "function H() {}\n\n\nmodule.exports = H;",
+        "function H() {}\n\n\nexports.H = H;",
+        "const H = () => 1;\n\n\nmodule.exports = H;",
+    ],
+)
+def test_exporting_a_named_function_does_not_reference_its_declaration(tmp_path, source):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"function-exports"}',
+            "lib.js": source,
+            "use.js": "const lib = require('./lib');",
+        },
+    )
+    assert {
+        line
+        for edge in graph.get_edges(edge_type=EdgeType.REFERENCES)
+        if edge.target_id == "lib.js:H:Function" and edge.source_id.startswith("lib.js:")
+        for line, _, _ in sure_places(edge.confidence, places_of(edge.metadata))
+    } == {4}
+
+
+def test_a_reassigned_function_keeps_the_reference_to_its_first_body(tmp_path):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"mutable-function-reference"}',
+            "lib.js": """function use(flag) {
+    let cleanup = () => {};
+    if (flag) cleanup = () => 1;
+    cleanup();
+}
+module.exports = { use };""",
+        },
+    )
+    references = graph.get_edges(edge_type=EdgeType.REFERENCES, source_id="lib.js:use:Function")
+    assert {
+        (edge.target_id, line, confidence)
+        for edge in references
+        for line, _, confidence in sure_places(edge.confidence, places_of(edge.metadata))
+    } >= {("lib.js:use.cleanup#1:Function", 2, 1.0)}

@@ -1,0 +1,1 @@
+CommonJS imports resolve the value of module.exports and its properties. Revisit the definitions and links of existing TypeScript and JavaScript graphs so that callers of imported CommonJS values and their members point to the exported implementation.

@@ -79,7 +79,7 @@ def _look_up(item: _Import, importing: str, modules: ModuleResolver) -> _Lead:
     return lead
 
 
-_OF_SETTINGS, _FOLDERS = frozenset({"package", "places", "sources"}), frozenset({"folders"})  # `ModuleResolver.of_settings`
+_OF_SETTINGS, _FOLDERS = frozenset({"package", "places", "sources", "commonjsDefault"}), frozenset({"folders"})  # `ModuleResolver.of_settings`
 
 
 def _asks_otherwise(node: Node, modules: ModuleResolver, questions: Set[str]) -> bool:

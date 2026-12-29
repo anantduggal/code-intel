@@ -118,7 +118,7 @@ class TsIndex:
         if holder is None:
             return None
         name = tsast.txt(node.child_by_field_name("property"))
-        module = self._whole_module(file_path, holder)
+        module = self._import_namespace(file_path, holder)
         if module is not None:
             return self._exported(module, name)
         held = self.declared(file_path, holder)
@@ -151,8 +151,8 @@ class TsIndex:
             return self._member(file_path, unwrap_expression(info.default_node), name)
         return (file_path, value) if value is not None else None
 
-    def _whole_module(self, file_path: str, node: Any) -> str | None:
-        """The file whose exports are the members of a name: ``import * as paths``, and ``require("./paths")`` of one that exports by name."""
+    def _import_namespace(self, file_path: str, node: Any) -> str | None:
+        """The file of a namespace import, including a barrel and a CommonJS module with only named exports."""
         name = tsast.txt(node)
         binding = self.module(file_path).bindings.get(name) if node.type == "identifier" else None
         if binding is None or binder(node, name, self.binds(file_path)) is not None:
@@ -161,8 +161,7 @@ class TsIndex:
         whole = self._whole_behind(target, binding.imported) if target is not None else None
         if whole is not None or target is None or binding.imported != "default":
             return whole
-        info = self.module(target)
-        return target if info.default_export is None and info.default_node is None else None
+        return target if self.module(target).whole_import == "*" else None
 
     def _whole_behind(self, file_path: str, exported: str) -> str | None:
         """The file of which an import takes all: ``import * as paths``, and ``paths`` of a file that says ``export * as paths from "./paths"``."""
@@ -218,7 +217,7 @@ class TsIndex:
 
     def is_of_a_module(self, at: str, member: Any) -> bool:
         holder = unwrap_expression(member.child_by_field_name("object")) if member.type == "member_expression" else None
-        return holder is not None and self._whole_module(at, holder) is not None
+        return holder is not None and self._import_namespace(at, holder) is not None
 
     def field(self, at: str, member: Any) -> tuple[str, Any] | None:
         return None

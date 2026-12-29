@@ -159,6 +159,23 @@ def test_imported_object_writes_are_looked_up_by_member(tmp_path: Path) -> None:
     } == {}
 
 
+def test_commonjs_object_exports_are_indexed_once(tmp_path: Path) -> None:
+    def times(count: int) -> Counter[tuple[str, int]]:
+        names = ", ".join(f"f{i}" for i in range(count))
+        definitions = "\n".join(f"function f{i}() {{ return {i}; }}" for i in range(count))
+        calls = "\n".join(f"function use{i}() {{ return f{i}(); }}" for i in range(count))
+        return _times_run(
+            tmp_path / str(count),
+            {
+                "lib.js": f"{definitions}\nmodule.exports = {{ {names} }};",
+                "use.js": f"const {{ {names} }} = require('./lib');\n{calls}",
+            },
+        )
+
+    short, long = times(LENGTH), times(2 * LENGTH)
+    assert {at: (short[at], count) for at, count in long.items() if short[at] > LENGTH and count > 2.6 * short[at]} == {}
+
+
 NAMES = "\n".join(f"  a{i}," for i in range(1000))
 
 

@@ -177,18 +177,39 @@ class ModuleInfo:
     default_node: Node | None = None  # the expression exported as default when it is not a plain name
     named_nodes: dict[str, Node] = field(default_factory=dict)  # exported name -> expression: ``exports.API = "/api"``
     hands_on: list[str] = field(default_factory=list)  # the modules of which all is exported again: ``export * from "./app"``
+    whole_import: str = "*"
 
 
 def module_info(root: Node, language: Any = None) -> ModuleInfo:
     """Imports, ``require`` bindings and exports of one module (top level, plus ``require`` anywhere)."""
+    from pipeline.ts_parser import commonjs_exports, require_alias  # ts_parser imports references, which imports this module
+
     info = ModuleInfo()
     for node in root.named_children:
         if node.type == "import_statement":
-            _import(node, info)
+            if (required := require_alias(node)) is None:
+                _import(node, info)
+            elif (source := string_value(required[1])) is not None:
+                info.bindings[txt(required[0])] = Binding(source, "default")
         elif node.type == "export_statement":
             _export(node, info)
-        elif node.type == "expression_statement" and node.named_children:
-            _cjs_export(node.named_children[0], info)
+    if info.default_export is not None or info.default_node is not None:
+        info.whole_import = "default"
+    if b"exports" in (root.text or b""):
+        commonjs = commonjs_exports(root, const_values(root).keys() | info.bindings.keys(), language=language)
+        if info.whole_import == "*":
+            info.whole_import = commonjs.whole_import
+        if (value := commonjs.value) is not None and info.default_export is None and info.default_node is None:
+            if value.type == "identifier":
+                info.default_export = txt(value)
+            else:
+                info.default_node = value
+        for name, value in commonjs.members.items():
+            if name not in info.named_exports and name not in info.named_nodes:
+                if value.type == "identifier":
+                    info.named_exports[name] = txt(value)
+                else:
+                    info.named_nodes[name] = value
     for decl in walk(root, {"variable_declarator"}, language):
         req = _require_of(decl.child_by_field_name("value"))
         if req is None:
@@ -296,24 +317,6 @@ def _declared_names(decl: Node) -> list[str]:
         ]
     name = decl.child_by_field_name("name")
     return [txt(name)] if name is not None else []
-
-
-def _cjs_export(expr: Node, info: ModuleInfo) -> None:
-    """``module.exports = x`` / ``module.exports.y = x`` / ``exports.y = x``."""
-    if expr.type != "assignment_expression":
-        return
-    left, right = expr.child_by_field_name("left"), expr.child_by_field_name("right")
-    target = "".join(txt(left).split())
-    if target == "module.exports":
-        if right is not None and right.type == "identifier":
-            info.default_export = txt(right)
-        else:
-            info.default_node = right
-    elif target.startswith(("module.exports.", "exports.")) and right is not None:
-        if right.type == "identifier":
-            info.named_exports[target.rsplit(".", 1)[-1]] = txt(right)
-        else:
-            info.named_nodes[target.rsplit(".", 1)[-1]] = right
 
 
 # -- declarations ------------------------------------------------------------------------------------------
