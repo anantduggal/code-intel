@@ -2109,7 +2109,9 @@ def who_is_dead(ways: Ways) -> KnowledgeGraph:
     caller_confidence: dict[tuple[str, str], float] = {}
     for edge in _direct_calls(graph):
         callers_of[edge.target_id].add(edge.source_id)
-        caller_confidence[(edge.source_id, edge.target_id)] = edge.confidence
+        # A review keeps each call site. A later guess cannot undo a resolved call.
+        pair = (edge.source_id, edge.target_id)
+        caller_confidence[pair] = max(caller_confidence.get(pair, 0.0), edge.confidence)
     for user, used, confidence in _implied_uses(graph):
         callers_of[used].add(user)
         caller_confidence.setdefault((user, used), confidence)

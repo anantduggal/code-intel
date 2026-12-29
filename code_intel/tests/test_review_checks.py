@@ -13,6 +13,7 @@ from collections import Counter
 import pytest
 from click.testing import CliRunner
 
+from code_intel.graph_diff import load_graph
 from code_intel.review import removed_uses
 from code_intel.review.bound_again import lines_bound_again
 from code_intel.review.engine import parse_range, review, review_snapshots
@@ -21,6 +22,7 @@ from code_intel.review.model import ISSUES_SCHEMA, SCHEMA
 from code_intel.review.py_names import own_nodes
 from code_intel.review.signatures import CallSite, Signature, bind, breaking_changes
 from code_intel.review.snapshot import WORKTREE, SnapshotBuilder, extract
+from code_intel.tests.differential import build
 from code_intel.tests.review_fixture import assert_none_answers_for_another
 
 PYPROJECT = '[project]\nname = "shop"\nversion = "0.1"\n'
@@ -2047,6 +2049,36 @@ def test_the_name_of_a_file_in_an_import_is_no_use_of_the_function_with_that_nam
     constants = [f for f in findings if f.symbol == f"src/{was}:size:Constant"]
     assert sorted(e.line or 0 for f in constants for e in f.evidence) == ([1, 6] if now is None else [])
     assert sorted(e.line or 0 for f in findings if f not in constants for e in f.evidence) == told
+
+
+@pytest.mark.parametrize("first, second", [("known", "_price"), ("_price", "known")])
+def test_a_sure_call_and_a_guess_from_the_same_caller_in_either_order(git_repo, tmp_path, first, second):
+    repo = git_repo("shop")
+    repo.write("shop.py", "TAX = 1\n")
+    repo.commit("base")
+    repo.write("shop.py", "def _price(x): return x + 2\ndef _guess(x): return x\ndef _unused(): return 0\n")
+    repo.write(
+        "app.py",
+        "import shop\nfrom shop import _price as known\n"
+        "globals().update({k: v for k, v in vars(shop).items() if not k.startswith('__')})\n\n"
+        "def main():\n"
+        f"    total = {first}(1)\n"
+        f"    total += {second}(1)\n"
+        "    return total + _guess(1)\n\n"
+        "if __name__ == '__main__':\n    main()\n",
+    )
+    repo.commit("add three functions")
+    report = review(repo.path, "HEAD~1..HEAD")
+    db = tmp_path / "graph.db"
+    build(repo.path, db, incremental=False)
+    expected = {"shop.py:_price:Function": "alive", "shop.py:_guess:Function": "suspected", "shop.py:_unused:Function": "dead"}
+    assert report.context is not None
+    for graph in (load_graph(db), report.context.hix.snap.graph):
+        assert {n.id: (n.metadata or {}).get("dead_status") for n in graph.iter_nodes() if n.id in expected} == expected
+    assert {(f.symbol, f.severity) for f in _by_rule(report, "new-dead-code")} == {
+        ("shop.py:_guess:Function", "info"),
+        ("shop.py:_unused:Function", "warning"),
+    }
 
 
 def test_a_new_unreached_class_is_one_dead_code_finding_with_its_methods(shop):
