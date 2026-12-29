@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, TypeGuard,
 
 from tree_sitter import Node
 
-from code_intel.constants import BUILT, MAY_RUN, STRUCT_LITERALS, EdgeType
+from code_intel.constants import BUILT, ENUM_MATCHES, MAY_RUN, STRUCT_LITERALS, EdgeType
 from code_intel.graph import KnowledgeGraph, in_order, joined_places
 from code_intel.models import Edge
 from pipeline.languages.rust import (
@@ -93,6 +93,7 @@ _QUERY = """
 (for_expression) @for
 (closure_expression) @closure
 (match_arm) @arm
+(match_expression) @match
 (function_item) @body
 (const_item) @body
 (static_item) @body
@@ -740,6 +741,7 @@ class CallTracer:
         self.fields = FieldLinks(graph)
         self.type_uses: dict[tuple[str, str], tuple[set[int], set[int]]] = {}  # (user, type) -> its lines, those that build
         self.struct_literals: dict[tuple[str, str], set[tuple[int, int]]] = defaultdict(set)
+        self.enum_matches: dict[tuple[str, str], set[tuple[int, int, bool, bool]]] = defaultdict(set)
         self.part_targets: dict[tuple[str, int, int], set[str]] = defaultdict(set)
         self.unavailable_parts: dict[tuple[str, str, int, int], set[str]] = {}
         self.possible_types: set[tuple[str, str]] = set()  # (user, type) that is no more than possible
@@ -872,7 +874,7 @@ class CallTracer:
         tree, by the bytes of the text that the words are from, which stand ``ahead`` bytes further on here."""
         w = _Walk(frame)
         on_use = {"call": self.on_call, "macro": self.on_macro, "ref": self.on_ref, "made": self.on_made, "apart": self.on_apart, "argument": self.on_argument,
-                  "field": self.on_field, "through": self.on_name_of_a_field}  # events that bind nothing
+                  "field": self.on_field, "through": self.on_name_of_a_field, "match": self.on_match}  # events that bind nothing
         captures = self._captures_in_order(root, spans or {})
         uses = None
         if spans is None and frame is not None:
@@ -1538,6 +1540,46 @@ class CallTracer:
             return
         self._use_type(node, src, line0, frame, built=False)
 
+    def on_match(self, node, src: bytes, line0: int, frame: Frame, cache) -> None:
+        """An unguarded whole pattern can still take an enum's new variant."""
+        if self.in_macro or self.ref_only or node.has_error:
+            return
+        line, column = self._place(node, src, line0)
+        body = node.child_by_field_name("body")
+        ty = self.match_value(node, src, frame, cache)
+        item = ty.item if ty is not None and ty.kind == "item" and not ty.likely and not ty.either else None
+        matches = [target.node_id for target in self._alike(item) if target.node_id] if item is not None and item.kind == "enum" else []
+        self.part_targets[frame.caller, line, column].update(matches or [""])
+        if body is None or item is None or len(matches) != 1:
+            return
+        catch_all_gates = [
+            _gates(_t(attr, src)[2:-1].strip() for attr in arm.named_children if attr.type == "attribute_item")
+            for arm in body.named_children if arm.type == "match_arm"
+            if (pattern := arm.child_by_field_name("pattern")) is not None
+            if pattern.child_by_field_name("condition") is None and self._whole_enum_pattern(pattern, src, frame)
+        ]
+        catches_all = any(not gates for gates in catch_all_gates)
+        key = frame.caller, matches[0]
+        lines, _building = self.type_uses.setdefault(key, (set(), set()))
+        lines.add(line)
+        self.enum_matches[key].add((line, column, catches_all, frame.module.crate is item.module.crate))
+        without_catch_all = tuple(f"cfg(not(all({', '.join(gates)})))" for gates in catch_all_gates if gates)
+        self._record_parts(key, (line, column), item, under=without_catch_all)
+
+    def _whole_enum_pattern(self, pattern, src: bytes, frame: Frame) -> bool:
+        kind = pattern.type
+        if kind == "_":
+            return True
+        if kind == "identifier":
+            return self.value_target(_t(pattern, src), frame) is None
+        if kind == "captured_pattern":
+            return self._whole_enum_pattern(pattern.children[-1], src, frame)
+        if kind in ("match_pattern", "or_pattern", "mut_pattern", "ref_pattern", "reference_pattern") or (
+            kind == "tuple_pattern" and not any(part.type == "," for part in pattern.children)
+        ):
+            return any(self._whole_enum_pattern(part, src, frame) for part in pattern.children if not part.is_extra)
+        return False
+
     def on_argument(self, node, src: bytes, line0: int, frame: Frame, _cache) -> None:
         """`Of::<LEN>`: a type for the grammar, a constant where no type has the name (Rust Reference, const generics)."""
         segs = _t(node, src).split("::")
@@ -1814,9 +1856,9 @@ class CallTracer:
                 self.possible_types.add((user, target))
         return item, variant, types
 
-    def _record_parts(self, link: tuple[str, str], place: tuple[int, int], item: Item) -> None:
+    def _record_parts(self, link: tuple[str, str], place: tuple[int, int], item: Item, *, under: tuple[str, ...] = ()) -> None:
         """Parts absent in every build in which this source occurrence can reach this item."""
-        here = self.asker[1], self.asker[2]
+        here = self.asker[1], self.asker[2] + under
         can_build = self.res.fits(here, here)
         unavailable = {
             name for name, alternatives in item.part_gates.items()
@@ -1974,13 +2016,14 @@ class CallTracer:
         for (user, target), (lines, building) in self.type_uses.items():
             meta = {"context": "body", "language": "rust", "source_line": min(lines),
                     **({"places": in_order([line] for line in lines)} if len(lines) > 1 else {}), **({BUILT: sorted(building)} if building else {})}
-            literals = [
-                [line, column, sorted(self.unavailable_parts[user, target, line, column])]
-                for line, column in sorted(self.struct_literals.get((user, target), ()))
-                if self.part_targets[user, line, column] == {target}
-            ]
-            if literals:
-                meta[STRUCT_LITERALS] = literals
+            for key, positions in ((STRUCT_LITERALS, self.struct_literals), (ENUM_MATCHES, self.enum_matches)):
+                exact = [
+                    [line, column, *details, sorted(self.unavailable_parts[user, target, line, column])]
+                    for line, column, *details in sorted(positions.get((user, target), ()))
+                    if self.part_targets[user, line, column] == {target}
+                ]
+                if exact:
+                    meta[key] = exact
             self.graph.add_edge(Edge(source_id=user, target_id=target, type=EdgeType.USES_TYPE,
                                      confidence=MAY_RUN if (user, target) in self.possible_types else 1.0, metadata=meta))
         self.stats["type_uses"] = len(self.type_uses)

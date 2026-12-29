@@ -12,8 +12,8 @@ if TYPE_CHECKING:
     from tree_sitter import Node, Tree
 
 
-def literal_at(tree: Tree, rows: list[bytes], line: int, column: int, kind: str) -> Node | None:
-    """Find the literal starting at its resolved type, including a qualified name or an alias."""
+def syntax_at(tree: Tree, rows: list[bytes], line: int, column: int, kind: str) -> Node | None:
+    """Find the syntax node of this kind whose first token is at the exact place."""
     leaf = leaf_at(tree, rows, line, column)
     if leaf is None:
         return None
@@ -31,3 +31,34 @@ def missing_rust_fields(literal: Node, added: Collection[str]) -> list[str]:
         return []
     given = {(name.text or b"").decode(errors="replace").removeprefix("r#") for name, _ in initializers(literal)}
     return [name for name in added if name.removeprefix("r#") not in given]
+
+
+def rust_variants(tree: Tree, line: int, name: str) -> list[str] | None:
+    """The direct Rust enum variants. Fields inside a variant belong to its payload."""
+    definition = _definition(tree, line, name, ("enum_item",))
+    body = definition.child_by_field_name("body") if definition is not None else None
+    if body is None or body.has_error:
+        return None
+    return [
+        (at.text or b"").decode("utf-8", "replace")
+        for variant in body.named_children
+        if variant.type == "enum_variant" and (at := variant.child_by_field_name("name")) is not None
+    ]
+
+
+def _definition(tree: Tree, line: int, name: str, kinds: tuple[str, ...]) -> Node | None:
+    wanted = name.encode()
+    todo = [tree.root_node]
+    found = None
+    while todo:
+        node = todo.pop()
+        if not node.start_point[0] < line <= node.end_point[0] + 1:
+            continue
+        if node.type in kinds and node.start_point[0] + 1 == line:
+            named = node.child_by_field_name("name")
+            if named is not None and named.text == wanted:
+                if found is not None:
+                    return None
+                found = node
+        todo.extend(node.named_children)
+    return found

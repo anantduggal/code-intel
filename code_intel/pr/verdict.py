@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from code_intel.advanced.graphview import as_view
-from code_intel.constants import MEMBER_INSTALLATIONS, STRUCT_LITERALS, EdgeType, NodeKind
+from code_intel.constants import ENUM_MATCHES, MEMBER_INSTALLATIONS, STRUCT_LITERALS, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore
 from code_intel.graph import KnowledgeGraph, Place, SurePlace, each_call, places_of, sure_places
 from code_intel.mcp.serving import ServingGraph
@@ -36,7 +36,7 @@ from code_intel.mcp.tools.impact import (
 from code_intel.models import Edge, Node, is_unnamed
 from code_intel.pr.bases import Bases, Built
 from code_intel.pr.property_values import Attributes
-from code_intel.pr.type_parts import literal_at, missing_rust_fields
+from code_intel.pr.type_parts import missing_rust_fields, rust_variants, syntax_at
 from code_intel.review.call_fits import READ, Declared, Given, calls_at, declared, fits, is_no_use, named_at
 from code_intel.review.checks import Context, Index
 from code_intel.review.go_types_same import GoTypes
@@ -89,7 +89,7 @@ def _places_that_name(
     at: dict[Link, list[SurePlace]] = {}
     for source, target, via, confidence, metadata in _stored_into(adapter, targets):
         link = Edge(source, target, EdgeType(via), confidence, json.loads(metadata))
-        if via == EdgeType.USES_TYPE and STRUCT_LITERALS in link.metadata:
+        if via == EdgeType.USES_TYPE and any(key in link.metadata for key in (STRUCT_LITERALS, ENUM_MATCHES)):
             type_parts[source, target] = link.metadata
         calls = each_call(link)
         named = [call for call in calls if "by_another" not in call.metadata]
@@ -163,6 +163,7 @@ class Judge:
         self._at: dict[tuple[str, str, str], list[SurePlace]] = {}
         self._type_parts: dict[tuple[str, str], dict[str, Any]] = {}
         self._type_breaks: dict[tuple[str, str], dict[tuple[int, int], str]] = {}
+        self._new_variants: dict[str, list[str]] = {}
         self._handed: dict[str, list[tuple[str, tuple[str, int | None, int | None], str]]] = {}  # by a user: see _handed_by
         self._sources: dict[str, bytes] = {}
         self._rows: dict[str, list[bytes]] = {}
@@ -252,21 +253,47 @@ class Judge:
         self._type_breaks[key] = found
         one = self.touched.get(seed)
         path = row["file_path"]
-        if one is None or one.before is None or one.node.kind != NodeKind.CLASS or not path or suffix(path) not in rust.SPEC.extensions:
+        if one is None or one.before is None or not _has_new_type_part(one) or not path:
             return found
-        added = [field.name for field in one.fields if field.change == "added"]
-        literals = self._type_parts[key].get(STRUCT_LITERALS)
-        if not added or not literals or (tree := self._tree(path)) is None:
+        if (tree := self._tree(path)) is None:
             return found
         rows = self._lines(path)
-        for line, column, unavailable in literals:
-            literal = literal_at(tree, rows, line, column, "struct_expression")
+        if one.node.kind == NodeKind.ENUM:
+            non_exhaustive = "non_exhaustive" in (one.before.decorators or ())
+            added = self._added_variants(one.before, one.node)
+            for line, column, catches_all, same_crate, unavailable in self._type_parts[key].get(ENUM_MATCHES, ()):
+                variants = [name for name in added if name not in unavailable]
+                if catches_all or (non_exhaustive and not same_crate):
+                    continue
+                match = syntax_at(tree, rows, line, column, "match_expression")
+                if not variants or match is None or self._is_new(path, line, match.end_point[0] + 1):
+                    continue
+                value = match.child_by_field_name("value")
+                if value is not None:
+                    at = value.start_point
+                    value_column = len(rows[at[0]][: at[1]].decode("utf-8", "replace"))
+                    names = ", ".join(f"`{name}`" for name in variants)
+                    found[at[0] + 1, value_column] = (
+                        f"this match does not cover the new {'variant' if len(variants) == 1 else 'variants'} {names}"
+                    )
+            return found
+        added = [field.name for field in one.fields if field.change == "added"]
+        for line, column, unavailable in self._type_parts[key].get(STRUCT_LITERALS, ()):
+            literal = syntax_at(tree, rows, line, column, "struct_expression")
             if literal is None or self._is_new(path, line, literal.end_point[0] + 1):
                 continue
             if missing := missing_rust_fields(literal, [name for name in added if name not in unavailable]):
                 names = ", ".join(f"`{name}`" for name in missing)
                 found[line, column] = f"this literal leaves out the new {'field' if len(missing) == 1 else 'fields'} {names}"
         return found
+
+    def _added_variants(self, before: Node, now: Node) -> list[str]:
+        if now.id not in self._new_variants:
+            old, new = self._tree(before.file_path, before=True), self._tree(now.file_path)
+            was = rust_variants(old, before.start_line, before.name) if old is not None and before.start_line else None
+            has = rust_variants(new, now.start_line, now.name) if new is not None and now.start_line else None
+            self._new_variants[now.id] = [name for name in has if name not in was] if has is not None and was is not None else []
+        return self._new_variants[now.id]
 
     def of(self, seed: str, row: Mapping[str, Any]) -> Verdict:
         one = self.touched.get(seed)
@@ -990,9 +1017,9 @@ def _called(call: ast.Call) -> str:
 def _has_new_type_part(one: TouchedSymbol) -> bool:
     return (
         one.before is not None
-        and one.node.kind == NodeKind.CLASS
+        and one.node.kind in (NodeKind.CLASS, NodeKind.ENUM)
         and suffix(one.node.file_path) in rust.SPEC.extensions
-        and any(field.change == "added" for field in one.fields)
+        and (one.node.kind == NodeKind.ENUM or any(field.change == "added" for field in one.fields))
     )
 
 
