@@ -1979,13 +1979,21 @@ SHARED_LOCAL_GLOBS = {
             #[test] fn module_glob() { crate_helper(); parent_helper(); public_helper(); }
         }
     """,
-    "src/util.rs": "pub(crate) fn util_helper() {}\n",
-    "src/lib.rs": "mod util;\npub fn library() { use util::*; util_helper(); }\n",
+    "src/util.rs": "pub(crate) fn util_helper() {}\npub(super) fn parent_scope() {}\nfn answer() -> i32 { 100 }\n",
+    "src/lib.rs": "mod util;\nfn answer() -> i32 { 1 }\npub fn library() { use util::*; util_helper(); assert_eq!(answer(), 1); }\n",
     "src/main.rs": """
         mod util;
-        fn bare() { use util::*; util_helper(); }
+        mod wrapper;
+        fn answer() -> i32 { 1 }
+        fn parent_scope() {}
+        fn bare() { use util::*; util_helper(); assert_eq!(answer(), 1); }
         fn qualified() { use crate::util::*; util_helper(); }
-        fn main() { bare(); qualified(); }
+        fn outside_wrapper() { use crate::wrapper::mapped::*; parent_scope(); }
+        fn main() { bare(); qualified(); outside_wrapper(); wrapper::inside_wrapper(); }
+    """,
+    "src/wrapper.rs": """
+        #[path = "util.rs"] pub(crate) mod mapped;
+        pub(crate) fn inside_wrapper() { use mapped::*; parent_scope(); }
     """,
 }
 
@@ -2000,6 +2008,14 @@ def test_local_globs_in_every_crate_see_shared_modules(tmp_path: Path) -> None:
     } | {
         (f"src/{name}:Function", "src/util.rs:util_helper:Function")
         for name in ("lib.rs:library", "main.rs:bare", "main.rs:qualified")
+    }
+    assert {(src, dst) for src, dst in _calls(graph) if dst.endswith(":answer:Function")} == {
+        ("src/lib.rs:library:Function", "src/lib.rs:answer:Function"),
+        ("src/main.rs:bare:Function", "src/main.rs:answer:Function"),
+    }
+    assert {(src, dst) for src, dst in _calls(graph) if dst.endswith(":parent_scope:Function")} == {
+        ("src/main.rs:outside_wrapper:Function", "src/main.rs:parent_scope:Function"),
+        ("src/wrapper.rs:inside_wrapper:Function", "src/util.rs:parent_scope:Function"),
     }
 
 
