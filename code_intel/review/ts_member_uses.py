@@ -21,23 +21,30 @@ from code_intel.review.ts_declarations import Declarations
 from code_intel.review.ts_narrowing import ReceiverChecks, _FilteredItem
 from code_intel.review.ts_types import _is_optional
 from code_intel.review.word_search import lines_with
+from pipeline.frameworks.tsast import string_value
 from pipeline.languages.ts_builtins import OBJECT_MEMBERS
 from pipeline.languages.ts_calls import (
     _FUNCTIONS,
+    _LITERAL_TYPES,
     _TAKEN_NAMES,
     ClassInfo,
     Module,
     TsCallTracer,
+    _asks_for_no_more,
     _at,
+    _cast_type,
     _Ends,
     _fixed_text,
     _InCall,
+    _is_required,
     _is_static,
     _keys_of,
     _known,
     _member_name,
     _On,
     _options,
+    _overloads,
+    _parameter_type,
     _parameters,
     _taken,
     _text,
@@ -50,7 +57,7 @@ from pipeline.languages.ts_calls import (
 )
 from pipeline.languages.ts_field_uses import FieldUses
 from pipeline.syntax_search import captures
-from pipeline.ts_parser import parse_file
+from pipeline.ts_parser import _class_namespace, parse_file, unwrap_expression
 from pipeline.ts_scopes import member_key
 
 if TYPE_CHECKING:
@@ -648,26 +655,106 @@ def _heritage_aliases(index: Index) -> set[str]:
     }
 
 
-def _intersection_aliases(tracer: TsCallTracer, index: Index, aliases: set[str]) -> dict[str, set[str]]:
-    """An intersection alias carries the contracts of its constituent named types."""
+def _contract_aliases(tracer: TsCallTracer, index: Index, aliases: set[str]) -> dict[str, set[str]]:
+    """Find the named contracts reached through aliases used in written heritage."""
     links: dict[str, set[str]] = defaultdict(set)
     for alias in sorted(aliases):
         node = index.nodes[alias]
         module = tracer.module(node.file_path)
         value = module.types.get(node.name) if module is not None else None
-        if module is None or value is None or value.type != "intersection_type":
+        if module is None or value is None:
             continue
-        todo = list(value.named_children)
-        while todo:
-            part = todo.pop()
-            if part.type in ("intersection_type", "parenthesized_type"):
-                todo.extend(part.named_children)
-                continue
-            types = _options(tracer.ty_from_annotation(module, part))
-            for option in types:
-                if option[0] == "class" and (owner := _owner(tracer, option[1])) is not None:
+        pending: list[_Type] = [(module, value, None)]
+        intersections: set[tuple[str, int]] = set()
+        while pending:
+            ends = _Ends(tracer, pending, apart=True, left=_MEMBER_MAPPERS)
+            pending = []
+            for (at, part, given), is_open in zip(ends.found, ends.is_open, strict=True):
+                if part is None or is_open:
+                    continue
+                if part.type == "intersection_type":
+                    place = at.path, part.id
+                    if place not in intersections:
+                        intersections.add(place)
+                        pending.extend((at, child, given) for child in part.named_children if child.type != "comment")
+                    continue
+                ty = tracer._ty_of([(at, part, given)])
+                if ty is not None and ty[0] == "class" and (owner := _owner(tracer, ty[1])) is not None:
                     links[owner].add(alias)
     return links
+
+
+def _written_implements(cls: ClassInfo) -> Iterator[Node]:
+    if cls.declaration is not None:
+        for heritage in cls.declaration.named_children:
+            if heritage.type == "class_heritage":
+                for clause in heritage.named_children:
+                    if clause.type == "implements_clause":
+                        yield from clause.named_children
+
+
+def _contract_files(index: Index, owner: GraphNode) -> set[str]:
+    """Follow imports of the interface or its declaring module, through re-export files."""
+    paths = {owner.file_path}
+    pending = [owner.id, f"{owner.file_path}:{owner.file_path.rpartition('/')[2]}:{NodeKind.FILE}"]
+    seen = set(pending)
+    while pending:
+        for edge in index.incoming.get(pending.pop(), ()):
+            if edge.type not in (EdgeType.IMPORTS, EdgeType.USES_TYPE):
+                continue
+            source = index.nodes.get(edge.source_id)
+            if source is None or source.kind != NodeKind.FILE:
+                continue
+            paths.add(source.file_path)
+            if (edge.metadata or {}).get("reexport") and source.id not in seen:
+                seen.add(source.id)
+                pending.append(source.id)
+    return paths
+
+
+def _required_owners(tracer: TsCallTracer, written: _Type) -> Iterator[str]:
+    """Resolve the exact types that reach a library Required in written heritage."""
+    pending = [(written, False)]
+    seen: set[tuple[str, int, bool]] = set()
+    while pending:
+        term, required = pending.pop()
+        ends = _Ends(tracer, [term], apart=True, left=_MEMBER_MAPPERS)
+        for (module, part, given), is_open in zip(ends.found, ends.is_open, strict=True):
+            if part is None or is_open:
+                continue
+            place = module.path, part.id, required
+            if place in seen:
+                continue
+            seen.add(place)
+            if part.type == "intersection_type":
+                pending.extend(((module, child, given), required) for child in part.named_children if child.type != "comment")
+                continue
+            mapper, args = tracer.library_type(module, part) if part.type == "generic_type" else ("", [])
+            if mapper in _MEMBER_MAPPERS and args:
+                pending.append(((module, args[0], given), required or mapper == "Required"))
+            elif required:
+                ty = tracer._ty_of([(module, part, given)])
+                if ty is not None and ty[0] == "class" and (owner := _owner(tracer, ty[1])) is not None:
+                    yield owner
+
+
+def _required_paths(tracer: TsCallTracer, index: Index, owners: Collection[str]) -> dict[str, dict[str, dict[int, Node]]]:
+    """Classes with mapped clauses, kept as source declarations rather than graph edges."""
+    candidates: dict[str, set[str]] = defaultdict(set)
+    paths: dict[str, dict[str, dict[int, Node]]] = {owner: {} for owner in owners}
+    for owner in owners:
+        node = index.nodes[owner]
+        if node.kind in (NodeKind.INTERFACE, NodeKind.TYPE_ALIAS):
+            for path in _contract_files(index, node):
+                candidates[path].add(owner)
+    for path, wanted in candidates.items():
+        for node in index.by_file.get(path, ()):
+            if node.kind != NodeKind.CLASS or (cls := tracer.class_of(node.id)) is None:
+                continue
+            for nth, part in enumerate(_written_implements(cls)):
+                for owner in wanted.intersection(_required_owners(tracer, (cls.module, part, None))):
+                    paths[owner].setdefault(node.id, {})[nth] = part
+    return paths
 
 
 def _type_at(tracer: TsCallTracer, id_: str) -> ClassInfo | None:
@@ -977,8 +1064,145 @@ def _supplies_requirement(owner: ClassInfo, name: str, abstract: bool, implement
     return member is None or (not _is_optional(member) and (abstract or not _is_abstract(member)))
 
 
+_SCALAR_TYPES = frozenset({"string", "number", "bigint", "symbol"})
+_Scalar = tuple[str, str | None]  # a literal value, or an unrestricted scalar kind
+
+
+def _literal_scalar(node: Node) -> _Scalar | None:
+    kind = _LITERAL_TYPES.get(node.type)
+    if kind == "string":
+        value = string_value(node)
+        return (kind, value) if value is not None else None
+    if kind == "boolean":
+        return kind, node.type
+    return (kind, None) if kind is not None else None
+
+
+def _scalars(tracer: TsCallTracer, module: Module, annotation: Node) -> set[_Scalar]:
+    """The scalar alternatives of a fully resolved annotation."""
+    ends = _Ends(tracer, [(module, annotation, None)])
+    found = set()
+    for (_, part, _), is_open in zip(ends.found, ends.is_open, strict=True):
+        if part is None or is_open:
+            return set()
+        if part.type == "predefined_type":
+            name = _text(part)
+            if name == "boolean":
+                found.update((("boolean", "true"), ("boolean", "false")))
+            elif name in _SCALAR_TYPES:
+                found.add((name, None))
+            else:
+                return set()
+        elif part.type == "literal_type" and part.named_children and (literal := _literal_scalar(part.named_children[0])) is not None:
+            found.add(literal)
+        else:
+            return set()
+    return found
+
+
+def _wrong_member_type(
+    tracer: TsCallTracer,
+    needed_module: Module,
+    needed: Node | None,
+    supplied_module: Module,
+    supplied: Node | None,
+    value: Node | None = None,
+    *,
+    parameter: bool = False,
+) -> bool:
+    if needed is None:
+        return False
+    wanted = _scalars(tracer, needed_module, needed)
+    if not wanted:
+        return False
+    annotation = supplied if supplied is not None else _cast_type(value)
+    if annotation is not None:
+        held = _scalars(tracer, supplied_module, annotation)
+        if not held:
+            return False
+        if parameter:
+            return (
+                wanted.isdisjoint(held)
+                and all((kind, None) not in wanted for kind, _ in held)
+                and all((kind, None) not in held for kind, _ in wanted)
+            )
+        return any((kind, value) not in wanted and (kind, None) not in wanted for kind, value in held)
+    if value is None or _cast_at(value):
+        return False
+    literal = unwrap_expression(value)
+    if literal is None:
+        return False
+    if (known := _literal_scalar(literal)) is not None and known[1] is not None:
+        return known not in wanted and (known[0], None) not in wanted
+    return tracer.takes(needed_module, needed, literal) is False
+
+
+def _wrong_signature(tracer: TsCallTracer, need: ClassInfo, expected: Node, held: Module, actual: Node) -> bool:
+    asked, offered = _parameters(expected), _parameters(actual)
+    if _asks_for_no_more(actual, expected) is False and sum(
+        _is_required(param) and tracer.takes_void(held, param.child_by_field_name("type")) is False for param in offered
+    ) > len(asked):
+        return True
+    for i in range(min(len(asked), len(offered))):
+        if _wrong_member_type(tracer, need.module, _parameter_type(expected, i), held, _parameter_type(actual, i), parameter=True):
+            return True
+    body = actual.child_by_field_name("body")
+    value = body if body is not None and body.type != "statement_block" else None
+    if body is not None and body.type == "statement_block":
+        statements = [child for child in body.named_children if child.type != "comment"]
+        if len(statements) == 1 and statements[0].type == "return_statement":
+            value = next((child for child in statements[0].named_children if child.type != "comment"), None)
+    return _wrong_member_type(
+        tracer, need.module, expected.child_by_field_name("return_type"), held, actual.child_by_field_name("return_type"), value
+    )
+
+
+def _incompatible_requirement(tracer: TsCallTracer, required: ClassInfo, supplied: ClassInfo, name: str) -> bool:
+    member = _members_of(required).get(name)
+    actual = _members_of(supplied).get(name)
+    if member is None or actual is None:
+        return False
+    if member.type == "method_signature":
+        expected = required.functions.get(name, ())
+        offered = _overloads(supplied.module, supplied.functions.get(name, []))
+        return bool(offered) and any(
+            all(fn is not None and _wrong_signature(tracer, required, signature, module, fn) for module, fn in offered)
+            for signature in expected
+        )
+    return _wrong_member_type(
+        tracer,
+        required.module,
+        member.child_by_field_name("type"),
+        supplied.module,
+        actual.child_by_field_name("type"),
+        actual.child_by_field_name("value"),
+    )
+
+
+def _introduced_requirement(
+    tracer: TsCallTracer,
+    cls: ClassInfo,
+    required: ClassInfo,
+    name: str,
+    before: Mapping[str, _ContractMembers],
+    after: Mapping[str, _ContractMembers],
+) -> str:
+    if any(contract.names.get(name) for contract in before.values()) or not any(contract.names.get(name) for contract in after.values()):
+        return ""
+    ways = _class_member_ways(tracer, cls, name)
+    if ways is None:
+        return ""
+    abstract = cls.declaration is not None and cls.declaration.type == "abstract_class_declaration"
+    held = [way[-1] for way in ways if _supplies_requirement(way[-1], name, abstract, True)]
+    if not held:
+        return "lacks required member"
+    if all(_incompatible_requirement(tracer, required, supplier, name) for supplier in held):
+        return "has incompatible required member"
+    return ""
+
+
 def recheck_member_declarations(
-    ctx: Context, owners: Mapping[str, tuple[str, str]], read: MemberRecheck
+    ctx: Context, owners: Mapping[str, tuple[str, str]], requirements: Mapping[str, tuple[str, str]], read: MemberRecheck
 ) -> tuple[list[Finding], set[tuple[str, str]]]:
     """A retained declaration can fail a class contract without referring to the removed member."""
     from code_intel.review.checks import _now  # the existing snapshot correspondence for moved types
@@ -992,29 +1216,30 @@ def recheck_member_declarations(
         and node.file_path not in ctx.names.ignored_removed
         and (current := _now(ctx, node)) is not None
     }
-    if not (owners or aliases) or not _snapshots_available(ctx):
+    if not (owners or requirements or aliases) or not _snapshots_available(ctx):
         return [], set()
-    base_owners = {old for old, _ in owners.values()} | aliases.keys()
-    base_paths = {owner: _class_paths(ctx.bix, owner, {}) for owner in base_owners}
-    base_aliases = _heritage_aliases(ctx.bix)
-    if not any(base_paths.values()) and not base_aliases:
-        return [], set()
+    members = {**owners, **requirements}
+    base_owners = {old for old, _ in members.values()} | aliases.keys()
     findings: dict[tuple[str, int], Finding] = {}
     uncertain: set[tuple[str, str]] = set()
     base = read.base
-    if base_aliases:
-        links = _intersection_aliases(base, ctx.bix, base_aliases)
-        base_paths = {owner: _class_paths(ctx.bix, owner, links) for owner in base_owners}
-    if not any(base_paths.values()):
+    links = _contract_aliases(base, ctx.bix, _heritage_aliases(ctx.bix))
+    base_paths = {owner: _class_paths(ctx.bix, owner, links) for owner in base_owners}
+    base_mapped = _required_paths(base, ctx.bix, base_owners)
+    if not any(base_paths.values()) and not any(base_mapped.values()):
         return [], set()
     head = read.head
-    head_owners = {current for _, current in owners.values()} | set(aliases.values())
-    links = _intersection_aliases(head, ctx.hix, _heritage_aliases(ctx.hix))
+    head_owners = {current for _, current in members.values()} | set(aliases.values())
+    links = _contract_aliases(head, ctx.hix, _heritage_aliases(ctx.hix))
     head_paths = {owner: _class_paths(ctx.hix, owner, links) for owner in head_owners}
-    candidates = [(sid, ctx.bix.nodes[sid].name, old, current) for sid, (old, current) in owners.items()]
+    head_mapped = _required_paths(head, ctx.hix, head_owners)
+    candidates = [
+        *[(sid, ctx.bix.nodes[sid].name, old, current) for sid, (old, current) in owners.items()],
+        *[(sid, ctx.hix.nodes[sid].name, old, current) for sid, (old, current) in requirements.items()],
+    ]
     known = {(old, name) for _, name, old, _ in candidates}
     for old, current in sorted(aliases.items()):
-        if base_paths[old] and head_paths[current]:
+        if (base_paths[old] or base_mapped[old]) and (head_paths[current] or head_mapped[current]):
             before = _public_members(base, _type_at(base, old))
             after = _public_members(head, _type_at(head, current))
             if after.complete:
@@ -1022,17 +1247,21 @@ def recheck_member_declarations(
                     (old, name, old, current) for name in sorted(before.names.keys() - after.names.keys()) if (old, name) not in known
                 )
     for sid, name, old, current in candidates:
-        if not base_paths[old] or not head_paths[current]:
+        required = _type_at(head, current) if sid in requirements else None
+        if sid in requirements and required is None:
             continue
-        for old_class in sorted(base_paths[old]):
+        for old_class in sorted(base_paths[old].keys() | base_mapped[old].keys()):
             if (new_class := _now(ctx, ctx.bix.nodes[old_class])) is None:
                 continue
-            direct = head_paths[current].get(new_class)
-            if not direct or (cls := _type_at(head, new_class)) is None or (previous := _type_at(base, old_class)) is None:
+            direct = head_paths[current].get(new_class, set())
+            mapped = head_mapped[current].get(new_class, {})
+            if not (direct or mapped) or (cls := _type_at(head, new_class)) is None or (previous := _type_at(base, old_class)) is None:
                 continue
             if cls.declaration is None or not _module_is_checked(cls.module):
                 continue
             path = ctx.hix.nodes[new_class].file_path
+            namespace = _class_namespace(cls.declaration)
+            class_name = f"{namespace}.{cls.name}" if namespace else cls.name
             extends = None in direct
             if extends and cls.body is not None:
                 for kept in cls.body.named_children:
@@ -1054,45 +1283,45 @@ def recheck_member_declarations(
                                 path,
                                 cls.module,
                                 kept,
-                                f"`{cls.name}` has no inherited member `{name}` to override",
+                                f"`{class_name}` has no inherited member `{name}` to override",
                             )
-            if not _class_member_ways(base, previous, name) or not _class_member_ways(head, cls, name):
+            if required is None and (not _class_member_ways(base, previous, name) or not _class_member_ways(head, cls, name)):
                 continue
-            before_implemented = _implemented_contracts(base, ctx.bix, old_class, previous, base_paths[old][old_class])
-            implemented = _implemented_contracts(head, ctx.hix, new_class, cls, direct)
+            before_implemented = _implemented_contracts(
+                base, ctx.bix, old_class, previous, base_paths[old].get(old_class, set()), base_mapped[old].get(old_class, {})
+            )
+            implemented = _implemented_contracts(head, ctx.hix, new_class, cls, direct, mapped)
+            if required is not None:
+                if problem := _introduced_requirement(head, cls, required, name, before_implemented, implemented):
+                    _declaration_error(
+                        ctx, findings, sid, name, path, cls.module, cls.declaration, f"`{class_name}` {problem} `{name}`", added=True
+                    )
+                continue
             missing, unknown = _missing_requirements(base, head, previous, cls, before_implemented, implemented, extends)
             if unknown:
                 uncertain.add((sid, old_class))
             if missing:
                 names = ", ".join(f"`{missing_name}`" for missing_name in missing)
                 _declaration_error(
-                    ctx, findings, sid, name, path, cls.module, cls.declaration, f"`{cls.name}` lacks required member {names}"
+                    ctx, findings, sid, name, path, cls.module, cls.declaration, f"`{class_name}` lacks required member {names}"
                 )
     return list(findings.values()), uncertain
 
 
 def _implemented_contracts(
-    tracer: TsCallTracer, index: Index, class_id: str, cls: ClassInfo, direct: set[str | None]
+    tracer: TsCallTracer, index: Index, class_id: str, cls: ClassInfo, direct: set[str | None], mapped: Mapping[int, Node]
 ) -> dict[str, _ContractMembers]:
     """Read the clauses the class actually writes, including their type arguments."""
-    written = (
-        [
-            part
-            for heritage in cls.declaration.named_children
-            if heritage.type == "class_heritage"
-            for clause in heritage.named_children
-            if clause.type == "implements_clause"
-            for part in clause.named_children
-        ]
-        if cls.declaration is not None
-        else []
-    )
-    return {
+    written = list(_written_implements(cls))
+    contracts = {
         edge.target_id: _part_members(tracer, (cls.module, written[nth], None)) if 0 <= nth < len(written) else _UNREAD_CONTRACT
         for edge in index.outgoing.get(class_id, ())
         if edge.type == EdgeType.IMPLEMENTS and edge.target_id in direct
         if isinstance(nth := (edge.metadata or {}).get("nth_base", 0), int)
     }
+
+    contracts.update((f"implements:{nth}", _part_members(tracer, (cls.module, part, None))) for nth, part in mapped.items())
+    return contracts
 
 
 def _declaration_error(
@@ -1104,6 +1333,8 @@ def _declaration_error(
     module: Module,
     at: Node,
     problem: str,
+    *,
+    added: bool = False,
 ) -> None:
     line = (at.start_point.row if module.code is None else module.code.written_at(at.start_byte)[0]) + 1
     if _SUPPRESSED.match(ctx.head.line(path, line - 1)):
@@ -1114,11 +1345,13 @@ def _declaration_error(
         problem,
         ctx.head.line(path, line).strip()[:160],
         "RIGHT",
-        "the TypeScript contract changed while this class kept the old member",
+        f"the TypeScript contract requires `{name}`" if added else "the TypeScript contract changed while this class kept the old member",
         ctx.in_diff(path, line),
     )
     # The declaration has its own location and remedy, even when callers of the old member also break.
-    context = f"The TypeScript contract changed when `{name}` was removed."
+    context = (
+        f"`{name}` became required by the TypeScript contract." if added else f"The TypeScript contract changed when `{name}` was removed."
+    )
     if (existing := findings.get((path, line))) is None:
         findings[path, line] = Finding(
             "removed-still-referenced", "error", 0.95, problem, context, path, line, evidence=[site], facts={"member": sid}

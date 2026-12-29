@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from code_intel.constants import EdgeType
 from code_intel.review import graph_tools, ts_member_uses
 from code_intel.review.engine import review, review_snapshots
 from code_intel.review.linemap import git_diff
@@ -888,3 +889,251 @@ def test_an_unread_parent_of_its_own_type_does_not_rearm_the_old_check(
 
     report = review(root, "HEAD~1..HEAD")
     assert not [f for f in report.findings if f.severity == "error" and f.rule == "removed-still-referenced"]
+
+
+@pytest.mark.parametrize(
+    ("alias", "reference", "separate", "supplies", "breaks"),
+    [
+        ("Order", "Contract", False, False, True),
+        ("Order<string>", "Contract", False, False, True),
+        ("First", "Contract", False, False, True),
+        ("Order", "Contract", True, False, True),
+        ("Order<T>", "Contract<string>", False, False, True),
+        ("Order & { extra?: number }", "Contract", False, False, True),
+        ("Partial<Order>", "Contract", False, False, False),
+        ("Order", "Contract", False, True, False),
+    ],
+)
+def test_class_contract_follows_the_written_alias(tmp_path: Path, alias, reference, separate, supplies, breaks) -> None:
+    order = "export interface Order<T = unknown> { total(): number; extra?: T }\n"
+    if alias == "First":
+        order += "type First = Order;\n"
+    generic = "<T>" if alias == "Order<T>" else ""
+    named = f"export type Contract{generic} = {alias};\n"
+    files = {"order.ts": order + ("" if separate else named)}
+    home = "alias" if separate else "order"
+    if separate:
+        files["alias.ts"] = 'import { Order } from "./order";\n' + named
+    body = "total() { return 2; }" + (" sum() { return 3; }" if supplies else "")
+    if alias == "Partial<Order>":
+        body += " extra = 0;"
+    files["paid.ts"] = f'import {{ Contract }} from "./{home}";\nexport class Paid implements {reference} {{ {body} }}\n'
+    root = write_repo(tmp_path / "repo", files)
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text(files["order.ts"].replace("total", "sum"), encoding="utf-8")
+    git(root, "commit", "-qam", "replace requirement")
+    errors = [f for f in review(root, "HEAD~1..HEAD").findings if f.severity == "error" and f.rule == "removed-still-referenced"]
+    assert [(error.path, error.line) for error in errors] == ([("paid.ts", 2)] if breaks else [])
+    if breaks:
+        assert "lacks required member `sum`" in errors[0].title
+
+
+@pytest.mark.parametrize("variant", ["local", "direct", "import", "qualified", "barrel", "nested", "shadow", "omit", "pick", "partial"])
+def test_class_contract_under_member_mapper(tmp_path: Path, variant: str) -> None:
+    old = "export interface Order { total?(): number; keep: number }\n"
+    files = {"order.ts": old}
+    prefix = 'import { Order } from "./order";\n'
+    contract = "Required<Order>"
+    if variant == "local":
+        prefix = old
+        files.clear()
+    elif variant == "direct":
+        prefix += "export class Direct implements Order { keep = 1; }\n"
+    elif variant == "qualified":
+        prefix = 'import * as contracts from "./order";\n'
+        contract = "Required<contracts.Order>"
+    elif variant == "barrel":
+        files["types.ts"] = 'export { Order } from "./order";\n'
+        prefix = 'import type { Order } from "./types";\n'
+    elif variant == "nested":
+        contract = "Required<Partial<Order>>"
+    elif variant == "shadow":
+        prefix += "type Required<T> = Partial<T>;\n"
+    elif variant == "omit":
+        contract = 'Required<Omit<Order, "total" | "sum">>'
+    elif variant == "pick":
+        contract = 'Required<Pick<Order, "keep">>'
+    elif variant == "partial":
+        contract = "Partial<Order>"
+    unrelated = ' sum() { return "unrelated"; }' if variant == "pick" else ""
+    files["paid.ts"] = prefix + f"export class Paid implements {contract} {{ keep = 1; total() {{ return 2; }}{unrelated} }}\n"
+    root = write_repo(tmp_path / "repo", files)
+    git(root, "commit", "-qm", "base")
+    path = "paid.ts" if variant == "local" else "order.ts"
+    (root / path).write_text(files[path].replace("total?()", "sum?()"), encoding="utf-8")
+    git(root, "commit", "-qam", "replace optional interface member")
+
+    result = review(root, "HEAD~1..HEAD")
+    errors = [f for f in result.findings if f.severity == "error" and f.rule == "removed-still-referenced"]
+    breaks = variant not in ("shadow", "omit", "pick", "partial")
+    assert [(f.path, f.line) for f in errors] == ([("paid.ts", prefix.count("\n") + 1)] if breaks else [])
+    assert all("lacks required member `sum`" in f.title for f in errors)
+    if variant == "pick":
+        assert not any(
+            edge.source_id == "paid.ts:Paid.sum:Method"
+            and edge.target_id == "order.ts:Order.sum:Method"
+            and edge.type == EdgeType.IMPLEMENTS
+            for edge in result.context.hix.outgoing.get("paid.ts:Paid.sum:Method", ())
+        )
+
+
+@pytest.mark.parametrize(
+    ("in_namespace", "same_line"),
+    [("export namespace Orders", False), ("export namespace Outer { export namespace Orders", False), ("export namespace Orders", True)],
+)
+def test_class_contract_names_the_class_inside_a_namespace(tmp_path: Path, in_namespace: str, same_line: bool) -> None:
+    contract = "export interface Order { total(): number }\n"
+    paid = (
+        'import { Order } from "./order";\n'
+        f"{in_namespace} {{\n"
+        "    export class Paid implements Order { id = 1; total() { return 2; } }\n"
+        + ("} }\n" if "Outer" in in_namespace else "}\n")
+        + "export namespace Other { export class Paid { id = 2; total() { return 3; } } }\n"
+        + "export class Paid { id = 3; total() { return 4; } }\n"
+    )
+    if same_line:
+        imports, classes = paid.split("\n", 1)
+        paid = imports + "\n" + " ".join(classes.splitlines()) + "\n"
+    root = write_repo(tmp_path / "repo", {"order.ts": contract, "paid.ts": paid})
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text(contract.replace("total", "sum"), encoding="utf-8")
+    git(root, "commit", "-qam", "replace requirement")
+
+    result = review(root, "HEAD~1..HEAD")
+    errors = [f for f in result.findings if f.severity == "error" and f.rule == "removed-still-referenced"]
+    assert [(f.path, f.line) for f in errors] == [("paid.ts", 2 if same_line else 3)]
+    assert "lacks required member `sum`" in errors[0].title
+    namespace = "Outer.Orders" if "Outer" in in_namespace else "Orders"
+    assert f"`{namespace}.Paid`" in errors[0].title
+    nodes = result.context.hix.nodes
+    for scope in (f"{namespace}.", "Other.", ""):
+        assert f"paid.ts:{scope}Paid:Class" in nodes
+        assert f"paid.ts:{scope}Paid.total:Method" in nodes
+        assert f"paid.ts:{scope}Paid.id:Field" in nodes
+
+
+@pytest.mark.parametrize(
+    ("added", "supplied", "duplicate", "message"),
+    [
+        ("sum(): number", "", False, "lacks required member"),
+        ("sum: number", "", False, "lacks required member"),
+        ("sum?: number", "", False, ""),
+        ("sum: number", "sum = 3;", False, ""),
+        ("sum: number", 'sum = "three" as any;', False, ""),
+        ("sum: number", 'sum = "three" as unknown as number;', False, ""),
+        ("sum: number", 'sum = "three";', False, "incompatible required member"),
+        ("sum: number", 'sum: string = "three";', False, "incompatible required member"),
+        ("sum(): number", "sum() { return 3; }", False, ""),
+        ("sum(): number", 'sum() { return "three" as any; }', False, ""),
+        ("sum(): number", 'sum() { return "three"; }', False, "incompatible required member"),
+        ("sum(value: number): number", "sum(value: string): number { return 3; }", False, "incompatible required member"),
+        ("sum(value: number): number", "sum(): number { return 3; }", False, ""),
+        ("sum(): number", "sum(value: number): number { return value; }", False, "incompatible required member"),
+        ("", "", True, ""),
+    ],
+)
+def test_class_contract_reports_a_new_requirement_in_merged_interface(
+    tmp_path: Path, added: str, supplied: str, duplicate: bool, message: str
+) -> None:
+    first = "export interface Order { total(): number }\n"
+    second = "export interface Order { id: number" + ("; total(): number" if duplicate else "") + " }\n"
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": first + second,
+            "paid.ts": 'import { Order } from "./order";\n'
+            f"export class Paid implements Order {{ id = 1; total() {{ return 2; }} {supplied} }}\n",
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    after = second if duplicate else first.replace("number }", f"number; {added} }}") + second
+    (root / "order.ts").write_text(after, encoding="utf-8")
+    git(root, "commit", "-qam", "change one part of the interface")
+
+    errors = [f for f in review(root, "HEAD~1..HEAD").findings if f.severity == "error" and f.rule == "removed-still-referenced"]
+    assert [(f.path, f.line) for f in errors] == ([("paid.ts", 2)] if message else [])
+    if message:
+        assert f"{message} `sum`" in errors[0].title
+        assert "`sum` became required" in errors[0].message
+
+
+def test_class_contract_reports_a_retained_property_becoming_required(tmp_path: Path) -> None:
+    contract = "export interface Order { sum?: number }\nexport interface Order { id: number }\n"
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": contract,
+            "paid.ts": 'import { Order } from "./order";\nexport class Paid implements Order { id = 1; }\n',
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text(contract.replace("sum?", "sum"), encoding="utf-8")
+    git(root, "commit", "-qam", "require the retained property")
+    result = review(root, "HEAD~1..HEAD")
+    assert "order.ts:Order.sum:Field" in result.context.bix.nodes.keys() & result.context.hix.nodes.keys()
+    errors = [finding for finding in result.findings if finding.severity == "error" and finding.rule == "removed-still-referenced"]
+    assert [(finding.path, finding.line) for finding in errors] == [("paid.ts", 2)]
+    assert "`Paid` lacks required member `sum`" in errors[0].title
+    assert "`sum` became required" in errors[0].message
+
+
+@pytest.mark.parametrize(
+    ("required", "supplied", "incompatible"),
+    [
+        ('"ready"', '"waiting"', True),
+        ('"ready"', "'ready'", False),
+        ('"ready"', r'"r\u0065ady"', False),
+        ('"ready" | "waiting"', '"waiting"', False),
+        ('"ready"', '"ready" | "waiting"', True),
+        ('"ready"', "string", True),
+    ],
+)
+def test_class_contract_compares_literal_types_in_a_new_requirement(
+    tmp_path: Path, required: str, supplied: str, incompatible: bool
+) -> None:
+    initial = '"waiting"' if supplied == '"waiting"' else '"ready"'
+    contract = "export interface Order { id: number }\nexport interface Order { total: number }\n"
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": contract,
+            "paid.ts": (
+                'import { Order } from "./order";\n'
+                f"export class Paid implements Order {{ id = 1; total = 2; status: {supplied} = {initial}; }}\n"
+            ),
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text(contract.replace("id: number", f"id: number; status: {required}"), encoding="utf-8")
+    git(root, "commit", "-qam", "introduce required status")
+    errors = [f for f in review(root, "HEAD~1..HEAD").findings if f.severity == "error" and f.rule == "removed-still-referenced"]
+    assert [(f.path, f.line, f.title) for f in errors] == (
+        [("paid.ts", 2, "`Paid` has incompatible required member `status`")] if incompatible else []
+    )
+
+
+@pytest.mark.parametrize("supplies", [False, True])
+def test_new_interface_requirement_reads_the_installed_base_declaration(tmp_path: Path, supplies: bool) -> None:
+    members = "".join(f"k{i}: number; " for i in range(15))
+    properties = "".join(f"k{i} = {i}; " for i in range(15))
+    contract = f"export interface Order {{ total: number; {members}}}\nexport interface Order {{ total: number }}\n"
+    base_field = "sum: string;" if supplies else ""
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "order.ts": contract,
+            "paid.ts": (
+                'import { Order } from "./order";\n'
+                'import { Base } from "lib";\n'
+                f"export class Paid extends Base implements Order {{ total = 1; {properties}}}\n"
+            ),
+            "node_modules/lib/package.json": '{"name":"lib","version":"1.0.0","types":"index.d.ts"}',
+            "node_modules/lib/index.d.ts": f"export declare class Base {{ id: number; {base_field} }}\n",
+        },
+    )
+    git(root, "add", "-f", "node_modules/lib")
+    git(root, "commit", "-qm", "base")
+    (root / "order.ts").write_text(contract.replace("total: number", "sum: string", 1), encoding="utf-8")
+    git(root, "commit", "-qam", "require a field supplied by the base when declared")
+    errors = [f for f in review(root, "HEAD~1..HEAD").findings if f.severity == "error" and f.rule == "removed-still-referenced"]
+    assert [(f.path, f.line, f.title) for f in errors] == ([] if supplies else [("paid.ts", 3, "`Paid` lacks required member `sum`")])

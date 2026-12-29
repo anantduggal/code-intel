@@ -1446,6 +1446,20 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             contracts[sid] = owner, current
             if sid in ctx.removed_ids or sid in ctx.bix.other_in:
                 ts_members[sid] = owner, current
+    new_requirements: dict[str, tuple[str, str]] = {}
+    former = {current: previous for previous, current in (ctx.moved | ctx.renamed).items()}
+    for node in ctx.hix.nodes.values():
+        if node.kind not in (NodeKind.METHOD, NodeKind.FIELD) or not ctx.changed_file(node.file_path):
+            continue
+        previous = ctx.bix.nodes.get(node.id)
+        if previous is not None and previous.source == node.source:
+            continue
+        if not is_ts(node) or node.file_path in ctx.parsed.unread_head:
+            continue
+        if (owner := _defined_in(ctx.hix, node, (NodeKind.INTERFACE,))) is not None:
+            old_owner = former.get(owner, owner)
+            if old_owner in ctx.bix.nodes:
+                new_requirements[node.id] = old_owner, owner
     legacy: dict[str, dict[tuple[str, int], Evidence]] = {}
     for sid in ts_members:
         bn = ctx.bix.nodes[sid]
@@ -1458,7 +1472,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         }
     with member_recheck(ctx) as read:
         checked = recheck_members(ctx, ts_members, {sid: set(sites) for sid, sites in legacy.items()}, read)
-        declaration_errors, uncertain_declarations = recheck_member_declarations(ctx, contracts, read)
+        declaration_errors, uncertain_declarations = recheck_member_declarations(ctx, contracts, new_requirements, read)
     findings.extend(declaration_errors)
     if checked:
         ctx.ts_member_breaks.clear()

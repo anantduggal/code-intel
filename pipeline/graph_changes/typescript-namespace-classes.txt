@@ -1,0 +1,1 @@
+A TypeScript class declared in a namespace keeps the full namespace path in the graph. Its members and heritage use that class.
