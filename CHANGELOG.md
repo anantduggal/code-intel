@@ -514,6 +514,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust: a trait of your project for a type of `web-sys` no longer slows the build down.** That crate has a module for each of its 1,700 types, and its list of
+  `pub use` was read again for each of them, each time you named another type. It is read once now.
 - JavaScript graphs follow calls through a file's own CommonJS exports and add targets proved by calls on another receiver while retaining the export's existing targets for callers outside the project.
   Guards that leave a known constructor in place no longer report an unreachable replacement as a call target.
 - Rust analysis follows calls on elements of a standard `vec!` when their type is known.
