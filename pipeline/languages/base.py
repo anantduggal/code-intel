@@ -58,6 +58,7 @@ class RepoCtx:
     before: KnowledgeGraph | None = None
     workspace_root: Path | None = None  # root repository, which repo-level stages read (git history, AGENTS.md)
     log: Callable[[str], None] = field(default=lambda _msg: None)
+    with_file_uses: bool = True  # Compute the TypeScript file's public surface and reads of names alongside its definitions.
 
     def walk_kwargs(self) -> dict:
         """``files=`` and ``path_filter=`` for this repository's walker, from the build's scan: ``files`` is the scan's

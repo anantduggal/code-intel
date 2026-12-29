@@ -6,7 +6,9 @@ it says depends on the change.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -18,6 +20,7 @@ from code_intel.review.touched import range_diff, touched_symbols
 from code_intel.tests.graph_fixture import write_repo
 from code_intel.tests.review_fixture import git
 from code_intel.tests.test_pr_report import _report
+from pipeline import ts_parser, ts_shown
 
 FILES = {
     "shop/__init__.py": "",
@@ -276,6 +279,50 @@ def _touched(root: Path, base: dict[str, str], head: dict[str, str], *, commit: 
         git(root, "commit", "-q", "-am", "head")
     found = touched_symbols(root, range_diff(root, "HEAD~1..HEAD" if commit else None))
     return {s.node.id.split(":", 1)[1]: (s.change, s.lines) for s in found.symbols}
+
+
+def test_comparison_skips_only_the_file_uses(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    base = {
+        ".code-intel.toml": '[exclude]\npatterns = ["generated/"]\n',
+        "cart.ts": "export function total() { return 1 }\n",
+        "generated/item.ts": "export function price() { return 1 }\n",
+    }
+    head = {name: text.replace("return 1", "return 2") for name, text in base.items() if name.endswith(".ts")}
+    with (
+        patch.object(ts_shown, "digest", wraps=ts_shown.digest) as shown,
+        patch.object(ts_parser, "names_read", wraps=ts_parser.names_read) as reads,
+    ):
+        assert _touched(root, base, head) == {"total:Function": ("modified", 1), "price:Function": ("modified", 1)}
+        assert (shown.call_count, reads.call_count) == (0, 0)
+        # The ordinary reader still honors the repository exclusion and computes both facts.
+        graph = touched.parsed_files(root, list(head))
+        assert (shown.call_count, reads.call_count) == (1, 1)
+        assert graph.get_node("cart.ts:total:Function") is not None
+        assert graph.get_node("generated/item.ts:price:Function") is None
+
+
+def test_comparison_preserves_other_file_facts_and_fields(tmp_path: Path) -> None:
+    files = {
+        "cart.ts": 'import { price } from "./item"\nexport default class Cart { cost = price() }\n',
+        "item.ts": "export function price() { return 1 }\nconst broken = ;\n",
+        "shop.py": "def total(): return 1\n",
+    }
+    root = write_repo(tmp_path / "repo", files)
+    ordinary = touched.parsed_files(root, list(files))
+    compared = touched.parsed_files(root, list(files), with_file_uses=False)
+    cart = ordinary.get_node("cart.ts:cart.ts:File")
+    item = ordinary.get_node("item.ts:item.ts:File")
+    assert cart and cart.metadata and cart.metadata["imports"] and cart.metadata["gives_default"]
+    assert item and item.metadata and item.metadata["parse_error"]
+    expected = []
+    for node in ordinary.iter_nodes():
+        if node.kind == "File" and node.file_path.endswith(".ts"):
+            assert node.metadata is not None
+            node = replace(node, metadata={k: v for k, v in node.metadata.items() if k not in {"shown", "name_reads", "idle_lines"}})
+        expected.append(node)
+    assert list(compared.iter_nodes()) == expected
+    assert list(compared.iter_edges()) == list(ordinary.iter_edges())
 
 
 def test_lines_are_those_added_or_else_those_lost(tmp_path):
