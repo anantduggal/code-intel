@@ -3720,7 +3720,7 @@ class CallTracer:
     def _infer_macro(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         mac = node.child_by_field_name("macro")
         name = _t(mac, src) if mac is not None else ""
-        if name.rsplit("::", 1)[-1].strip() == "vec" and self._is_standard_vec(name, frame):
+        if name and self._is_standard_vec(name, frame):
             element = self._vec_element(node, src, frame, depth)
             if element is not None:
                 return _ext("Vec", element)
@@ -3729,20 +3729,19 @@ class CallTracer:
 
     def _is_standard_vec(self, name: str, frame: Frame) -> bool:
         """A local macro or an unresolved external import can shadow the standard prelude."""
-        if self.resolve_macro(name, frame) is not None:
-            return False
         path = tuple(part.strip() for part in name.split("::"))
         crate = frame.module.crate
         prelude = path == ("vec",) and crate.std_prelude and not any(
             names is None or "vec" in names for _, names in crate.macro_imports
         )
-        return all(
+        standard = all(
             not home.globs and (
                 (home.path is not None and home.path in (("std", "vec"), ("alloc", "vec")) and home.path[0] not in home.crate.deps)
                 or (home.path is None and not home.is_named and prelude)
             )
             for home in self._where_from(path, frame.module, frame.uses)
         )
+        return standard and self.resolve_macro(name, frame) is None
 
     def _vec_element(self, node, src: bytes, frame: Frame, depth: int) -> Ty | None:
         """Read a standard vec's arguments as Rust expressions at the invocation's scope."""

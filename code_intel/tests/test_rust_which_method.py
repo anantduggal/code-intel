@@ -600,6 +600,12 @@ fn repeated() {
         assert_eq!(doc.weight(), 4);
     }
 }
+fn renamed() {
+    use std::vec as collect_docs;
+    for doc in collect_docs![data::Doc::new()] {
+        assert_eq!(doc.weight(), 4);
+    }
+}
 fn declared() {
     let docs: Vec<data::Doc> = vec![];
     for doc in docs { assert_eq!(doc.weight(), 4); }
@@ -620,6 +626,7 @@ fn main() {
     qualified();
     local_tail();
     repeated();
+    renamed();
     declared();
     shadowed();
     mixed(&mut first, &data::Doc::new());
@@ -638,7 +645,7 @@ def test_vec_loop_uses_the_elements_of_the_standard_macro(tmp_path: Path) -> Non
     actual = {(e.source_id, e.target_id) for e in graph.get_edges(edge_type=EdgeType.CALLS) if e.target_id.endswith(".weight:Method")}
     assert actual == {
         (f"src/main.rs:{name}:Function", "src/main.rs:data.Doc.weight:Method")
-        for name in ("qualified", "local_tail", "repeated", "declared")
+        for name in ("qualified", "local_tail", "repeated", "renamed", "declared")
     }
 
 
