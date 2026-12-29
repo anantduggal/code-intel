@@ -514,6 +514,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- A review no longer flags a new function as possibly unused when its caller makes a definite call
+  and then another call that only looks like a match. The order of the calls no longer matters.
 - Reviews name the callers of unreachable code and link to their call sites.
 - Graph builds do less work on JavaScript files that initialize many CommonJS exports in one assignment chain or combine many objects with spread.
 - Repeated JavaScript graph builds keep the same calls and references when an object is exported under multiple names.
