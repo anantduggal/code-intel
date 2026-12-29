@@ -150,6 +150,13 @@ class Attributes:
             if not isinstance(node, (ast.FunctionDef, ast.ClassDef)) or node.name != name or node.decorator_list:
                 continue
             if isinstance(node, ast.ClassDef):
+                # A custom constructor or metaclass can return the decorated function itself.
+                if (
+                    {"__new__", "__call__"}.intersection(module.bound_in(node))
+                    or any(module.origin(base, where) != "builtins.object" for base in node.bases)
+                    or any(k.arg != "metaclass" or module.origin(k.value, where) != "builtins.type" for k in node.keywords)
+                ):
+                    return _UNKNOWN
                 getter = next((n for n in node.body if isinstance(n, ast.FunctionDef) and n.name == "__get__"), None)
                 return Attribute(True, self._function(module, getter, Place((*where.scopes, node))).callable_value) if getter else _UNKNOWN
             args = node.args.posonlyargs + node.args.args
