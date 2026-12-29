@@ -29,7 +29,7 @@ from bisect import bisect_left
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Container, Iterable, Iterator
 from dataclasses import dataclass, field, replace
-from functools import cached_property, lru_cache, partial
+from functools import cache, cached_property, lru_cache, partial
 from itertools import chain, zip_longest
 from operator import itemgetter
 from pathlib import Path
@@ -82,6 +82,7 @@ from pipeline.ts_parser import (
     CommonJS,
     _installation_scope,
     _member_path,
+    assignment_spine,
     commonjs_exports,
     handed_back,
     is_hook_name,
@@ -654,15 +655,29 @@ class TsCallTracer:
     def _latest_named_export_writes(self, module: Module, targets: Iterable[Node]) -> dict[str, int]:
         """A later write that isn't a function installation can still replace an exported member."""
         latest: dict[str, int] = {}
-        for target in targets:
+        anchors: dict[Node, Node] = {}
+
+        @cache
+        def binding_of(anchor: Node, name: str) -> Node | None:
+            return self.scope_around(module, anchor, name)
+
+        for target in sorted(targets, key=lambda node: (node.start_byte, -node.end_byte)):
             if target.type not in ("member_expression", "subscript_expression"):
                 continue
             root, keys = _member_path(target)
-            if _text(root) == "module" and keys[:1] == ["exports"]:
+            name = _text(root)
+            if name == "module" and keys[:1] == ["exports"]:
                 keys = keys[1:]
-            elif _text(root) != "exports":
+            elif name != "exports":
                 continue
-            if len(keys) == 1 and keys[0] in module.named_installations and self.scope_of(module, root) is None:
+            if len(keys) != 1 or keys[0] not in module.named_installations:
+                continue
+            if target not in anchors and (site := target.parent) is not None and site.type == "assignment_expression":
+                sites, _ = assignment_spine(site)
+                for inner in sites:
+                    if (left := inner.child_by_field_name("left")) is not None:
+                        anchors[left] = site
+            if binding_of(anchors.get(target, root), name) is None:
                 latest[keys[0]] = max(root.start_byte, latest.get(keys[0], -1))
         return latest
 

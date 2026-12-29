@@ -12,6 +12,8 @@ from code_intel.graph import KnowledgeGraph, places_of, sure_places
 from code_intel.graph_diff import diff_graphs, load_graph
 from code_intel.tests.differential import Repo, build, stored_db_diff
 from code_intel.tests.graph_fixture import build_graph
+from pipeline import ts_parser, ts_scopes
+from pipeline.languages.ts_calls import TsCallTracer
 from pipeline.ts_parser import MEMBER_BODY
 
 
@@ -77,6 +79,45 @@ def _body(graph: KnowledgeGraph, target: str) -> str:
     node = graph.get_node(target)
     assert node is not None
     return (node.metadata or {}).get(MEMBER_BODY, target).removeprefix("frontend/")
+
+
+def test_a_long_commonjs_assignment_only_resolves_scope_at_the_start(tmp_path, monkeypatch):
+    roots = ("exports", "module.exports")
+    chain = " = ".join(f"{roots[i % len(roots)]}.f{i}" for i in range(128)) + " = void 0;\n"
+    definitions = "".join(f"function f{i}() {{}}\nexports.f{i} = f{i};\n" for i in range(128))
+    shadowed = "function local(exports, module) { exports.f0 = (module.exports.f1 = local); }\n"
+    lookup_sites = []
+    original_binder = ts_parser.binder
+    original_scope = TsCallTracer.scope_around
+
+    def record(site, name):
+        if name in ("exports", "module") and 0 < site.start_byte < len(chain):
+            lookup_sites.append((site.start_byte, name))
+
+    def binder(site, name, binds=ts_scopes.names_bound_by):
+        record(site, name)
+        return original_binder(site, name, binds)
+
+    def scope_around(tracer, module, site, name):
+        if module.path.endswith("lib.js"):
+            record(site, name)
+        return original_scope(tracer, module, site, name)
+
+    monkeypatch.setattr(ts_parser, "binder", binder)
+    monkeypatch.setattr(TsCallTracer, "scope_around", scope_around)
+    graph = build_graph(tmp_path, {
+        "lib.js": chain + definitions + shadowed,
+        "use.js": "const lib = require('./lib'); function use() { lib.f0(); lib.f127(); }",
+    })
+    calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id="use.js:use:Function")
+    assert {
+        _body(graph, edge.target_id)
+        for edge in calls
+        if any(confidence == 1.0 for _, _, confidence in sure_places(edge.confidence, places_of(edge.metadata)))
+    } == {
+        "lib.js:f0:Function", "lib.js:f127:Function",
+    }
+    assert not lookup_sites
 
 
 @pytest.mark.parametrize(
