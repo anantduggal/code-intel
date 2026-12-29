@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
@@ -14,6 +16,7 @@ from code_intel.db import LINKS, GraphStore
 from code_intel.freshness.revisions import resolve_graph
 from code_intel.tests.differential import Repo, build, load, stored_db_diff
 from code_intel.tests.graph_fixture import build_graph
+from pipeline.languages.ts_sends import Sends
 
 SERVER = """import express from 'express'
 import { add, list, one } from './store'
@@ -296,6 +299,37 @@ def test_an_edit_on_the_way_changes_the_requests_of_a_page_that_nobody_touched(
         build(repo.path, db, incremental=True)
         build(repo.path, tmp_path / f"{n}.db", incremental=False)
         assert _asked(db) == expected and not stored_db_diff(db, tmp_path / f"{n}.db")
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        "export const page = (all: Shop[]) => all.map((shop) => shop.get('/orders'))\n",
+        "export function page() {\n  const make = () => new Shop()\n  return [make].map((run) => run().get('/orders'))\n}\n",
+    ],
+    ids=["a list of a type", "a list with a function"],
+)
+def test_what_a_call_tells_its_callback_is_known_when_all_files_are_walked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, page: str
+) -> None:
+    """Which base address counts hangs on the class of ``shop``, which only the ``map`` around it says. An update has what a build from nothing has,
+    also where it walks the page last of all, only because its function sends something now."""
+    api = "class Api {\n  base = '/x'\n  get(path: string): void { %s(this.base + path) }\n}\nexport class Shop extends Api {\n  base = '/api'\n}\n"
+    repo, db = _shop(tmp_path, {"web/api.ts": api % "print", "web/page.ts": "import { Shop } from './api'\n" + page})
+    assert not _asked(db)
+    last: list[set[str]] = []
+
+    def not_walked(*given: Any, real: Callable[..., set[str]] = Sends._not_walked) -> set[str]:
+        last.append(real(*given))
+        return last[-1]
+
+    monkeypatch.setattr(Sends, "_not_walked", not_walked)
+    repo.write("web/api.ts", api % "fetch")
+    repo.commit("it sends")
+    build(repo.path, db, incremental=True)
+    assert last[0] == {"web/page.ts"} and last[-1] == set()
+    build(repo.path, tmp_path / "anew.db", incremental=False)
+    assert _asked(tmp_path / "anew.db") == {("page", LIST, 0.95)} and not stored_db_diff(db, tmp_path / "anew.db")
 
 
 def test_a_file_that_an_update_walks_twice_notes_its_requests_once(tmp_path: Path) -> None:

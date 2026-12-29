@@ -14,6 +14,7 @@ from code_intel.tests.graph_fixture import build_graph
 from pipeline.languages.ts_calls import Module, TsCallTracer
 from pipeline.languages.ts_changed import Changes
 from pipeline.languages.ts_given import Given
+from pipeline.languages.ts_sends import Sends
 from pipeline.ts_parser import parse_file
 from pipeline.ts_scopes import extent, node_at
 
@@ -149,6 +150,39 @@ def test_a_type_holds_no_node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, f
     assert any(held) and called <= {(e.source_id, e.target_id) for e in graph.iter_edges() if e.type == EdgeType.CALLS}
 
 
+def test_a_walker_that_is_through_holds_no_node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It stays for the calls that it has noted. By the numbers of nodes, which the next tree gives again, it keeps nothing."""
+    looked: list[str] = []
+
+    def look(tracer: TsCallTracer) -> None:
+        noted = [*tracer.given._calls.values(), *tracer.sends._calls.values()]
+        assert _nodes_in([noted, tracer.sends._functions]) == 0
+        for walker in {id(walker): walker for calls in noted for walker, _ in calls}.values():
+            held = {name: value for name, value in vars(walker).items() if name not in ("tr", "m", "fields")}
+            looked.append(walker.m.path)
+            assert _nodes_in(held) == 0 and not any(
+                isinstance(key, int) for table in held.values() if isinstance(table, dict) for key in table if table is not walker.kinds
+            )
+
+    def finish(given: Given, real: Callable[[Given], list[str]] = Given.finish) -> list[str]:
+        look(given.tr)
+        return real(given)
+
+    def field_of(sends: Sends, name: str, field: str, real: Callable[[Sends, str, str], object] = Sends._field_of) -> object:
+        assert sends._functions and _nodes_in(sends._functions) == 0
+        looked.append("a function's texts")
+        return real(sends, name, field)
+
+    monkeypatch.setattr(Given, "finish", finish)
+    monkeypatch.setattr(Sends, "_field_of", field_of)
+    page = "export const page = (all: Shop[]) => {\n  let one = all[0]\n  one = all[1]\n  one.get('/one')\n  all.map((shop) => shop.get('/orders'))\n}\n"
+    page += "class Own extends Shop { get(path: string) { return super.get(path) } }\n"  # the last call that the walk looks at
+    api = "export class Shop {\n  base = '/api'\n  url(path: string) { return this.base + path }\n  get(path: string) { return fetch(this.url(path)) }\n  call(path: string) { return this.get(path) }\n}\n"
+    named = "import { Shop } from './api'\nexport class Named extends Shop {\n  call(path: string) { return super.call(path) }\n}\n"  # a method of that name
+    build_graph(tmp_path, {"web/api.ts": api, "web/page.ts": "import { Shop } from './api'\n" + page, "web/named.ts": named})
+    assert {"web/api.ts", "web/page.ts", "web/named.ts", "a function's texts"} <= set(looked)
+
+
 CHANGED = "{ let x = new A(); if (a) x = new B(); return x }"
 FILLED = "{ const all = []; all.push(new A()); return all }"
 LISTED, SENT = '{ method: "GET", cache: "no" }', '{ method: "GET" }'
@@ -182,7 +216,7 @@ def _at(m: Module, text: str) -> Node:
 
 
 def _parse_anew(tracer: TsCallTracer, m: Module) -> None:
-    tracer._through(m)
+    tracer._through(tracer.walker(m))
     m.tree = parse_file(m.path, m.source).tree
 
 

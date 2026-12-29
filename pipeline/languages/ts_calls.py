@@ -3998,7 +3998,7 @@ class TsCallTracer:
             for e in (*w.edges, *w.fields.edges(), *set_anew(self, ((n.id, self.class_of(n.id)) for n in w.own_classes()))):
                 self.graph.add_edge(e)
             added += len(w.edges)
-            self._through(m)
+            self._through(w)
         added += self._link_module_values()
         added += self._link_assigned_parameters(files is not None)
         self._link_constructors()
@@ -4011,8 +4011,7 @@ class TsCallTracer:
         asking = self.asked_again = self.requests.asking_again(files)
         for path in sorted(asking):
             if (m := self.module(path)) is not None:
-                self._walk(m)
-                self._through(m)
+                self._through(self._walk(m))
         asked = {path: [[*question, answer] for question, answer in sorted(those.items())] for path, those in self._asked.items()}
         bases = {path: sorted(map(list, given)) for path, given in self.bases_given.items()}
         notes = {**self.requests.notes(), LOADS: self.loads.found, GIVEN: self.given.found, ASKED_OF_SETTINGS: asked, BASES_GIVEN: bases}
@@ -4122,14 +4121,16 @@ class TsCallTracer:
         self.sends = sends
         return walker
 
-    def _through(self, m: Module) -> None:
+    def _through(self, walker: _Walker) -> None:
         """A file is walked: what was found out inside it goes, for that of all files together is most of what this step holds. Another file seldom
         asks for it again; what one asks for is found out again, and stays. Only what a variable was found to hold stays from the start: that is
         little, and one who asks for it stands deeper in the calls than its own file did, where it could not be found out again."""
+        path = walker.m.path
         for held in (self._checks, self._marks, self._bound, self._blocks):
-            held.pop(m.path, None)
-        if found := {key: flow for key, flow in self._flows.pop(m.path, {}).items() if flow.done}:
-            self._flows[m.path] = found
+            held.pop(path, None)
+        if found := {key: flow for key, flow in self._flows.pop(path, {}).items() if flow.done}:
+            self._flows[path] = found
+        walker.rest()
 
     def let_go(self) -> None:
         """The step is over: the files, their classes and what was found out about them name one another, so each parsed file would stay until
@@ -4153,8 +4154,8 @@ class TsCallTracer:
         the graph already."""
         m = self.module(path)
         if m is not None:
-            self.given.exported(self._walk(m))
-            self._through(m)
+            self.given.exported(w := self._walk(m))
+            self._through(w)
 
     def _built(self, key: tuple[str, str]) -> list[_Use]:
         """What the value of a module-level name is made with. The graph keeps that for symbols only, so a file that an
@@ -4163,8 +4164,7 @@ class TsCallTracer:
         if m is not None:
             reads, given, used = self.reads, self.given, self.used
             self.reads, self.given, self.used = defaultdict(list), Given(self), []
-            self._walk(m)
-            self._through(m)
+            self._through(self._walk(m))
             self.reads, self.given, self.used = reads, given, used
         return self.built.get(key, [])
 
@@ -5290,7 +5290,7 @@ class _Walker:
         symbols = tracer.symbols_of(m)
         self.lines, self.kinds, self.functions_at = symbols.lines, symbols.kinds, symbols.functions_at
         self.outside = m.component or f"{m.path}:{Path(m.path).name}:File"  # whose code that is which stands in no other symbol
-        self.receiver: tuple[Any, Any] | None = None  # see `type_of_receiver`
+        self.receiver: tuple[Extent, Any] | None = None  # see `type_of_receiver`
         self.steps: dict[int, Any] = {}  # node of a step of ``a.b().c()`` -> its type, with the names that the scopes have now; see `forget`
         self.fields = FieldUses(self)
         self.places: dict[int, dict[int, int]] = {}  # the arguments of a call -> each of them, by its place, up to the first spread one
@@ -5427,6 +5427,13 @@ class _Walker:
             if child.type not in ("ERROR", "import_statement"):
                 self.walk(child, 0)
         self.steps = {}  # some stay for what the file gives to functions, see `ts_given`
+
+    def rest(self) -> None:
+        """The walk is over. The walker stays for the calls that it has noted, see `Given` and `Sends`: what it is asked about them it finds out again,
+        by the types that the walk has told each function (``pending``) and has found for the last call (``receiver``)."""
+        self.edges, self.possible, self.steps, self.apart, self.places, self.accepted, self._bound = [], [], {}, {}, {}, {}, {}
+        self.given, self.this_round, self.last_round, self.entered_scopes, self.classes_at = {}, {}, {}, {}, {}
+        self.fields.found = {}
 
     def store_of(self, name: Any) -> tuple | None:
         """Svelte: ``$items`` is what the store ``items`` holds."""
@@ -7273,8 +7280,10 @@ class _Walker:
 
     def type_of_receiver(self, obj: Any) -> Any:
         """The type of ``a`` in ``a.name``. The questions that one place asks one after the other all begin with it."""
-        if self.receiver is None or self.receiver[0] != obj:
-            self.receiver = (obj, self.infer(obj))
+        if obj is None:
+            return None
+        if self.receiver is None or self.receiver[0] != extent(obj):
+            self.receiver = extent(obj), self.infer(obj)
         return self.receiver[1]
 
     def _resolved(self, fn: Any, *, required: tuple | None = _UNASKED) -> tuple[str | None, str]:
@@ -7628,7 +7637,7 @@ class _Walker:
                     taken = member
                     obj, prop = taken
             ot = self.infer(obj)
-            self.receiver = (obj, ot)
+            self.receiver = (extent(obj), ot) if obj is not None else None
             if called == fn:
                 self.hand_in(ot, prop, _arguments(node))
         required = self.required_export(taken[0], ot, prop) if taken is not None else None
@@ -7646,7 +7655,7 @@ class _Walker:
                 called = fn
                 obj, prop = taken
                 ot = self.infer(obj)
-                self.receiver = (obj, ot)
+                self.receiver = (extent(obj), ot) if obj is not None else None
                 self.hand_in(ot, prop, _arguments(node))
                 self.names, self.typed_names = [], []
                 required = self.required_export(obj, ot, prop)

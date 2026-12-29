@@ -25,7 +25,7 @@ from code_intel.constants import SENDS, EdgeType, NodeKind
 from pipeline.frameworks.route_match import ANY
 from pipeline.own_clients import Extending, Given, Said, SendNotes, SentCall, SentRequest, extending, reached, replaced_by
 from pipeline.ts_parser import unwrap_expression
-from pipeline.ts_scopes import FUNCTIONS, parameters, pattern_names
+from pipeline.ts_scopes import FUNCTIONS, Extent, extent, node_at, parameters, pattern_names
 from pipeline.ts_texts import is_number, is_text, member, text_of
 
 if TYPE_CHECKING:
@@ -54,8 +54,8 @@ class Sends:
     def __init__(self, tracer: TsCallTracer) -> None:
         self.tr: TsCallTracer = weakref.proxy(tracer)  # its owner, see Requests
         self._requests: dict[str, list[SentRequest]] = defaultdict(list)  # by file
-        self._calls: dict[str, list[tuple[_Walker, SyntaxNode]]] = defaultdict(list)  # function of the project -> its calls
-        self._functions: dict[str, tuple[_Walker, dict[str, SyntaxNode]]] = {}  # file -> its functions by their symbols
+        self._calls: dict[str, list[tuple[_Walker, Extent]]] = defaultdict(list)  # function of the project -> its calls
+        self._functions: dict[str, tuple[_Walker, dict[str, Extent]]] = {}  # file -> its functions by their symbols
         self._asked: set[str] = set()  # the functions that send something
         self._blocks: dict[tuple[str, int, int], _Block] = {}
         self._read: dict[tuple[str, str], Written] = {}  # (file, one of its notes) -> what that is read from
@@ -65,7 +65,7 @@ class Sends:
 
     def inside(self, walker: _Walker, call: SyntaxNode, target: str) -> None:
         """A call of one of the project's functions. Which of them send something is known at the end (:meth:`finish`)."""
-        self._calls[target].append((walker, call))
+        self._calls[target].append((walker, extent(call)))
 
     def request(
         self, walker: _Walker, call: SyntaxNode, read: Callable[[Reader], tuple[str, str]], settable: Iterable[str], unsure: Iterable[str]
@@ -99,7 +99,7 @@ class Sends:
         while files is not None and (more := self._not_walked(calls, held)):
             for path in sorted(more):
                 if (m := self.tr.module(path)) is not None:
-                    self.tr._walk(m)
+                    self.tr._through(self.tr._walk(m))
                 self.tr.walked.add(path)
             calls = self._calls_of_senders(held)
         requests = self._all_requests(held)
@@ -159,8 +159,8 @@ class Sends:
             path: sorted(those, key=lambda c: (c["line"], c["column"], c["function"], str(c["given"]))) for path, those in found.items()
         }
 
-    def _calls_named(self, function: str) -> list[tuple[_Walker, SyntaxNode]]:
-        return self._calls.get(f"{self.tr.mount}{function}", [])
+    def _calls_named(self, function: str) -> Iterator[tuple[_Walker, SyntaxNode]]:
+        return ((walker, node_at(walker.m.tree.root_node, place)) for walker, place in self._calls.get(f"{self.tr.mount}{function}", ()))
 
     def _not_walked(self, calls: Mapping[str, list[SentCall]], held: Mapping[str, SendNotes]) -> set[str]:
         """The files with a call of a function that sends something, of which there is no note: it did not when they were read. Only one in a
@@ -242,9 +242,10 @@ class Sends:
         if path not in self._functions and path in self.tr.nodes_by_file and (m := self.tr.module(path)) is not None:
             self._functions[path] = _functions_in(self.tr.walker(m))
         walker, functions = self._functions.get(path, (None, {}))
-        function = functions.get(symbol)
-        if walker is None or function is None:
+        place = functions.get(symbol)
+        if walker is None or place is None:
             return [ANY]
+        function = node_at(walker.m.tree.root_node, place)
         values = self.tr.results(walker.m, function)[:_MOST_RETURNS]
         reader = _Reader(self, walker, function)
         texts = [reader.said(reader.text(walker.m, value)) for value in values]
@@ -664,14 +665,14 @@ def _around(walker: _Walker, node: SyntaxNode) -> Iterator[tuple[str, SyntaxNode
         around = around.parent
 
 
-def _functions_in(walker: _Walker) -> tuple[_Walker, dict[str, SyntaxNode]]:
+def _functions_in(walker: _Walker) -> tuple[_Walker, dict[str, Extent]]:
     """The functions of a file by their symbols."""
-    found: dict[str, SyntaxNode] = {}
+    found: dict[str, Extent] = {}
     todo = [walker.m.tree.root_node]
     while todo:
         node = todo.pop()
         if node.type in FUNCTIONS and (symbol := walker.symbol_of(node)) is not None:
-            found.setdefault(symbol, node)
+            found.setdefault(symbol, extent(node))
         todo += [c for c in node.named_children if c.named_child_count]
     return walker, found
 

@@ -1196,5 +1196,5 @@ def test_what_a_block_binds_is_kept_while_its_file_is_walked_and_given_as_a_copy
         before = given[name]
         given[name] = ("written by a walk",)
         assert tracer.walker(m).block_scope(block)[name] == before and tracer._blocks[m.path]
-        tracer._through(m)
+        tracer._through(tracer.walker(m))
         assert m.path not in tracer._blocks
