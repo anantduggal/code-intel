@@ -80,6 +80,7 @@ from pipeline.languages.rust_tokens import A_NAME, unbound_names
 from pipeline.languages.rust_unplaced import MadeOn, UnplacedCall, calls_in_tokens, methods_they_may_mean, opening_of
 from pipeline.languages.rust_update import CHOICE, METHODS, TRAITS, Uses
 from pipeline.source import Places
+from pipeline.syntax_search import captures
 from pipeline.what_was_read import Answers, Entry, Watched
 
 if TYPE_CHECKING:
@@ -670,12 +671,11 @@ _Unit = tuple[Any, dict[tuple[int, str], set[int]]]  # what is read in one go, a
 
 class CallTracer:
     def __init__(self, plugin, graph, st, ctx) -> None:
-        from tree_sitter import Query, QueryCursor
+        from tree_sitter import Query
 
         self.p, self.graph, self.st, self.ctx = plugin, graph, st, ctx
         self.res = st.resolver
         self.query = Query(plugin._grammar.language, _QUERY)
-        self.QueryCursor = QueryCursor
         self.stats: dict[str, int] = defaultdict(int)
         self.seen: dict[tuple[str, str, int], Edge] = {}
         self.asker: tuple[Crate | None, str, tuple[str, ...]] = (None, "", ())  # what is read: the crate whose test it is, its package, its `cfg`s
@@ -930,7 +930,7 @@ class CallTracer:
     def _captures_in_order(self, root, spans) -> list:
         """The query's captures by position, an enclosing node before the nodes inside it. And as "constants" each block, and each module in a
         function, that declares some which are no symbols: in a macro's words or body, or in the value of another one."""
-        caps = self.QueryCursor(self.query).captures(root)
+        caps = captures(self.query, root)
         no_symbols = [n for n in caps.get("body", ()) if n.type in ("const_item", "static_item") and (n.start_byte, n.end_byte) not in spans]
         around = {n.parent for n in no_symbols if n.parent is not None}
         if spans:  # a text of the file itself

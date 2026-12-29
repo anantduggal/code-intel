@@ -17,7 +17,7 @@ from dataclasses import field as dataclass_field
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
 
-from tree_sitter import Language, Parser, Query, QueryCursor, Tree
+from tree_sitter import Language, Parser, Query, Tree
 from tree_sitter import Node as SyntaxNode
 from tree_sitter_typescript import language_tsx, language_typescript
 
@@ -31,6 +31,7 @@ from pipeline.references import NAMED, declares, is_script, names_read, places_o
 from pipeline.source import Places, read_source
 from pipeline.symbol_names import DefinitionIds, by_turn
 from pipeline.symbol_table import SymbolTable
+from pipeline.syntax_search import captures
 from pipeline.ts_components import COMPONENT_EXTENSIONS, Code, code_of
 from pipeline.ts_fields import fields_of
 from pipeline.ts_file_walker import TS_ONLY_EXTENSIONS, is_ts_test_path
@@ -339,12 +340,12 @@ def parse_ts_repo(
     return graph, symbol_table
 
 
-_Found = Mapping[str, list[SyntaxNode]]  # capture name -> nodes, in no order
+_Found = Mapping[str, list[SyntaxNode]]  # capture name -> nodes in source order
 
 
 def found_in(tree: Tree, *, member_writes: bool = False, typed: bool = False) -> _Found:
     """The definitions inside functions and objects, the loads of modules and the names of members, all in one walk through a file."""
-    return QueryCursor(_file_query(tree.language, member_writes, typed)).captures(tree.root_node)
+    return captures(_file_query(tree.language, member_writes, typed), tree.root_node)
 
 
 @functools.cache
@@ -1262,7 +1263,6 @@ def _functions_assigned(
     assigned: dict[SyntaxNode, list[SyntaxNode]] = defaultdict(list)
     redeclared = set()
     for group in declarations.values():
-        group.sort(key=lambda item: item.start_byte)
         for declaration in group[1:]:
             redeclared.add(declaration)
             if (value := unwrap_expression(declaration.child_by_field_name("value"))) is not None:
@@ -1649,7 +1649,6 @@ def _add_member_assignments(
 ) -> set[SyntaxNode]:
     if not assignments and not calls:
         return set()
-    assignments = sorted(assignments, key=lambda node: (node.start_byte, -node.end_byte))
     block_bindings: set[tuple[SyntaxNode | None, str]] = set()
     hoisted: dict[tuple[SyntaxNode | None, str], SyntaxNode | None] = {}
     for node in definitions:
@@ -3061,7 +3060,7 @@ def _extract_loads(loads: Iterable[SyntaxNode], root: SyntaxNode, own_require: b
     """Every ``import('./m')`` and ``require('./m')`` with a fixed specifier, wherever it stands, and the names taken from it:
     ``const { a } = require('./m')``, ``require('./m').a``."""
     out: list[dict[str, Any]] = []
-    for node in sorted(loads, key=lambda n: n.start_byte):
+    for node in loads:
         function, arguments = node.child_by_field_name("function"), node.child_by_field_name("arguments")
         if function is None or arguments is None:
             continue

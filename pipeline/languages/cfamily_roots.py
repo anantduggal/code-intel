@@ -41,6 +41,7 @@ from pipeline.languages.cfamily_builds import Builds, Repo
 from pipeline.languages.cfamily_calls import _BODY_CALL, _HEADER_SUFFIXES, _LITERALS, Functions, _is_macro, _outermost
 from pipeline.languages.cfamily_emit import _DEFINE_HEAD, ParsedFile, _core
 from pipeline.languages.cfamily_macros import object_macros
+from pipeline.syntax_search import captures
 
 _WORD = re.compile(r"[A-Za-z_]\w*")
 _PASTED = re.compile(r"\w+(?:\s*##\s*\w+)+")  # `RM_ ## name`: one identifier once the arguments are in
@@ -349,14 +350,13 @@ _QUERIES: dict = {}  # per grammar
 
 def _body_names(f: ParsedFile, definition, names: frozenset[str], known: frozenset[bytes], start: int) -> list:
     """Inside a function the grammar can collect all uses directly, including constructor initializers."""
-    from tree_sitter import Query, QueryCursor
+    from tree_sitter import Query
 
     key = (f.tree.language, names)
     if key not in _QUERIES:
         _QUERIES[key] = Query(f.tree.language, "[" + " ".join(f"({kind})" for kind in sorted(names)) + "] @i")
-    found = QueryCursor(_QUERIES[key]).captures(definition).get("i", ())
-    uses = [n for n in found if start <= n.start_byte < n.end_byte and f.source[n.start_byte : n.end_byte] in known]
-    return sorted(uses, key=lambda n: n.start_byte)
+    found = captures(_QUERIES[key], definition).get("i", ())
+    return [n for n in found if start <= n.start_byte < n.end_byte and f.source[n.start_byte : n.end_byte] in known]
 
 
 def _arguments(f: ParsedFile, ident, call) -> tuple[str, ...]:

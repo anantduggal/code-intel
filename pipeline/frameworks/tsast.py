@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from itertools import takewhile
 from typing import Any
 
+from pipeline.syntax_search import captures
 from pipeline.ts_recover import called
 
 Node = Any  # tree_sitter.Node
@@ -38,10 +39,7 @@ def walk(root: Node, types: set[str] | frozenset[str], language: Any = None) -> 
                 yield n
             stack.extend(reversed(n.children))
         return
-    from tree_sitter import QueryCursor
-
-    found = QueryCursor(query).captures(root).get("n", [])
-    yield from sorted(found, key=lambda n: (n.start_byte, -n.end_byte))  # pre-order: an outer node first
+    yield from captures(query, root).get("n", ())
 
 
 _TYPE_QUERIES: dict[tuple[Any, frozenset[str]], Any] = {}

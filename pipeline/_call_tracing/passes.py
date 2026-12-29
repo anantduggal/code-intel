@@ -10,7 +10,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from tree_sitter import Node as SyntaxNode
-from tree_sitter import Parser, Query, QueryCursor
+from tree_sitter import Parser, Query
 
 from code_intel.constants import CONSTRUCTOR_INIT, MAY_RUN, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
@@ -31,6 +31,7 @@ from pipeline.py_field_links import FieldLinks, Fields, Place, declared_in, give
 from pipeline.py_imports import records
 from pipeline.py_variables import variable_id
 from pipeline.source import Places, python_literal
+from pipeline.syntax_search import captures
 
 if TYPE_CHECKING:
     from pipeline._call_tracing.model import RawCall
@@ -236,7 +237,7 @@ class _FieldUses:
     def _note_patterns(self, path: str) -> None:
         source = self._classes._source(path)
         root = cached_parse(Parser(PY_LANGUAGE), source).root_node if b"case" in source else None
-        for pattern in QueryCursor(_CLASS_PATTERNS).captures(root).get("pattern", ()) if root is not None else ():
+        for pattern in captures(_CLASS_PATTERNS, root).get("pattern", ()) if root is not None else ():
             user = user_of(self._graph, path, pattern)
             self._classes.imports.own = self._classes.own_imports.seen_from(user)
             found, unsure = self._classes.ways.answers(

@@ -19,6 +19,8 @@ import tree_sitter_python
 from tree_sitter import Language
 from tree_sitter import Node as SyntaxNode
 
+from pipeline.syntax_search import captures
+
 #: Calls that read a function's local names by string: when one appears in the enclosing function, keep its defs.
 _DYNAMIC_SCOPE = ("locals", "vars", "eval", "exec")
 
@@ -45,9 +47,7 @@ def unread_nested(root: SyntaxNode, uses: Mapping[str, list[int]]) -> list[int]:
 def _functions(root: SyntaxNode) -> list[SyntaxNode]:
     """Every function definition under *root*, in class bodies and other functions too: found by a tree-sitter query,
     in C, instead of a Python walk of every node (a def can stand only where a statement can, never in an expression)."""
-    from tree_sitter import QueryCursor
-
-    return QueryCursor(_query("(function_definition) @fn")).captures(root).get("fn", [])
+    return captures(_query("(function_definition) @fn"), root).get("fn", [])
 
 
 @functools.cache

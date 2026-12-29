@@ -31,7 +31,7 @@ from types import MappingProxyType
 from typing import Any, NamedTuple
 
 import tree_sitter_python
-from tree_sitter import Language, Parser, Query, QueryCursor, Tree
+from tree_sitter import Language, Parser, Query, Tree
 
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
@@ -41,6 +41,7 @@ from pipeline.languages.of_file import is_python
 from pipeline.module_roots import foreign_roots, repo_tops
 from pipeline.parse_cache import cached_parse
 from pipeline.source import read_source
+from pipeline.syntax_search import captures
 from pipeline.ts_scopes import names_bound_by
 from pipeline.unused_imports import unread_imports
 from pipeline.unused_nested import unread_nested
@@ -154,10 +155,8 @@ def _every_identifier(root: Any) -> dict[str, list[int]]:
     / setattr / delattr name, an ``__all__`` entry), and its leading name run as a getattr prefix ``run*`` (over-broad
     on purpose: it may keep more alive, never less); ``self.*`` at every ``getattr`` / ``hasattr`` on ``self`` (a method
     dispatch by computed name may reach any method of the reader's class family)."""
-    from tree_sitter import QueryCursor
-
-    captures = QueryCursor(_identifier_query()).captures(root)
-    found = [(node, key) for key in ("id", "s", "call") for node in captures.get(key, [])]
+    groups = captures(_identifier_query(), root)
+    found = [(node, key) for key in ("id", "s", "call") for node in groups.get(key, [])]
     reads: dict[str, list[int]] = {}
 
     def add(name: str, line: int) -> None:
@@ -810,7 +809,7 @@ def names_read(
                 lines.setdefault(name, set()).add(node.start_point[0] + 1)
         if unused := unused - lines.get(name, set()):
             idle[name] = sorted(unused)
-    # a query gives its nodes in another order at each parse, and a graph is compared as it is written
+    # Keep sets of lines and names in order when writing the graph.
     return {name: _kept(sorted(at)) for name, at in sorted(lines.items())}, dict(sorted(idle.items()))
 
 
@@ -876,7 +875,7 @@ def _bare_names(root: Any, grammar: Language, source: bytes, own: Collection[str
     """name -> where a file has it without an object before it: in a module the names of its own definitions, else every name."""
     out: dict[str, list[Any]] = {}
     if not module or len(own) > _MANY_NAMES:  # one walk through all names
-        for node in QueryCursor(_bare_query(grammar)).captures(root).get("name", ()):
+        for node in captures(_bare_query(grammar), root).get("name", ()):
             if (name := _text(node)) in own or not module:
                 out.setdefault(name, []).append(node)
         return out

@@ -12,12 +12,13 @@ import re
 from collections.abc import Iterator
 from typing import Any, NamedTuple
 
-from tree_sitter import Language, Query, QueryCursor, Tree
+from tree_sitter import Language, Query, Tree
 from tree_sitter import Node as SyntaxNode
 
 from code_intel.constants import NodeKind
 from code_intel.models import Node
 from pipeline.languages.ts_builtins import SAME_MEMBERS
+from pipeline.syntax_search import captures
 from pipeline.ts_scopes import CLASSES, member_key
 
 MAX_TEXT = 400  # characters of a type, a default or a value that is written
@@ -55,9 +56,9 @@ def fields_of(tree: Tree, source: bytes, file_path: str, symbols: list[Node], *,
     taken = {n.id.rsplit(":", 1)[0] for n in symbols}
     statics: dict[str, bool] = {}  # the path of each field -> whether it is one of the class
     found: list[Node] = []
-    captures = QueryCursor(_query(tree.language)).captures(tree.root_node)
+    groups = captures(_query(tree.language), tree.root_node)
     imported = _imported(tree.root_node)
-    holders = sorted(((n, how) for how, nodes in captures.items() for n in nodes), key=lambda each: each[0].start_byte)
+    holders = sorted(((n, how) for how, nodes in groups.items() for n in nodes), key=lambda each: each[0].start_byte)
     for holder, how in holders:
         if how == "variable":
             constant = owners.get(((holder.parent or holder).start_point.row + 1, _name(holder)))

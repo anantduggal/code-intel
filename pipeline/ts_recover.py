@@ -23,9 +23,10 @@ import itertools
 import re
 from collections.abc import Iterator
 
-from tree_sitter import Language, Node, Parser, Query, QueryCursor, Tree
+from tree_sitter import Language, Node, Parser, Query, Tree
 
 from pipeline.languages.ts_builtins import WRITES_FIRST_ARGUMENT
+from pipeline.syntax_search import captures
 
 _CALL_SIGNATURE = re.compile(rb"^([ \t]*)[ \t](?=<[\s\w$])", re.MULTILINE)
 _EXPORT_TYPE_STAR = re.compile(rb"^([ \t]*export[ \t]+)type(?=[ \t]*\*)", re.MULTILINE)
@@ -85,7 +86,7 @@ def _names_in_types(tree: Tree, loads: list[re.Match[bytes]]) -> dict[int, Node]
     """The names that stand in types for these loads, by the byte where each begins: ``$00000`` in ``x: $00000.Order`` and in
     ``x: typeof $00000.made``."""
     begin = {load.start() for load in loads}
-    first = QueryCursor(_first_names_query(tree.language)).captures(tree.root_node).get("first", [])
+    first = captures(_first_names_query(tree.language), tree.root_node).get("first", [])
     return {name.start_byte: name for name in first if name.start_byte in begin and _is_in_a_type(name)}
 
 
@@ -162,7 +163,7 @@ def marked(tree: Tree) -> dict[str, list[Node]]:
     operator inside (:func:`prefixed`), what a value is ``assigned`` to outside of a declaration (``x = 1``, ``x ??= 1``, ``[x] = y``,
     ``for (x of y)``), each call that may be a ``writer`` of members, by its name: ``Object.assign(x, y)``,
     and each ``check``: ``x instanceof Box``."""
-    return QueryCursor(_marked_query(tree.language)).captures(tree.root_node)
+    return captures(_marked_query(tree.language), tree.root_node)
 
 
 def prefixed(calls: list[Node]) -> dict[tuple[int, int, str], bool]:

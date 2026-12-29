@@ -28,10 +28,11 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
 from typing import NamedTuple
 
-from tree_sitter import Language, Node, Query, QueryCursor, Tree
+from tree_sitter import Language, Node, Query, Tree
 
 from pipeline.languages.ts_builtins import ARRAY_ADDS, WRITES_FIRST_ARGUMENT
 from pipeline.shown import came_or_went
+from pipeline.syntax_search import captures
 from pipeline.ts_recover import GAP
 from pipeline.ts_scopes import CLASSES, FUNCTIONS
 
@@ -364,8 +365,8 @@ class _Found(NamedTuple):
 
 
 def _found_in(tree: Tree) -> _Found:
-    parts = QueryCursor(_query(tree.language)).captures(tree.root_node)
-    functions = sorted(parts.get("function", ()), key=lambda node: (node.start_byte, -node.end_byte))
+    parts = captures(_query(tree.language), tree.root_node)
+    functions = parts.get("function", [])
     own, handed = _own_names([*functions, *parts.get("declares", ())]), parts.get("handed", ())
     written = [*parts.get("written", ()), *filter(None, map(_written_by_a_call, handed))]
     writes, around, begun = list[_Write](), list[Node](), 0
@@ -379,7 +380,7 @@ def _found_in(tree: Tree) -> _Found:
         outside = not own.isdisjoint(names) or _gives_a_field(node)
         by = None if not around else _ANY_CALL if outside or len(around) > 1 else around[-1].id
         writes.append(_Write(at, names, outside, by))
-    return _Found(functions, writes, sorted(node.start_byte for node in parts.get("built", ())), own)
+    return _Found(functions, writes, [node.start_byte for node in parts.get("built", ())], own)
 
 
 def _written_by_a_call(handed: Node) -> Node | None:

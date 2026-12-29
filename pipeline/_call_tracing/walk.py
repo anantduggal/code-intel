@@ -53,6 +53,7 @@ from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import name_text
 from pipeline.py_text import TEXT_NODES
 from pipeline.source import Places, read_source
+from pipeline.syntax_search import captures
 
 if TYPE_CHECKING:
     from pipeline._call_tracing.bindings import _Rebound
@@ -146,16 +147,14 @@ def _unimported_file_defs(root: Any) -> frozenset[str]:
     A tree-sitter query finds the definitions and imports (in C: a Python walk of every node cost more than the rest
     of this function); only the definitions are walked up, to tell methods apart.
     """
-    from tree_sitter import QueryCursor
-
-    captures: dict[str, list[Any]] = QueryCursor(_file_defs_query()).captures(root)
+    groups: dict[str, list[Any]] = captures(_file_defs_query(), root)
     defs: set[str] = set()
-    for node in captures.get("def", []):
+    for node in groups.get("def", []):
         name = node.child_by_field_name("name")
         if name is not None and not _in_class_body(node):
             defs.add(name.text.decode("utf-8", errors="replace"))
     imported: set[str] = set()
-    for node in captures.get("imp", []):
+    for node in groups.get("imp", []):
         for child in node.named_children:
             if child.type == "aliased_import":
                 alias = child.child_by_field_name("alias")

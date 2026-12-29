@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import tree_sitter_python
-from tree_sitter import Language, Parser, Query, QueryCursor
+from tree_sitter import Language, Parser, Query
 from tree_sitter import Node as SyntaxNode
 
 from code_intel.constants import MAY_RUN, EdgeType, NodeKind
@@ -31,6 +31,7 @@ from pipeline.languages.of_file import is_python
 from pipeline.parse_cache import cached_parse
 from pipeline.source import Places, read_source
 from pipeline.symbol_table import SymbolTable
+from pipeline.syntax_search import captures
 from pipeline.type_names import TypeNames
 
 logger = logging.getLogger(__name__)
@@ -157,8 +158,8 @@ def _written_types(file_path: str, repo_path: Path, parser: Parser) -> dict[_Pla
     if root.has_error:
         return {}
     found: dict[_Place, list[tuple[str, Any]]] = {}
-    captures = QueryCursor(_typed_query(casts=b"cast" in source)).captures(root)
-    for context, type_node in sorted(((c, n) for c, nodes in captures.items() for n in nodes), key=lambda each: each[1].start_byte):
+    groups = captures(_typed_query(casts=b"cast" in source), root)
+    for context, type_node in sorted(((c, n) for c, nodes in groups.items() for n in nodes), key=lambda each: each[1].start_byte):
         owner = _definition_around(type_node.parent)
         kind = "field" if context == "variable" and owner is not None and owner.type == "class_definition" else context
         found.setdefault(_place(owner), []).append((kind, type_node))

@@ -14,7 +14,8 @@ from tree_sitter import Parser, QueryCursor
 import pipeline
 from code_intel.constants import EdgeType
 from code_intel.tests.graph_fixture import build_graph
-from pipeline import ts_fields, ts_parser, ts_recover, ts_shown
+from pipeline import syntax_search, ts_fields, ts_parser, ts_recover, ts_shown
+from pipeline.syntax_search import captures
 from pipeline.ts_parser import TSX_LANGUAGE
 
 OURS = str(Path(pipeline.__file__).parent)
@@ -189,7 +190,7 @@ SEARCHED = {
 
 
 @pytest.mark.parametrize("kind", SEARCHED)
-def test_a_search_keeps_no_match_open_for_each_line(kind: str) -> None:
+def test_a_search_keeps_no_match_open_for_each_line(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """A pattern whose end is told by what stands behind a long list, ``export { a, b, ... } from``, keeps one match open for each of its names,
     and goes through all of them at each step."""
     root = Parser(TSX_LANGUAGE).parse(SEARCHED[kind].encode()).root_node
@@ -207,7 +208,8 @@ def test_a_search_keeps_no_match_open_for_each_line(kind: str) -> None:
     )
     for name, query in queries.items():
         cursor = QueryCursor(query, match_limit=200)
-        cursor.captures(root)
+        monkeypatch.setattr(syntax_search, "QueryCursor", lambda _, cursor=cursor: cursor)
+        captures(query, root)
         assert not cursor.did_exceed_match_limit, name
 
 

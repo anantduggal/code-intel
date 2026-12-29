@@ -8,7 +8,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from typing import NamedTuple
 
 import tree_sitter_python
-from tree_sitter import Language, Query, QueryCursor
+from tree_sitter import Language, Query
 from tree_sitter import Node as SyntaxNode
 
 from code_intel.constants import MAY_RUN, EdgeType, NodeKind
@@ -17,6 +17,7 @@ from code_intel.models import Edge, Node
 from pipeline.languages.of_file import LANGUAGE
 from pipeline.py_declared_types import name_text, scope_statements
 from pipeline.source import Places
+from pipeline.syntax_search import captures
 
 TIER = "field"
 
@@ -276,8 +277,8 @@ def declared_in(path: str, classes: Mapping[int, str], definitions: Mapping[int,
                     note(owner, name, in_body=True)
                 stored = stored.child_by_field_name("right")
     for line, owner in classes.items():
-        stores = QueryCursor(_STORES).captures(definitions[line]).get("target", ()) if line in definitions else ()
-        for target in sorted(stores, key=lambda node: node.start_byte):  # the search gives them in no fixed order
+        stores = captures(_STORES, definitions[line]).get("target", ()) if line in definitions else ()
+        for target in stores:
             for attribute in _attributes_in(target):
                 held, name = attribute.child_by_field_name("object"), attribute.child_by_field_name("attribute")
                 if (
@@ -292,7 +293,7 @@ def declared_in(path: str, classes: Mapping[int, str], definitions: Mapping[int,
 
 def names_declared(root: SyntaxNode) -> set[str]:
     """What the classes of a file call their fields."""
-    definitions = {node.start_point[0] + 1: node for node in QueryCursor(_CLASSES).captures(root).get("class", ())}
+    definitions = {node.start_point[0] + 1: node for node in captures(_CLASSES, root).get("class", ())}
     return {each.name for each in declared_in("", {line: f":{line}:" for line in definitions}, definitions)}
 
 
