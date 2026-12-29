@@ -142,6 +142,14 @@ def as_call(node: Node | None) -> Call | None:
     return Call(node, callee, args)
 
 
+class Calls(dict[Node | None, Call | None]):
+    """One scan's decodings, including misses. Nodes in different trees can have the same span."""
+
+    def __missing__(self, node: Node | None) -> Call | None:
+        self[node] = call = as_call(node)
+        return call
+
+
 def object_value(node: Node | None, key: str) -> Node | None:
     """The value of ``key`` in an object literal (``{ path: "x" }``); the name in ``{ handler }``, and the method itself in ``{ handler() {} }``."""
     if node is None or node.type != "object":
@@ -178,7 +186,7 @@ class ModuleInfo:
     whole_import: str = "*"
 
 
-def module_info(root: Node, language: Any = None) -> ModuleInfo:
+def module_info(root: Node, language: Any = None, *, declarations: list[Node] | None = None, calls: Calls | None = None) -> ModuleInfo:
     """Imports, ``require`` bindings and exports of one module (top level, plus ``require`` anywhere)."""
     from pipeline.ts_parser import commonjs_exports, require_alias  # ts_parser imports references, which imports this module
 
@@ -208,8 +216,8 @@ def module_info(root: Node, language: Any = None) -> ModuleInfo:
                     info.named_exports[name] = txt(value)
                 else:
                     info.named_nodes[name] = value
-    for decl in walk(root, {"variable_declarator"}, language):
-        req = _require_of(decl.child_by_field_name("value"))
+    for decl in declarations if declarations is not None else walk(root, {"variable_declarator"}, language):
+        req = _require_of(decl.child_by_field_name("value"), calls)
         if req is None:
             continue
         name = decl.child_by_field_name("name")
@@ -228,11 +236,11 @@ def module_info(root: Node, language: Any = None) -> ModuleInfo:
     return info
 
 
-def _require_of(node: Node | None) -> str | None:
+def _require_of(node: Node | None, calls: Calls | None = None) -> str | None:
     """``require("x")`` (and ``require("x").default``) -> ``"x"``."""
     if node is not None and node.type == "member_expression" and txt(node.child_by_field_name("property")) == "default":
         node = node.child_by_field_name("object")
-    call = as_call(node)
+    call = calls[node] if calls is not None else as_call(node)
     if call is None or call.name != "require" or len(call.args) != 1:
         return None
     return string_value(call.args[0])
