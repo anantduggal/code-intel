@@ -23,6 +23,7 @@ class Attribute:
 
 
 _UNKNOWN = Attribute()
+_MIXED = Attribute()  # The decorator can produce both kinds. Neither transition is certain.
 _METHOD = Attribute(False)
 
 
@@ -51,7 +52,9 @@ class Attributes:
         if not node.decorators:
             return _METHOD
         if node.id not in self.results:
-            self.results[node.id] = self._of(node)
+            result = self._of(node)
+            # An unread decorator cannot by itself overturn the established spelling rule.
+            self.results[node.id] = Attribute(is_property(node.decorators)) if result is _UNKNOWN else result
         return self.results[node.id]
 
     def _of(self, node: Node) -> Attribute:
@@ -112,41 +115,22 @@ class Attributes:
                     targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                     if any(isinstance(t, ast.Name) and t.id == expr.id for t in targets):
                         return self._callable(module, node.value, where, seen)
-        if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name) and len(at.scopes) >= 2:
-            owner, getter = at.scopes[-2:]
-            if isinstance(owner, ast.ClassDef) and isinstance(getter, ast.FunctionDef) and self._receiver(getter) == expr.value.id:
-                return self._field(module, owner, expr.attr, Place(at.scopes[:-1]), seen)
+        if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+            owner = module.owner_of(expr.value.id, at)
+            if owner is None or owner is not at.scopes[-2]:
+                return None
+            writes = module.given_to_itself(owner, expr.attr)
+            if writes is None or len(writes) > 1 or any(module.set_from_outside(expr.attr)):
+                return None
+            if writes:
+                value, where = writes[0]
+                fn = where.function
+                if not isinstance(fn, ast.FunctionDef) or fn.name != "__init__" or fn.decorator_list or where.guards or value is None:
+                    return None
+                return self._callable(module, value, where, seen)
+            if expr.attr in module.bound_in(owner):
+                return self._callable(module, ast.Name(id=expr.attr), Place(at.scopes[:-1]), seen)
         return None
-
-    @staticmethod
-    def _receiver(fn: ast.FunctionDef) -> str | None:
-        args = fn.args.posonlyargs + fn.args.args
-        return args[0].arg if args else None
-
-    def _field(self, module: Module, owner: ast.ClassDef, name: str, at: Place, seen: frozenset[ast.AST]) -> bool | None:
-        values = []
-        for fn in owner.body:
-            if not isinstance(fn, ast.FunctionDef):
-                continue
-            receiver = self._receiver(fn)
-            for node in own_nodes(fn):
-                if not isinstance(node, ast.Attribute) or node.attr != name or isinstance(node.ctx, ast.Load):
-                    continue
-                if not isinstance(node.value, ast.Name) or node.value.id != receiver:
-                    continue
-                if fn.name != "__init__" or fn.decorator_list:
-                    return None
-                for stmt in fn.body:
-                    if (isinstance(stmt, ast.Assign) and node in stmt.targets) or (isinstance(stmt, ast.AnnAssign) and stmt.target is node):
-                        if stmt.value is None:
-                            return None
-                        values.append(self._callable(module, stmt.value, Place((*at.scopes, fn)), seen))
-                        break
-                else:
-                    return None
-        if values:
-            return values[0] if len(values) == 1 else None
-        return self._callable(module, ast.Name(id=name), at, seen) if name in module.bound_in(owner) else None
 
     @staticmethod
     def _external(name: str, value: Attribute) -> Attribute:
@@ -216,7 +200,14 @@ class Attributes:
             answers = {
                 self._returned(module, n.value, inside, args[0].arg, value, seen) for n in own_nodes(node) if isinstance(n, ast.Return)
             }
-            return next(iter(answers)) if len(answers) == 1 else _UNKNOWN
+            if len(answers) == 1:
+                return next(iter(answers))
+            kinds = {answer.descriptor for answer in answers}
+            if kinds == {True, False}:
+                return _MIXED
+            if len(kinds) == 1 and None not in kinds:
+                return Attribute(next(iter(kinds)))
+            return _UNKNOWN
         return _UNKNOWN
 
     def _returned(

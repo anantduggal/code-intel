@@ -115,3 +115,64 @@ def test_property_result(tmp_path: Path, setup: str, expr: str, broken: bool) ->
     adapter, report = _changed(tmp_path, files, "box.py", (method, prop))
     adapter.close()
     assert (_tier(report, "use") == "will_break") == broken
+
+
+@pytest.mark.parametrize("overwrite", ['setattr(self, "n", 3)', "self.n = 3", "self.n, = (3,)"])
+def test_replaced_callable(tmp_path: Path, overwrite: str) -> None:
+    method = "    def fill(self): return 3\n"
+    files = {
+        "box.py": f"class Box:\n    def __init__(self):\n        self.n = lambda: 3\n        {overwrite}\n" + method,
+        "pay.py": "from box import Box\n\ndef use(b: Box): return b.fill()\n",
+    }
+    adapter, report = _changed(tmp_path, files, "box.py", (method, "    @property\n    def fill(self): return self.n\n"))
+    adapter.close()
+    assert _tier(report, "use") == "will_break"
+
+
+_WRAPS = "import functools\n\n\ndef logged(fn):\n    @functools.wraps(fn)\n    def inner(*args, **kwargs):\n        return fn(*args, **kwargs)\n    return inner\n"
+_BARE = "def logged(fn):\n    def inner(*args, **kwargs):\n        return fn(*args, **kwargs)\n    return inner\n"
+_SAME = "def logged(fn):\n    fn.seen = True\n    return fn\n"
+_MADE = "import functools\n\n\ndef retry(times):\n    def around(fn):\n        @functools.wraps(fn)\n        def inner(*args, **kwargs):\n            return fn(*args, **kwargs)\n        return inner\n    return around\n"
+_ASKS = "import functools\n\n\ndef logged(fn=None, *, level=1):\n    if fn is None:\n        return lambda f: logged(f, level=level)\n    @functools.wraps(fn)\n    def inner(*args, **kwargs):\n        return fn(*args, **kwargs)\n    return inner\n"
+_DECORATORS = {
+    "none": ("", "", {}),
+    "lru_cache": ("from functools import lru_cache\n", "@lru_cache", {}),
+    "lru_cache(maxsize=None)": ("from functools import lru_cache\n", "@lru_cache(maxsize=None)", {}),
+    "functools.lru_cache()": ("import functools\n", "@functools.lru_cache()", {}),
+    "functools.cache": ("import functools\n", "@functools.cache", {}),
+    "own, wraps, same file": (_WRAPS, "@logged", {}),
+    "own, bare, same file": (_BARE, "@logged", {}),
+    "own, gives it back": (_SAME, "@logged", {}),
+    "own, wraps, imported": ("from deco import logged\n", "@logged", {"deco.py": _WRAPS}),
+    "own, by module": ("import deco\n", "@deco.logged", {"deco.py": _WRAPS}),
+    "own, made by a call": (_MADE, "@retry(3)", {}),
+    "own, made, imported": ("from deco import retry\n", "@retry(times=3)", {"deco.py": _MADE}),
+    "own, with or without a call": (_ASKS, "@logged", {}),
+    "own, with a call": (_ASKS, "@logged(level=2)", {}),
+    "outside, plain": ("from tenacity import retry\n", "@retry", None),
+    "outside, by a call": ("from tenacity import retry, stop\n", "@retry(stop=3)", None),
+    "outside, by module": ("import sentry_sdk\n", "@sentry_sdk.trace", None),
+    "outside, module and call": ("import celery\n", "@celery.shared_task(bind=False)", None),
+    "final": ("from typing import final\n", "@final", {}),
+    "override": ("from typing import override\n", "@override", {}),
+}
+
+
+@pytest.mark.parametrize("name", _DECORATORS)
+@pytest.mark.parametrize("prop", ["property", "cached_property"])
+@pytest.mark.parametrize("call", [False, True])
+@pytest.mark.parametrize("stacked", [False, True])
+def test_wrapped_method(tmp_path: Path, name: str, prop: str, call: bool, stacked: bool) -> None:
+    imports, decorator, helpers = _DECORATORS[name]
+    body = "    def fill(self): return 3\n"
+    method = (f"    {decorator}\n" if decorator else "") + body
+    getter = f"    @{prop}\n" + (method if stacked else body)
+    old, new = (method, getter) if call else (getter, method)
+    files = {
+        "box.py": _CACHED + imports + "\nclass Box:\n" + old,
+        "pay.py": "from box import Box\n\ndef use(b: Box): return b.fill" + ("()" if call else " + 1") + "\n",
+        **(helpers or {}),
+    }
+    adapter, report = _changed(tmp_path, files, "box.py", (old, new))
+    adapter.close()
+    assert _tier(report, "use") == "will_break"
