@@ -10,7 +10,7 @@ from code_intel.tests.test_ts_chained_apps import _routes
 from pipeline import file_state
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.ts_express import ExpressPlugin
-from pipeline.frameworks.ts_route_inputs import Inputs
+from pipeline.frameworks.ts_route_inputs import Inputs, Reader
 
 
 def _updates(tmp_path: Path, files: dict[str, str], edits: list[tuple[str, str | None, set[str]]]) -> list[set[str]]:
@@ -141,3 +141,36 @@ def test_factory_package_changes(tmp_path: Path) -> None:
         files,
         [("factory/package.json", '{"name":"express"}\n', {"GET /x"}), ("factory/package.json", '{"name":"other"}\n', set())],
     ) == [{"app.ts"}, {"app.ts"}]
+
+
+def test_guard_lookup_changes_without_source_edit(tmp_path: Path) -> None:
+    app = (
+        'import express from "express";\nconst app = express();\nconst child = express.Router();\n'
+        'function guard() {}\nfunction list() {}\napp.use(guard, child);\nchild.get("/x", list);\n'
+    )
+    original = FrameworkCtx.symbol
+
+    def lookup(ctx, path, local, kinds=None):
+        if local == "guard" and ctx.source("item1.ts") == b"export const removed = true;":
+            return None
+        return original(ctx, path, local, kinds)
+
+    untracked = []
+
+    def guarded(reader: Reader, name: str):
+        if name == "graph":
+            untracked.append(name)
+            raise AssertionError("private route scanner read the graph directly")
+        return object.__getattribute__(reader, name)
+
+    with patch.object(FrameworkCtx, "symbol", lookup), patch.object(Reader, "__getattribute__", guarded):
+        reads = _updates(
+            tmp_path,
+            {"app.ts": app},
+            [
+                ("item1.ts", "export const removed = true;", {"GET /x?"}),
+                ("item1.ts", "export const removed = false;", {"GET /x"}),
+            ],
+        )
+    assert reads == [{"app.ts"}, {"app.ts"}]
+    assert not untracked

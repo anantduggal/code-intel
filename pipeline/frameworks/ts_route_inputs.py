@@ -6,6 +6,7 @@ import hashlib
 import json
 from collections.abc import Mapping
 
+from code_intel.models import Node
 from pipeline.frameworks import tsast
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.tsindex import LANG, TsIndex, ts_index
@@ -17,6 +18,11 @@ class _Index(TsIndex):
     def __init__(self, reader: Reader) -> None:
         super().__init__(reader)
         self.reader = reader
+
+    def symbol(self, file_path: str, local: str) -> Node | None:
+        # is_unknown asks whether a mount argument names a handler. Only presence affects the scan.
+        self.reader.read.add(("symbol", file_path, local))
+        return self.reader.outer.symbol(file_path, local)
 
     def importing(self, path: str) -> list[str]:
         self.reader.read.add(("importers", path))
@@ -76,6 +82,8 @@ class Inputs:
                 if raw is None:
                     raise ValueError("unreadable route input")
                 return raw
+            case ("symbol", path, local):
+                return b"1" if ctx.symbol(path, local) is not None else b"0"
             case ("importers", path):
                 return json.dumps(ts_index(ctx).importing(path)).encode()
             case ("module", spec, near):
