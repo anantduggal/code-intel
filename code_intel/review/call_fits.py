@@ -220,11 +220,19 @@ def named_at(tree: Any, rows: list[bytes], name: str, line: int, column: int | N
     """Where a name begins there, or without a column each place of the *name* on that line."""
     if column is None:
         return [leaf for leaf in _on_line(tree.root_node, line - 1) if _text(leaf) == name]
+    leaf = leaf_at(tree, rows, line, column)
+    return [leaf] if leaf is not None else []
+
+
+def leaf_at(tree: Any, rows: list[bytes], line: int, column: int) -> Any | None:
+    """The first leaf at an exact source line and character column."""
+    if not 1 <= line <= len(rows):
+        return None
     at = (line - 1, len(rows[line - 1].decode("utf-8", "replace")[:column].encode()))
     leaf = tree.root_node.descendant_for_point_range(at, at)
     while leaf is not None and leaf.children and leaf.children[0].start_point == leaf.start_point:
         leaf = leaf.children[0]
-    return [leaf] if leaf is not None and leaf.start_point == at else []
+    return leaf if leaf is not None and leaf.start_point == at else None
 
 
 def _fitted(old: Declared, call: Given, voids: Collection[str]) -> bool:

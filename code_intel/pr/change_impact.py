@@ -166,6 +166,13 @@ def dependents(adapter: Any, change: Change, depth: int) -> Dependents:
     asked = {s["id"] for s in change.code}
     found = {"direct": [entry["sym"] for entry in merged.values()]}
     name_places(adapter, found, {m: c for m, c in may_run.items() if m not in asked}, files.own)
+    if change.judge is not None:
+        for entry in merged.values():
+            row = entry["sym"]
+            if seeds := entry["why"].get(_TIER_WILL_BREAK):
+                sites = [change.judge.added_parts_break_at(seed, row) for seed in seeds]
+                if all(sites):
+                    row["called_at"] = [list(place) for place in sorted({place for broken in sites for place in broken})]
     return Dependents(per_seed, merged)
 
 

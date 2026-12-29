@@ -17,11 +17,13 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from code_intel.advanced.graphview import as_view
-from code_intel.constants import MEMBER_INSTALLATIONS, EdgeType, NodeKind
+from code_intel.constants import ENUM_MATCHES, GO_POSITIONAL_LITERALS, MEMBER_INSTALLATIONS, STRUCT_LITERALS, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore
 from code_intel.graph import KnowledgeGraph, Place, SurePlace, each_call, places_of, sure_places
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools.impact import (
+    _TIER_LIKELY_AFFECTED,
+    _TIER_MAY_NEED_TESTING,
     _TIER_MAY_NOT_FIT,
     _TIER_ORDER,
     _TIER_USES_IT,
@@ -34,6 +36,7 @@ from code_intel.mcp.tools.impact import (
 from code_intel.models import Edge, Node, is_unnamed
 from code_intel.pr.bases import Bases, Built
 from code_intel.pr.property_values import Attributes
+from code_intel.pr.type_parts import go_struct_arity, missing_rust_fields, rust_variants, syntax_at
 from code_intel.review.call_fits import READ, Declared, Given, calls_at, declared, fits, is_no_use, named_at
 from code_intel.review.checks import Context, Index
 from code_intel.review.go_types_same import GoTypes
@@ -62,6 +65,7 @@ from code_intel.review.ts_built import names_a_class
 from code_intel.review.ts_types import Sides, Types
 from pipeline.call_tracer import _is_property, _keeps_what_is_set
 from pipeline.languages import go, java, rust
+from pipeline.languages.go_handover import positional_count
 from pipeline.languages.grammars import syntax_tree
 from pipeline.languages.of_file import is_python, suffix
 from pipeline.source import parse_python
@@ -75,7 +79,9 @@ _CAN_BE_VOID = re.compile(r"[=|]\s*void\b")
 _NOWHERE = Path("/nowhere")  # the folder of a side whose files are read from git
 
 
-def _places_that_name(adapter: GraphStore | ServingGraph, targets: Collection[str]) -> dict[tuple[str, str, str], list[SurePlace]]:
+def _places_that_name(
+    adapter: GraphStore | ServingGraph, targets: Collection[str], type_parts: dict[tuple[str, str], dict[str, Any]]
+) -> dict[tuple[str, str, str], list[SurePlace]]:
     """:func:`places_between`, but of a link that names its target anywhere only the places that do. What is called where a value that is made
     with the target is read (``by_another``) is that value: ``log("x")`` gives ``createLogger`` nothing.
 
@@ -84,6 +90,8 @@ def _places_that_name(adapter: GraphStore | ServingGraph, targets: Collection[st
     at: dict[Link, list[SurePlace]] = {}
     for source, target, via, confidence, metadata in _stored_into(adapter, targets):
         link = Edge(source, target, EdgeType(via), confidence, json.loads(metadata))
+        if via == EdgeType.USES_TYPE and any(key in link.metadata for key in (STRUCT_LITERALS, ENUM_MATCHES, GO_POSITIONAL_LITERALS)):
+            type_parts[source, target] = link.metadata
         calls = each_call(link)
         named = [call for call in calls if "by_another" not in call.metadata]
         speak = named if 0 < len(named) < len(calls) else [link]
@@ -154,6 +162,10 @@ class Judge:
         self._modules: dict[str, ast.Module] = {}
         self._declared: dict[str, tuple[Declared | None, Declared | None]] = {}
         self._at: dict[tuple[str, str, str], list[SurePlace]] = {}
+        self._type_parts: dict[tuple[str, str], dict[str, Any]] = {}
+        self._type_breaks: dict[tuple[str, str], dict[tuple[int, int], str]] = {}
+        self._go_arities: dict[str, int | None] = {}
+        self._new_variants: dict[str, list[str]] = {}
         self._handed: dict[str, list[tuple[str, tuple[str, int | None, int | None], str]]] = {}  # by a user: see _handed_by
         self._sources: dict[str, bytes] = {}
         self._rows: dict[str, list[bytes]] = {}
@@ -170,7 +182,8 @@ class Judge:
         where it is open. Of a class that lost its constructor alone they are those that build one and have to look. *own*: the places by which a
         link is judged, where not all of them are."""
         used = {target for tiers in per_seed.values() for row in tiers[_TIER_USES_IT] for target in row.get("uses", ())}
-        named = _places_that_name(self.adapter, used)
+        used.update(seed for seed in per_seed if (one := self.touched.get(seed)) is not None and _has_new_type_part(one))
+        named = _places_that_name(self.adapter, used, self._type_parts)
         self._at = named | {
             link: [at for at in named[link] if at[:2] in {each[:2] for each in own[link]}] for link in named.keys() & own.keys()
         }
@@ -184,6 +197,8 @@ class Judge:
             new: dict[str, list[dict[str, Any]]] = {**others, _TIER_WILL_BREAK: [], _TIER_MAY_NOT_FIT: [], _TIER_USES_IT: []}
             for row in tiers[_TIER_USES_IT]:
                 said = self.of(seed, row)
+                if parts := self.added_parts_break_at(seed, row):
+                    said = Verdict(_TIER_WILL_BREAK, next(iter(parts.values())))
                 if "apart" in row and said.tier != _TIER_WILL_BREAK:
                     said = USES_IT  # it takes it over from the other file, and that it still can
                 if is_built and said == USES_IT:
@@ -193,12 +208,28 @@ class Judge:
                 new[said.tier].append(
                     row | ({"because": {seed: said.why}} if said.why else {}) | ({"unread": True} if said.is_open else {})
                 )
+            if one is not None and _has_new_type_part(one):
+                # A field-only edit normally leaves all users one tier below direct. A resolved literal gives stronger evidence.
+                for tier in (_TIER_LIKELY_AFFECTED, _TIER_MAY_NEED_TESTING):
+                    remaining = []
+                    for row in new[tier]:
+                        if row["depth"] == 1 and (parts := self.added_parts_break_at(seed, row)):
+                            new[_TIER_WILL_BREAK].append(
+                                row
+                                | {
+                                    "because": {seed: next(iter(parts.values()))},
+                                    "uses": {**row.get("uses", {}), seed: 1.0},
+                                }
+                            )
+                        else:
+                            remaining.append(row)
+                    new[tier] = remaining
             out[seed] = new
         return out
 
     def breaks_at(self, seed: str, row: Mapping[str, Any]) -> dict[int, str]:
         """The lines of a user that break, each asked as if it were its only one, and why."""
-        every, out = self._at, dict[int, str]()
+        every, out = self._at, {line: why for (line, _column), why in self.added_parts_break_at(seed, row).items()}
         try:
             for target, sure in row.get("uses", {}).items():
                 if target != seed and (other := self.touched.get(target)) is not None and other.differs is not None:
@@ -212,6 +243,85 @@ class Judge:
         finally:
             self._at = every
         return out
+
+    def added_parts_break_at(self, seed: str, row: Mapping[str, Any]) -> dict[tuple[int, int], str]:
+        """The exact occurrences broken by added parts of the resolved type."""
+        key = row["id"], seed
+        if key not in self._type_parts:
+            return {}
+        if key in self._type_breaks:
+            return self._type_breaks[key]
+        found: dict[tuple[int, int], str] = {}
+        self._type_breaks[key] = found
+        one = self.touched.get(seed)
+        path = row["file_path"]
+        if one is None or one.before is None or not _has_new_type_part(one) or not path:
+            return found
+        if suffix(path) in go.SPEC.extensions:
+            found.update(self._broken_go_literals(one, path, self._type_parts[key].get(GO_POSITIONAL_LITERALS, ())))
+            return found
+        if (tree := self._tree(path)) is None:
+            return found
+        rows = self._lines(path)
+        if one.node.kind == NodeKind.ENUM:
+            non_exhaustive = "non_exhaustive" in (one.before.decorators or ())
+            added = self._added_variants(one.before, one.node)
+            for line, column, catches_all, same_crate, unavailable in self._type_parts[key].get(ENUM_MATCHES, ()):
+                variants = [name for name in added if name not in unavailable]
+                if catches_all or (non_exhaustive and not same_crate):
+                    continue
+                match = syntax_at(tree, rows, line, column, "match_expression")
+                if not variants or match is None or self._is_new(path, line, match.end_point[0] + 1):
+                    continue
+                value = match.child_by_field_name("value")
+                if value is not None:
+                    at = value.start_point
+                    value_column = len(rows[at[0]][: at[1]].decode("utf-8", "replace"))
+                    names = ", ".join(f"`{name}`" for name in variants)
+                    found[at[0] + 1, value_column] = (
+                        f"this match does not cover the new {'variant' if len(variants) == 1 else 'variants'} {names}"
+                    )
+            return found
+        added = [field.name for field in one.fields if field.change == "added"]
+        for line, column, unavailable in self._type_parts[key].get(STRUCT_LITERALS, ()):
+            literal = syntax_at(tree, rows, line, column, "struct_expression")
+            if literal is None or self._is_new(path, line, literal.end_point[0] + 1):
+                continue
+            if missing := missing_rust_fields(literal, [name for name in added if name not in unavailable]):
+                names = ", ".join(f"`{name}`" for name in missing)
+                found[line, column] = f"this literal leaves out the new {'field' if len(missing) == 1 else 'fields'} {names}"
+        return found
+
+    def _added_variants(self, before: Node, now: Node) -> list[str]:
+        if now.id not in self._new_variants:
+            old, new = self._tree(before.file_path, before=True), self._tree(now.file_path)
+            was = rust_variants(old, before.start_line, before.name) if old is not None and before.start_line else None
+            has = rust_variants(new, now.start_line, now.name) if new is not None and now.start_line else None
+            self._new_variants[now.id] = [name for name in has if name not in was] if has is not None and was is not None else []
+        return self._new_variants[now.id]
+
+    def _broken_go_literals(self, one: TouchedSymbol, path: str, places: Iterable[tuple[int, int, int]]) -> dict[tuple[int, int], str]:
+        if not places or one.before is None or (tree := self._tree(path)) is None:
+            return {}
+        seed, before = one.node.id, one.before
+        if seed not in self._go_arities:
+            old = self._tree(before.file_path, before=True)
+            self._go_arities[seed] = go_struct_arity(old, before.start_line, before.name) if old is not None and before.start_line else None
+        previous = self._go_arities[seed]
+        if previous is None:
+            return {}
+        rows = self._lines(path)
+        found = {}
+        for line, column, arity in places:
+            if arity <= previous or (body := syntax_at(tree, rows, line, column, "literal_value")) is None:
+                continue
+            literal = body.parent if body.parent is not None and body.parent.type == "composite_literal" else body
+            if self._is_new(path, literal.start_point[0] + 1, literal.end_point[0] + 1):
+                continue
+            if positional_count(body) == previous:
+                count = f"{previous} {'value' if previous == 1 else 'values'}"
+                found[line, column] = f"this positional literal gives {count}, and the struct now takes {arity}"
+        return found
 
     def of(self, seed: str, row: Mapping[str, Any]) -> Verdict:
         one = self.touched.get(seed)
@@ -635,7 +745,7 @@ class Judge:
         it cannot read is no matter of the others: who reads a declaration or a call looks whether that one is whole."""
         if (path, before) not in self._trees:
             written = self.bases.as_written(path, before=before)
-            is_read = suffix(written) in READ
+            is_read = suffix(written) in READ | go.SPEC.extensions
             source = (self._read_before(path) if before else self._read(path)) if is_read else b""
             self._trees[path, before] = syntax_tree(written, source, in_part=True) if is_read else None
         return self._trees[path, before]
@@ -930,6 +1040,17 @@ class Judge:
 
 def _called(call: ast.Call) -> str:
     return call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id if isinstance(call.func, ast.Name) else ""
+
+
+def _has_new_type_part(one: TouchedSymbol) -> bool:
+    if suffix(one.node.file_path) in go.SPEC.extensions:
+        return one.before is not None and one.node.kind in (NodeKind.CLASS, NodeKind.TYPE_ALIAS)
+    return (
+        one.before is not None
+        and one.node.kind in (NodeKind.CLASS, NodeKind.ENUM)
+        and suffix(one.node.file_path) in rust.SPEC.extensions
+        and (one.node.kind == NodeKind.ENUM or any(field.change == "added" for field in one.fields))
+    )
 
 
 def _builds(by: Built) -> str:

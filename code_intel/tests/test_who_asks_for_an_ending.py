@@ -193,6 +193,8 @@ TS_WHY = {
     "code_intel/pr/verdict.py:_has": OWN,
     "code_intel/pr/verdict.py:_still_sees": OWN,
     "code_intel/pr/verdict.py:_of_runs": OWN,
+    "code_intel/pr/verdict.py:_has_new_type_part": OWN,
+    "code_intel/pr/verdict.py:added_parts_break_at": OWN,
     "pipeline/languages/go.py:parse": OWN,
     "pipeline/languages/java.py:parse": OWN,
     "pipeline/languages/kotlin.py:parse": OWN,

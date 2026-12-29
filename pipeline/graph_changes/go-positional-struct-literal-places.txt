@@ -1,0 +1,1 @@
+Go type-use links retain the exact keyless literal positions of resolved named structs and their field count.

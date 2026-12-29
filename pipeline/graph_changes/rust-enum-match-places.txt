@@ -1,0 +1,1 @@
+Rust type-use links name resolved enum matches and record whether a whole unguarded pattern covers all variants, with the crate relationship.
