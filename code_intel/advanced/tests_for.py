@@ -60,6 +60,7 @@ from pipeline.languages.grammars import syntax_tree
 from pipeline.languages.of_file import suffix
 from pipeline.languages.rust import _gates as _rust_cfg_attributes
 from pipeline.py_imports import bound_by
+from pipeline.test_paths import is_python_test
 from pipeline.ts_import_resolver import files_behind
 from search.text_repr import resolve_source_path
 
@@ -157,6 +158,11 @@ class SelectionResult:
 # ---------------------------------------------------------------------------
 # What counts as a test
 # ---------------------------------------------------------------------------
+
+
+def runnable_test_file(path: str, source: Source) -> bool:
+    """A test folder alone also picks up JS and TS data files."""
+    return is_test_file(path) and not source.is_test_data(path)
 
 
 def is_test_file(path: str) -> bool:
@@ -338,6 +344,7 @@ class Source:
         self.read_text = read_text
         self.listed = listed
         self.follow = follow
+        self._only_values: dict[str, bool] = {}
         self._lines: dict[str, list[str]] = {}
 
     def __bool__(self) -> bool:
@@ -354,6 +361,18 @@ class Source:
             return disk.read_text(errors="replace") if disk else None
         except OSError:
             return None
+
+    def is_test_data(self, path: str) -> bool:
+        """Only a folder suggests a test here. A test name takes precedence over the contents."""
+        if not self or not path.endswith(_JS_EXTS) or _TEST_FILE_RE.search(path):
+            return False
+        # The diff also selects edited files by the Python naming convention, regardless of language.
+        name = os.path.basename(path)
+        if is_python_test(name) or os.path.splitext(name)[0] in {"test", "spec"}:
+            return False
+        if path not in self._only_values:
+            self._only_values[path] = js_runner.only_values(path, "\n".join(self.lines(path)))
+        return self._only_values[path]
 
     def lines(self, path: str) -> list[str]:
         """The file's lines ([] when there is no text for it), read once and kept."""
@@ -1020,6 +1039,8 @@ class Selector:
     def _cases(self, node: NodeInfo, fixtures: Collection[str]) -> list[NodeInfo]:
         if self._python_cases is not None and node.file_path.endswith(".py"):
             return self._python_cases(node)
+        if node.kind == "File" and node.file_path.endswith(_JS_EXTS):
+            return [node] if runnable_test_file(node.file_path, self.source) else []
         return [node] if is_test_case(node, self._rust, fixtures) else []
 
     def select(self, targets: list[NodeInfo], *, max_depth: int = DEFAULT_MAX_DEPTH) -> list[SelectedTest]:

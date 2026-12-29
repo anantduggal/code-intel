@@ -513,6 +513,86 @@ def _imported(path: str, text: str) -> set[str]:
     return {name for name in out if name}
 
 
+def only_values(path: str, text: str) -> bool:
+    """Data may refer to earlier data in this file. Imported values might be tests."""
+    root, language = _tree(path, text)
+    if root.has_error:
+        return False
+    names: set[str] = set()
+    types: set[str] | None = None
+    value = False
+    pending = list(reversed(root.named_children))
+    while pending:
+        node = pending.pop()
+        kind = node.type
+        if kind in {"comment", "empty_statement", "interface_declaration", "type_alias_declaration"}:
+            continue
+        if kind == "import_statement":
+            if not any(c.type == "import_clause" for c in node.named_children):
+                return False
+            if not any(c.type == "type" for c in node.children):
+                if types is None:
+                    types = {_text(n) for n in walk(root, {"type_identifier"}, language)}
+                imported = {
+                    _text(n)
+                    for n in walk(node, {"identifier"}, language)
+                    if not n.parent.child_by_field_name("alias") or n == n.parent.child_by_field_name("alias")
+                }
+                if not imported or not imported <= types:
+                    return False
+            continue
+        if kind == "string" and node.parent.type == "expression_statement":
+            continue  # A directive such as "use strict" supplies no data.
+        if kind == "export_statement" and node.child_by_field_name("source"):
+            return False
+        if kind == "export_specifier":
+            if _text(node.child_by_field_name("name")) not in names:
+                return False
+            continue
+        if kind == "variable_declarator":
+            name = node.child_by_field_name("name")
+            if name.type != "identifier" or not _data(node.child_by_field_name("value"), names):
+                return False
+            names.add(_text(name))
+        elif kind == "assignment_expression":
+            left = _text(node.child_by_field_name("left"))
+            if left != "module.exports" and not re.fullmatch(r"exports\.[$\w]+", left):
+                return False
+            pending.append(node.child_by_field_name("right"))
+            continue
+        elif kind in {"export_statement", "export_clause", "lexical_declaration", "variable_declaration", "expression_statement"}:
+            pending.extend(reversed(node.named_children))
+            continue
+        elif not _data(node, names):
+            return False
+        value = True
+    return value
+
+
+def _data(node: Any, names: set[str]) -> bool:
+    """Only literal values, local data names and containers built from them."""
+    pending = [node]
+    while pending:
+        item = pending.pop()
+        if item is None:
+            return False
+        if item.type in {"number", "true", "false", "null", "undefined", "comment"} or string_value(item) is not None:
+            continue
+        if item.type in {"identifier", "shorthand_property_identifier"} and _text(item) in names:
+            continue
+        if item.type in {"array", "object", "parenthesized_expression"}:
+            pending.extend(item.named_children)
+        elif item.type == "pair" and item.child_by_field_name("key").type != "computed_property_name":
+            pending.append(item.child_by_field_name("value"))
+        elif item.type in {"as_expression", "satisfies_expression"}:
+            pending.append(next((c for c in item.named_children if c.type != "comment"), None))
+        elif item.type == "unary_expression" and item.children[0].type == "-" and item.child_by_field_name("argument").type == "number":
+            continue
+        else:
+            return False
+    return True
+
+
 def _tree(path: str, text: str) -> tuple[Any, Any]:
     language = language_of(PurePosixPath(as_text_says(path, text)).suffix)
     return Parser(language).parse(text.encode()).root_node, language

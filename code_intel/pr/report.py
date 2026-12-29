@@ -34,7 +34,17 @@ from typing import Any
 
 from code_intel.advanced.graphview import MemoryView, as_view
 from code_intel.advanced.resolve import NodeInfo, node_infos
-from code_intel.advanced.tests_for import Leads, ReadText, SelectedTest, Selector, commands_for_files, imports_of, is_test_file
+from code_intel.advanced.tests_for import (
+    Leads,
+    ReadText,
+    SelectedTest,
+    Selector,
+    Source,
+    commands_for_files,
+    imports_of,
+    is_test_file,
+    runnable_test_file,
+)
 from code_intel.cli_graph.queries import (
     TIER_KEYS,
     _slim,
@@ -91,7 +101,7 @@ def tests_to_run(selector: Selector, targets: list[NodeInfo], diffs: list[FileDi
     fixtures' source from the repository, as ``code-intel tests-for`` does.
     """
     hits = [h for h in (selector.select(targets) if targets else []) if h.depth is not None and not h.may]
-    listed, edited = _test_files(hits), _edited_tests(diffs)
+    listed, edited = _test_files(hits), _edited_tests(diffs, selector.source)
     return listed + [f for f in edited if f not in listed], [h for h in hits if h.node.file_path not in edited]
 
 
@@ -113,11 +123,11 @@ def _test_commands(tests: list[str], hits: list[SelectedTest], repo: Path, head:
     return {"run": [*run], "notes": notes, "by_hand": by_hand, "left_out": len(tests) - len(given)}
 
 
-def _edited_tests(diffs: list[FileDiff]) -> list[str]:
+def _edited_tests(diffs: list[FileDiff], source: Source) -> list[str]:
     """Test files the diff adds or edits, sorted: code, and not what a test reads (``tests/data/orders.json``)."""
     code = all_extensions()
     paths = {d.path for d in diffs if d.path and d.status != "deleted" and suffix(d.path) in code}
-    return sorted(path for path in paths if _is_test_path(path) or is_test_file(path))
+    return sorted(path for path in paths if (_is_test_path(path) or is_test_file(path)) and not source.is_test_data(path))
 
 
 def _selection_graph(adapter: Any) -> Any:
@@ -166,7 +176,7 @@ def build_report(
     tests, hits = tests_to_run(selector, [infos[c["id"]] for c in changed] + [infos[user] for user in read_by], diffs)
     # A test without a name of its own (``test("base", () => ...)``) is its file to the graph.
     reading = [ref["file_path"] for f in change.fields if not f["class"] for ref in (*(f["read_at"] or ()), *(f["set_at"] or ()))]
-    read_tests = (path for path in reading if (collection.discovers(path) if path.endswith(".py") else is_test_file(path)))
+    read_tests = (path for path in reading if (collection.discovers(path) if path.endswith(".py") else runnable_test_file(path, selector.source)))
     tests = list(dict.fromkeys([*tests, *read_tests]))
     tests = [path for path in tests if not path.endswith(".py") or collection.may_collect(path)]
     dead, hubs = _dead_and_hubs(adapter, changed, infos, selector)

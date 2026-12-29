@@ -323,3 +323,51 @@ def test_a_long_command_stays_one_line_and_says_how_many_files_it_leaves_out(
     page, shown = _said(report, capsys)
     assert page == [f"python -m pytest {' '.join(report['tests'][:25])}"] == shown[-1:] and len(report["tests"]) == 27
     assert "…and 2 more test files" in render_markdown(report)
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "keep"),
+    [
+        ("orders.ts", "export const orders = [{id: 1}] as const;", False),
+        ("items.js", "module.exports = [1];", False),
+        ("config.js", "export default {count: 1};", False),
+        ("local.js", "const items = [1]; export default items;", False),
+        ("named.js", "const items = [1]; export { items as data };", False),
+        ("typed.ts", "import type { Order } from './types'; export const items: Order[] = [1];", False),
+        ("negative.js", "module.exports = [-1];", False),
+        ("checked.ts", "import { Order } from './types'; export default [1] satisfies Order[];", False),
+        ("plain.js", "module.exports = `item1`;", False),
+        ("common.js", "exports.orders = [1];", False),
+        ("short.js", "const id = 1; module.exports = [{id}];", False),
+        ("strict.js", "'use strict'; module.exports = [1];", False),
+        ("empty.js", "module.exports = [undefined]; // 1", False),
+        ("types.ts", "interface Order { id: number } type Id = number; export const id: Id = 1;", False),
+        ("tag.js", "export default test`1`;", True),
+        ("get.js", "module.exports = {get test() { return 1; }};", True),
+        ("key.js", "module.exports = {[run()]: 1};", True),
+        ("new.js", "export default new Suite(1);", True),
+        ("nodeunit.js", "module.exports = {sum: require('./sum')}; // 1", True),
+        ("mixed.ts", "import { Order, register } from './suite'; export const rows: Order[] = [1];", True),
+        ("directive.js", "'use strict'; // 1", True),
+        ("external.js", "import { sum } from './sum'; export default {sum, n: 1};", True),
+        ("orders.test.ts", "export const orders = [1];", True),
+        ("index.js", "export * from './sum'; // 1", True),
+        ("test.js", "module.exports = [1];", True),
+        ("index.js", "import './sum'; // 1", True),
+        ("check.js", "require('./sum'); // 1", True),
+        ("suite.js", "module.exports = {case: () => 1};", True),
+        ("load.js", "export default function () { return 1; }", True),
+        ("shape.ts", "export type Size = 1;", True),
+        ("init.js", "export const result = run(1);", True),
+    ],
+)
+def test_only_values_in_a_test_folder(tmp_path: Path, path: str, body: str, keep: bool) -> None:
+    path = "tests/data/" + path
+    _, report = _changed(tmp_path, {path: body}, path, ("1", "2"))
+    assert report["tests"] == ([path] if keep else [])
+
+
+@pytest.mark.parametrize("path", ["src/test_orders.js", "tests/test_orders.ts"])
+def test_a_test_name_takes_precedence_over_data(tmp_path: Path, path: str) -> None:
+    _, report = _changed(tmp_path, {path: "export const orders = [1];"}, path, ("1", "2"))
+    assert report["tests"] == [path]
