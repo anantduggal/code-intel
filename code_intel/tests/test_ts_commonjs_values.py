@@ -8,13 +8,89 @@ from tree_sitter import QueryCursor
 
 from code_intel.commands import cli
 from code_intel.constants import EdgeType
-from code_intel.graph import KnowledgeGraph, places_of, sure_places
+from code_intel.graph import KnowledgeGraph, each_call, places_of, sure_places
 from code_intel.graph_diff import diff_graphs, load_graph
 from code_intel.tests.differential import Repo, build, stored_db_diff
 from code_intel.tests.graph_fixture import build_graph
 from pipeline import ts_parser, ts_scopes
 from pipeline.languages.ts_calls import TsCallTracer
 from pipeline.ts_parser import MEMBER_BODY
+
+
+@pytest.mark.parametrize("extension", ["ts", "js"])
+def test_commonjs_receiver_replay_does_not_parse_ineligible_targets(tmp_path, monkeypatch, extension):
+    repo = Repo(tmp_path / "repo")
+    repo.write("package.json", '{"name":"typed-calls","type":"module"}')
+    repo.write(f"use.{extension}", "import { speak } from './target'; export function run() { return speak(); }")
+    repo.write(f"target.{extension}", 'export function speak() { return "exports and this"; }')
+    repo.write(f"edit.{extension}", "export function tick() { return 1; }")
+    for index in range(8):
+        repo.write(f"spare{index}.{extension}", f"export const spare{index} = {index};")
+    repo.commit("typed calls before the edit")
+    db = tmp_path / "updated" / "graph.db"
+    build(repo.path, db, incremental=False)
+    repo.write(f"edit.{extension}", "export function tick() { return 2; }")
+    repo.commit("change one unrelated function")
+
+    parsed = set()
+    parse = ts_parser.parse_file
+
+    def note(path, text):
+        parsed.add(path)
+        return parse(path, text)
+
+    with monkeypatch.context() as watch:
+        watch.setattr(ts_parser, "parse_file", note)
+        result = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), "--json", "--incremental"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["mode"] == "incremental"
+    updated = load_graph(db)
+    calls = updated.get_edges(edge_type=EdgeType.CALLS, source_id=f"use.{extension}:run:Function")
+    assert {edge.target_id for edge in calls} == {f"target.{extension}:speak:Function"}
+    assert parsed == {f"edit.{extension}"}
+    file = updated.get_node(f"target.{extension}:target.{extension}:File")
+    assert file is not None and (file.metadata or {}).get("no_commonjs_receiver") is True
+
+    fresh = tmp_path / "fresh" / "graph.db"
+    build(repo.path, fresh, incremental=False)
+    difference = diff_graphs(updated, load_graph(fresh), all_columns=True)
+    assert difference.identical, difference.to_dict(samples=5)
+
+
+@pytest.mark.parametrize("imports", ["", "import './base.js';\n"])
+def test_commonjs_receiver_eligibility_follows_an_export_edit(tmp_path, imports):
+    repo = Repo(tmp_path / "repo")
+    repo.write("package.json", '{"name":"commonjs-receiver-edit"}')
+    repo.write("base.js", "export const base = 1;")
+    repo.write("use.js", "const lib = require('./target'); function run() { lib.x?.(); }")
+    for index in range(8):
+        repo.write(f"spare{index}.js", f"function spare{index}() {{ return {index}; }}")
+    db = tmp_path / "updated" / "graph.db"
+    plain = imports + "exports.y = function y() {}\n"
+    eligible = plain + "exports.x = function x() { this.y(); }\n"
+    for step, source in enumerate((plain, eligible, plain)):
+        repo.write("target.js", source)
+        repo.commit(f"edit export {step}")
+        command = ["build", "--repo", str(repo.path), "--db", str(db), "--json"]
+        result = CliRunner().invoke(cli, command + (["--incremental"] if step else []))
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["mode"] == ("incremental" if step else "full")
+        graph = load_graph(db)
+        file = graph.get_node("target.js:target.js:File")
+        assert file is not None
+        assert bool((file.metadata or {}).get("no_commonjs_receiver")) == (step != 1)
+        receiver_calls = [
+            call
+            for edge in graph.get_edges(edge_type=EdgeType.CALLS)
+            if edge.source_id.startswith("target.js:")
+            for call in each_call(edge)
+            if (call.metadata or {}).get("commonjs_receiver")
+        ]
+        assert bool(receiver_calls) == (step == 1)
+        if step:
+            fresh = tmp_path / f"fresh-{step}" / "graph.db"
+            build(repo.path, fresh, incremental=False)
+            assert not (difference := stored_db_diff(db, fresh)), difference
 
 
 @pytest.mark.parametrize(
@@ -122,6 +198,168 @@ def test_a_long_commonjs_assignment_only_resolves_scope_at_the_start(tmp_path, m
         "lib.js:f127:Function",
     }
     assert not lookup_sites
+
+
+def test_own_commonjs_reads_skip_assignment_pattern_targets(tmp_path, monkeypatch):
+    reads = set()
+    original = TsCallTracer._own_commonjs_read
+
+    def record(tracer, module, receiver, name, place, *, through_receiver):
+        if module.path.endswith("lib.js") and name == "f":
+            reads.add(place.start_point.row + 1)
+        return original(tracer, module, receiver, name, place, through_receiver=through_receiver)
+
+    monkeypatch.setattr(TsCallTracer, "_own_commonjs_read", record)
+    graph = build_graph(
+        tmp_path,
+        {
+            "lib.js": "function f() {}\nexports.f = f;\n({ a: exports.f } = { a: f });\n"
+            "exports.f ||= f;\nexports.f.extra = 1;\nexports.f();\n",
+        },
+    )
+
+    assert {4, 5, 6} <= reads
+    assert reads.isdisjoint({2, 3})
+    assert any(
+        _body(graph, edge.target_id) == "lib.js:f:Function" and any(line == 6 for line, *_ in places_of(edge.metadata))
+        for edge in graph.get_edges(edge_type=EdgeType.CALLS)
+    )
+
+
+def test_own_commonjs_reads_follow_the_object_reaching_each_place(tmp_path):
+    repo = Repo(tmp_path / "repo")
+    repo.write("package.json", '{"name":"own-commonjs-exports"}')
+    for index in range(8):
+        repo.write(f"other{index}.js", f"export function other{index}() {{ return {index} }}")
+    db = tmp_path / "updated" / "graph.db"
+    for edit, replacement in enumerate(("replacement", "edited")):
+        lines = [
+            "function original() { return 'original' }",
+            "function replacement() { return 'replacement' }",
+            "const edited = () => 'edited';",
+            "try { exports.a() } catch {}",
+            "exports.a = original;",
+            f"module.exports = {{a: {replacement}}};",
+            "exports.a();",
+            "module.exports.a();",
+            "exports = module.exports;",
+            "exports.a();",
+            "exports = {a: original};",
+            "exports.a();",
+            "module.exports.a();",
+            "function shadow(exports) { exports.a(); }",
+            "const detached = exports.a;",
+            "detached();",
+        ]
+        repo.write("lib.js", "\n".join(lines) + "\n")
+        repo.commit(f"install {replacement} on module.exports")
+        args = ["build", "--repo", str(repo.path), "--db", str(db), "--json"]
+        result = CliRunner().invoke(cli, args + (["--incremental"] if edit else []))
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["mode"] == ("incremental" if edit else "full")
+        graph = load_graph(db)
+        relevant = {4, 7, 8, 10, 12, 13, 14, 16}
+        assert {
+            (line, _body(graph, edge.target_id), confidence)
+            for edge in graph.get_edges(edge_type=EdgeType.CALLS)
+            if edge.source_id.removeprefix("frontend/").startswith("lib.js:")
+            for line, _, confidence in sure_places(edge.confidence, places_of(edge.metadata))
+            if line in relevant
+        } == {
+            (7, "lib.js:original:Function", 1.0),
+            (8, f"lib.js:{replacement}:Function", 1.0),
+            (10, f"lib.js:{replacement}:Function", 1.0),
+            (12, "lib.js:original:Function", 1.0),
+            (13, f"lib.js:{replacement}:Function", 1.0),
+            (16, "lib.js:original:Function", 0.8),
+        }
+        if edit:
+            fresh = tmp_path / "fresh" / "graph.db"
+            build(repo.path, fresh, incremental=False)
+            assert not (difference := stored_db_diff(db, fresh)), difference
+
+
+def test_commonjs_this_follows_actual_invocations_including_after_an_edit(tmp_path):
+    repo = Repo(tmp_path / "repo")
+    repo.write("package.json", '{"name":"commonjs-this"}')
+    repo.write(
+        "lib.js",
+        """'use strict';
+function original() { return 1; }
+function viaExports() { return this.a(); }
+function detached() { return this.a(); }
+function borrowed() { return this.a(); }
+function withArrow() {
+    const another = { a: () => 9, run: () => this.a() };
+    return another.run();
+}
+module.exports = { a: original, viaExports, detached, borrowed, withArrow };
+""",
+    )
+    for index in range(8):
+        repo.write(f"other{index}.js", f"export function other{index}() {{ return {index} }}")
+    db = tmp_path / "updated" / "graph.db"
+    for edit, target in enumerate(("second", "third")):
+        repo.write(
+            "use.js",
+            f"""const lib = require('./lib');
+function second() {{ return 2; }}
+function third() {{ return 3; }}
+lib.viaExports();
+const taken = lib.detached;
+try {{ taken() }} catch {{}}
+const other = {{ a: {target} }};
+lib.borrowed.call(other);
+lib.withArrow();
+""",
+        )
+        repo.commit(f"borrow with {target}")
+        args = ["build", "--repo", str(repo.path), "--db", str(db), "--json"]
+        result = CliRunner().invoke(cli, args + (["--incremental"] if edit else []))
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["mode"] == ("incremental" if edit else "full")
+        graph = load_graph(db)
+        assert {
+            (row, _body(graph, edge.target_id), confidence)
+            for edge in graph.get_edges(edge_type=EdgeType.CALLS)
+            if edge.source_id.removeprefix("frontend/").startswith("lib.js:")
+            for row, _, confidence in sure_places(edge.confidence, places_of(edge.metadata))
+            if row in {3, 4, 5, 7}
+        } == {
+            (3, "lib.js:original:Function", 0.8),
+            (5, f"use.js:{target}:Function", 0.8),
+            (7, "lib.js:original:Function", 0.8),
+        }
+        if edit:
+            fresh = tmp_path / "fresh" / "graph.db"
+            build(repo.path, fresh, incremental=False)
+            assert not (difference := stored_db_diff(db, fresh)), difference
+
+
+def test_exported_method_retains_its_library_receiver_when_borrowed(tmp_path):
+    repo = Repo(tmp_path / "repo")
+    repo.write("package.json", '{"name":"commonjs-library-receiver"}')
+    repo.write("lib.js", "module.exports = { a() { return this.b(); }, b() { return 1; } };")
+    for index in range(8):
+        repo.write(f"other{index}.js", f"export function other{index}() {{ return {index} }}")
+    db = tmp_path / "updated" / "graph.db"
+    for step, use in enumerate(("lib.a.call({ b: other });", "void lib;")):
+        repo.write("use.js", "const lib = require('./lib');\nfunction other() { return 2; }\n" + use)
+        repo.commit(f"library receiver case {step}")
+        args = ["build", "--repo", str(repo.path), "--db", str(db), "--json"]
+        result = CliRunner().invoke(cli, args + (["--incremental"] if step else []))
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["mode"] == ("incremental" if step else "full")
+        graph = load_graph(db)
+        calls = graph.get_edges(source_id="lib.js:a:Function", edge_type=EdgeType.CALLS)
+        expected = {"lib.js:b:Function": 0.8}
+        if not step:
+            expected["use.js:other:Function"] = 0.8
+        assert {_body(graph, edge.target_id): edge.confidence for edge in calls} == expected
+        if step:
+            fresh = tmp_path / "fresh" / "graph.db"
+            build(repo.path, fresh, incremental=False)
+            assert not (difference := stored_db_diff(db, fresh)), difference
 
 
 @pytest.mark.parametrize(
@@ -898,22 +1136,66 @@ def test_a_quoted_outer_destructuring_key_preserves_the_getter(tmp_path):
 
 
 @pytest.mark.parametrize("write", ["K ||= Other;", "K ??= Other;", "if (!K) K = Other;", "K = K || Other;"])
-def test_a_surviving_legacy_commonjs_class_keeps_its_caller_confidence(tmp_path, write):
+@pytest.mark.parametrize(
+    "export",
+    [
+        pytest.param("module.exports = { K };", id="literal"),
+        pytest.param("const api = {}; api.K = K; module.exports = api;", id="named"),
+        pytest.param("const api = {}; api['K'] = K; module.exports = api;", id="quoted"),
+        pytest.param("const api = module.exports = {}; api.K = K;", id="shared"),
+    ],
+)
+def test_a_proven_commonjs_class_skips_an_unreachable_guarded_replacement(tmp_path, write, export):
     graph = build_graph(
         tmp_path,
         {
             "package.json": '{"name":"class-options"}',
             "lib.js": "let K = class { go() {} static inspect() {} };\n"
-            f"class Other {{ go() {{}} static inspect() {{}} }}\n{write}\nmodule.exports = {{ K }};",
-            "use.js": "const lib = require('./lib');\nfunction use() { new lib.K().go(); lib.K.inspect(); }",
+            f"class Other {{ go() {{}} static inspect() {{}} }}\n{write}\n{export}",
+            "use.js": """const lib = require('./lib');
+const { K } = require('./lib');
+const Saved = lib.K;
+function use() { new lib.K().go(); lib.K.inspect(); }
+function viaDestructuring() { new K().go(); K.inspect(); }
+function viaSavedName() { new Saved().go(); Saved.inspect(); }
+""",
         },
     )
-    calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id="use.js:use:Function")
-    certainty = {edge.target_id: edge.confidence for edge in calls}
-    assert certainty.get("lib.js:K:Class") == 1.0
-    assert certainty.get("lib.js:K.go:Method") == 0.8
-    assert certainty.get("lib.js:K.inspect:Method") == 1.0
-    assert all(certainty.get(f"lib.js:{name}", 0) <= 0.6 for name in ("Other:Class", "Other.go:Method", "Other.inspect:Method"))
+    expected = {
+        "lib.js:K:Class": 1.0,
+        "lib.js:K.go:Method": 0.8,
+        "lib.js:K.inspect:Method": 1.0,
+    }
+    for function in ("use", "viaDestructuring", "viaSavedName"):
+        calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id=f"use.js:{function}:Function")
+        assert {edge.target_id: edge.confidence for edge in calls} == expected, function
+
+
+def test_editing_a_constructor_guard_keeps_fresh_and_incremental_calls_equal(tmp_path):
+    repo = Repo(tmp_path / "repo")
+    repo.write("package.json", '{"name":"constructor-guard"}')
+    repo.write("use.js", "const { K } = require('./lib'); function use() { return new K().go(); }")
+    for index in range(8):
+        repo.write(f"other{index}.js", f"export function other{index}() {{ return {index} }}")
+    db = tmp_path / "updated" / "graph.db"
+    definition = "let K = class { go() {} };\nclass Other { go() {} }\n"
+    for edit, write in enumerate(("if (process.env.REPLACE) K = Other;", "if (!K) K = Other;")):
+        repo.write("lib.js", definition + write + "\nmodule.exports = { K };")
+        repo.commit(f"constructor choice {edit}")
+        args = ["build", "--repo", str(repo.path), "--db", str(db), "--json"]
+        result = CliRunner().invoke(cli, args + (["--incremental"] if edit else []))
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["mode"] == ("incremental" if edit else "full")
+        graph = load_graph(db)
+        calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id="use.js:use:Function")
+        expected = {"lib.js:K:Class": 1.0, "lib.js:K.go:Method": 0.8}
+        if not edit:
+            expected.update({"lib.js:Other:Class": 0.6, "lib.js:Other.go:Method": 0.6})
+        assert {edge.target_id: edge.confidence for edge in calls} == expected
+        if edit:
+            fresh = tmp_path / "fresh" / "graph.db"
+            build(repo.path, fresh, incremental=False)
+            assert not (difference := stored_db_diff(db, fresh)), difference
 
 
 @pytest.mark.parametrize("binding", ["const { K } = require('./lib');", "const lib = require('./lib'); const K = lib.K;"])

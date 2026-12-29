@@ -1,0 +1,2 @@
+JavaScript calls through local CommonJS exports follow the receiver and property at each read.
+Known invocations add receiver targets to exported methods. Guarded assignments preserve a proven constructor.

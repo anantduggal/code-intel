@@ -52,7 +52,7 @@ from code_intel.constants import (
     EdgeType,
     NodeKind,
 )
-from code_intel.graph import KnowledgeGraph, Place, in_order, nth_base, places_of
+from code_intel.graph import KnowledgeGraph, Place, each_call, in_order, nth_base, places_of
 from code_intel.models import Edge
 from code_intel.models import Node as GraphNode
 from pipeline.api_client_mapper import ASKED_ANEW, OF_REQUESTS, place_requests, put_notes, put_requests
@@ -81,11 +81,13 @@ from pipeline.ts_parser import (
     LATE_VALUE_EXPORT,
     MUTABLE_FUNCTION_AT,
     MUTABLE_FUNCTION_PARAMETERS,
+    NO_COMMONJS_RECEIVER,
     CommonJS,
     _installation_scope,
     _member_path,
     assignment_spine,
     commonjs_exports,
+    commonjs_receiver_source,
     handed_back,
     is_hook_name,
     member_body,
@@ -390,6 +392,7 @@ class Module:
     nested_installation_scopes: set[int] = field(default_factory=set)
     commonjs_members: dict[str, Node] | None = None
     commonjs_object: tuple[Node | None, list[Node], bool] | None = None
+    commonjs_receiver_bodies: dict[str, Node] | None = None
     installed_values: dict[str, Node] = field(default_factory=dict)
     installed_members: dict[tuple[Any, ...], list[str]] | None = None
     installed_value_offsets: dict[int, str | None] = field(default_factory=dict)
@@ -510,6 +513,7 @@ class TsCallTracer:
         self.constants: set[str] = set()
         self.late_exports: set[str] = set()
         self.nodes_by_file: dict[str, list] = defaultdict(list)
+        self.no_commonjs_receiver: set[str] = set()
         self.has_nested_installations = False
         self.prototype_names: set[str] = set()
         self._initializer_shapes: dict[tuple[str, int], set[tuple[int, int]]] = {}
@@ -534,6 +538,8 @@ class TsCallTracer:
                 if (node.metadata or {}).get(LATE_VALUE_EXPORT):
                     self.late_exports.add(node.id)
             self.nodes_by_file[node.file_path].append(node)
+            if node.kind == NodeKind.FILE and (node.metadata or {}).get(NO_COMMONJS_RECEIVER):
+                self.no_commonjs_receiver.add(node.file_path)
             for row in (node.metadata or {}).get(MEMBER_INSTALLATIONS, ()):
                 if len(row) > 5 and row[5]:
                     self.has_nested_installations = True
@@ -1470,6 +1476,40 @@ class TsCallTracer:
         """The value exported whole when all paths give the same expression."""
         return self.commonjs_exports(module).value
 
+    def own_commonjs_read(self, module: Module, place: Node, *, receiver_member: str | None = None) -> Any:
+        """The property a file reads through its own CommonJS loader binding."""
+        root, keys = _member_path(place)
+        name = _text(root)
+        if root.type != "identifier" or not (
+            (name == "exports" and len(keys) == 1) or (name == "module" and len(keys) == 2 and keys[0] == "exports")
+        ) or not keys[-1]:
+            return None
+        if _uses(place) == (True,):
+            return None
+        flow = self.commonjs_exports(module).flow
+        if flow is None or name in flow.shadowed or self.scope_of(module, root) is not None:
+            return None
+        property_name = keys[-1] if receiver_member is None else receiver_member
+        return self.worked_out(
+            ("own_cjs_member", module.path, place.id, receiver_member),
+            lambda: self._own_commonjs_read(module, name, property_name, place, through_receiver=receiver_member is not None),
+        )
+
+    def _own_commonjs_read(self, module: Module, receiver: str, name: str, place: Node, *, through_receiver: bool) -> Any:
+        flow = self.commonjs_exports(module).flow
+        assert flow is not None
+        values = []
+        states = flow.own_member(receiver, name, place, through_receiver=through_receiver)
+        for held in sorted(states, key=lambda value: (value.node.start_byte if value.node else -1, value.how)):
+            if held.how == "whole":
+                present, value = self.copied_commonjs_property(module, held.node, name)
+                values.append(_ABSENT_MEMBER if present is False else value)
+            elif held.how in ("nothing", "loader_object"):
+                values.append(_ABSENT_MEMBER)
+            else:
+                values.extend(self._commonjs_write_values(module, held, name))
+        return _agreed(values) or _UNKNOWN
+
     def required_module(self, module: Module, ref: Any) -> Module | None:
         """The project module read by the local CommonJS loader."""
         if not _is_require(ref) or module.own_require or self.scope_of(module, ref.child_by_field_name("function")) is not None:
@@ -1574,16 +1614,26 @@ class TsCallTracer:
                 if (
                     all(option in (_UNKNOWN, nominal) for option in _options(inferred))
                     and not self._class_binding_changed(declared, include_direct=False)
-                    and self._wraps_exported_binding(module, given, read)
                 ):
-                    return nominal
+                    flow = self.flow(module, read, module.tree.root_node)
+                    reaching = flow.at(given) if flow is not None else None
+                    if inferred == nominal and reaching and len(reaching) == 1:
+                        (held,) = reaching
+                        declaration = (declared.whose or declared).declaration
+                        if (
+                            declaration is not None
+                            and held.how == "declared"
+                            and held.node is not None
+                            and _unwrap(held.node.child_by_field_name("value")) == declaration
+                        ):
+                            return nominal
+                    if reaching and self._wraps_exported_binding(reaching, read):
+                        return nominal
         return self._commonjs_object_value(inferred)
 
-    def _wraps_exported_binding(self, module: Module, read: Node, name: str) -> bool:
+    def _wraps_exported_binding(self, reaching: frozenset[Held], name: str) -> bool:
         """A wrapper that receives the declared class can retain its identity."""
-        flow = self.flow(module, name, module.tree.root_node)
-        reaching = flow.at(read) if flow is not None else None
-        written = [_unwrap(held.node) for held in reaching or () if held.how == "set"]
+        written = [_unwrap(held.node) for held in reaching if held.how == "set"]
         if not written:
             return False
         for expression in written:
@@ -1648,13 +1698,7 @@ class TsCallTracer:
             if held.how == "nothing":
                 continue  # This path supplies no call target.
             before = len(values)
-            if held.how == "set":
-                values.append(self.expression_value(module, node))
-            elif held.how == "computed":
-                values.extend([None, self.expression_value(module, node)])
-            elif held.how == "getter" and node is not None:
-                values.append(_agreed([self.expression_value(module, result) for result in returned_by(node)]))
-            elif held.how == "whole":
+            if held.how == "whole":
                 if (target := self.commonjs_reexport(module, node)) is not None:
                     forwarded = self.commonjs_member_value(target, name)
                     if forwarded != _ABSENT_MEMBER:
@@ -1663,23 +1707,32 @@ class TsCallTracer:
                     present, value = self.commonjs_whole_member(walker, module, node, name)
                     if present is not False:
                         values.append(value)
-            elif held.how == "copy":
-                sources = _arguments(node)[1:]
-                value = None
-                for source in sources:
-                    has, incoming = self.copied_commonjs_property(module, _unwrap(source), name)
-                    if has is True:
-                        value = incoming
-                    elif has is None:
-                        value = _agreed([value, incoming])
-                values.append(value)
             else:
-                values.append(None)
+                values.extend(self._commonjs_write_values(module, held, name))
             during_load |= held not in deferred and len(values) > before
         if deferred and values and not during_load:
             values.append(None)  # The property can first appear after the loader returns.
         values = [value for value in values if value != _ABSENT_MEMBER]
         return _agreed(values) if values else _ABSENT_MEMBER
+
+    def _commonjs_write_values(self, module: Module, held: Held, name: str) -> list[Any]:
+        node = held.node
+        if held.how == "set":
+            return [self.expression_value(module, node)]
+        if held.how == "computed":
+            return [None, self.expression_value(module, node)]
+        if held.how == "getter" and node is not None:
+            return [_agreed([self.expression_value(module, result) for result in returned_by(node)])]
+        if held.how == "copy":
+            value = None
+            for source in _arguments(node)[1:]:
+                has, incoming = self.copied_commonjs_property(module, _unwrap(source), name)
+                if has is True:
+                    value = incoming
+                elif has is None:
+                    value = _agreed([value, incoming])
+            return [value]
+        return [None]
 
     def commonjs_whole_member(self, walker: _Walker, module: Module, node: Node | None, name: str) -> tuple[bool | None, Any]:
         """Property of one whole export, including writes through its original binding."""
@@ -3589,7 +3642,7 @@ class TsCallTracer:
     def variable(self, m: Module, name: str, scope: Any) -> Flow:
         flows, key = self._flows[m.path], (extent(scope), name)
         if key not in flows:
-            flow = flows[key] = Flow(self.marks(m), scope, name, lambda node: self.bound_in(m, node))
+            flow = flows[key] = Flow(self.marks(m), scope, name, lambda node: self.bound_in(m, node), callable_guards=True)
             if bindings := m.mutable_functions.get(name):
                 flow.track_iterated = any(
                     (declaration.start_point.row + 1, declaration.start_point.column) in bindings for declaration in flow.declarations
@@ -4101,6 +4154,7 @@ class TsCallTracer:
             self._through(w)
         added += self._link_module_values()
         added += self._link_assigned_parameters(files is not None)
+        added += self._link_commonjs_receivers(files)
         self._link_constructors(constructors)
         link_given_bases(self.graph, self.bases_given, files)
         for class_id, places in self.own_built.items():
@@ -4124,6 +4178,134 @@ class TsCallTracer:
                     put_notes(node, {key: notes[key].get(path) for key in keys})
         self.sends.finish(files)  # its notes stand behind these, as in a build from nothing
         return added
+
+    def commonjs_receiver_bodies(self, module: Module) -> dict[str, Node]:
+        """Function bodies installed on a JavaScript CommonJS export object."""
+        if module.commonjs_receiver_bodies is None:
+            bodies: dict[str, Node] = {}
+            if not module.has_esm and commonjs_receiver_source(module.source, module.typed):
+                walker = _Walker(self, module)
+                for node in self.nodes_by_file.get(module.path, ()):
+                    metadata = node.metadata or {}
+                    if any(row[2] for row in metadata.get(MEMBER_INSTALLATIONS, ())):
+                        symbol = member_body(node) or node.id
+                        if (definition := self.installed_body(module, symbol)) is not None:
+                            bodies[symbol] = definition
+                members = self.indexed_commonjs_members(module) | self.commonjs_exports(module).members
+                for value in members.values():
+                    if value.type in _FUNCTIONS:
+                        definition = value
+                    elif value.type in _READS and self.scope_of(module, value) is None:
+                        definition = self._decl_node(module, _text(value))
+                    else:
+                        continue
+                    if definition is not None and (symbol := walker.symbol_of(definition)) is not None:
+                        bodies[symbol] = definition
+            module.commonjs_receiver_bodies = bodies
+        return module.commonjs_receiver_bodies
+
+    def _link_commonjs_receivers(self, files: set[str] | None) -> int:
+        """Add receiver targets proved by local calls of exported functions."""
+        calls = self.graph.get_edges(EdgeType.CALLS)
+        sites: dict[str, dict[tuple[int, ...], list[tuple[str, bool]]]] = defaultdict(lambda: defaultdict(list))
+        stale, surviving = [], []
+        for edge in calls:
+            parts = each_call(edge)
+            if files is not None:
+                ordinary = [call for call in parts if not call.metadata.get("commonjs_receiver")]
+                if len(ordinary) != len(parts):
+                    stale.append(edge)
+                    surviving.extend(ordinary)
+            target = self.graph.get_node(edge.target_id)
+            if target is None or target.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or not is_ts(target):
+                continue
+            if target.file_path in self.no_commonjs_receiver:
+                continue
+            body = self._body_of_call(edge.target_id)
+            target_module = self.module(target.file_path)
+            if target_module is None or body not in self.commonjs_receiver_bodies(target_module):
+                continue
+            for call in parts:
+                if call.metadata.get("commonjs_receiver") or call.metadata.get("call_kind") not in ("call", "possible"):
+                    continue
+                if coords := call.metadata.get("call_at"):
+                    sites[edge.source_id.partition(":")[0]][tuple(coords)].append((body, call.confidence > MAY_RUN))
+        if stale:
+            self.graph.remove_edges(stale)
+        for edge in surviving:
+            self.graph.add_edge(edge)
+
+        invocations: dict[str, list[tuple[_Walker, Node | None, Node | None, bool]]] = defaultdict(list)
+        for path, places in sites.items():
+            if (m := self.module(path)) is None:
+                continue
+            walker = _Walker(self, m)
+            for call in walk_syntax(m.tree.root_node, {"call_expression"}, m.tree.language):
+                named = _unwrap(walker.callee(call))
+                if named is None:
+                    continue
+                taken = _taken(named)
+                receiver = taken[0] if taken is not None else None
+                for body, sure in places.get(tuple(walker.place(call, named).get("call_at", ())), ()):
+                    invocations[body].append((walker, named, receiver, sure))
+                if taken is not None and taken[1] in ("call", "apply") and receiver is not None:
+                    argument = next(iter(_arguments(call)), None)
+                    for body, sure in places.get(tuple(walker.place(call, receiver).get("call_at", ())), ()):
+                        invocations[body].append((walker, None, argument, sure))
+
+        additions: dict[tuple[str, tuple[int, ...], str], Edge] = {}
+        for symbol, uses in invocations.items():
+            body = self.graph.get_node(symbol)
+            if body is None or (module := self.module(body.file_path)) is None or module.typed:
+                continue
+            definition = self.commonjs_receiver_bodies(module).get(symbol)
+            if definition is None or (block := definition.child_by_field_name("body")) is None:
+                continue
+            walker = _Walker(self, module)
+            for call in walk_syntax(block, {"call_expression"}, module.tree.language):
+                named = _unwrap(walker.callee(call))
+                taken = _taken(named) if named is not None else None
+                if taken is None or taken[0] is None or taken[0].type != "this" or _whose_this(taken[0])[0] != definition:
+                    continue
+                prop = taken[1]
+                targets: set[str | None] = set()
+                for caller, at, receiver, sure in uses:
+                    value = self.own_commonjs_read(caller.m, at, receiver_member=prop) if at is not None and receiver is not None else None
+                    if value is None and receiver is not None:
+                        value = caller.member_ty(caller.infer_there(receiver), prop)
+                    options = _options(value)
+                    targets.update(_run_by_a_call(option) if option[0] != "function" else option[1] for option in options)
+                    if not sure or not options:
+                        targets.add(None)
+                place = walker.place(call, named)
+                caller_id = walker.symbol_of(_function_around(call)) or symbol
+                certain = len(targets) == 1
+                coords = tuple(place.get("call_at") or ())
+                for target_id in sorted(target for target in targets if target is not None and target != caller_id):
+                    metadata = {
+                        **place, "resolution_tier": "receiver_method", "call_kind": "call" if certain else "possible",
+                        "language": "typescript", "commonjs_receiver": True,
+                    }
+                    key = caller_id, coords, self._body_of_call(target_id)
+                    additions.setdefault(key, Edge(caller_id, target_id, EdgeType.CALLS, confidence=0.8 if certain else MAY_RUN, metadata=metadata))
+        if not additions:
+            return 0
+        owners = {source for source, _, _ in additions}
+        for edge in calls:
+            if edge.source_id not in owners:
+                continue
+            for call in each_call(edge):
+                if not call.metadata.get("commonjs_receiver"):
+                    # The old link also serves callers outside the indexed project.
+                    coords = tuple(call.metadata.get("call_at") or ())
+                    additions.pop((call.source_id, coords, self._body_of_call(call.target_id)), None)
+        for edge in additions.values():
+            self.graph.add_edge(edge)
+        return len(additions)
+
+    def _body_of_call(self, symbol: str) -> str:
+        target = self.graph.get_node(symbol)
+        return (member_body(target) or symbol) if target is not None else symbol
 
     def _link_assigned_parameters(self, incremental: bool) -> int:
         """Resolve `let f = first; function set(g) { f = g }` from the live call sites of `set`."""
@@ -6947,6 +7129,8 @@ class _Walker:
             return instance
         if (taken := _taken(expr)) is not None:
             receiver, prop = taken
+            if (own := self.tr.own_commonjs_read(self.m, expr)) is not None:
+                return own
             ot = self.infer(receiver, depth + 1)
             if ot and ot[0] in ("elem", "map") and t == "subscript_expression":
                 return ot[1]
@@ -7204,7 +7388,10 @@ class _Walker:
             if self.called_on is not None and c is self.called_on[0]:
                 c = self.called_on[1]
             return (_side_of(this), c) if c is not None else None
-        ty = ("obj", (self.m.path, obj.start_byte), self.tr.object_members(self.m, obj))
+        ty = self.tr.worked_out(
+            ("this_members", self.m.path, obj.start_byte),
+            lambda: ("obj", (self.m.path, obj.start_byte), self.tr.object_members(self.m, obj)),
+        )
         ty = self.tr.after_writes(self.m, obj, "this", ty)
         holder = obj.parent
         if holder is None or holder.type != "variable_declarator":
@@ -7510,6 +7697,8 @@ class _Walker:
             return node, tier
         if (taken := _taken(fn)) is not None:
             obj, prop = taken
+            if (own := self.tr.own_commonjs_read(self.m, fn)) is not None:
+                return _run_by_a_call(own), "same_file"
             if obj is not None and obj.type == "super":
                 ot = self.infer(obj)
                 r = self.tr.method_of(ot[1].side(ot[0]), prop) if ot is not None else None
@@ -7911,7 +8100,10 @@ class _Walker:
             found.extend(self.tr.installed(ot, prop, possible_bases=True))
             if ot and ot[0] == "ns":
                 found.extend(ot[1].named_installations.get(prop, ()))
-        if taken is not None and called == fn and self.imported_member_writes(ot, prop):
+        own = self.tr.own_commonjs_read(self.m, called) if taken is not None else None
+        if own is not None:
+            options = _options(own)
+        elif taken is not None and called == fn and self.imported_member_writes(ot, prop):
             options = _options(self.member_ty(ot, prop))
         else:
             options = (
