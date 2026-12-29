@@ -2263,6 +2263,7 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- Large pull request reviews use less memory while the reviewer reads the changes.
 - Incremental builds reuse saved definitions from unchanged Kotlin files.
 - Builds release TypeScript route trees earlier and finish each repository before starting the next in a workspace.
 - The GitHub Action now starts a pull request report from the saved graph of the commit where the branch split from its target, when the cache key matches the installed graph format and build settings.
