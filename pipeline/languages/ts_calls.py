@@ -1916,6 +1916,44 @@ class TsCallTracer:
         assert m is not None
         return m, node_at(m.tree.root_node, place[1])
 
+    def held_functions(self, symbol: str) -> list[tuple[Module, Node | None]]:
+        """The declarations of a function value whose identity is already known by its graph symbol."""
+        node = self.graph.get_node(symbol)
+        if node is None or node.kind != NodeKind.FUNCTION or (module := self.module(node.file_path)) is None:
+            return []
+        if module.decls.get(node.name) == symbol and node.name in module.functions:
+            return self.functions_named(("local", module, node.name))
+        body = self.installed_body(module, symbol)
+        if body is None and module.decls.get(node.name) == symbol:
+            body = self._decl_node(module, node.name)
+        if body is not None:
+            return [(module, body)]
+        if node.start_line is None:
+            return []
+        places = self.worked_out(("held_function_extents", module.path), lambda: self._held_function_extents(module), retain_cycles=False)
+        place = places.get(symbol) if places is not None else None
+        return [self.function_at((module.path, place))] if place is not None else []
+
+    def _held_function_extents(self, module: Module) -> dict[str, Extent | None]:
+        """Index each unambiguous function body once without keeping its syntax node."""
+        rows = {node.id: node.start_line - 1 for node in self.nodes_by_file.get(module.path, ()) if node.kind == NodeKind.FUNCTION and node.start_line}
+        walker = _Walker(self, module)
+        pending = [module.tree.root_node]
+        found: dict[str, Extent | None] = {}
+        while pending:
+            place = pending.pop()
+            pending.extend(place.named_children)
+            body = _unwrap(place.child_by_field_name("value")) if place.type == "variable_declarator" else place
+            if body is None or body.type not in _FUNCTIONS:
+                continue
+            symbol = walker.symbol_of(body)
+            row = rows.get(symbol) if symbol is not None else None
+            if symbol is not None and row is not None and place.start_point.row <= row <= place.end_point.row:
+                at = extent(body)
+                if found.setdefault(symbol, at) != at:
+                    found[symbol] = None
+        return found
+
     def callable_value(self, module: Module, value: Node | None) -> tuple[Module, Node] | None:
         """Follow the written body that a value holds, past aliases and a returned closure."""
         found = self._callable_place(module, value)
@@ -7147,7 +7185,20 @@ class _Walker:
                     return self.tr.return_ty(self.tr.required_value(local), args, self.reading(call))
                 if local[0] == "package":
                     return _then(local, "()")
-                return self.tr.returned([self.function_of(local)], args, read=self.reading(call)) if local[0] == "function" else None
+                if local[0] not in ("function", "held", "one of"):
+                    return None
+                read = self.reading(call)
+                results = []
+                for option in _options(local):
+                    functions: list[tuple[Module, Node | None]]
+                    if option[0] == "function":
+                        functions = [self.function_of(option)]
+                    elif option[0] == "held":
+                        functions = self.tr.held_functions(option[1])
+                    else:
+                        functions = []
+                    results.append(self.tr.returned(functions, args, read=read))
+                return _agreed(results)
             name = _text(fn)
             bound = self.tr.bind_module_name(self.m, name)
             if name in self.m.required and name not in self.m.assigned:
