@@ -149,7 +149,7 @@ def markdown_lines(report: dict[str, Any], loc: Callable[[str, int | None], str]
             signature = signature_note(f) if f.get("comment_joined") else ""
             signature = " " + _cell(signature) if signature else ""
             old = f.get("comment_old_definition")
-            origin = f" · was defined at {where(*old, 'LEFT')}" if old else ""
+            origin = f" · was defined at {where(old[0], old[1], 'LEFT')}" if old else ""
             lines.append(
                 f"| {SEV_ICON[f['severity']]} | **{_cell(f['title'])}** `{f['rule']}` | "
                 f"{where(f['path'], f.get('line'), f.get('side'))}{origin} | {shown}{more}{note}{signature} | {_cell(f.get('suggestion', ''))} |"
