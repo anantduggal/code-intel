@@ -385,7 +385,7 @@ def _mounts(file: PyFile, mount: str, child_kw: str, prefix_kw: str, *, registra
     return out
 
 
-def _written_name(node: Any) -> str | None:
+def _written_name(node: SyntaxNode | None) -> str | None:
     """None for an omitted argument, an empty string for a supplied name that is unknown."""
     return (pyast.string_value(node) or "") if node is not None else None
 

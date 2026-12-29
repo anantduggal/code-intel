@@ -802,3 +802,71 @@ def test_graphs_with_test_client_and_unwrap_links_pass_code_intel_check(tmp_path
         graph = build_python_graph(tmp_path / name, files)
         assert any((e.metadata or {}).get("resolution_tier") == tier for e in graph.get_edges(EdgeType.CALLS)), name
         assert "calls_have_known_tier" not in {v.check for v in check_invariants(graph)}, name
+
+
+@pytest.mark.parametrize(
+    ("second", "option", "relative"),
+    [("second.py", "", "shop.done"), ("tests/test_app.py", "", "shop.done"), ("second.py", ', name="store"', ".done")],
+)
+def test_two_apps_can_name_the_same_flask_view(tmp_path: Path, second: str, option: str, relative: str) -> None:
+    app = "from flask import Flask\nfrom views import bp\napp = Flask(__name__)\napp.register_blueprint(bp{})\n"
+    graph = build_graph(
+        tmp_path,
+        {
+            "factory.py": app.format(""),
+            second: app.format(option),
+            "views.py": """from flask import Blueprint, url_for
+bp = Blueprint("shop", __name__)
+
+@bp.route("/cart")
+def cart():
+    return url_for(".done")
+
+@bp.route("/done")
+def done():
+    return "ok"
+
+def letter():
+    return url_for("shop.cart")
+""",
+        },
+    )
+    assert sorted(
+        (edge.source_id, edge.target_id, edge.metadata["endpoint"], edge.metadata["source_line"])
+        for edge in graph.get_edges(EdgeType.REFERENCES)
+        if edge.metadata and edge.metadata.get("reference_kind") == "flask_url_for"
+    ) == [
+        ("views.py:cart:Function", "views.py:done:Function", relative, 6),
+        ("views.py:letter:Function", "views.py:cart:Function", "shop.cart", 13),
+    ]
+
+
+@pytest.mark.parametrize("other", ["", '@b.route("/done", endpoint="done")\ndef another(): return "other"'])
+def test_each_flask_mount_must_resolve_the_relative_name_to_the_same_view(tmp_path: Path, other: str) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "site.py": f"""from flask import Blueprint, Flask, url_for
+a = Blueprint("a", __name__)
+b = Blueprint("b", __name__)
+
+@a.route("/cart")
+@b.route("/cart")
+def cart():
+    return url_for(".done")
+
+@a.route("/done")
+def done():
+    return "ok"
+
+{other}
+
+app = Flask(__name__)
+app.register_blueprint(a)
+app.register_blueprint(b)
+""",
+        },
+    )
+    assert not any(
+        edge.metadata and edge.metadata.get("reference_kind") == "flask_url_for" for edge in graph.get_edges(EdgeType.REFERENCES)
+    )

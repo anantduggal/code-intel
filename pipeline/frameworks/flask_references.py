@@ -264,18 +264,24 @@ class _FlaskNames:
                 if self.framework_name(fp, scope, ref, line) not in _URL_BUILDERS or (owner := self.ctx.symbol(fp, local)) is None:
                     continue
                 contexts = view_contexts.get(owner.id, ())
-                available = {app for app, _ in contexts} or fallback
                 if endpoint.startswith("."):
-                    if len(contexts) != 1:
+                    # Each mount must resolve in its own app, even when a blueprint has aliases.
+                    resolved = {
+                        (app, space + endpoint): {target for registered, target in names.get(space + endpoint, ()) if registered == app}
+                        for app, space in contexts
+                    }
+                    if any(not space for _, space in contexts) or not all(resolved.values()):
                         continue
-                    _, blueprint = next(iter(contexts))
-                    if not blueprint:
-                        continue
-                    endpoint = blueprint + endpoint
-                candidates = {(app, target) for app, target in names.get(endpoint, ()) if app in available}
+                    candidates = {target for targets in resolved.values() for target in targets}
+                    endpoints = {name for _, name in resolved}
+                    if len(endpoints) == 1:
+                        endpoint = next(iter(endpoints))
+                else:
+                    available = {app for app, _ in contexts} or fallback
+                    candidates = {target for app, target in names.get(endpoint, ()) if app in available}
                 if len(candidates) != 1:
                     continue
-                _, target = next(iter(candidates))
+                target = next(iter(candidates))
                 yield Edge(
                     source_id=owner.id,
                     target_id=target,
