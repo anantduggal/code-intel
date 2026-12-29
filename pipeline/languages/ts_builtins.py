@@ -16,6 +16,12 @@ PROMISES = frozenset({"Promise", "PromiseLike"})
 # Aliases of the library for a type with the members of their first argument, or some of these.
 SAME_MEMBERS = frozenset({"NonNullable", "Omit", "Partial", "Pick", "Readonly", "Required"})
 
+# Members of every ordinary object type, from ``interface Object`` in TypeScript's lib.es5.d.ts.
+OBJECT_MEMBERS = frozenset({
+    "constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString", "toString", "valueOf",
+})  # fmt: skip
+
+
 # The library's types that have the members of the type they are given: ``Readonly<{ id: string }>``.
 SAME_MEMBERS = frozenset({"NonNullable", "Omit", "Partial", "Pick", "Readonly", "Required"})
 

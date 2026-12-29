@@ -21,6 +21,7 @@ from code_intel.review.ts_declarations import Declarations
 from code_intel.review.ts_narrowing import ReceiverChecks, _FilteredItem
 from code_intel.review.ts_types import _is_optional
 from code_intel.review.word_search import lines_with
+from pipeline.languages.ts_builtins import OBJECT_MEMBERS
 from pipeline.languages.ts_calls import (
     _FUNCTIONS,
     _TAKEN_NAMES,
@@ -149,12 +150,25 @@ def _inferred_return(literal: Node) -> bool:
 
 
 def _known_literal_keys(literal: Node) -> frozenset[str] | None:
-    """A spread or a computed key can supply any of the keys the target needs."""
-    for part in literal.named_children:
-        key = part.child_by_field_name("key") or part.child_by_field_name("name") or part
-        if key.type in ("spread_element", "computed_property_name"):
-            return None
-    return frozenset(_keys_of(literal))
+    """Include literal spreads. An unread spread or key can supply any required member."""
+    keys: set[str] = set()
+    pending = [literal]
+    while pending:
+        obj = pending.pop()
+        keys.update(_keys_of(obj))
+        for part in obj.named_children:
+            if part.type == "spread_element":
+                value = next((child for child in part.named_children if child.type != "comment"), None)
+                while value is not None and value.type in _WRAPPED:
+                    value = next((child for child in value.named_children if child.type != "comment"), None)
+                if value is None or value.type != "object":
+                    return None
+                pending.append(value)
+            else:
+                key = part.child_by_field_name("key") or part.child_by_field_name("name") or part
+                if key.type == "computed_property_name":
+                    return None
+    return frozenset(keys)
 
 
 @lru_cache(maxsize=2)
@@ -801,7 +815,7 @@ def _returned_type(tracer: TsCallTracer, info: ClassInfo, keys: frozenset[str]) 
         and all(part.type in ("property_signature", "method_signature", "comment") for part in body.named_children)
         and not _merged_interfaces(tracer, info)
     )
-    return _ReturnedType(required, required - keys, weak)
+    return _ReturnedType(required, required - keys - OBJECT_MEMBERS, weak)
 
 
 def _read_public_members(tracer: TsCallTracer, info: ClassInfo) -> _ContractMembers:

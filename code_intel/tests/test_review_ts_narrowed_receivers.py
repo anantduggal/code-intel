@@ -39,6 +39,48 @@ OBJECT = "export const is = { paid: (o: Order): o is Paid => 'at' in o };\n"
             "export const make: () => Order = () => ({ id: 1, total: 2 });",
             True,
         ),
+        (
+            "id: number; total: number",
+            "id: number; toString(): string",
+            "export const make: () => Order = () => ({ id: 1, total: 2 });",
+            False,
+        ),
+        (
+            "id: number; total: number",
+            "id: number; toString: () => string",
+            "export const make: () => Order = () => ({ id: 1, total: 2 });",
+            False,
+        ),
+        (
+            "id: number; total: number",
+            "id: number; constructor: Function",
+            "export const make: () => Order = () => ({ id: 1, total: 2 });",
+            False,
+        ),
+        (
+            "id: number; total: number",
+            "id: number; amount: number",
+            "export const make: () => Order = () => ({ ...{}, id: 1, total: 2 });",
+            True,
+        ),
+        (
+            "id: number; total: number",
+            "id: number; amount: number",
+            "export const make: () => Order = () => ({ ...({ ...{ amount: 3 } }), id: 1, total: 2 });",
+            False,
+        ),
+        (
+            "id: number; total: number",
+            "id: number; amount: number",
+            "export const make: (also: Order) => Order = (also) => ({ ...also, id: 1, total: 2 });",
+            False,
+        ),
+        (
+            "total?: number; toString?: () => string",
+            "toString?: () => string",
+            "export const make: () => Order = () => ({ total: 2 });",
+            True,
+        ),
         ("total?: number; kept?: string", "kept?: string", "export const make: () => Order = () => ({ total: 1 });", True),
         ("total?: number; kept?: string", "kept?: string", 'export const make: () => Order = () => ({ total: 1, kept: "" });', False),
         (

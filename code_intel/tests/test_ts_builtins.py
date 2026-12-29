@@ -65,6 +65,16 @@ def _first_of_callback(method: Any) -> str | None:
 
 @pytest.mark.skipif(not TYPESCRIPT, reason="needs TS_ORACLE_TYPESCRIPT")
 def test_the_sets_are_what_the_library_declares() -> None:
+    es5 = Path(TYPESCRIPT or "") / "lib/lib.es5.d.ts"
+    root = Parser(TS_LANGUAGE).parse(es5.read_bytes()).root_node
+    obj = next(
+        node for node in root.named_children if node.type == "interface_declaration" and _text(node.child_by_field_name("name")) == "Object"
+    )
+    body = obj.child_by_field_name("body")
+    assert body is not None
+    assert {
+        _text(part.child_by_field_name("name")) for part in body.named_children if part.type in ("method_signature", "property_signature")
+    } == known.OBJECT_MEMBERS
     library = _library()
 
     def methods(interface: str, fits: Any) -> set[str]:
