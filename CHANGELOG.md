@@ -514,6 +514,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust: a build ends also where a crate that you use has modules that hand each other on.** With `opendal`, a trait of your project for one of its types was
+  enough, `impl Named for opendal::services::Azblob`: `code-intel build` did not end, for it followed each way through the crate's `pub use …::*` anew.
 - Calls to handlers created by mapping over a list of TypeScript builders link to the possible handler bodies.
   A function taken from a returned object keeps the types from its defining file.
 - **Rust: an update keeps what the rules of your macros name.** After `code-intel build --incremental` the link from a macro to a constant in its rules was gone
