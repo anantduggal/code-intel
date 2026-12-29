@@ -514,6 +514,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Pull request comments combine checks that identify the same broken occurrence and keep the exact place, signature change, and fix. Distinct calls on the same line are counted separately.
 - Building the same source again gives the same graph, including when several JavaScript names share one function.
 - Reviews report a reverted fix when the original change is reversed at the same place in the code. Reusing the same code elsewhere no longer triggers that finding.
 - Impact and pull-request reports name the exact unchanged lines that a new part of a type breaks: a Rust struct literal without the new field, a Rust `match` on the enum without the new variant, and a Go literal that gives its values by position. This release builds each stored graph whole once more to record those places.
