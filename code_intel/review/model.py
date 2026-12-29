@@ -70,6 +70,9 @@ class Evidence:
     side: str = "RIGHT"  # RIGHT = head (after), LEFT = base (before)
     fact: str = ""  # the graph fact behind it, e.g. "CALLS edge (import_resolved, conf 1.00)"
     in_diff: bool = False
+    column: int | None = None  # character offset, from zero, where the witness has an exact occurrence
+    occurrence_line: int | None = None  # where the occurrence starts when it differs from the source statement's line
+    member: str = ""  # the member of the finding's symbol when the finding groups several fields
 
 
 IN_A_REPORT = 20  # places of one finding: more fill what an agent or a page can take, and the title says how many there are
@@ -113,6 +116,13 @@ class Finding:
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         del d["more"], d["doubtful"]
+        for evidence in d["evidence"]:
+            if evidence["column"] is None:
+                del evidence["column"]
+            if evidence["occurrence_line"] is None:
+                del evidence["occurrence_line"]
+            if not evidence["member"]:
+                del evidence["member"]
         d["id"] = self.id
         d["confidence"] = round(self.confidence, 2)
         return d

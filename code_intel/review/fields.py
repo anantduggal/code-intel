@@ -653,6 +653,7 @@ def _evidence(ctx: Context, change: FieldChange, s: Read) -> Evidence:
         "RIGHT",
         "field use on the class or a variable typed as it" if s.certain else "field use by a distinctive name",
         ctx.in_diff(s.path, s.line),
+        member=change.before.name if s.certain else "",
     )
 
 

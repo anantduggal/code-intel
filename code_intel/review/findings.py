@@ -24,6 +24,7 @@ from typing import Any
 from code_intel.review.model import SCHEMA
 
 SEV_ICON = {"error": "🛑", "warning": "⚠️", "info": "ℹ️"}
+COMMENT_EVIDENCE_LIMIT = 3
 
 
 def attach(
@@ -74,20 +75,19 @@ def attach(
     counts = report.setdefault("counts", {})
     counts["check_errors"] = data["summary"]["by_severity"]["error"]
     counts["check_warnings"] = data["summary"]["by_severity"]["warning"]
-    _mark_covered(report)
     return report
 
 
-def _mark_covered(report: dict[str, Any]) -> None:
-    """Mark the report's ``removed`` entries that a ``removed-still-referenced`` finding already covers.
+def comment_findings(report: dict[str, Any]) -> list[dict[str, Any]]:
+    return [f for f in report.get("findings") or [] if f["severity"] in ("error", "warning")]
 
-    Both find a deleted definition that code still names; the finding has the exact referencing lines (mapped
-    through the diff and re-checked on the head), so the comment shows the finding and skips the duplicate row."""
-    names = {f["symbol"].rsplit(":", 2)[-2].rsplit(".", 1)[-1] for f in report.get("findings", [])
-             if f["rule"] == "removed-still-referenced" and f.get("symbol", "").count(":") >= 2}
-    for x in report.get("removed", []) or []:
-        if x.get("name") in names:
-            x["covered_by_checks"] = True
+
+def signature_note(finding: dict[str, Any]) -> str:
+    facts = finding.get("facts", {})
+    before, after = facts.get("previous_signature"), facts.get("signature")
+    if before and after and before != after:
+        return f"Was `{before}`, now `{after}`."
+    return f"Now `{after}`." if after else ""
 
 
 def failures(report: dict[str, Any], fail_on: tuple[str, ...]) -> list[str]:
@@ -110,30 +110,53 @@ def markdown_lines(report: dict[str, Any], loc: Callable[[str, int | None], str]
 
     Info findings (suspected dead code, notes) stay in the JSON: in a comment they are noise next to a broken call.
     """
-    findings = [f for f in report.get("findings") or [] if f["severity"] in ("error", "warning")]
+    findings = comment_findings(report)
     err = (report.get("checks") or {}).get("error")
-    if not findings and not err:
+    selected = []
+    for f in findings[:limit]:
+        ev = f.get("evidence") or []
+        visible = [e for e in ev[:COMMENT_EVIDENCE_LIMIT] if not e.get("comment_in_caller")]
+        if not ev or visible or len(ev) > COMMENT_EVIDENCE_LIMIT:
+            selected.append((f, ev, visible))
+    if not selected and not err and len(findings) <= limit:
         return []
     lines = ["#### Graph checks", ""]
     if err:
         lines += [f"_The graph checks did not run: {_cell(err)}_", ""]
-    if findings:
+    if selected:
         lines += ["| | finding | where | evidence | fix |", "|---|---|---|---|---|"]
+
         def where(path: str, line: int | None, side: str | None) -> str:
             # links point at the head commit: a base-side line (removed code) is shown, not linked
             return f"`{path}:{line}` (before)" if side == "LEFT" else loc(path, line)
 
-        for f in findings[:limit]:
-            ev = f.get("evidence") or []
+        for f, ev, visible in selected:
             outside = sum(1 for e in ev if not e.get("in_diff"))
-            shown = ", ".join(where(e["path"], e.get("line"), e.get("side")) for e in ev[:3])
-            more = f" +{len(ev) - 3}" if len(ev) > 3 else ""
+            by_reason: dict[str, list[str]] = {}
+            for e in visible:
+                place = (
+                    where(e["path"], e.get("occurrence_line") or e.get("line"), e.get("side"))
+                    + (f" (column {e['column'] + 1})" if e.get("column") is not None else "")
+                    + "".join(
+                        f" in `{_cell(name)}`" + (f" defined at {loc(path, line)}" if (path, line) != (e["path"], e.get("line")) else "")
+                        for name, path, line in e.get("comment_callers", ())
+                    )
+                )
+                by_reason.setdefault(e.get("comment_reason") or "", []).append(place)
+            shown = ", ".join(", ".join(places) + (f" — {_cell(reason)}" if reason else "") for reason, places in by_reason.items())
+            more = f" +{len(ev) - COMMENT_EVIDENCE_LIMIT}" if len(ev) > COMMENT_EVIDENCE_LIMIT else ""
             note = f" ({outside} outside the diff)" if outside else ""
-            lines.append(f"| {SEV_ICON[f['severity']]} | **{_cell(f['title'])}** `{f['rule']}` | "
-                         f"{where(f['path'], f.get('line'), f.get('side'))} | {shown}{more}{note} | {_cell(f.get('suggestion', ''))} |")
-        if len(findings) > limit:
-            lines.append(f"\n…and {len(findings) - limit} more (`code-intel review --json`)")
+            signature = signature_note(f) if f.get("comment_joined") else ""
+            signature = " " + _cell(signature) if signature else ""
+            old = f.get("comment_old_definition")
+            origin = f" · was defined at {where(*old, 'LEFT')}" if old else ""
+            lines.append(
+                f"| {SEV_ICON[f['severity']]} | **{_cell(f['title'])}** `{f['rule']}` | "
+                f"{where(f['path'], f.get('line'), f.get('side'))}{origin} | {shown}{more}{note}{signature} | {_cell(f.get('suggestion', ''))} |"
+            )
         lines.append("")
+    if len(findings) > limit:
+        lines += [f"…and {len(findings) - limit} more (`code-intel review --json`)", ""]
     return lines
 
 
@@ -147,12 +170,18 @@ def text(report: dict[str, Any], limit: int = 15, max_evidence: int = 5) -> str:
     if err:
         return f"Graph checks did not run: {err}\n\n"
     c = (report.get("checks") or {}).get("counts", {})
-    out = [(f"Graph checks: {c.get('error', 0)} error(s), {c.get('warning', 0)} warning(s), {c.get('info', 0)} note(s)"
-            f" — {(report.get('checks') or {}).get('verdict', '')}"), ""]
+    out = [
+        (
+            f"Graph checks: {c.get('error', 0)} error(s), {c.get('warning', 0)} warning(s), {c.get('info', 0)} note(s)"
+            f" — {(report.get('checks') or {}).get('verdict', '')}"
+        ),
+        "",
+    ]
     for f in findings[:limit]:
         where = f"{f['path']}:{f['line']}" if f.get("line") else f["path"]
-        out.append(f"{_TEXT_ICON.get(f['severity'], '?')} {f['severity'].upper():7} {f['rule']:25} {where}"
-                   f"  (confidence {f['confidence']:.2f})")
+        out.append(
+            f"{_TEXT_ICON.get(f['severity'], '?')} {f['severity'].upper():7} {f['rule']:25} {where}  (confidence {f['confidence']:.2f})"
+        )
         out.append(f"    {f['title']}")
         if f.get("message"):
             out.append(f"    {f['message']}")

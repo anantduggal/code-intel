@@ -36,7 +36,7 @@ from code_intel.review.fix_history import check_readds_fixed_code
 from code_intel.review.issues import text_only
 from code_intel.review.latency import together
 from code_intel.review.linemap import Diff, git_diff
-from code_intel.review.model import SEVERITIES, ChangedSymbol, Finding, Report
+from code_intel.review.model import SEVERITIES, ChangedSymbol, Evidence, Finding, Report
 from code_intel.review.read_write_race import check_read_write_race
 from code_intel.review.required_fields import check_required_fields
 from code_intel.review.resident import PreparedSide, index_for
@@ -130,10 +130,13 @@ def _merge(findings: list[Finding]) -> list[Finding]:
         key = (f.rule, f.symbol or f"{f.path}:{f.line}")
         if key in by_key:
             g = by_key[key]
-            seen = {(e.path, e.line) for e in g.evidence}
-            g.evidence.extend(e for e in f.evidence if (e.path, e.line) not in seen)
-            seen = {(e.path, e.line) for e in g.evidence}
-            g.more = list({at: e for e in (*f.more, *g.more) if (at := (e.path, e.line)) not in seen}.values())
+            def at(e: Evidence) -> tuple[str, int | None, str, int | None, str]:
+                return e.path, e.occurrence_line or e.line, e.side, e.column, e.member
+
+            seen = {at(e) for e in g.evidence}
+            g.evidence.extend(e for e in f.evidence if at(e) not in seen)
+            seen = {at(e) for e in g.evidence}
+            g.more = list({at(e): e for e in (*f.more, *g.more) if at(e) not in seen}.values())
             g.confidence = max(g.confidence, f.confidence)
             if _SEV_RANK[f.severity] > _SEV_RANK[g.severity]:
                 g.severity = f.severity

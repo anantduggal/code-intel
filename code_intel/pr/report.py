@@ -42,7 +42,7 @@ from code_intel.cli_graph.queries import (
 )
 from code_intel.db import GraphStore, among
 from code_intel.mcp.formatting import because
-from code_intel.mcp.tools.impact import _TIER_ORDER, _is_test_path
+from code_intel.mcp.tools.impact import _TIER_ORDER, _TIER_WILL_BREAK, _is_test_path
 from code_intel.pr.change_impact import Change, dependents, read_change
 from code_intel.pr.diff import (
     FileDiff,
@@ -195,6 +195,24 @@ def _affected(
         if sid in code and entry["sym"]["via"] != "REMOVED" and TIER_KEYS[entry["tier"]] != "will_break":
             continue
         row = _row(entry, name_of, diffs, edited)
+        if row["tier"] == "will_break" and change.judge is not None:
+            sym = entry["sym"]
+            sites = []
+            for seed, reason in entry["why"].get(_TIER_WILL_BREAK, {}).items():
+                common = {"symbol": seed, "target_name": name_of.get(seed, seed), "path": sym["file_path"], "side": "RIGHT"}
+                occurrences = change.judge.breaking_occurrences(seed, sym)
+                removed = change.removed.users.get(sid, {}).get("removed_at", {}).get(seed, ())
+                sites.extend(
+                    common | {"line": line, "column": None, "rule": "removed-still-referenced", "reason": reason, "where": where}
+                    for line, where in removed
+                )
+                sites.extend(
+                    common | {"line": line, "column": column, "rule": rule, "reason": said.why}
+                    for (line, column, rule), said in occurrences.items()
+                )
+                if not occurrences and not removed:
+                    sites.append(common | {"line": None, "column": None, "reason": reason, "rule": ""})
+            row["broken_occurrences"] = sites
         if "apart" in entry["sym"] and row["tier"] != "will_break":
             importers.append(row)
             continue

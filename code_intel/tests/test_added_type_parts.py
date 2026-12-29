@@ -81,6 +81,10 @@ pub fn edited() -> Order {
         "both": {14},
         "other_order": {17},
     }
+    for row in broken.values():
+        exact = change.judge.breaking_occurrences(seed, row)
+        assert set(exact) == {(line, column, "added-type-part") for line, column in row["called_at"]}
+        assert all("tax" in verdict.why for verdict in exact.values())
 
 
 def test_rust_a_new_variant_only_breaks_matches_that_cannot_cover_it(tmp_path):
