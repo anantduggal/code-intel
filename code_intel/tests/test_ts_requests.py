@@ -1175,3 +1175,26 @@ def test_what_is_found_out_inside_a_file_goes_with_its_walk(tmp_path: Path, monk
     assert [is_asked for is_asked, _ in marks].count(True) == 2  # for itself, and once for the nine
     assert followed.count("make0") == 1
     assert len([edge for edge in graph.get_edges(EdgeType.CALLS) if edge.target_id.endswith("Log.write:Method")]) == 10
+
+
+def test_what_a_block_binds_is_kept_while_its_file_is_walked_and_given_as_a_copy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A walk writes the types that it finds into what it is given."""
+    repo = Repo(tmp_path / "repo")
+    repo.write("web/package.json", json.dumps({"name": "web"}))
+    bodies = {"Only": "{ class Only {} }", "x": "{ let x = 1; function read() { return x } return read }"}
+    repo.write("web/a.ts", "".join(f"export function f{name}() {body}\n" for name, body in bodies.items()))
+    repo.commit("base")
+    tracers: list[TsCallTracer] = []
+    monkeypatch.setattr(TsCallTracer, "let_go", lambda tracer: tracers.append(tracer))
+    _build(repo, tmp_path / "graph.db")
+    tracer = tracers[0]
+    m = next(m for m in tracer.modules.values() if m is not None and m.path.endswith("a.ts"))
+    for name, body in bodies.items():
+        start = m.source.index(body.encode())
+        block = m.tree.root_node.named_descendant_for_byte_range(start, start + len(body))
+        given = tracer.walker(m).block_scope(block)
+        before = given[name]
+        given[name] = ("written by a walk",)
+        assert tracer.walker(m).block_scope(block)[name] == before and tracer._blocks[m.path]
+        tracer._through(m)
+        assert m.path not in tracer._blocks

@@ -465,6 +465,7 @@ class TsCallTracer:
         # What is found out inside a file, by its path: it goes when the file is through, see `_through`
         self._checks: dict[str, dict[tuple[str, ...], list[Check]]] = {}
         self._marks: dict[str, Marks] = {}
+        self._blocks: dict[str, dict[int, tuple[dict[str, Any], dict[str, int]]]] = defaultdict(dict)  # block -> see `_Walker.block_scope`
         self._flows: dict[str, dict[tuple[int, str], Flow]] = defaultdict(dict)
         self._bound: dict[str, dict[tuple[str, int, int], dict[str, int | None]]] = defaultdict(dict)
         self._annotated: dict[tuple[str, int, int, str], Any] = {}  # place of a written type -> the type
@@ -4113,7 +4114,7 @@ class TsCallTracer:
         """A file is walked: what was found out inside it goes, for that of all files together is most of what this step holds. Another file seldom
         asks for it again; what one asks for is found out again, and stays. Only what a variable was found to hold stays from the start: that is
         little, and one who asks for it stands deeper in the calls than its own file did, where it could not be found out again."""
-        for held in (self._checks, self._marks, self._bound):
+        for held in (self._checks, self._marks, self._bound, self._blocks):
             held.pop(m.path, None)
         if found := {key: flow for key, flow in self._flows.pop(m.path, {}).items() if flow.done}:
             self._flows[m.path] = found
@@ -5516,6 +5517,14 @@ class _Walker:
 
     def block_scope(self, block: Any) -> dict[str, Any]:
         """The names a block binds for itself; its functions and classes are known in all of it (hoisting)."""
+        found = self.tr._blocks[self.m.path]
+        if block.id not in found:  # each function inside the block asks again, with a walker of its own
+            found[block.id] = self._names_of_block(block)
+        names, ready_at = found[block.id]
+        return _LocalScope(block, names, ready_at) if ready_at else dict(names)
+
+    def _names_of_block(self, block: Any) -> tuple[dict[str, Any], dict[str, int]]:
+        """What `block_scope` starts from, and the ends of the declarations that a closure may read later."""
         ready_at: dict[str, int] = {}
         scope: dict[str, Any] = dict.fromkeys(_block_names(block, ready_at), _UNKNOWN)
         for c in block.named_children:
@@ -5534,7 +5543,7 @@ class _Walker:
                     scope[name] = ("static", info)
                 elif value.type in _FUNCTIONS:
                     scope[name] = ("function", nid, value)
-        return _LocalScope(block, scope, ready_at) if ready_at else scope
+        return scope, ready_at
 
     def bind(self, name: str, ty: Any) -> None:
         """Give a declared name its type, in the scope that declares it."""

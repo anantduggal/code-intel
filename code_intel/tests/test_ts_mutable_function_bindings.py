@@ -286,6 +286,24 @@ export function use() {
     assert any(line == 12 for _, line in found)
 
 
+def test_a_closure_calls_what_is_declared_after_it_when_another_file_asked_first(tmp_path):
+    """``a.ts`` comes first, and asks what ``make`` gives back."""
+    repo = Repo(tmp_path / "repo")
+    repo.write("package.json", '{"name":"bindings"}')
+    repo.write("a.ts", "import { make } from './b'\nmake().later.go()\n")
+    repo.write(
+        "b.ts",
+        """export class A { go() {} }
+export function make() { const read = () => later.go(); const later = new A(); return { later, read } }
+""",
+    )
+    repo.commit("a closure before what it reads")
+    db = tmp_path / "graph.db"
+    build(repo.path, db, incremental=False)
+    calls = {edge.source_id for edge in load_graph(db).get_edges(edge_type=EdgeType.CALLS) if edge.target_id == "b.ts:A.go:Method"}
+    assert calls == {"a.ts:a.ts:File", "b.ts:make.read:Function"}
+
+
 def test_nested_reads_of_unknown_parameters_do_not_build_flow(tmp_path, monkeypatch):
     repo = Repo(tmp_path / "repo")
     repo.write("package.json", '{"name":"bindings"}')

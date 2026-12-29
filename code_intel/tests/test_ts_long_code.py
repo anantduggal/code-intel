@@ -28,6 +28,11 @@ LONG = {
     "a tuple with an open end": (ROW + "export const a: [A, ...Row[]] = [new A(),", "  {{ id: {i} }},", "]"),
     "a list of names": ("function f() {}\nexport const a = [", "  f,", "]"),
     "functions, each asked for what it gives": (ROW, "export function f{i}() {{ return new A() }}\nf{i}().go()", ""),
+    "functions in a function that call another one": (
+        ROW + "export function f() {\n  function made() { return new A() }",
+        "  function f{i}() {{ return made() }}\n  f{i}().go()",
+        "}",
+    ),
     "a list that is filled": (ROW + "const a = []", "a.push(new A())", "export function f() { a[0].go() }"),
     "a list that is filled with objects": (
         "const a = []",
