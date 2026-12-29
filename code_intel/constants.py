@@ -156,6 +156,8 @@ RUNS = (EdgeType.CALLS, EdgeType.RENDERS, EdgeType.USES_HOOK)
 BUILT = "built"
 #: On a USES_TYPE link: exact line and character column of each resolved struct literal, followed in Rust by fields absent in its builds.
 STRUCT_LITERALS = "struct_literals"
+#: On a USES_TYPE link: Go positional struct literal positions and the field count of the resolved struct.
+GO_POSITIONAL_LITERALS = "go_positional_literals"
 #: On a USES_TYPE link: Rust match positions, a whole-arm catch-all, whether it is in the enum's crate, and variants absent in its builds.
 ENUM_MATCHES = "enum_matches"
 #: On a field of Go: it is a struct or an interface that its struct embeds, ``Cart`` alone, and no field ``Cart Cart`` (Go spec, "Struct types").

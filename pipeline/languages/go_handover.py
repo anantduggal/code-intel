@@ -207,9 +207,12 @@ class Handover:
         self.w.built(t, body, user)
         shape = self.p.underlying(t)
         fields = shape.fields if isinstance(shape, StructOf) else ()
+        elements = _items(body)
+        if isinstance(shape, StructOf) and positional_elements(elements):
+            self.w.positional_struct(t, body, user)
         if not fields and not isinstance(shape, ListOf):
             return
-        for i, element in enumerate(_items(body)):
+        for i, element in enumerate(elements):
             key, value = element.child_by_field_name("key"), element.child_by_field_name("value")
             if key is not None and isinstance(shape, ListOf):
                 self._element(shape.key, key, user)
@@ -309,3 +312,13 @@ class Handover:
 
 def _items(n) -> list:
     return [c for c in n.named_children if c.type != "comment"] if n is not None else []
+
+
+def positional_elements(elements: list) -> bool:
+    return bool(elements) and all(element.type == "literal_element" for element in elements)
+
+
+def positional_count(body) -> int | None:
+    """The number of unnamed values in a nonempty, entirely positional composite literal."""
+    elements = _items(body)
+    return len(elements) if positional_elements(elements) else None

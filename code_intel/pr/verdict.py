@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from code_intel.advanced.graphview import as_view
-from code_intel.constants import ENUM_MATCHES, MEMBER_INSTALLATIONS, STRUCT_LITERALS, EdgeType, NodeKind
+from code_intel.constants import ENUM_MATCHES, GO_POSITIONAL_LITERALS, MEMBER_INSTALLATIONS, STRUCT_LITERALS, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore
 from code_intel.graph import KnowledgeGraph, Place, SurePlace, each_call, places_of, sure_places
 from code_intel.mcp.serving import ServingGraph
@@ -36,7 +36,7 @@ from code_intel.mcp.tools.impact import (
 from code_intel.models import Edge, Node, is_unnamed
 from code_intel.pr.bases import Bases, Built
 from code_intel.pr.property_values import Attributes
-from code_intel.pr.type_parts import missing_rust_fields, rust_variants, syntax_at
+from code_intel.pr.type_parts import go_struct_arity, missing_rust_fields, rust_variants, syntax_at
 from code_intel.review.call_fits import READ, Declared, Given, calls_at, declared, fits, is_no_use, named_at
 from code_intel.review.checks import Context, Index
 from code_intel.review.go_types_same import GoTypes
@@ -65,6 +65,7 @@ from code_intel.review.ts_built import names_a_class
 from code_intel.review.ts_types import Sides, Types
 from pipeline.call_tracer import _is_property, _keeps_what_is_set
 from pipeline.languages import go, java, rust
+from pipeline.languages.go_handover import positional_count
 from pipeline.languages.grammars import syntax_tree
 from pipeline.languages.of_file import is_python, suffix
 from pipeline.source import parse_python
@@ -89,7 +90,7 @@ def _places_that_name(
     at: dict[Link, list[SurePlace]] = {}
     for source, target, via, confidence, metadata in _stored_into(adapter, targets):
         link = Edge(source, target, EdgeType(via), confidence, json.loads(metadata))
-        if via == EdgeType.USES_TYPE and any(key in link.metadata for key in (STRUCT_LITERALS, ENUM_MATCHES)):
+        if via == EdgeType.USES_TYPE and any(key in link.metadata for key in (STRUCT_LITERALS, ENUM_MATCHES, GO_POSITIONAL_LITERALS)):
             type_parts[source, target] = link.metadata
         calls = each_call(link)
         named = [call for call in calls if "by_another" not in call.metadata]
@@ -163,6 +164,7 @@ class Judge:
         self._at: dict[tuple[str, str, str], list[SurePlace]] = {}
         self._type_parts: dict[tuple[str, str], dict[str, Any]] = {}
         self._type_breaks: dict[tuple[str, str], dict[tuple[int, int], str]] = {}
+        self._go_arities: dict[str, int | None] = {}
         self._new_variants: dict[str, list[str]] = {}
         self._handed: dict[str, list[tuple[str, tuple[str, int | None, int | None], str]]] = {}  # by a user: see _handed_by
         self._sources: dict[str, bytes] = {}
@@ -255,6 +257,9 @@ class Judge:
         path = row["file_path"]
         if one is None or one.before is None or not _has_new_type_part(one) or not path:
             return found
+        if suffix(path) in go.SPEC.extensions:
+            found.update(self._broken_go_literals(one, path, self._type_parts[key].get(GO_POSITIONAL_LITERALS, ())))
+            return found
         if (tree := self._tree(path)) is None:
             return found
         rows = self._lines(path)
@@ -294,6 +299,29 @@ class Judge:
             has = rust_variants(new, now.start_line, now.name) if new is not None and now.start_line else None
             self._new_variants[now.id] = [name for name in has if name not in was] if has is not None and was is not None else []
         return self._new_variants[now.id]
+
+    def _broken_go_literals(self, one: TouchedSymbol, path: str, places: Iterable[tuple[int, int, int]]) -> dict[tuple[int, int], str]:
+        if not places or one.before is None or (tree := self._tree(path)) is None:
+            return {}
+        seed, before = one.node.id, one.before
+        if seed not in self._go_arities:
+            old = self._tree(before.file_path, before=True)
+            self._go_arities[seed] = go_struct_arity(old, before.start_line, before.name) if old is not None and before.start_line else None
+        previous = self._go_arities[seed]
+        if previous is None:
+            return {}
+        rows = self._lines(path)
+        found = {}
+        for line, column, arity in places:
+            if arity <= previous or (body := syntax_at(tree, rows, line, column, "literal_value")) is None:
+                continue
+            literal = body.parent if body.parent is not None and body.parent.type == "composite_literal" else body
+            if self._is_new(path, literal.start_point[0] + 1, literal.end_point[0] + 1):
+                continue
+            if positional_count(body) == previous:
+                count = f"{previous} {'value' if previous == 1 else 'values'}"
+                found[line, column] = f"this positional literal gives {count}, and the struct now takes {arity}"
+        return found
 
     def of(self, seed: str, row: Mapping[str, Any]) -> Verdict:
         one = self.touched.get(seed)
@@ -717,7 +745,7 @@ class Judge:
         it cannot read is no matter of the others: who reads a declaration or a call looks whether that one is whole."""
         if (path, before) not in self._trees:
             written = self.bases.as_written(path, before=before)
-            is_read = suffix(written) in READ
+            is_read = suffix(written) in READ | go.SPEC.extensions
             source = (self._read_before(path) if before else self._read(path)) if is_read else b""
             self._trees[path, before] = syntax_tree(written, source, in_part=True) if is_read else None
         return self._trees[path, before]
@@ -1015,6 +1043,8 @@ def _called(call: ast.Call) -> str:
 
 
 def _has_new_type_part(one: TouchedSymbol) -> bool:
+    if suffix(one.node.file_path) in go.SPEC.extensions:
+        return one.before is not None and one.node.kind in (NodeKind.CLASS, NodeKind.TYPE_ALIAS)
     return (
         one.before is not None
         and one.node.kind in (NodeKind.CLASS, NodeKind.ENUM)

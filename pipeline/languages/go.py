@@ -36,7 +36,7 @@ from itertools import count
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, ClassVar
 
-from code_intel.constants import BUILT, EMBEDDED, EdgeType, NodeKind
+from code_intel.constants import BUILT, EMBEDDED, GO_POSITIONAL_LITERALS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, in_order
 from code_intel.models import Edge, Node
 from pipeline import repo_files
@@ -1665,10 +1665,12 @@ class GoPlugin(BaseLanguagePlugin):
             self._made_of[asked] = self._underlying(t, seen_from)
         return self._made_of[asked]
 
-    def _underlying(self, t: GoType | None, seen_from: GoFile | None) -> GoType | None:
+    def _underlying(self, t: GoType | None, seen_from: GoFile | None, *, through: list[TypeRef] | None = None) -> GoType | None:
         seen: set[TypeRef] = set()  # `type A B; type B A` does not compile, but may be on disk
         while isinstance(t, TypeRef) and t not in seen and (info := self._info(t)) is not None and info.underlying is not None:
             seen.add(t)
+            if through is not None:
+                through.append(t)
             t = self._declared_as(t, info, seen_from)
         return t
 
@@ -2262,6 +2264,7 @@ class _CallWalker:
         self.scopes = _Scopes()
         self.used: dict[tuple[str, str], tuple[list[Edge], set[tuple[int, int]]]] = {}  # (user, type) -> the links made, and the places
         self.builds: dict[tuple[str, str], set[tuple[int, int]]] = {}  # (user, type) -> the places where it builds a value of the type
+        self.positional_literals: dict[tuple[str, str], dict[tuple[int, int], tuple[SyntaxNode, int]]] = {}
         self._known: dict[tuple[int, int], tuple[object, _Gives]] = {}  # place of an expression -> the names as they were, and what it gives
         self._of_package: dict[tuple[int, int], tuple[object, tuple[str, str]]] = {}  # the same for `pkg.Name`, see _qualified
         self.handover, self.uses, self.of_a_library = Handover(self), Uses(self), OfALibrary(self)
@@ -2300,6 +2303,10 @@ class _CallWalker:
                     if spec.type in ("type_spec", "type_alias"):
                         self.scopes = _Scopes()
                         self._walk_type(spec)
+        for user, target in sorted(self.positional_literals.keys() - self.used.keys()):
+            positions = self.positional_literals[user, target]
+            for body, _count in (positions[at] for at in sorted(positions)):
+                self._type_edge(user, target, "body", body)
         for key, (links, places) in self.used.items():
             first, *more = in_order(places)
             for link in links:
@@ -2308,6 +2315,8 @@ class _CallWalker:
                     link.metadata["places"] = [first, *more]
                 if key in self.builds:
                     link.metadata[BUILT] = [line for line, _ in sorted(self.builds[key])]
+                if len(links) == 1 and link.confidence == 1.0 and (literals := self.positional_literals.get(key)):
+                    link.metadata[GO_POSITIONAL_LITERALS] = [[*at, literals[at][1]] for at in sorted(literals)]
         self.uses.give()
 
     def _node_at(self, decl) -> str | None:
@@ -2466,6 +2475,23 @@ class _CallWalker:
         target = self.p.type_node(t.pkg, t.name) if isinstance(t, TypeRef) else None
         if target is not None:
             self.builds.setdefault((user, target), set()).add((n.start_point[0] + 1, n.start_point[1]))
+
+    def positional_struct(self, written: GoType | None, body, user: str) -> None:
+        """The declaration that supplies this literal's field order, through aliases and defined types."""
+        chain: list[TypeRef] = []
+        shape = self.p._underlying(written, self.gf, through=chain)
+        if not isinstance(shape, StructOf) or not chain:
+            return
+        target = None
+        for named in chain:
+            if (target := self.p.type_node(named.pkg, named.name)) is None:
+                return
+            choices = self._builds(target, 1.0)
+            if len(choices) != 1 or choices[0][1] != 1.0:
+                return
+        if target is not None and target != user:
+            line, column = self.place(body)
+            self.positional_literals.setdefault((user, target), {})[line, column] = body, len(shape.fields)
 
     def _bind_params(self, decl) -> None:
         """Declare the parameters and named results of a function. They begin with its body (Go spec, "Declarations and

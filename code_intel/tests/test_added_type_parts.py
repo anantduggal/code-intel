@@ -229,6 +229,65 @@ pub fn fallback_when_needed(value: Status) -> u8 {
     }
 
 
+def test_go_only_positional_literals_break_when_the_struct_adds_slots(tmp_path):
+    declared = """package shop
+type Order struct {
+    Total, Rate int
+}
+type Tag struct{}
+type Embedded struct {
+    Value int
+}
+"""
+    users = """package shop
+import "example.invalid/shop/other"
+type Alias = Order
+func Positional() Order { return Order{1, 2} }
+func Keyed() Order { return Alias{Total: 1} }
+func Empty() Order { return Order{} }
+func Unrelated() other.Order { return other.Order{1, 2} }
+func Two() (Order, Order) { return Order{Total: 1}, Alias{1, 2} }
+func Swapped() (Order, Order) { return Alias{1, 2}, Order{Total: 1} }
+func Nested() []Order { return []Order{{1, 2}, {Total: 1}} }
+func ExtraSlot() Embedded { return Embedded{1} }
+type Regional Order
+func Defined() Regional { return Regional{1, 2} }
+"""
+    changed = declared.replace("    Total, Rate int\n", "    Total, Rate int\n    Tax int\n").replace(
+        "    Value int\n", "    Value int\n    Tag\n"
+    )
+    repo, adapter = _changed(
+        tmp_path,
+        {
+            "go.mod": "module example.invalid/shop\n\ngo 1.21\n",
+            "types.go": declared,
+            "users.go": users,
+            "edited.go": "package shop\nfunc Edited() Order { return Order{1, 2} }\n",
+            "other/types.go": "package other\ntype Order struct { Total, Rate int }\n",
+        },
+        {
+            "types.go": changed,
+            "edited.go": "package shop\nfunc Edited() Order { return Order{1, 2, 3} }\n",
+        },
+    )
+    change = read_change(adapter, str(repo), "HEAD~1..HEAD")
+    merged = dependents(adapter, change, 1).merged
+    broken = {entry["sym"]["name"]: entry["sym"] for entry in merged.values() if entry["tier"] == "WILL BREAK"}
+    assert set(broken) == {"Positional", "Two", "Swapped", "Nested", "ExtraSlot", "Defined"}
+    assert change.judge is not None
+    assert {name: row["called_at"] for name, row in broken.items()} == {
+        name: [[line, users.splitlines()[line - 1].index(needle) + offset]]
+        for name, (line, needle, offset) in {
+            "Positional": (4, "Order{", 5),
+            "Two": (8, "Alias{", 5),
+            "Swapped": (9, "Alias{", 5),
+            "Nested": (10, "{{", 1),
+            "ExtraSlot": (11, "Embedded{", 8),
+            "Defined": (13, "Regional{", 8),
+        }.items()
+    }
+
+
 def test_rust_variant_additions_are_distinct_from_payload_fields(tmp_path):
     declared = """pub mod users;
 pub enum Stable {
@@ -286,3 +345,24 @@ fn main() { was_open(WasOpen::Ready); was_exact(IsNowOpen::Ready); }
     )
     merged = dependents(adapter, read_change(adapter, str(repo), "HEAD^..HEAD"), 1).merged
     assert {entry["sym"]["name"] for entry in merged.values() if entry["tier"] == "WILL BREAK"} == {"was_exact"}
+
+
+def test_go_positional_literals_take_the_arity_of_their_build(tmp_path):
+    declared = "package shop\ntype Order struct { A int }\ntype Expands struct { A int }\n"
+    repo, adapter = _changed(
+        tmp_path,
+        {
+            "go.mod": "module example.invalid/shop\n\ngo 1.21\n",
+            "types_linux.go": declared,
+            "types_windows.go": declared,
+            "users_linux.go": "package shop\nfunc SameSlot() Order { return Order{1} }\nfunc NewSlot() Expands { return Expands{1} }\n",
+            "users_windows.go": "package shop\nfunc SameSlot() Order { return Order{1} }\nfunc NewSlot() Expands { return Expands{1} }\n",
+        },
+        {
+            "types_linux.go": "package shop\ntype Order struct { B int }\ntype Expands struct { A int; B int }\n",
+        },
+    )
+    merged = dependents(adapter, read_change(adapter, str(repo), "HEAD^..HEAD"), 1).merged
+    assert {(entry["sym"]["file_path"], entry["sym"]["name"]) for entry in merged.values() if entry["tier"] == "WILL BREAK"} == {
+        ("users_linux.go", "NewSlot"),
+    }

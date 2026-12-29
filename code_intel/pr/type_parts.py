@@ -33,6 +33,21 @@ def missing_rust_fields(literal: Node, added: Collection[str]) -> list[str]:
     return [name for name in added if name.removeprefix("r#") not in given]
 
 
+def go_struct_arity(tree: Tree, line: int, name: str) -> int | None:
+    """Each slot in the old Go struct, including embedded, blank and grouped fields."""
+    definition = _definition(tree, line, name, ("type_spec", "type_alias"))
+    shape = definition.child_by_field_name("type") if definition is not None else None
+    if shape is None or shape.type != "struct_type" or shape.has_error:
+        return None
+    return sum(
+        max(1, len(decl.children_by_field_name("name")))
+        for body in shape.named_children
+        if body.type == "field_declaration_list"
+        for decl in body.named_children
+        if decl.type == "field_declaration"
+    )
+
+
 def rust_variants(tree: Tree, line: int, name: str) -> list[str] | None:
     """The direct Rust enum variants. Fields inside a variant belong to its payload."""
     definition = _definition(tree, line, name, ("enum_item",))
