@@ -106,6 +106,7 @@ class _Route:
 
 @dataclass
 class _FileScan:
+    calls: tsast.Calls = field(default_factory=tsast.Calls)
     objects: set[str] = field(default_factory=set)
     named: dict[str, dict[int, _App]] = field(default_factory=lambda: defaultdict(dict))  # a name -> what binds it, a block, a function or
     # 0 for the file -> what it stands for there: ``const server = app.withTypeProvider<Zod>()``
@@ -177,20 +178,45 @@ class ExpressPlugin(BaseFrameworkPlugin):
         return out
 
     def _scan(self, ctx: FrameworkCtx, fp: str, given: Mapping[int, Any] | None = None, may_mount: bool = False) -> _FileScan:
-        idx = ts_index(ctx)
-        mod = idx.module(fp)
         scan = _FileScan(given=dict(given or {}))
+        try:
+            self._find_objects(ctx, fp, scan)
+            if scan.objects or may_mount:
+                for node in ts_index(ctx).find(fp, {"call_expression"}):
+                    if (call := scan.calls[node]) is not None:
+                        self._read_call(ctx, fp, scan, call)
+            return scan
+        finally:
+            scan.calls.clear()
+
+    def _find_objects(self, ctx: FrameworkCtx, fp: str, scan: _FileScan) -> None:
+        idx = ts_index(ctx)
+        # Partition one source-ordered walk. Optional and required parameters must stay interleaved.
+        parameters: list[tsast.Node] = []
+        groups: dict[str, list[tsast.Node]] = {
+            "variable_declarator": [],
+            "required_parameter": parameters,
+            "optional_parameter": parameters,
+            "assignment_expression": [],
+            "expression_statement": [],
+        }
+        for node in idx.find(fp, set(groups)):
+            groups[node.type].append(node)
+        declarations = groups.pop("variable_declarator")
+        mod = idx.module(fp, declarations=declarations, calls=scan.calls)
         declared = [
             (tsast.txt(name), name, value, _type_name(decl.child_by_field_name("type")))
-            for decl in idx.find(fp, {"variable_declarator"})
+            for decl in declarations
             if (name := decl.child_by_field_name("name")) is not None and name.type == "identifier"
             if (value := decl.child_by_field_name("value")) is not None
         ]
+        del declarations
         params = [
             ident
-            for param in idx.find(fp, {"required_parameter", "optional_parameter"})
+            for param in parameters
             if _type_name(param.child_by_field_name("type")) in _TYPES and (ident := param.child_by_field_name("pattern")) is not None
         ]
+        parameters.clear()
         for _, _, value, kind in declared:
             plugin = tsast.unwrap(value) if kind in _PLUGIN_TYPES else None
             params += _parameters(plugin)[:1] if plugin is not None and plugin.type in _FUNCTIONS else []
@@ -205,7 +231,7 @@ class ExpressPlugin(BaseFrameworkPlugin):
         held: list[tuple[str, Any, Any]] = []  # a name, where it is declared or set, and its value there
         later = [
             (tsast.txt(left), left, node.child_by_field_name("right"), "")
-            for node in idx.find(fp, {"assignment_expression"})
+            for node in groups.pop("assignment_expression")
             if (left := node.child_by_field_name("left")) is not None and left.type == "identifier"
         ]
         for name, at, written, _ in (*declared, *later):
@@ -214,19 +240,12 @@ class ExpressPlugin(BaseFrameworkPlugin):
                 value = value.child_by_field_name("right")
             self._make(ctx, fp, scan, mod, value, name)
             held.append((name, at, value))
-        for statement in idx.find(fp, {"expression_statement"}):
+        del declared, later
+        for statement in groups.pop("expression_statement"):
             for value in statement.named_children[:1]:  # one that no variable holds: ``express().get("/orders", list).listen(80)``
                 self._make(ctx, fp, scan, mod, value)
         if scan.objects:
             self._name_all(ctx, fp, scan, held)
-        if not scan.objects and not may_mount:
-            return scan
-        for node in idx.find(fp, {"call_expression"}):
-            call = tsast.as_call(node)
-            if call is None:
-                continue
-            self._read_call(ctx, fp, scan, call)
-        return scan
 
     @staticmethod
     def _new(scan: _FileScan, name: str) -> _App:
@@ -239,14 +258,14 @@ class ExpressPlugin(BaseFrameworkPlugin):
     def _make(self, ctx: FrameworkCtx, fp: str, scan: _FileScan, mod: tsast.ModuleInfo, value: Any, name: str = "") -> None:
         """Note the object that a value begins with the making of, by the name that is declared for it; one without a name by the call."""
         one, kind = tsast.unwrap(value), None
-        while one is not None and (kind := self._factory(ctx, fp, mod, one)) is None:
-            call = tsast.as_call(one)
-            if call is None or (name and (one.type == "await_expression" or not (_gives_it_back(call) or _sets_a_base(one)))):
+        while one is not None and (kind := self._factory(ctx, fp, mod, scan.calls, one)) is None:
+            call = scan.calls[one]
+            if call is None or (name and (one.type == "await_expression" or not (_gives_it_back(call) or _sets_a_base(scan, one)))):
                 return  # ``const done = await Fastify().register(cors)`` is no app
             one = tsast.unwrap(call.receiver)
         if one is None or one.id in scan.made:
             return
-        app = self._new(scan, name or f"{tsast.txt(cast(tsast.Call, tsast.as_call(one)).callee)}()")  # no variable can have it
+        app = self._new(scan, name or f"{tsast.txt(cast(tsast.Call, scan.calls[one]).callee)}()")  # no variable can have it
         scan.made[one.id] = app
         if kind == "app":
             scan.apps.add(app.name)
@@ -280,22 +299,24 @@ class ExpressPlugin(BaseFrameworkPlugin):
         ]
 
     @staticmethod
-    def _factory(ctx: FrameworkCtx, fp: str, mod: tsast.ModuleInfo, value: Any) -> str | None:
+    def _factory(ctx: FrameworkCtx, fp: str, mod: tsast.ModuleInfo, calls: tsast.Calls, value: Any) -> str | None:
         """ "app" for express() / Fastify() / new Hono(), "router" for express.Router() / Router() / new
         Router() (koa-router); None for anything else. The callee must come from one of the packages."""
-        call = tsast.as_call(value)
+        call = calls[value]
         if call is None:
             return None
         callee = call.callee
         if callee.type == "member_expression":  # express.Router() / require("express").Router()
-            obj, prop = callee.child_by_field_name("object"), tsast.txt(callee.child_by_field_name("property"))
-            spec = tsast._require_of(obj)
+            if tsast.txt(callee.child_by_field_name("property")) != "Router":
+                return None
+            obj = callee.child_by_field_name("object")
+            spec = tsast._require_of(obj, calls)
             if spec is None and obj is not None and obj.type == "identifier":
                 b = mod.bindings.get(tsast.txt(obj))
                 spec = b.module if b is not None and b.imported in ("default", "*") else None
             pkg = ctx.ts_package_of(spec, fp) if spec is not None else None
-            return "router" if pkg in _PACKAGES and prop == "Router" else None
-        spec = tsast._require_of(callee)  # require("express")()
+            return "router" if pkg in _PACKAGES else None
+        spec = tsast._require_of(callee, calls)  # require("express")()
         if spec is not None:
             return "app" if ctx.ts_package_of(spec, fp) in _PACKAGES else None
         if callee.type != "identifier":
@@ -318,8 +339,8 @@ class ExpressPlugin(BaseFrameworkPlugin):
         if one.type == "identifier":
             known = scan.named.get(tsast.txt(one))
             return known.get(_place_of(binder(one, tsast.txt(one), ts_index(ctx).binds(fp)))) if known is not None else None
-        if one.id not in scan.made and _sets_a_base(one):
-            call = cast(tsast.Call, tsast.as_call(one))
+        if one.id not in scan.made and _sets_a_base(scan, one):
+            call = cast(tsast.Call, scan.calls[one])
             before = self._object_of(ctx, fp, scan, call.receiver)
             if before is not None:
                 line = one.start_point[0] + 1
@@ -359,9 +380,9 @@ class ExpressPlugin(BaseFrameworkPlugin):
                 self._fastify_route(ctx, fp, scan, app, held, line)
             return
         if method in _VERBS and call.receiver is not None:  # obj.route("/x").get(h).post(h)
-            base = tsast.as_call(call.receiver)
+            base = scan.calls[call.receiver]
             while base is not None and base.method in _VERBS:
-                base = tsast.as_call(base.receiver)
+                base = scan.calls[base.receiver]
             if base is not None and base.method == "route" and len(base.args) == 1:
                 app = self._object_of(ctx, fp, scan, base.receiver)
                 if app is not None and call.args:
@@ -394,11 +415,11 @@ class ExpressPlugin(BaseFrameworkPlugin):
         prefixes = self._paths(ctx, fp, scan, line, call.args[0]) if has_path else [""]
         given = call.args[1:2] if call.method == "route" else call.args[1:] if has_path else call.args
         for arg in given:
-            inner = tsast.as_call(arg)
+            inner = scan.calls[arg]
             child = inner.receiver if inner is not None and inner.method in ("routes", "middleware") and not inner.args else arg  # koa
             begins = _given_back(scan, child)
-            while _sets_a_base(begins):  # it stands in the routes already: who mounts ``app.basePath("/api")`` mounts all of the app
-                begins = _given_back(scan, cast(tsast.Call, tsast.as_call(begins)).receiver)
+            while _sets_a_base(scan, begins):  # it stands in the routes already: who mounts ``app.basePath("/api")`` mounts all of the app
+                begins = _given_back(scan, cast(tsast.Call, scan.calls[begins]).receiver)
             known = self._object_of(ctx, fp, scan, begins)
             on, mounted = app or _App(_NOBODY), begins if known is None else ("app", known.name) if known.name != _NOBODY else None
             scan.mounts += [(on.name, on.under(prefix), mounted, line) for prefix in prefixes]
@@ -619,7 +640,7 @@ def _given_back(scan: _FileScan, expr: Any) -> Any:
         if one.id in scan.behind:
             one = scan.behind[one.id]
             break
-        call = tsast.as_call(one)
+        call = scan.calls[one]
         if call is None or call.receiver is None or not _gives_it_back(call):
             break
         passed.append(one.id)
@@ -645,9 +666,9 @@ def _place_of(around: Any) -> int:
     return around.id if around is not None else 0
 
 
-def _sets_a_base(expr: Any) -> bool:
+def _sets_a_base(scan: _FileScan, expr: Any) -> bool:
     """Hono's ``app.basePath("/api")``: the same app, with a path before each route that is set on it: https://hono.dev/docs/api/routing#base-path"""
-    call = tsast.as_call(expr) if expr is not None and expr.type == "call_expression" else None
+    call = scan.calls[expr] if expr is not None and expr.type == "call_expression" else None
     return call is not None and call.method == "basePath" and len(call.args) == 1 and call.receiver is not None
 
 

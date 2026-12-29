@@ -160,7 +160,7 @@ def test_a_file_that_hands_on_what_others_export(tmp_path: Path, code: str) -> N
 
 def test_files_that_hand_on_to_each_other_are_each_asked_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     asked, module = list[str](), TsIndex.module
-    monkeypatch.setattr(TsIndex, "module", lambda self, path: asked.append(path) or module(self, path))
+    monkeypatch.setattr(TsIndex, "module", lambda self, path, **kw: asked.append(path) or module(self, path, **kw))
     circle = {f"b{n}_ts": "".join(f"export * from './b{other}'\n" for other in range(8) if other != n) for n in range(8)}
     code = "import { API, GONE } from './b7'\napp.get(`${API}/orders`, list)\napp.get(`${GONE}/x`, list)"
     assert _of(tmp_path, EXPRESS + code, **circle | {"b0_ts": circle["b0_ts"] + "export const API = '/api'\n"}) == {*ROUTE, "GET /x?"}

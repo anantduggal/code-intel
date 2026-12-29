@@ -27,10 +27,10 @@ from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.graph_diff import load_graph
 from code_intel.tests.differential import Repo, build, load, stored_db_diff
-from pipeline import file_state
+from pipeline import file_state, ts_parser
 from pipeline.frameworks import context, routes, ts_nest_apps, ts_next, tsast
 from pipeline.frameworks.context import FrameworkCtx
-from pipeline.frameworks.ts_express import ExpressPlugin
+from pipeline.frameworks.ts_express import ExpressPlugin, _FileScan
 from pipeline.frameworks.ts_next import NextPlugin
 from pipeline.frameworks.tsindex import TsIndex
 
@@ -592,6 +592,118 @@ def test_nest_enum_paths_prefix_exclusions_and_unreadable_paths(tmp_path: Path) 
         ("GET", "/status"),  # controller path unreadable: method path only, flagged
     }  # @Get(computedPath()) has no readable path: no route
     assert _meta(graph, "endpoint:GET:/status")["prefix_dynamic"] is True
+
+
+@pytest.mark.parametrize("check", ["queries", "calls", "missing_kind"])
+def test_one_search_and_one_read_of_each_call_per_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, check: str) -> None:
+    path = "routes.ts"
+    (tmp_path / path).write_text(
+        'const express = require("express"); const app = express();\n'
+        'app.use(guard).get("/orders", /* first */ list);\n'
+        'function add(x: Router, y?: Router) { y.post("/next", send); }\n'
+    )
+    ctx = FrameworkCtx(KnowledgeGraph(), [("", tmp_path)])
+    find, decode = TsIndex.find, tsast.as_call
+    queries = []
+    calls = []
+
+    def searched(self: TsIndex, fp: str, types: set[str] | frozenset[str]) -> list[tsast.Node]:
+        if types != {"call_expression"}:
+            queries.append(types)
+        return find(self, fp, types)
+
+    def decoded(node: tsast.Node | None) -> tsast.Call | None:
+        if node is not None and node.type == "call_expression":
+            calls.append(node)
+        return decode(node)
+
+    monkeypatch.setattr(TsIndex, "find", searched)
+    monkeypatch.setattr(tsast, "as_call", decoded)
+    if check == "missing_kind":
+        # A grammar without one of the requested kinds must still yield the others.
+        query = tsast._type_query
+        monkeypatch.setattr(tsast, "_type_query", lambda lang, kinds: query(lang, kinds | {"no_such_kind"}))
+    for _ in range(2):
+        scan = ExpressPlugin()._scan(ctx, path)
+        assert not scan.calls
+        assert {r.path for routes_of_app in scan.routes.values() for r in routes_of_app} == {"/orders", "/next"}
+        if check == "queries":
+            assert queries == [
+                {"variable_declarator", "required_parameter", "optional_parameter", "assignment_expression", "expression_statement"}
+            ]
+        else:
+            assert len(calls) == len(set(calls)) == 5
+        queries.clear()
+        calls.clear()
+
+
+def test_a_scan_keeps_misses_and_distinguishes_nodes_at_the_same_position(monkeypatch: pytest.MonkeyPatch) -> None:
+    first, second, miss = [
+        ts_parser.parse_file("app.ts", source).tree.root_node.named_children[0].named_children[0] for source in (b"f(a)", b"g(b)", b"text")
+    ]
+    calls = tsast.Calls()
+    a, b = calls[first], calls[second]
+    assert a and b and a.name == "f" and b.name == "g"
+    assert [tsast.txt(arg) for arg in a.args] == ["a"]
+    assert calls[miss] is None
+    monkeypatch.setattr(tsast, "as_call", lambda _: pytest.fail("read again"))
+    assert calls[first] is a and calls[second] is b and calls[miss] is None
+
+
+def test_a_scan_frees_calls_on_early_return_and_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "routes.ts"
+    (tmp_path / path).write_text("const other = factory();")
+    ctx = FrameworkCtx(KnowledgeGraph(), [("", tmp_path)])
+    plugin = ExpressPlugin()
+    before = plugin._scan(ctx, path)
+    assert not before.objects and not before.calls
+    retained: list[tsast.Calls] = []
+
+    def stop(_ctx: FrameworkCtx, _fp: str, scan: _FileScan, _call: tsast.Call) -> None:
+        assert scan.calls
+        retained.append(scan.calls)
+        raise RuntimeError("stop inside scan")
+
+    monkeypatch.setattr(plugin, "_read_call", stop)
+    with pytest.raises(RuntimeError, match="stop inside scan"):
+        plugin._scan(ctx, path, may_mount=True)
+    assert retained == [{}] and retained[0] is not before.calls
+
+
+def test_a_late_installer_rescans_the_same_file_with_its_parameter(tmp_path: Path) -> None:
+    path = "install.js"
+    (tmp_path / path).write_text('function install(app) { app.get("/orders", list); }')
+    ctx = FrameworkCtx(KnowledgeGraph(), [("", tmp_path)])
+    plugin = ExpressPlugin()
+    first = plugin._scan(ctx, path)
+    tree = ctx.tree(path, "typescript")
+    assert tree is not None
+    param = next(tsast.walk(tree.root_node, {"required_parameter"})).child_by_field_name("pattern")
+    assert param is not None
+    second = plugin._scan(ctx, path, {param.start_byte: param})
+    assert not first.objects and not first.calls and not second.calls and first.calls is not second.calls
+    assert [r.path for r in second.routes["app"]] == ["/orders"]
+
+
+@pytest.mark.parametrize(
+    "factory",
+    ['const app = require("express")()', 'const app = require("fastify")()', 'import { Hono } from "hono"; const app = new Hono()'],
+)
+def test_a_route_edit_agrees_with_a_whole_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, factory: str) -> None:
+    monkeypatch.setattr(file_state, "CLOCK_TICK_NS", 0)
+    repo = Repo(tmp_path / "repo")
+    db, fresh = tmp_path / "db" / "graph.db", tmp_path / "fresh" / "graph.db"
+    for n in range(8):
+        repo.write(f"src/other{n}.ts", f"export const n = {n};\n")
+    for i, path in enumerate(("/orders", "/invoices")):
+        repo.write("src/app.ts", f'{factory};\nfunction list() {{}}\napp.get("{path}", list);\n')
+        repo.commit(path)
+        message = build(repo.path, db, incremental=bool(i))
+        if i:
+            assert "Incremental build complete" in message
+        assert set(_routes(load(db))) == {("GET", path)}
+    build(repo.path, fresh, incremental=False)
+    _same_store(db, fresh)
 
 
 def test_a_build_looks_for_express_routes_in_a_file_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

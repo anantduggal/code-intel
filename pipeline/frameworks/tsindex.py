@@ -49,11 +49,13 @@ class TsIndex:
             return []
         return list(tsast.walk(tree.root_node, types, getattr(tree, "language", None)))
 
-    def module(self, file_path: str) -> tsast.ModuleInfo:
+    def module(self, file_path: str, *, declarations: list[tsast.Node] | None = None, calls: tsast.Calls | None = None) -> tsast.ModuleInfo:
         if file_path not in self._modules:
             tree = self.ctx.tree(file_path, LANG)
             self._modules[file_path] = (
-                tsast.module_info(tree.root_node, getattr(tree, "language", None)) if tree is not None else tsast.ModuleInfo()
+                tsast.module_info(tree.root_node, getattr(tree, "language", None), declarations=declarations, calls=calls)
+                if tree is not None
+                else tsast.ModuleInfo()
             )
         return self._modules[file_path]
 
