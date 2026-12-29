@@ -98,7 +98,7 @@ from pipeline.ts_scopes import CLASSES as _CLASSES
 from pipeline.ts_scopes import DECLARATIONS as _DECLARATIONS
 from pipeline.ts_scopes import FUNCTIONS as _FUNCTIONS
 from pipeline.ts_scopes import NO_CALLS as _NO_CALLS
-from pipeline.ts_scopes import array_binding_value, block_function_binding, member_key, names_bound_by
+from pipeline.ts_scopes import Extent, array_binding_value, block_function_binding, extent, member_key, names_bound_by, node_at
 from pipeline.ts_scopes import block_names as _block_names
 from pipeline.ts_scopes import parameters as _all_parameters
 from pipeline.ts_scopes import pattern_names as _pattern_names
@@ -1910,13 +1910,24 @@ class TsCallTracer:
             return self.installed(ty[3], name, possible_bases=True)
         return list(dict.fromkeys((*on_instances, *inherited)))
 
+    def function_at(self, place: tuple[str, Extent]) -> tuple[Module, Node]:
+        """The function at a place that a type names, with the file that it is written in: that was read when the type was made."""
+        m = self.module(place[0])
+        assert m is not None
+        return m, node_at(m.tree.root_node, place[1])
+
     def callable_value(self, module: Module, value: Node | None) -> tuple[Module, Node] | None:
         """Follow the written body that a value holds, past aliases and a returned closure."""
+        found = self._callable_place(module, value)
+        return self.function_at(found) if found is not None else None
+
+    def _callable_place(self, module: Module, value: Node | None) -> tuple[str, Extent] | None:
+        """The same, as it is kept: by its place."""
         value = _unwrap(value)
         if value is None:
             return None
         if value.type in _FUNCTIONS:
-            return (module, value) if value.child_by_field_name("body") is not None else None
+            return (module.path, extent(value)) if value.child_by_field_name("body") is not None else None
         if value.type not in ("identifier", "call_expression"):
             return None
         return self.worked_out(
@@ -1925,7 +1936,7 @@ class TsCallTracer:
             retain_cycles=False,
         )
 
-    def _callable_value(self, module: Module, value: Node) -> tuple[Module, Node] | None:
+    def _callable_value(self, module: Module, value: Node) -> tuple[str, Extent] | None:
         if value.type == "call_expression":
             called = self.callable_value(module, value.child_by_field_name("function"))
             if called is None:
@@ -1933,7 +1944,7 @@ class TsCallTracer:
             source, function = called
             if not _arguments(value) and (body := _unwrap(function.child_by_field_name("body"))) is not None:
                 if body.type == "ternary_expression" and self.parameter_slot(source, function, body.child_by_field_name("condition")) == 0:
-                    return self.callable_value(source, body.child_by_field_name("alternative"))
+                    return self._callable_place(source, body.child_by_field_name("alternative"))
             return self.worked_out(
                 ("returned_callable", source.path, function.start_byte),
                 lambda: self._returned_callable(source, function),
@@ -1944,7 +1955,7 @@ class TsCallTracer:
             if walker is None:
                 walker = self._callable_walkers[module.path] = _Walker(self, module)
             held = walker.standing_at(value, lambda: walker.here(value))
-            return (module, held[2]) if held is not None and held[0] == "function" else None
+            return held[2] if held is not None and held[0] == "function" else None
         binding = self.bind_module_name(module, _text(value))
         if binding is None or binding[0] != "local":
             return None
@@ -1952,14 +1963,14 @@ class TsCallTracer:
         if name in at.assigned:
             return None
         if (given := at.variables.get(name, (None, None))[1]) is not None:
-            return self.callable_value(at, given)
+            return self._callable_place(at, given)
         bodies = [body for body in at.functions.get(name, ()) if body.child_by_field_name("body") is not None]
-        return (at, bodies[0]) if len(bodies) == 1 else None
+        return (at.path, extent(bodies[0])) if len(bodies) == 1 else None
 
-    def _returned_callable(self, module: Module, function: Node) -> tuple[Module, Node] | None:
+    def _returned_callable(self, module: Module, function: Node) -> tuple[str, Extent] | None:
         values = iter(self.results(module, function))
-        first = self.callable_value(module, next(values, None))
-        return first if first is not None and all(self.callable_value(module, value) == first for value in values) else None
+        first = self._callable_place(module, next(values, None))
+        return first if first is not None and all(self._callable_place(module, value) == first for value in values) else None
 
     def parameter_slot(self, module: Module, function: Node, ref: Node | None) -> int | None:
         ref = _unwrap(ref)
@@ -5542,8 +5553,16 @@ class _Walker:
                 if value.type in _CLASSES and (info := self.tr.class_info(self.m, value)) is not None:
                     scope[name] = ("static", info)
                 elif value.type in _FUNCTIONS:
-                    scope[name] = ("function", nid, value)
+                    scope[name] = self.type_of_function(nid, value)
         return scope, ready_at
+
+    def type_of_function(self, symbol: str, function: Any) -> tuple[str, str, tuple[str, Extent]]:
+        """The type of a name for a function inside another one: with where it stands, and not with its node, for a type outlives the tree."""
+        return "function", symbol, (self.m.path, extent(function))
+
+    def function_of(self, ty: Any) -> tuple[Module, Node]:
+        """The function of such a type and its file, for an object or a list can bring it from another one."""
+        return self.tr.function_at(ty[2])
 
     def bind(self, name: str, ty: Any) -> None:
         """Give a declared name its type, in the scope that declares it."""
@@ -5559,7 +5578,7 @@ class _Walker:
         function = _unwrap(value)
         if name.type == "identifier" and function is not None and function.type in _FUNCTIONS:
             if (held := self.symbol_of(function)) is not None:
-                return {_text(name): ("function", held, function)}
+                return {_text(name): self.type_of_function(held, function)}
         ty = self.tr.ty_from_annotation(self.m, ann) if ann is not None else None
         declared = ty  # of ``A | B``, the value says which one it is
         if _may_be_several(ty) and value is not None:
@@ -6159,7 +6178,7 @@ class _Walker:
         if node.type == "class":
             return {name: ("static", info) if info is not None else _UNKNOWN}
         held = self.symbol_of(node)
-        return {name: ("function", held, node) if held is not None else _UNKNOWN}
+        return {name: self.type_of_function(held, node) if held is not None else _UNKNOWN}
 
     def parameter_scope(self, node: Any) -> dict[str, Any]:
         """The names a function binds, with the types of its parameters: written, given by the call around it, or expected of it."""
@@ -6544,7 +6563,7 @@ class _Walker:
         if fn.type == "identifier":
             local = self.here(fn)
             if local is not None:
-                return [(self.m, local[2])] if local[0] == "function" else []
+                return [self.function_of(local)] if local[0] == "function" else []
             return self.tr.functions_named(self.tr.bind_module_name(self.m, _text(fn)))
         if (taken := _taken(fn)) is None:
             return []
@@ -6690,7 +6709,7 @@ class _Walker:
             return None
         t = expr.type
         if t in _FUNCTIONS and (assigned := self.m.assigned_functions.get((expr.start_point.row + 1, expr.start_point.column))) is not None:
-            return ("function", assigned, expr)
+            return self.type_of_function(assigned, expr)
         if t in ("as_expression", "type_assertion"):
             value, cast = _cast(expr)
             return self.infer(value, depth + 1) if cast is None else self.tr.ty_from_annotation(self.m, cast)
@@ -7128,7 +7147,7 @@ class _Walker:
                     return self.tr.return_ty(self.tr.required_value(local), args, self.reading(call))
                 if local[0] == "package":
                     return _then(local, "()")
-                return self.tr.returned([(self.m, local[2])], args, read=self.reading(call)) if local[0] == "function" else None
+                return self.tr.returned([self.function_of(local)], args, read=self.reading(call)) if local[0] == "function" else None
             name = _text(fn)
             bound = self.tr.bind_module_name(self.m, name)
             if name in self.m.required and name not in self.m.assigned:
