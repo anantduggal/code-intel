@@ -30,6 +30,7 @@ from typing import Any
 API = "https://api.github.com"
 SECONDS = "test-seconds"  # the artifact that a whole run leaves for the next ones
 TESTS = Path("code_intel/tests")
+TEST_PATTERNS = ("test_*.py", "*_test.py")
 OWNER_TIMINGS = Path(".github/scripts/owner-test-centiseconds.json")
 WORKERS = 4  # of one machine: a public repository's runner has four cores, and pytest starts one worker for each
 
@@ -38,7 +39,7 @@ Get = Callable[[str], bytes]
 
 def files_of(root: Path) -> list[str]:
     """Every test file of the repository, by the two patterns that pytest has of its own (its setting python_files)."""
-    return sorted({p.relative_to(root).as_posix() for pattern in ("test_*.py", "*_test.py") for p in (root / TESTS).rglob(pattern)})
+    return sorted({p.relative_to(root).as_posix() for pattern in TEST_PATTERNS for p in (root / TESTS).rglob(pattern)})
 
 
 def weights(files: Iterable[str], seconds: Mapping[str, float], size: Callable[[str], int]) -> dict[str, float]:
@@ -64,7 +65,8 @@ def divide(weight: Mapping[str, float], parts: int) -> list[list[str]]:
 def _owner_assignment(root: Path, parts: int) -> tuple[list[list[str]], str]:
     """Each job sees the same snapshot in its checkout, including when only one part runs again."""
     snapshot = (root / OWNER_TIMINGS).read_bytes()
-    centiseconds: dict[str, int] = json.loads(snapshot)
+    data = json.loads(snapshot)
+    centiseconds: dict[str, int] = data.get("centiseconds", data) if isinstance(data, dict) else data
     if not isinstance(centiseconds, dict) or any(type(value) is not int or value <= 0 for value in centiseconds.values()):
         raise ValueError(f"{OWNER_TIMINGS} must map file paths to positive integer centiseconds")
     weight = weights(files_of(root), centiseconds, lambda f: (root / f).stat().st_size)
