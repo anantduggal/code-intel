@@ -108,6 +108,8 @@ class RepoReads:
     folders: dict[tuple[str, str], str] = field(default_factory=dict)
     # Folders by the Rust file or macro that asked, and whose calls this update took over.
     rust_folders: dict[str, list[str]] = field(default_factory=dict)
+    # None until a Rust pass can account for every retained lock lookup, including misses.
+    rust_locks: dict[str, list[str]] | None = None
     rust_kept: set[str] = field(default_factory=set)
     root: Path | None = None  # of the repository that is built; None where there are several
     unparsed: set[Path] = field(default_factory=set)  # the Python files that have a syntax error
@@ -146,6 +148,8 @@ class RepoReads:
         answers = {f"{_FOLDERS}{project}": {"in": sorted(folders)} for project, folders in self.python_folders.items()}
         if self.rust_folders:
             answers["rust_folders"] = self.rust_folders
+        if self.rust_locks is not None:
+            answers["rust_locks"] = self.rust_locks
         if self.python_names is not None:
             answers[_NAMES] = {"in": sorted(self.python_names)}
         languages = {f"{_LANGUAGES}{language}": notes.to_json() for language, notes in self.languages.items()}
@@ -192,6 +196,7 @@ class RepoReads:
             languages,
             folders=folders,
             rust_folders={key: list(paths) for key, paths in stored.get("rust_folders", {}).items()},
+            rust_locks={key: list(rows) for key, rows in stored["rust_locks"].items()} if "rust_locks" in stored else None,
             python_tests=tests,
             routes=routes,
             answers=answers,
@@ -204,6 +209,7 @@ class RepoReads:
             kept,
             folders=self.folders,
             rust_folders=self.rust_folders,
+            rust_locks=self.rust_locks,
             python_tests=self.python_tests,
             routes=self.routes,
         )
@@ -245,8 +251,17 @@ class RepoReads:
 
     def merge(self, other: RepoReads) -> RepoReads:
         """These notes, and what ``other`` looked for."""
+
         # Rust can keep calls without looking up their installed crates again.
-        retained = {key: paths for key, paths in other.rust_folders.items() if key in self.rust_kept}
+        def kept(rows: dict[str, list[str]]) -> dict[str, list[str]]:
+            return {key: paths for key, paths in rows.items() if key in self.rust_kept}
+
+        retained = kept(other.rust_folders)
+        locks = other.rust_locks
+        if "rust" in self.languages:
+            locks = None if self.rust_kept and locks is None else self.rust_locks
+            if locks is not None and other.rust_locks:
+                locks = kept(other.rust_locks) | locks
         watched = {("rust", path) for paths in retained.values() for path in paths}
         return replace(
             self,
@@ -264,6 +279,7 @@ class RepoReads:
             states={**other.states, **self.states},
             folders={each: state for each, state in other.folders.items() if each[0] not in self.languages or each in watched}
             | self.folders,
+            rust_locks=locks,
             rust_folders=retained | self.rust_folders if "rust" in self.languages else other.rust_folders,
             python_tests={**other.python_tests, **self.python_tests},
             # a stage that ran has asked again all that it needs
@@ -535,11 +551,22 @@ def says_the_same(reads: RepoReads, name: str, data: bytes, names: Callable[[str
     )
 
 
-def same_for_update(reads: RepoReads, language: str, path: str, question: Callable[[str], object], context: object, data: bytes) -> bool:
+def same_for_update(
+    reads: RepoReads,
+    language: str,
+    path: str,
+    question: Callable[[str], R],
+    context: object,
+    data: bytes,
+    equivalent: Callable[[R], bool] | None = None,
+) -> bool:
     """A second question or a read of the whole text would need checking too."""
     asked = reads.answers.get(path, {}).get(_LANGUAGES + language, {})
     key = _question(None, question, (_digest(context),))
-    return key in asked and len(asked) == 1 and asked[key] == _digest(question(_decoded(data)))
+    if key not in asked or len(asked) != 1:
+        return False
+    answer = question(_decoded(data))
+    return asked[key] == _digest(answer) or (equivalent is not None and equivalent(answer))
 
 
 def _is_answered(question: str, digest: str, data: bytes, names: Callable[[str], frozenset[str]]) -> bool:
@@ -660,6 +687,7 @@ def look_for_module(path: str) -> None:
 _THERE, _MISSING = "there", "missing"
 
 
+LOCK_READ = "Cargo.lock read"
 FOLDER_READ = "folder read"
 CARGO = "cargo://"  # a lookup, distinct from any normalized filesystem path
 

@@ -310,14 +310,18 @@ def test_a_type_that_another_package_of_the_workspace_hands_on(tmp_path: Path, m
         assert _ours(tmp_path / name, files) == sure
 
 
+def _shop_using_wire(registry: Path) -> str:
+    _put(registry / "wire-1.2.0")
+    (registry / "shop-3.0.0/src").mkdir(parents=True)
+    (registry / "shop-3.0.0/Cargo.toml").write_text('[package]\nname = "shop"\nversion = "3.0.0"\n[dependencies]\nwire = "1"\n')
+    return f'[[package]]\nname = "shop"\nversion = "3.0.0"\nsource = "{REGISTRY}"\ndependencies = ["wire 1.2.0"]\n'
+
+
 def test_a_type_that_a_crate_has_from_another(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """`shop::Sock` is wire's, in the version that shop gets."""
     monkeypatch.setenv("CARGO_HOME", str(tmp_path / "home"))
     registry = tmp_path / "home/registry/src/index.crates.io-1949cf8c6b5b557f"
-    _put(registry / "wire-1.2.0")
-    (registry / "shop-3.0.0/src").mkdir(parents=True)
-    (registry / "shop-3.0.0/Cargo.toml").write_text('[package]\nname = "shop"\nversion = "3.0.0"\n[dependencies]\nwire = "1"\n')
-    shop = f'[[package]]\nname = "shop"\nversion = "3.0.0"\nsource = "{REGISTRY}"\ndependencies = ["wire 1.2.0"]\n'
+    shop = _shop_using_wire(registry)
     for lib, path in (("pub use wire::Sock;", "Sock"), ("mod web;", None), ("pub use wire::net;", "net::Sock")):
         (registry / "shop-3.0.0/src/lib.rs").write_text(lib + "\n")
         for name, sure in (("it has it", None), ("it has none", 1.0)):

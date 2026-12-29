@@ -173,7 +173,11 @@ class OwnMethods:
             types = self._std_impls(ty)
             return None if types is None else self._fitting(types, ty, name, folder, by_path=by_path, is_std=True)
         found = self._crate(ty.path[0], folder, deps, needed_features(under))
-        if found is not None and not is_followed and len(found.lock.versions_here(found.package)) > 1:
+        if (
+            found is not None
+            and not is_followed
+            and len(self._cargo.choice(found.lock, found.asking, found.package, self._reads).local) > 1
+        ):
             return None  # two packages of the repository get two versions, and which one hands the type on is not known
         read = self._impls(*found, ty.path[1:], name, ty.args) if found is not None else None
         if read is None:
@@ -275,22 +279,25 @@ class OwnMethods:
 
     def _crate(self, name: str, folder: str, deps: Mapping[str, str], needs: frozenset[str] = frozenset()) -> _Dependency | None:
         package, manifest, lock = deps.get(name), self._manifest(self._root / folder), self._lock_of(folder)
-        if package is None or lock is None:
+        if package is None:
             return None
         asking = manifest.get("package")
+        caller = (str(asking.get("name")) if isinstance(asking, dict) else "", "")
+        if not self._cargo.choice(lock, caller, package, self._reads).available:
+            return None
         asks = _asked_for(package, manifest, [self._manifest(place) for place in self._upward(folder)], {"default", *needs})
-        return _Dependency(lock, (str(asking.get("name")) if isinstance(asking, dict) else "", ""), package, asks)
+        return _Dependency(lock, caller, package, asks)
 
-    def _lock_of(self, folder: str) -> Lock | None:
+    def _lock_of(self, folder: str) -> Lock:
         """The Cargo.lock beside the Cargo.toml of the workspace, the first one above that says it is one, else beside the package's own."""
         places = self._upward(folder)
         place = next((each for each in places if "workspace" in self._manifest(each)), places[0])
-        lock = self._cargo.lock(place)
-        return lock if lock.packages else None
+        return self._cargo.lock(place)
 
     def _source(self, lock: Lock, asking: tuple[str, str], package: str, asks: _Asks) -> tuple[CrateSource, dict, str] | None:
         """The source of a dependency, its Cargo.toml and its version, if cargo has it here."""
-        locked = lock.version_for(asking, package)
+        choice = self._cargo.choice(lock, asking, package, self._reads)
+        locked = choice.selected
         if locked is None:
             return None
 
@@ -307,7 +314,7 @@ class OwnMethods:
             if name is not None:
                 repo_files.note_crate(name, state, self._reads)
             manifest = _toml(text)
-            known = _known_of_the_build(manifest, asks, lock.gets.get((package, locked[0]), []))
+            known = _known_of_the_build(manifest, asks, choice.dependencies)
             return CrateSource(files, partial(holds, known)), manifest, locked[0]
 
         return self._sources.of((lock.place, package, *locked, asks), read)

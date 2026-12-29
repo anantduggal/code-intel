@@ -466,6 +466,8 @@ class Kept:
         # Folder paths belong in the build manifest, never in the graph.
         notes = repo_files.noted()
         notes.rust_kept = kept
+        if st.cargo is not None:
+            notes.rust_locks = st.cargo.take_queries(asked)
         if notes.folders:
             folders = {(repo_files.FOLDER_READ, path) for language, path in notes.folders if language == "rust"}
             for caller, seen in asked.items():
