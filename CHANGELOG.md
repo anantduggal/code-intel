@@ -514,6 +514,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Suggested tests in change reports include Python files with collectable tests, including tests inherited from another class. The report uses the pytest settings from the revision being reviewed, so scripts with test-like names no longer appear as pytest commands.
 - **TypeScript review no longer reports a missing override when a library parent still supplies the method.** Review checks the inherited declaration on each side of the change.
 - Review points to TypeScript classes that break when an interface adds a required member, including classes inside namespaces and contracts reached through aliases or library declarations.
 - TypeScript member-removal reviews use the receiver at each access after its guards and assignments. An unresolved guard only makes the access it affects tentative.
