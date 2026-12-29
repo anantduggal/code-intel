@@ -514,6 +514,9 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- A function that another TypeScript or JavaScript file gives out in a list, and that a loop over the list calls
+  (`for..of`, `forEach`, `map`), is linked to the class that it names there, also where the caller's file has a class of
+  the same name.
 - Pull request comments combine checks that identify the same broken occurrence and keep the exact place, signature change, and fix. Distinct calls on the same line are counted separately.
 - Building the same source again gives the same graph, including when several JavaScript names share one function.
 - Reviews report a reverted fix when the original change is reversed at the same place in the code. Reusing the same code elsewhere no longer triggers that finding.
