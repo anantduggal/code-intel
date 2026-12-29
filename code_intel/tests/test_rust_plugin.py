@@ -1998,8 +1998,26 @@ SHARED_LOCAL_GLOBS = {
 }
 
 
-def test_local_globs_in_every_crate_see_shared_modules(tmp_path: Path) -> None:
-    graph = build_graph(tmp_path, SHARED_LOCAL_GLOBS)
+MACRO_SHARED_VISIBILITY = {
+    **SHARED_LOCAL_GLOBS,
+    "tests/common/mod.rs": """
+        macro_rules! make { ($visibility:vis, $name:ident) => { $visibility fn $name() {} }; }
+        make!(pub(crate), crate_helper);
+        make!(pub(super), parent_helper);
+        pub fn public_helper() {}
+    """,
+    "src/util.rs": """
+        macro_rules! make { ($visibility:vis, $name:ident) => { $visibility fn $name() {} }; }
+        make!(pub(crate), util_helper);
+        make!(pub(super), parent_scope);
+        fn answer() -> i32 { 100 }
+    """,
+}
+
+
+@pytest.mark.parametrize("files", [pytest.param(SHARED_LOCAL_GLOBS, id="written"), pytest.param(MACRO_SHARED_VISIBILITY, id="macro")])
+def test_local_globs_in_every_crate_see_shared_modules(tmp_path: Path, files: dict[str, str]) -> None:
+    graph = build_graph(tmp_path, files)
     calls = {(src, dst) for src, dst in _calls(graph) if dst.endswith("_helper:Function")}
     assert calls == {
         (f"tests/{name}:Function", f"tests/common/mod.rs:{helper}:Function")
@@ -2037,6 +2055,170 @@ def test_local_globs_compose_nested_shared_module_bindings(tmp_path: Path) -> No
     assert {src for src, dst in _calls(graph) if dst == "src/atom.rs:visible:Function"} == {
         "src/lib.rs:read:Function", "src/main.rs:main:Function",
     }
+
+
+MACRO_GLOB_VISIBILITY = {
+    "Cargo.toml": '[package]\nname = "macro-glob-scope"\nversion = "0.1.0"\nedition = "2021"\n',
+    "src/makers.rs": """
+        macro_rules! by_vis {
+            ($v:vis, $n:ident, $e:expr) => { $v fn $n() -> u32 { $e } };
+        }
+        macro_rules! by_block {
+            ($n:ident, $body:block) => { fn $n() -> u32 $body };
+        }
+        macro_rules! two {
+            ($private:ident, $public:ident) => {
+                fn $private() -> u32 { 1 }
+                pub fn $public() -> u32 { 2 }
+            };
+        }
+        macro_rules! forward {
+            ($n:ident) => { by_vis!(, $n, 1); };
+        }
+        macro_rules! table {
+            ($($n:ident: $value:expr,)*) => { $(fn $n() -> u32 { $value })* };
+        }
+        macro_rules! with_attrs {
+            ($(#[$attr:meta])*, $n:ident) => { $(#[$attr])* pub fn $n() -> u32 { 2 } };
+        }
+        macro_rules! qualified {
+            ($($qual:ident)?, $n:ident) => { pub $($qual)? fn $n() -> u32 { 2 } };
+        }
+        macro_rules! optional_pub {
+            ($($visibility:ident)?, $n:ident) => { $($visibility)? fn $n() -> u32 { 1 } };
+        }
+        macro_rules! asynchronous {
+            ($n:ident) => { pub async fn $n() -> u32 { 2 } };
+        }
+        macro_rules! with_abi {
+            ($n:ident) => { pub const extern "C" fn $n() -> u32 { 2 } };
+        }
+    """,
+    "src/main.rs": """
+        #[macro_use] mod makers;
+        mod hidden {
+            by_vis!(, vis_arg, 1);
+            by_block!(block_arg, { 1 });
+            two!(private_half, public_half);
+            forward!(forwarded);
+            table!(table_row: 1,);
+            optional_pub!(, optional);
+            with_attrs!(#[inline], attributes);
+            qualified!(const, qualifier);
+            asynchronous!(async_method);
+            with_abi!(abi);
+        }
+        mod fallback {
+            pub fn vis_arg() -> u32 { 2 }
+            pub fn block_arg() -> u32 { 2 }
+            pub fn private_half() -> u32 { 2 }
+            pub fn forwarded() -> u32 { 2 }
+            pub fn table_row() -> u32 { 2 }
+            pub fn optional() -> u32 { 2 }
+        }
+        mod private_first {
+            use crate::hidden::*;
+            use crate::fallback::*;
+            pub fn names() -> [u32; 6] { [vis_arg(), block_arg(), private_half(), forwarded(), table_row(), optional()] }
+        }
+        mod public_first {
+            use crate::fallback::*;
+            use crate::hidden::*;
+            pub fn names() -> [u32; 6] { [vis_arg(), block_arg(), private_half(), forwarded(), table_row(), optional()] }
+        }
+        fn local() -> [u32; 6] {
+            use crate::hidden::*;
+            use crate::fallback::*;
+            [vis_arg(), block_arg(), private_half(), forwarded(), table_row(), optional()]
+        }
+        mod parent {
+            mod inside {
+                by_vis!(pub(super), from_parent, 2);
+                by_vis!(pub(in crate::parent), from_path, 2);
+            }
+            pub fn names() -> [u32; 2] {
+                use inside::*;
+                [from_parent(), from_path()]
+            }
+        }
+        fn main() {
+            assert_eq!(private_first::names(), [2; 6]);
+            assert_eq!(public_first::names(), [2; 6]);
+            assert_eq!(local(), [2; 6]);
+            assert_eq!(parent::names(), [2; 2]);
+            use hidden::*;
+            assert_eq!(public_half(), 2);
+            assert_eq!(attributes(), 2);
+            assert_eq!(qualifier(), 2);
+            assert_eq!(abi(), 2);
+            drop(async_method());
+        }
+    """,
+}
+
+
+def test_globs_follow_the_visibility_of_macro_generated_functions(tmp_path: Path) -> None:
+    graph = build_graph(tmp_path, MACRO_GLOB_VISIBILITY)
+    calls = {(source, target) for source, target in _calls(graph) if target.startswith("src/main.rs:")}
+    for name in ("private_first.names", "public_first.names", "local"):
+        assert {target for source, target in calls if source == f"src/main.rs:{name}:Function"} == {
+            f"src/main.rs:fallback.{name}:Function"
+            for name in ("vis_arg", "block_arg", "private_half", "forwarded", "table_row", "optional")
+        }
+    assert {target for source, target in calls if source == "src/main.rs:parent.names:Function"} == {
+        "src/main.rs:parent.inside.from_parent:Function", "src/main.rs:parent.inside.from_path:Function",
+    }
+    assert {f"src/main.rs:hidden.{name}:Function" for name in ("public_half", "attributes", "qualifier", "async_method", "abi")} <= {
+        target for source, target in calls if source == "src/main.rs:main:Function"
+    }
+
+
+MACRO_FRAGMENT_VISIBILITY = {
+    "Cargo.toml": '[package]\nname = "macro-visibility"\nversion = "0.1.0"\nedition = "2021"\n',
+    "src/generated.rs": """
+        macro_rules! make {
+            ($number:literal, $name:ident) => { fn $name() -> i32 { 1 } };
+            ($tag:ident, $name:ident) => { pub fn $name() -> i32 { 2 } };
+        }
+        macro_rules! reverse {
+            ($number:literal, $name:ident) => { pub fn $name() -> i32 { 1 } };
+            ($tag:ident, $name:ident) => { fn $name() -> i32 { 2 } };
+        }
+        macro_rules! by_expr {
+            ($body:block, $name:ident) => { fn $name() -> i32 { 1 } };
+            ($expr:expr, $name:ident) => { pub fn $name() -> i32 { $expr } };
+        }
+        macro_rules! by_type {
+            ($life:lifetime, $name:ident) => { fn $name() -> i32 { 1 } };
+            ($ty:ty, $name:ident) => { pub fn $name() -> $ty { 3 } };
+        }
+        make!(tag, help);
+        reverse!(tag, choice);
+        by_expr!(1 + 3, from_expr);
+        by_type!(i32, from_type);
+    """,
+    "src/lib.rs": """
+        mod generated;
+        mod visible { pub fn choice() -> i32 { 5 } }
+        pub fn call() -> [i32; 3] { use generated::*; [help(), from_expr(), from_type()] }
+        pub fn choose() -> i32 { use generated::*; use visible::*; choice() }
+    """,
+    "src/main.rs": """
+        fn main() {
+            assert_eq!(macro_visibility::call(), [2, 4, 3]);
+            assert_eq!(macro_visibility::choose(), 5);
+        }
+    """,
+}
+
+
+def test_macro_arm_disagreement_does_not_imply_private_visibility(tmp_path: Path) -> None:
+    graph = build_graph(tmp_path, MACRO_FRAGMENT_VISIBILITY)
+    calls = _calls(graph)
+    assert {target for source, target in calls if source == "src/lib.rs:call:Function"} == {
+        f"src/generated.rs:{name}:Function" for name in ("help", "from_expr", "from_type")
+    }
+    assert {target for source, target in calls if source == "src/lib.rs:choose:Function"} == {"src/lib.rs:visible.choice:Function"}
 
 
 def test_glob_lookup_keeps_public_extern_crate_aliases(tmp_path: Path) -> None:

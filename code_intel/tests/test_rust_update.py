@@ -147,6 +147,34 @@ def test_shared_glob_visibility_is_rechecked_after_a_scope_edit(tmp_path: Path) 
     assert not (difference := stored_db_diff(inc, full)), difference
 
 
+def test_a_macro_visibility_edit_rechecks_cross_file_glob_callers(tmp_path: Path, read: list[str]) -> None:
+    repo = _shop(tmp_path)
+    words = PROJECT["src/words.rs"] + "\nmacro_rules! inspect { ($n:ident, $e:expr) => { fn $n() -> u32 { $e } }; }\n"
+    repo.write("src/words.rs", words)
+    repo.write("src/lib.rs", PROJECT["src/lib.rs"] + "mod hidden;\n")
+    repo.write("src/hidden.rs", "inspect!(inspect_data, 2);\n")
+    repo.write("src/gate.rs", PROJECT["src/gate.rs"] + "\npub fn trial() { use crate::hidden::*; inspect_data(); }\n")
+    before = repo.commit("define a private macro-generated helper")
+    inc = tmp_path / "incremental" / "graph.db"
+    build(repo.path, inc, incremental=False)
+    caller = "src/gate.rs:trial:Function"
+
+    def calls() -> set[str]:
+        return {e.target_id for e in load(inc).get_edges(edge_type=EdgeType.CALLS, source_id=caller)}
+
+    assert calls() == set()
+    repo.write("src/words.rs", words.replace("{ fn $n", "{ pub fn $n"))
+    after = repo.commit("expose the generated helper")
+    assert len(repo.changed(before, after)) / len(repo.tracked()) < 0.3
+    read.clear()
+    _update(repo, inc)
+    assert "src/gate.rs" in read
+    assert calls() == {"src/hidden.rs:inspect_data:Function"}
+    full = tmp_path / "full" / "graph.db"
+    build(repo.path, full, incremental=False)
+    assert not (difference := stored_db_diff(inc, full)), difference
+
+
 def _kept(db: Path) -> dict:
     """What is kept for the next update, each record as what it says: a text or a tuple that stands twice in it can be one object there, or two."""
 
