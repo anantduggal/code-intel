@@ -514,6 +514,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Rust analysis follows calls on elements of a standard `vec!` when their type is known.
 - Rust glob imports prefer a visible function when a macro-generated private function has the same name.
 - **Codex review names the tool server that failed to start.** A long startup warning and transport error could hide the server name.
 - A review stopped by a safety check now says there is no review, even when the model returned an empty list of issues before the stop.
