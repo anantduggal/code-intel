@@ -697,7 +697,8 @@ class CallTracer:
         self.impls_outside = self._impls_of_traits_outside()
         # the names by which a function can be handed on: its own, and those that a `use` gives it
         self.function_names = {item.name for item in st.items.values() if item.kind in ("fn", "method")} | {u.name for u in st.uses}
-        self.attribute_macros = self._names_of_attribute_macros()
+        assert st.update is not None
+        self.attribute_macros = st.update.attribute_macros
         # `const _: () = ..` has none: `_` is a type to be told, a pattern (Rust Reference, unnamed constant)
         self.constant_names = {item.name for item in st.items.values() if item.kind in CONSTANTS and item.name != "_"}
         renamed = [use for use in st.uses if use.path and use.name not in ("_", use.path[-1])]
@@ -1434,13 +1435,6 @@ class CallTracer:
         # but a glob in an inner block wins over either kind of import in the surrounding one.
         imports = [[(u.name, u.path, u.glob, u.gates) for u in block] for block in self._blocks_of(frame.uses)]
         return f"{frame.caller} {frame.passed} {imports} {[*frame.scope.locals]}"
-
-    def _names_of_attribute_macros(self) -> set[str]:
-        """The names by which an attribute or a derive can mean a macro of the workspace: its own, and those that a `use` gives it."""
-        names = {name[:-1] for module in self.st.modules.values() for name in module.items if name.endswith("#")}
-        while more := {use.name for use in self.st.uses if use.path and use.path[-1] in names} - names if names else set():
-            names |= more
-        return names
 
     def _attribute_edge(self, use: MacroAttribute) -> None:
         """`#[traced]` and `#[derive(Show)]`: the item that they stand on uses the macro, of an `impl` its type."""

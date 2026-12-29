@@ -41,7 +41,7 @@ if TYPE_CHECKING:
     from pipeline.languages.rust_records import Declared, Head
 
 #: To be raised when what is kept means something else, or when the tracer gives other links for the same code: then all files are read once.
-VERSION = 5
+VERSION = 6
 #: The links that reading a function gives (rust_calls.py). No other stage writes one of these from a Rust file.
 _FROM_BODIES = frozenset({EdgeType.CALLS, EdgeType.READS, EdgeType.WRITES, EdgeType.USES_TYPE, EdgeType.REFERENCES})
 #: And those of a macro to what its rules name.
@@ -148,6 +148,7 @@ class Kept:
         self._anew: set[str] = set()  # the macros whose rules name something that is another one, or that are used elsewhere
         self._words: set[str] = set()  # that are newly a name in the project, or no longer
         self._fn_macros = ""  # of which macros the ones that write a function are
+        self.attribute_macros: set[str] = set()
         self.changed: set[str] = set()
         self.says_the_same = False  # each file declares what it did
         self.as_before: frozenset[str] = frozenset()  # the files whose calls nobody follows again
@@ -177,12 +178,28 @@ class Kept:
             self.as_before = frozenset(path for path in heads.keys() - self.changed if path in asked and are.isdisjoint(asked[path]))
             self.as_before -= self._with_a_word(st)
             self._anew = {macro for macro in self._was["macros"] if macro not in asked or not are.isdisjoint(asked[macro])}
+        self.attribute_macros = self._attribute_names(st)
+        if self.as_before and (new_names := self.attribute_macros - set(self._was["attribute_macros"])):
+            # An attribute excluded by the old name check has no resolver read to invalidate.
+            self.as_before -= {
+                path
+                for path, attributes in st.macro_attributes.items()
+                if path in self.as_before and any(attribute.path.rsplit("::", 1)[-1] in new_names for attribute in attributes)
+            }
         if self.as_before:
             choices = {at: name for at, (kind, name) in enumerate(self._was["entries"]) if kind == CHOICE}
             if choices:
                 for path, entries in self._was["reads"].items():
                     for at in choices.keys() & entries:
                         self._users.setdefault(choices[at], set()).add(path.partition(":")[0])
+
+    @staticmethod
+    def _attribute_names(st: _RepoState) -> set[str]:
+        """Names by which a workspace attribute or derive can be used, including through re-exports."""
+        names = {name[:-1] for module in st.modules.values() for name in module.items if name.endswith("#")}
+        while more := {use.name for use in st.uses if use.path and use.path[-1] in names} - names if names else set():
+            names |= more
+        return names
 
     def include_callers(self, reads: Mapping[str, set[Entry]]) -> bool:
         """Keep the first caller of each shared conditional type the same as in a whole build.
@@ -445,6 +462,7 @@ class Kept:
         number = {entry: at for at, entry in enumerate(entries)}
         graph.kept["rust"] = {
             "version": VERSION,
+            "attribute_macros": sorted(self.attribute_macros),
             "build_scripts": self._build_scripts,
             "heads": packed({path: tuple(head) for path, head in self.heads.items()}),
             "records": self.records.now,

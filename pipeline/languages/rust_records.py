@@ -421,11 +421,15 @@ def said_to_others(data: bytes, known: Callable[[int], object]) -> Said:
     names: dict[object, Entry] = {word: of_a_type(word) for word in words}
     gates = []
     for at, of in enumerate(added[:-1]):
-        _items, _uses, children, doubles, public, scopes, *more = of
+        bindings, _uses, children, doubles, public, scopes, *more = of
         module = known(at + 1)
+        module_key = of_a_module(cast("Module", module))
         gates.append(more)
         for name in {*children, *doubles, *public, *scopes}:
-            names[at, name, name in public, scopes.get(name), len(doubles.get(name, ()))] = of_a_module(cast("Module", module)), name
+            names[at, name, name in public, scopes.get(name), len(doubles.get(name, ()))] = module_key, name
+        for binding, targets in bindings.items():
+            if binding.endswith("#"):  # `#[proc_macro_derive(Show)] fn make` binds `Show` separately from `make`
+                names[at, binding, tuple(item.node_id for item in targets)] = module_key, binding[:-1]
     items = {node_id: (item, of_an_item(item)) for node_id, item in by_name["items"].items() if is_known(item)}
     return Said(items, uses, impls, names, Whole(plain(lists["blankets"]), gates, sorted(exports), imports, prelude))
 

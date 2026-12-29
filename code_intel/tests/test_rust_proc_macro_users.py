@@ -11,7 +11,7 @@ import pytest
 
 from code_intel.constants import EdgeType
 from code_intel.graph import KnowledgeGraph
-from code_intel.tests.differential import Repo, build, stored_db_diff
+from code_intel.tests.differential import Repo, build, load, stored_db_diff
 from code_intel.tests.graph_fixture import build_graph, write_repo
 
 pytest.importorskip("tree_sitter_rust")
@@ -157,6 +157,30 @@ def test_an_update_equals_a_whole_build(tmp_path: Path) -> None:
         fresh = tmp_path / f"fresh{step}" / "graph.db"
         build(repo.path, fresh, incremental=False)
         assert not stored_db_diff(db, fresh), step
+
+
+def test_an_update_finds_new_macro_names_through_reexports(tmp_path: Path) -> None:
+    repo = Repo(tmp_path / "repo")
+    files = {
+        **FILES,
+        "one/src/lib.rs": ONE + "pub use macros::Look as Alias;\n",
+        "app/src/lib.rs": FILES["app/src/lib.rs"] + "pub mod later;\n",
+        "app/src/later.rs": "use one::Alias;\n#[derive(Alias)]\npub struct Local;\n#[derive(macros::Look)]\npub struct Direct;\n",
+    }
+    for path, text in files.items():
+        repo.write(path, text)
+    repo.commit("the workspace does not yet export Look")
+    updated, fresh = tmp_path / "updated/graph.db", tmp_path / "fresh/graph.db"
+    build(repo.path, updated, incremental=False)
+    assert "app/src/later.rs" not in _users(load(updated))
+
+    repo.write("macros/src/lib.rs", MACROS.replace("derive(Show", "derive(Look"))
+    repo.commit("rename the derive without editing any user")
+    output = build(repo.path, updated, incremental=True)
+    assert "files read, the links of the others taken over" in output
+    assert set(_users(load(updated))["app/src/later.rs"]) == {("Local", "derive_show", 2), ("Direct", "derive_show", 4)}
+    build(repo.path, fresh, incremental=False)
+    assert not stored_db_diff(updated, fresh)
 
 
 @pytest.mark.skipif(shutil.which("cargo") is None, reason="needs cargo")
