@@ -411,14 +411,19 @@ def require_alias(statement: SyntaxNode) -> tuple[SyntaxNode, SyntaxNode] | None
     return (name, source) if name is not None and source is not None else None
 
 
+def assignment_spine(value: SyntaxNode | None) -> tuple[list[SyntaxNode], SyntaxNode | None]:
+    """Assignments along the right-hand side share a lexical scope and a final value."""
+    sites = []
+    while value is not None and value.type == "assignment_expression":
+        sites.append(value)
+        value = unwrap_expression(value.child_by_field_name("right"))
+    return sites, value
+
+
 def _assignment_chain(value: SyntaxNode | None) -> tuple[list[SyntaxNode], SyntaxNode | None]:
     """Targets and final value of a chained assignment."""
-    targets = []
-    while value is not None and value.type == "assignment_expression":
-        if (target := value.child_by_field_name("left")) is not None:
-            targets.append(target)
-        value = unwrap_expression(value.child_by_field_name("right"))
-    return targets, value
+    sites, terminal = assignment_spine(value)
+    return [target for site in sites if (target := site.child_by_field_name("left")) is not None], terminal
 
 
 def _commonjs_writes(statement: SyntaxNode) -> Iterator[tuple[list[SyntaxNode], SyntaxNode]]:
@@ -784,18 +789,35 @@ def commonjs_exports(
     local_members: dict[str, list[tuple[SyntaxNode, str, Held]]] = defaultdict(list)
     for site, targets, held, mutation in _export_write_sites(root, language, shadowed):
         paths = set()
+        bindings: dict[str, SyntaxNode | None] = {}
         for left in targets:
             if _symbol_key(left, shadowed):
                 continue
             base, keys = _member_path(left)
             local = _node_text(base)
-            if local in ("exports", "module") and local not in shadowed and base.type == "identifier" and binder(base, local) is None:
-                paths.add((local, *keys))
-            elif local not in ("exports", "module") and base.type == "identifier":
+            if base.type != "identifier":
+                continue
+            commonjs = local in ("exports", "module")
+            if commonjs:
+                if local in shadowed:
+                    continue
+                properties = {}
+            else:
                 properties = (
                     mutation if mutation is not None and not keys else {keys[0]: held} if held is not None and len(keys) == 1 else {}
                 )
-                if properties and binder(base, local) is None:
+                if not properties:
+                    continue
+            if site.type == "assignment_expression":
+                if local not in bindings:
+                    bindings[local] = binder(site, local)
+                bound = bindings[local]
+            else:
+                bound = binder(base, local)
+            if bound is None:
+                if commonjs:
+                    paths.add((local, *keys))
+                else:
                     local_members[local].extend((site, name, write) for name, write in sorted(properties.items()))
         rhs = _commonjs_path(held.node) if held is not None and held.how == "set" and held.node is not None else ()
         replaces = whole in paths and rhs != whole and held is not None
@@ -1630,6 +1652,7 @@ def _add_member_assignments(
     marks: Marks | None = None
     flows: dict[tuple[SyntaxNode | None, str], Flow] = {}
 
+    @functools.cache
     def function_at(ref: SyntaxNode) -> SyntaxNode | None:
         """A duplicate declaration is hoisted in source order, and a later write takes effect at its use."""
         nonlocal marks
@@ -1662,18 +1685,30 @@ def _add_member_assignments(
     writers: list[_Installation] = []
     uncertain_export = False
     whole_writes: _CommonJSFlow | None = None
+    chain_sites: dict[SyntaxNode, tuple[SyntaxNode, SyntaxNode | None]] = {}
+    for site in assignments:
+        if site not in chain_sites:
+            sites, value = assignment_spine(site)
+            chain_sites.update((inner, (site, value)) for inner in sites)
+
+    @functools.cache
+    def assignment_binding(site: SyntaxNode, name: str) -> SyntaxNode | None:
+        return binder(site, name, bound_names)
+
+    @functools.cache
+    def installation_scope(site: SyntaxNode) -> tuple[SyntaxNode, bool]:
+        return _installation_scope(site)
+
     for installation in assignments:
         left = installation.child_by_field_name("left")
-        value = unwrap_expression(installation.child_by_field_name("right"))
         if left is None:
             continue
-        while value is not None and value.type == "assignment_expression":
-            value = unwrap_expression(value.child_by_field_name("right"))
+        anchor, value = chain_sites[installation]
         root, keys = _member_path(left)
-        if typed and (_installation_scope(installation)[0].type == "program" or value is None or value.type != "object"):
+        if typed and (installation_scope(anchor)[0].type == "program" or value is None or value.type != "object"):
             continue
-        if keys == ["exports"] and _node_text(root) == "module" and binder(root, "module", bound_names) is None:
-            scope, direct = _installation_scope(installation)
+        if keys == ["exports"] and _node_text(root) == "module" and assignment_binding(anchor, "module") is None:
+            scope, direct = installation_scope(anchor)
             op = installation.child_by_field_name("operator")
             operator = _node_text(op) if op is not None else ""
             if operator in ("&&=", "||=", "??=") and scope.type == "program":
@@ -1738,10 +1773,6 @@ def _add_member_assignments(
             continue
         if not objects and len(keys) > 1 and keys[:-1] not in (["prototype"], ["exports"]):
             continue
-        name_of_root = _node_text(root)
-        free = root.type == "identifier" and binder(root, name_of_root, bound_names) is None
-        exported = free and (name_of_root == "exports" or (name_of_root == "module" and keys[0] == "exports"))
-        exports = keys if name_of_root == "exports" else keys[1:] if exported else []
         made = function_or_class_value(value)
         function = value if value.type == "method_definition" else made.definition if made is not None else None
         written = function is not None and function.type in (*_FUNCTION_VALUES, "method_definition")
@@ -1751,16 +1782,23 @@ def _add_member_assignments(
             function = function_at(value)
         if function is None or function.type not in _FUNCTION_NODES:
             continue
+        name_of_root = _node_text(root)
+        is_export = root.type == "identifier" and (name_of_root == "exports" or (name_of_root == "module" and keys[0] == "exports"))
+        anchor = chain_sites[installation][0] if installation in chain_sites else installation
+        exported = is_export and (
+            assignment_binding(anchor, name_of_root) if installation in chain_sites else binder(root, name_of_root, bound_names)
+        ) is None
+        exports = keys if name_of_root == "exports" else keys[1:] if exported else []
         own_name = _own_name(function)
         whole = exported and not exports
         name = (binding or own_name or _name_of_file(file_path)) if whole else keys[-1] or _node_text(installation)
-        holder = around.of(installation).symbol
+        holder = around.of(anchor).symbol
         holder_id = holder.id if holder is not None else file_id
         path = exports if exported else [name_of_root, *keys]
         qual = ".".join(part or "[computed]" for part in path) or name
         if holder is not None and not exported:
             qual = f"{holder.id.rsplit(':', 2)[1]}.{qual}"
-        scope, direct = _installation_scope(installation)
+        scope, direct = installation_scope(anchor)
         export_name = "default" if whole else exports[0] if len(exports) == 1 else ""
         if export_name and scope.type == "program":
             if inactive_exports is None:
