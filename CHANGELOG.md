@@ -162,6 +162,7 @@ list is under [Unreleased](#unreleased).
   build again.
 
 ### Added
+- Callers and impact show more reads and writes of TypeScript fields, including reads through destructuring and aliases of results from calls that receive a described object. They also show calls to described keys that hold functions. Review shows possible remaining uses when a described field is removed.
 - If you have built the project on this machine, the first question in a new clone or worktree can now answer
   without building the whole project again. It includes edits you have yet to commit.
 - The Codex graph reviewer reuses a finished review of the same inputs in the same clone. Each invocation applies its own output format and exit gate. Use `--refresh-review` to ask again or `--no-cache` to skip the cache.
