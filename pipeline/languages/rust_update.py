@@ -45,7 +45,7 @@ VERSION = 7
 #: The links that reading a function gives (rust_calls.py). No other stage writes one of these from a Rust file.
 _FROM_BODIES = frozenset({EdgeType.CALLS, EdgeType.READS, EdgeType.WRITES, EdgeType.USES_TYPE, EdgeType.REFERENCES})
 #: And those of a macro to what its rules name.
-_FROM_RULES = frozenset({EdgeType.USES_TYPE, EdgeType.READS})
+_FROM_RULES = frozenset({EdgeType.USES_TYPE, EdgeType.READS, EdgeType.REFERENCES})
 _NOTES = ("dead_code_refs", "used_by_tests", "made_on")  # what it writes on the nodes of the file that it reads, in this order
 _TYPE_PATH = r"(?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*"
 _NAME = re.compile(r"[^\W\d]\w*")
@@ -176,8 +176,12 @@ class Kept:
             are = {at for at, entry in enumerate(self._was["entries"]) if tuple(entry) in dirty}
             asked = self._was["reads"]
             self.as_before = frozenset(path for path in heads.keys() - self.changed if path in asked and are.isdisjoint(asked[path]))
-            self.as_before -= self._with_a_word(st)
-            self._anew = {macro for macro in self._was["macros"] if macro not in asked or not are.isdisjoint(asked[macro])}
+            having = {macro: macro.partition(":")[0] for macro in self._was["macros"]}
+            with_a_word = self._with_a_word(st, self.as_before | ({*having.values()} & heads.keys()))
+            self.as_before -= with_a_word
+            self._anew = {
+                macro for macro, path in having.items() if macro not in asked or path in with_a_word or not are.isdisjoint(asked[macro])
+            }
         self.attribute_macros = self._attribute_names(st)
         if self.as_before and (new_names := self.attribute_macros - set(self._was["attribute_macros"])):
             # An attribute excluded by the old name check has no resolver read to invalidate.
@@ -337,11 +341,11 @@ class Kept:
             todo += more
         return found if found.isdisjoint(leads_a_glob) else None
 
-    def _with_a_word(self, st: _RepoState) -> set[str]:
-        """The files with one of the words that the project has newly as a name, or no longer: the tracer looks at a word only if it is a name."""
+    def _with_a_word(self, st: _RepoState, paths: Iterable[str]) -> set[str]:
+        """Those of these files with one of the words that the project has newly as a name, or no longer: the tracer looks at a word only if it is a name."""
         words = {word for word in self._words if re.fullmatch(r"\w+", word)}
         is_there = re.compile(rb"\b(?:%s)\b" % b"|".join(sorted(word.encode() for word in words))).search if words else None
-        return {path for path in self.as_before if is_there is not None and is_there(read_source(st.files[path].abs_path))}
+        return {path for path in paths if is_there is not None and is_there(read_source(st.files[path].abs_path))}
 
     def fn_macros(self, macros: str) -> dict | None:
         """What `RustPlugin._collect_fn_macros` finds in these ``macros``, if it is kept."""

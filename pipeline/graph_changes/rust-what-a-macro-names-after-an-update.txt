@@ -1,0 +1,2 @@
+An update keeps the link from a macro of the project to each constant that its rules name, and looks a macro up again where a word in its rules has newly
+become a constant or a type, or is none any more: a graph that was updated before can lack such links.
