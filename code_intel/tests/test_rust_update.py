@@ -217,6 +217,51 @@ def test_an_edit_beside_a_macro(tmp_path: Path, read: list[str], name: str) -> N
         assert len(seen) == count, seen
 
 
+#: A macro whose rules name constants and types, and a file that uses it. What changes: the files written, None for one that goes.
+LIMITS = """\
+use crate::cart::Cart;
+use crate::more::*;
+pub const LEN: u32 = 1;
+#[macro_export]
+macro_rules! long { () => { $crate::limits::LEN + $crate::more::MOST + $crate::more::Kind { of: 1 }.of }; }
+pub fn calm(cart: &Cart) -> u32 { cart.weigh() }
+pub fn within() -> u32 {
+    macro_rules! inner { () => { LEN + Cart::new().total }; }
+    inner!()
+}
+"""
+NAMED_IN_A_MACRO: dict[str, dict[str, str]] = {
+    "a body beside it": {"src/limits.rs": LIMITS.replace("{ cart.weigh() }", "{ 2 }")},
+    "a method that its file calls": {
+        "src/scales.rs": "pub trait Scales { fn weigh(&self) -> u32; }\nimpl Scales for crate::cart::Cart { fn weigh(&self) -> u32 { 1 } }\n"
+    },
+    "a constant that was none": {"src/more.rs": "pub const MOST: u32 = 9;\n"},
+    "a type that was none": {"src/more.rs": "pub struct Kind { pub of: u32 }\n"},
+    "a constant that was none, in its file": {"src/limits.rs": LIMITS + "pub const MOST: u32 = 9;\n"},
+}
+
+
+@pytest.mark.parametrize("name", NAMED_IN_A_MACRO)
+def test_what_the_rules_of_a_macro_name(tmp_path: Path, name: str) -> None:
+    repo, db = _shop(tmp_path), tmp_path / "updated/graph.db"
+    before = {"src/limits.rs": LIMITS, "src/more.rs": "pub fn more() {}\n", "src/scales.rs": "pub fn scales() {}\n"}
+    repo.write("src/lib.rs", PROJECT["src/lib.rs"] + "pub mod limits;\npub mod more;\npub mod scales;\npub mod uses;\n")
+    repo.write("src/uses.rs", "pub fn uses() -> u32 { long!() }\n")
+    for path, text in before.items():
+        repo.write(path, text)
+    repo.commit("a macro")
+    build(repo.path, db, incremental=False)
+    for step, files in enumerate((NAMED_IN_A_MACRO[name], {path: before[path] for path in NAMED_IN_A_MACRO[name]})):
+        for path, text in files.items():
+            repo.write(path, text)
+        repo.commit("an edit")
+        _update(repo, db)
+        fresh = tmp_path / f"fresh{step}/graph.db"
+        build(repo.path, fresh, incremental=False)
+        assert stored_db_diff(db, fresh) == ""
+        assert _kept(db) == _kept(fresh)
+
+
 #: A file, what it declares, and how many files are read for calls when it comes, and when it goes.
 COMES_AND_GOES = {
     "a build script": ("build.rs", 'fn main() { println!("cargo:rustc-cfg=pay"); }\n', ALL + 1, ALL),
