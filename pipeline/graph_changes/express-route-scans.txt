@@ -1,0 +1,1 @@
+TypeScript File nodes keep Express route scans and the inputs read by each scan in framework_notes.

@@ -238,7 +238,7 @@ class TsIndex:
         names = [name for name in ("default", *info.named_exports, *info.named_nodes, *keys) if self._held(at, name) == wanted]
         todo, seen = [at] if names else [], {at}
         while todo:
-            for file in self._importing.get(todo.pop(), ()):
+            for file in self.importing(todo.pop()):
                 if file in seen or (self.ctx.loaded_by_tests(file) and not self.ctx.loaded_by_tests(at)):
                     continue
                 seen.add(file)
@@ -266,6 +266,9 @@ class TsIndex:
             found = self.declared(*found)
         self._goes_on = goes_on  # it is asked which object an export is, and nothing is read from it
         return found
+
+    def importing(self, path: str) -> list[str]:
+        return self._importing.get(path, [])
 
     @functools.cached_property
     def _importing(self) -> dict[str, list[str]]:

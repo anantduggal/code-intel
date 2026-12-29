@@ -19,6 +19,7 @@ Alive roots: route handlers (through their Endpoints) and the middleware handed 
 
 from __future__ import annotations
 
+import json
 from collections import Counter, defaultdict, deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -28,6 +29,7 @@ from pipeline.frameworks import routes, tsast
 from pipeline.frameworks.base import BaseFrameworkPlugin, EndpointHit, Ways
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.route_match import ANY
+from pipeline.frameworks.ts_route_inputs import Inputs, Reader
 from pipeline.frameworks.tsindex import LANG, ts_index
 from pipeline.ts_scopes import binder, parameters
 from pipeline.ts_texts import may_have, member
@@ -124,6 +126,50 @@ class _FileScan:
     path_texts: set[tuple[int, str, int]] = field(default_factory=set)  # the paths and prefixes with their line, and that of the call
 
 
+def _save(inputs: Inputs, scan: _FileScan) -> list[object]:
+    """Keep only what composition reads. Block bindings and temporary node IDs belong to the scan."""
+    loc = inputs.location
+    return [
+        sorted(scan.objects),
+        {n: bindings[0] for n, bindings in scan.named.items() if 0 in bindings},
+        sorted(scan.parameters.items()),
+        [
+            [obj, [[r.method, r.path, loc(r.handler), list(map(loc, r.middleware)), r.line, r.of_file] for r in rows]]
+            for obj, rows in scan.routes.items()
+        ],
+        [[parent, prefix, loc(child), line] for parent, prefix, child, line in scan.mounts],
+        [[obj, loc(fn), arg] for obj, fn, arg in scan.installs],
+        list(map(loc, scan.middleware)),
+        sorted(scan.apps),
+        sorted(scan.bases),
+        sorted(scan.path_texts),
+    ]
+
+
+def _restore(inputs: Inputs, result: list, given: Mapping[int, tsast.Node] | None) -> _FileScan:
+    expr = inputs.expression
+    objects, names, params, handlers, mounts, installs, middle, apps, bases, texts = result
+    return _FileScan(
+        objects=set(objects),
+        named={n: {0: _App(*app)} for n, app in names.items()},
+        parameters=dict(params),
+        given=dict(given or {}),
+        routes={
+            obj: [
+                _Route(method, path, expr(handler), list(map(expr, middleware)), line, at)
+                for method, path, handler, middleware, line, at in rows
+            ]
+            for obj, rows in handlers
+        },
+        mounts=[(parent, prefix, expr(child), line) for parent, prefix, child, line in mounts],
+        installs=[(obj, expr(fn), arg) for obj, fn, arg in installs],
+        middleware=list(map(expr, middle)),
+        apps=set(apps),
+        bases=set(bases),
+        path_texts={(line, text, call) for line, text, call in texts},
+    )
+
+
 class ExpressPlugin(BaseFrameworkPlugin):
     id = "express"
     display_name = "Express (and Hono, koa-router, Fastify)"
@@ -140,10 +186,11 @@ class ExpressPlugin(BaseFrameworkPlugin):
             return cast(dict[str, _FileScan], cached)
         idx = ts_index(ctx)
         out: dict[str, _FileScan] = {}
+        inputs = Inputs(ctx)
         for fp in self._files(ctx):
             if idx.tree(fp) is None:
                 continue
-            scan = self._scan(ctx, fp)
+            scan = self._read(inputs, fp)
             if scan.objects:
                 out[fp] = scan
         # Installer parameters: a function that is called with a router object, in another file (require("./routes")(app)) or in this one, routes on
@@ -157,13 +204,13 @@ class ExpressPlugin(BaseFrameworkPlugin):
                     if param is not None and (tfile not in out or param.start_byte not in out[tfile].given | out[tfile].parameters):
                         more.setdefault(tfile, {})[param.start_byte] = param
             for tfile, params in more.items():
-                out[tfile] = self._scan(ctx, tfile, params | (out[tfile].given if tfile in out else {}))
+                out[tfile] = self._read(inputs, tfile, params | (out[tfile].given if tfile in out else {}))
                 grew = True
-        out.update(self._that_mount(ctx, out))
+        out.update(self._that_mount(ctx, out, inputs))
         ctx.file_cache.scans[self.id] = out
         return out
 
-    def _that_mount(self, ctx: FrameworkCtx, found: Mapping[str, _FileScan]) -> dict[str, _FileScan]:
+    def _that_mount(self, ctx: FrameworkCtx, found: Mapping[str, _FileScan], inputs: Inputs) -> dict[str, _FileScan]:
         """The files without an object of their own that mount one: ``createApp().route("/bills", bills)``, where another file makes both."""
         out: dict[str, _FileScan] = {}
         for fp in ctx.files(LANG):
@@ -172,10 +219,34 @@ class ExpressPlugin(BaseFrameworkPlugin):
                 continue
             taken = (item["source"] for item in noted.get("imports", ()) if not item.get("type_only"))
             if any(ctx.ts_module_file(source, fp) in found for source in taken):
-                scan = self._scan(ctx, fp, may_mount=True)
+                scan = self._read(inputs, fp, may_mount=True)
                 if scan.mounts:
                     out[fp] = scan
         return out
+
+    def _read(self, inputs: Inputs, fp: str, given: Mapping[int, tsast.Node] | None = None, may_mount: bool = False) -> _FileScan:
+        old, current = inputs.variants(fp)
+        key = json.dumps([sorted(given or {}), may_mount])
+        record = old.get(key)
+        if isinstance(record, str):
+            try:
+                stamp, payload = record.split(":", 1)
+                queries, result = json.loads(payload)
+                if inputs.stamp(fp, key, payload, list(map(tuple, queries))) == stamp:
+                    scan = _restore(inputs, result, given)
+                    current[key] = record
+                    return scan
+            except (ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError):
+                pass  # A damaged note must be replaced, including an invalid expression span.
+        reader = Reader(inputs, fp)
+        scan = self._scan(reader, fp, given, may_mount)
+        queries = sorted(reader.read)
+        payload = json.dumps([queries, _save(inputs, scan)], separators=(",", ":"))
+        try:
+            current[key] = inputs.stamp(fp, key, payload, queries) + ":" + payload
+        except ValueError:
+            pass  # An unavailable input cannot certify the next update.
+        return scan
 
     def _scan(self, ctx: FrameworkCtx, fp: str, given: Mapping[int, Any] | None = None, may_mount: bool = False) -> _FileScan:
         scan = _FileScan(given=dict(given or {}))
