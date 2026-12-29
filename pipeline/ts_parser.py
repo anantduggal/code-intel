@@ -38,6 +38,8 @@ from pipeline.ts_scopes import (
     FUNCTIONS,
     array_binding_value,
     binder,
+    block_function_binding,
+    execution_scope,
     in_one_case_only,
     is_rebound,
     member_key,
@@ -731,19 +733,13 @@ def _binding_value(
     value = next((other for other in later if other.type in (
         *_FUNCTION_VALUES, "class", "object", "call_expression", "new_expression", "identifier", "member_expression",
     )), None)
-    if value is None or (value.type == "class" and _execution_scope(value) != _execution_scope(declarator)):
+    if value is None or (value.type == "class" and execution_scope(value) != execution_scope(declarator)):
         return None, {}
     definition = function_or_class_value(value)
     function = definition.definition if definition is not None else None
     if function is None or function.type not in _FUNCTION_VALUES:
         return value, {}
     return value, {ASSIGNED_FUNCTION_AT: [function.start_point.row + 1, function.start_point.column]}
-
-
-def _execution_scope(node: SyntaxNode) -> SyntaxNode:
-    while node.parent is not None and node.type not in FUNCTIONS:
-        node = node.parent
-    return node
 
 
 class _AssignedBody(NamedTuple):
@@ -1052,45 +1048,6 @@ def _commonjs_object_at(tree: SyntaxNode, bound: Callable[[SyntaxNode], set[str]
     return replaced, linked
 
 
-def _script_block_writes(
-    root: SyntaxNode, definitions: Iterable[SyntaxNode], bound_names: Callable[[SyntaxNode], set[str]]
-) -> dict[str, list[SyntaxNode]]:
-    """Legacy JavaScript block functions can write an existing top-level var when the declaration executes."""
-    if any(node.type in ("import_statement", "export_statement") for node in root.named_children):
-        return {}
-    for statement in root.named_children:
-        if statement.type in ("comment", "hash_bang_line"):
-            continue
-        value = statement.named_child(0) if statement.type == "expression_statement" else None
-        if value is None or value.type != "string":
-            break
-        if value.text in (b'"use strict"', b"'use strict'"):
-            return {}
-    outer_vars = {
-        _node_text(node.child_by_field_name("name"))
-        for node in definitions
-        if node.type == "variable_declarator" and node.parent is not None
-        and node.parent.type == "variable_declaration" and node.parent.parent == root
-    }
-    writes: dict[str, list[SyntaxNode]] = defaultdict(list)
-    if outer_vars:
-        for node in definitions:
-            block = node.parent
-            if node.type != "function_declaration" or block is None or block.type != "statement_block" or any(c.type == "async" for c in node.children):
-                continue
-            name = _node_text(node.child_by_field_name("name"))
-            if name not in outer_vars:
-                continue
-            around = block.parent
-            while around is not None and around != root:
-                if around.type in FUNCTIONS or around.type in ("class", "class_declaration") or name in bound_names(around):
-                    break
-                around = around.parent
-            if around == root:
-                writes[name].append(node)
-    return writes
-
-
 def _add_member_assignments(
     assignments: Sequence[SyntaxNode],
     calls: Sequence[SyntaxNode],
@@ -1109,7 +1066,7 @@ def _add_member_assignments(
 ) -> set[SyntaxNode]:
     if not assignments and not calls:
         return set()
-    definitions = tuple(definitions)
+    block_bindings: set[tuple[SyntaxNode | None, str]] = set()
     hoisted: dict[tuple[SyntaxNode | None, str], SyntaxNode | None] = {}
     for node in definitions:
         if node.type not in ("function_declaration", "generator_function_declaration", "variable_declarator"):
@@ -1119,31 +1076,29 @@ def _add_member_assignments(
             continue
         text = _node_text(name)
         key = binder(name, text, bound_names), text
+        if not typed and node.type == "function_declaration" and (outside := block_function_binding(node, bound_names)) is not None:
+            block_bindings.add(outside)
         previous = hoisted.setdefault(key, None)
         if node.child_by_field_name("body") is not None and (previous is None or node.start_byte > previous.start_byte):
             hoisted[key] = node
     marks: Marks | None = None
     flows: dict[tuple[SyntaxNode | None, str], Flow] = {}
-    block_writes: dict[str, list[SyntaxNode]] = {}
 
     def function_at(ref: SyntaxNode) -> SyntaxNode | None:
         """A duplicate declaration is hoisted in source order, and a later write takes effect at its use."""
-        nonlocal marks, block_writes
+        nonlocal marks
         text = _node_text(ref)
         scope = binder(ref, text, bound_names)
         key = scope, text
-        if key not in hoisted:
+        if key not in hoisted or key in block_bindings:
             return None
         if marks is None:
             root = ref
             while root.parent is not None:
                 root = root.parent
             marks = Marks(root)
-            if not typed and not file_path.endswith(".mjs"):
-                block_writes = _script_block_writes(root, definitions, bound_names)
         if key not in flows:
-            writes = block_writes.get(text, ()) if scope is None else ()
-            flows[key] = Flow(marks, scope or marks.root, text, bound_names, block_writes=writes)
+            flows[key] = Flow(marks, scope or marks.root, text, bound_names)
         flow = flows[key]
         if not flow.values:
             return hoisted[key]
@@ -1155,8 +1110,6 @@ def _add_member_assignments(
             return hoisted[key]
         if how == "declared" and node is not None:
             node = node.child_by_field_name("value")
-        if how == "set" and node is not None and node.type == "function_declaration":
-            return node
         if how in ("declared", "set") and (made := function_or_class_value(node)) is not None:
             return made.definition
         return None
@@ -1271,14 +1224,14 @@ def _add_member_assignments(
         if alias_at is not None:
             row.append(alias_at)
         original = None if written else around.holder_of(function)
-        if original is not None or (not written and function in block_writes.get(binding or "", ())):
-            # An initializer and a declaration can share an ID, and a file-level block function may have no ID of its own.
-            if original is None or stored.get(original.id, original) is not original or declarations_at[original.id, original.start_line] > 1:
+        if original is not None:
+            # A var initializer and a hoisted function can share an ID. Only the last node of that ID is stored.
+            if stored.get(original.id, original) is not original or declarations_at[original.id, original.start_line] > 1:
                 if function not in by_value:
-                    original_qual = by_turn(original.id.rsplit(":", 2)[1] if original is not None else binding or name, taken, turns, 1)
+                    original_qual = by_turn(original.id.rsplit(":", 2)[1], taken, turns, 1)
                     taken.add(original_qual)
                     outer = around.of(function.parent).owner if function.parent is not None else None
-                    owner = outer.id if outer is not None and (original is None or outer.id != original.id) else file_id
+                    owner = outer.id if outer is not None and outer.id != original.id else file_id
                     exact = _nested_function(
                         function, function, original_qual.rsplit(".", 1)[-1], original_qual, source, file_path,
                         {"exported": False, "default_export": False, "repo": "fe", "nested_in": owner,

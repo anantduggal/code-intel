@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Collection, Container, Iterable, Iterator
+from collections.abc import Callable, Container, Iterable, Iterator
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -258,9 +258,7 @@ class _Later:
 class Flow:
     """One variable: the *name* that *scope* binds. *binds* gives the names a node binds for itself."""
 
-    def __init__(
-        self, marks: Marks, scope: Node, name: str, binds: Callable[[Node], Container[str]], *, block_writes: Collection[Node] = ()
-    ) -> None:
+    def __init__(self, marks: Marks, scope: Node, name: str, binds: Callable[[Node], Container[str]]) -> None:
         self.marks, self.scope, self.name = marks, scope, name
         self.reads: dict[int, set[Held]] = {}
         self.path: set[int] = set()  # the nodes around a place that means this variable
@@ -278,17 +276,7 @@ class Flow:
         self.track_iterated = False
         self.done = False
         self.spots: list[int] = []  # where it stands
-        self.block_writes = {node.id for node in block_writes}
         self._find(binds)
-        if block_writes:
-            for declaration in block_writes:
-                self.spots.append(declaration.start_byte)
-                node: Node | None = declaration
-                while node is not None and node != scope:
-                    self.path.add(node.id)
-                    node = node.parent
-            self.spots.sort()
-            self.values += len(block_writes)
 
     def at(self, name: Node) -> frozenset[Held] | None:
         """What it can hold where *name* reads it; None where no run comes."""
@@ -453,8 +441,6 @@ class Flow:
     def _run(self, node: Node | None, state: State) -> State:
         if state is None or node is None or node.type in NO_CALLS:
             return state
-        if node.id in self.block_writes:
-            return self._put(Held("set", node))
         t = node.type
         if _runs_later(node):
             name = node.child_by_field_name("name")

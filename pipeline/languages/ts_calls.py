@@ -27,7 +27,7 @@ import sys
 import weakref
 from bisect import bisect_left
 from collections import Counter, defaultdict, deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Container, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from functools import cached_property, lru_cache, partial
 from itertools import chain, zip_longest
@@ -92,7 +92,7 @@ from pipeline.ts_scopes import CLASSES as _CLASSES
 from pipeline.ts_scopes import DECLARATIONS as _DECLARATIONS
 from pipeline.ts_scopes import FUNCTIONS as _FUNCTIONS
 from pipeline.ts_scopes import NO_CALLS as _NO_CALLS
-from pipeline.ts_scopes import array_binding_value, member_key, names_bound_by
+from pipeline.ts_scopes import array_binding_value, block_function_binding, member_key, names_bound_by
 from pipeline.ts_scopes import block_names as _block_names
 from pipeline.ts_scopes import parameters as _all_parameters
 from pipeline.ts_scopes import pattern_names as _pattern_names
@@ -1612,7 +1612,7 @@ class TsCallTracer:
         if (given := self.whole_export(module)) is not None:
             walker = _Walker(self, module)
             value = walker.standing_at(given, lambda: walker.infer(given))
-            return value if value is not None and value[0] != "ns" else None
+            return self._commonjs_object_value(value) if value is not None and value[0] != "ns" else None
         if not module.installations:
             return None
         values = []
@@ -1640,6 +1640,69 @@ class TsCallTracer:
                 if _text(named) == _text(factory) and (actual := _unwrap(actual)) is not None and actual.type in _FUNCTIONS:
                     values.append(self.inferred(module, actual))
         return _agreed(values) if values else None
+
+    def object_literal(self, value: Any) -> tuple[Module, Node] | None:
+        location = _object_location(value)
+        if location is None or not isinstance(location[1], int) or (module := self.module(location[0])) is None:
+            return None
+        node = module.tree.root_node.descendant_for_byte_range(location[1], location[1] + 1)
+        if node is not None and node.type != "object":
+            node = node.parent
+        return (module, node) if node is not None and node.type == "object" else None
+
+    def block_function_bindings(self, module: Module) -> set[tuple[Node | None, str]]:
+        if module.typed or b"function" not in module.source:
+            return set()
+        return self.worked_out(
+            ("block function bindings", module.path),
+            lambda: {
+                binding
+                for declaration in walk_syntax(module.tree.root_node, {"function_declaration"})
+                if (binding := block_function_binding(declaration, lambda scope: self.bound_in(module, scope).keys())) is not None
+            },
+        )
+
+    def _commonjs_object_value(self, value: Any) -> Any:
+        """Take only the values the export lookup can follow."""
+        if not isinstance(value, tuple):
+            return value
+        if value[0] in ("class", "static") and self._class_binding_changed(value[1]):
+            return None
+        if value[0] == "obj":
+            unknown = {}
+            if (declared := self.object_literal(value)) is not None and (bindings := self.block_function_bindings(declared[0])):
+                unknown = self.object_members(*declared, block_bindings=bindings)
+            members = {key: self._commonjs_object_value(item) for key, item in value[2].items() if unknown.get(key) is not _UNKNOWN}
+            return (*value[:2], members, *value[3:])
+        if value[0] == "one of":
+            return _agreed([self._commonjs_object_value(option) for option in value[1]])
+        return value
+
+    def _class_binding_changed(self, klass: ClassInfo) -> bool:
+        """Check bindings behind the legacy class lookup without inferring a replacement."""
+        seen: set[ClassInfo] = set()
+        while klass not in seen:
+            seen.add(klass)
+            module, heritage = klass.module, klass.heritage
+            declaration = (klass.whose or klass).declaration
+            if declaration is not None:
+                binding = declaration.child_by_field_name("name")
+                parent = declaration.parent
+                if declaration.type == "class" and parent is not None and parent.type == "variable_declarator":
+                    binding = parent.child_by_field_name("name")
+                if _text(binding) in module.assigned and self.scope_of(module, binding) is None:
+                    return True
+            if heritage is None:
+                break
+            for ref in walk_syntax(heritage, {"identifier"}):
+                name = _text(ref)
+                if name in module.classes and (name in module.assigned or self.scope_of(module, ref) is not None):
+                    return True
+            base = klass.above or self.class_named(module, heritage)
+            if base is None:
+                break
+            klass = base
+        return False
 
     def _inherit_installed(self, module: Module, walker: _Walker) -> None:
         """``util.inherits(Child, Parent)`` installs the same instance methods that the parent value has."""
@@ -2193,22 +2256,8 @@ class TsCallTracer:
     def base_of(self, c: ClassInfo) -> ClassInfo | None:
         base = c.above
         if base is None and c.heritage is not None:
-            base = self.reassigned_class(c.module, c.heritage) if not c.shape else None
-            base = base or self.class_named(c.module, c.heritage) or self._made_base(c)
+            base = self.class_named(c.module, c.heritage) or self._made_base(c)
         return base.itself if base is not None and c.whose is not None else base
-
-    def reassigned_class(self, module: Module, ref: Any, walker: _Walker | None = None) -> ClassInfo | None:
-        """The definite class a JavaScript module binding holds at this construction or inheritance site."""
-        if module.typed or ref is None or ref.type != "identifier" or (name := _text(ref)) not in module.assigned or name not in module.classes:
-            return None
-        if self.scope_of(module, ref) is not None or (flow := self.flow(module, name, module.tree.root_node)) is None:
-            return None
-        # The class named by the original declaration is the binding's own value.
-        held = flow.at(ref)
-        if held is None or held == {Held("own")}:
-            return None
-        ty = (walker or _Walker(self, module)).held(flow, held)
-        return ty[1] if ty is not None and ty[0] == "static" else None
 
     def _made_base(self, c: ClassInfo) -> ClassInfo | None:
         """The class of any other expression behind ``extends``: ``extends walks(Animal)``, or a name for what that gave."""
@@ -3075,9 +3124,18 @@ class TsCallTracer:
                 found.append(value)
         return found
 
-    def object_members(self, m: Module, obj: Any, infer: Callable[[Any], Any] = lambda value: None) -> dict[str, Any]:
+    def object_members(
+        self, m: Module, obj: Any, infer: Callable[[Any], Any] = lambda value: None, *,
+        block_bindings: Container[tuple[Node | None, str]] = (),
+    ) -> dict[str, Any]:
         """Name -> function (its node id) or type of the members an object literal shows, None where that is not known.
         The last one of a name counts, and a spread or a computed name may replace any before it."""
+        def named(value: Node) -> Any:
+            if block_bindings and value.type in ("identifier", "shorthand_property_identifier"):
+                if (self.scope_of(m, value), _text(value)) in block_bindings:
+                    return _UNKNOWN
+            return self.member_function(m, value) or infer(value)
+
         members: dict[str, Any] = {}
         for p in obj.named_children:
             if p.type == "comment":
@@ -3086,7 +3144,7 @@ class TsCallTracer:
             if key is None or key.type == "computed_property_name":
                 members = dict.fromkeys(members)
             elif key is p:
-                members[_text(p)] = self.member_function(m, p) or infer(p)
+                members[_text(p)] = named(p)
             elif any(c.type in ("get", "set") for c in p.children):
                 members[_member_at(p)[1]] = None  # what a getter gives is not known
             else:
@@ -3096,9 +3154,9 @@ class TsCallTracer:
                     installed = m.assigned_functions.get((value.start_point.row + 1, value.start_point.column))
                     members[_member_at(p)[1]] = m.members.get(_member_at(p)) or installed
                 elif value.type == "object":
-                    members[_member_at(p)[1]] = ("obj", (m.path, value.start_byte), self.object_members(m, value, infer))
+                    members[_member_at(p)[1]] = ("obj", (m.path, value.start_byte), self.object_members(m, value, infer, block_bindings=block_bindings))
                 else:
-                    members[_member_at(p)[1]] = self.member_function(m, value) or infer(value)
+                    members[_member_at(p)[1]] = named(value)
         return members
 
     def member_function(self, m: Module, value: Any) -> str | None:
@@ -4639,9 +4697,8 @@ class _Walker:
                 else:
                     b = self.tr.bind_reference(self.m, name) or self.tr.whole_module(self.m, name)
                     held = self.tr.held_by(b) if b is not None else None
-                    reassigned = self.tr.reassigned_class(self.m, name, self) if kind == EdgeType.EXTENDS and info is not None and not info.shape else None
-                    c = reassigned or (held[1].classes.get(held[2]) if held is not None else None)
-                    target = reassigned.node_id if reassigned is not None else held[1].decls.get(held[2]) if held is not None else None
+                    c = held[1].classes.get(held[2]) if held is not None else None
+                    target = held[1].decls.get(held[2]) if held is not None else None
                     if c is None and target is None and kind == EdgeType.EXTENDS and (c := self.class_value(name)) is not None:
                         target = c.node_id  # ``extends walks(Animal)``
                 used = self.tr.graph.get_node(target) if target not in (None, node_id) else None
@@ -4769,13 +4826,16 @@ class _Walker:
     def of_file(self, name: Any) -> Any:
         """The type of a name that is not bound around the place that reads it."""
         bound = self.tr.bind_module_name(self.m, _text(name))
+        whole = None
         if bound is not None and bound[0] == "ns" and _text(name) in self.m.required:
-            bound = self.tr.whole_module(self.m, name) or bound
+            whole = self.tr.whole_module(self.m, name)
+            bound = whole or bound
         if bound is not None and bound[0] == "local" and bound[1] is self.m and (bound[2] in self.m.variables or bound[2] in self.m.taken):
             flow = self.tr.flow(self.m, bound[2], self.m.tree.root_node)
             if flow is not None and (found := flow.at(name)) is not None:
                 return self.held(flow, found)
-        return self.tr.value_ty(bound)
+        value = self.tr.value_ty(bound)
+        return self.tr._commonjs_object_value(value) if whole is not None and _object_location(value) is not None else value
 
     def held(self, flow: Flow, values: frozenset[Held]) -> Any:
         """The type of a variable that holds one of these. A written type counts as it does everywhere; without one, TypeScript lets
@@ -5956,16 +6016,10 @@ class _Walker:
 
     def written_commonjs_member(self, obj: Any, prop: str) -> tuple | None:
         """A single known write supplies the key on the object of a required module."""
-        if (location := _object_location(obj)) is None:
+        declared = self.tr.object_literal(obj)
+        if declared is None or declared[0] is self.m or self.tr.whole_export(declared[0]) is None:
             return None
-        path, offset = location
-        if not isinstance(offset, int) or path == self.m.path or (at := self.tr.module(path)) is None or self.tr.whole_export(at) is None:
-            return None
-        literal = at.tree.root_node.descendant_for_byte_range(offset, offset + 1)
-        if literal is not None and literal.type != "object":
-            literal = literal.parent
-        if literal is None or literal.type != "object":
-            return None
+        at, literal = declared
         given = self.tr.requests.changes.given(at, literal, prop)
         if len(given) != 1:
             return None
@@ -5973,7 +6027,10 @@ class _Walker:
         value = _unwrap(value)
         if value is None or value.type != "identifier" or self.tr.scope_of(source, value) is not None:
             return None
-        return self.tr.bind_module_name(source, _text(value)) if _text(value) not in source.assigned else None
+        name = _text(value)
+        if name in source.assigned or (None, name) in self.tr.block_function_bindings(source):
+            return None
+        return self.tr.bind_module_name(source, name)
 
     def member_ty(self, ot: Any, prop: str) -> Any:
         """The type of a member of a value of this type; ``("held", function)`` for a member that is a function."""
@@ -6330,8 +6387,6 @@ class _Walker:
             local = self.here(ref)
             if local is not None:
                 return local[1] if local[0] == "static" else None
-            if (reassigned := self.tr.reassigned_class(self.m, ref, self)) is not None:
-                return reassigned
             c = self.tr.class_named(self.m, ref)
             if c is not None and c.node_id is not None:
                 self.node_of(self.tr.bind_module_name(self.m, _text(ref)))  # notes a second name

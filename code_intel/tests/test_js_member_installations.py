@@ -112,28 +112,28 @@ def test_a_shared_declaration_id_never_gives_only_the_wrong_body(tmp_path, write
     assert "lib.js:wrong:Function" not in invoked or "lib.js:right:Function" in invoked
 
 
-@pytest.mark.parametrize("initial", ["let K = class { run() { return 1 } };", "class K { run() { return 1 } }"])
-def test_a_javascript_class_reassignment_is_read_at_construction(tmp_path, initial):
+@pytest.mark.parametrize(
+    "export",
+    [
+        "module.exports = new K();",
+        "class Child extends K {} class Grandchild extends Child {} module.exports = new Grandchild();",
+        "function mix(Base) { return class extends Base {}; } class Child extends mix(K) {} module.exports = new Child();",
+        "function make(K) { class Child extends K {} return new Child(); } module.exports = make(class { run() { return 3; } });",
+    ],
+)
+def test_commonjs_lookup_does_not_pin_a_class_with_a_changed_binding(tmp_path, export):
     graph = build_graph(
         tmp_path,
         {
             "package.json": '{"name":"members"}',
-            "lib.js": initial
-            + """
-const before = new K();
-K = class { run() { return 2 } };
-module.exports = { before, after: new K() };
-""",
-            "use.js": "const lib = require('./lib');\nexport function before() { return lib.before.run() }\n"
-            "export function after() { return lib.after.run() }\n",
+            "lib.js": "let K = class { run() { return 1; } }; K = class { run() { return 2; } }; " + export,
+            "use.js": "const lib = require('./lib'); export function read() { return lib.run(); }",
         },
     )
-    calls = {
-        (edge.source_id, edge.target_id)
+    assert not any(
+        edge.source_id == "use.js:read:Function" and edge.target_id.endswith(".run:Method")
         for edge in graph.get_edges(edge_type=EdgeType.CALLS)
-        if edge.source_id.startswith("use.js:") and edge.target_id.endswith(".run:Method")
-    }
-    assert calls == {("use.js:before:Function", "lib.js:K.run:Method"), ("use.js:after:Function", "lib.js:K#2.run:Method")}
+    )
 
 
 @pytest.mark.parametrize("write", ["K = __decorate([], K);", "K = K || Other;", "function set(value) { K = value; }"])
@@ -151,50 +151,48 @@ def test_a_javascript_class_keeps_its_links_when_a_write_is_unresolved(tmp_path,
     assert {"lib.js:K:Class", "lib.js:K.run:Method"} <= calls
 
 
-def test_a_javascript_base_class_is_read_at_the_extends_clause(tmp_path):
-    graph = build_graph(
-        tmp_path,
-        {
-            "package.json": '{"name":"members"}',
-            "lib.js": "let K = class { run() { return 1 } };\n"
-            "class Before extends K {}\n"
-            "K = class { run() { return 2 } };\n"
-            "class After extends K {}\n"
-            "module.exports = { before: new Before(), after: new After() };\n",
-            "use.js": "const lib = require('./lib');\nexport function before() { return lib.before.run() }\n"
-            "export function after() { return lib.after.run() }\n",
-        },
-    )
-    bases = {(edge.source_id, edge.target_id) for edge in graph.get_edges(edge_type=EdgeType.EXTENDS)}
-    assert bases >= {("lib.js:Before:Class", "lib.js:K:Class"), ("lib.js:After:Class", "lib.js:K#2:Class")}
-    calls = {
-        (edge.source_id, edge.target_id)
-        for edge in graph.get_edges(edge_type=EdgeType.CALLS)
-        if edge.source_id.startswith("use.js:") and edge.target_id.endswith(".run:Method")
-    }
-    assert calls == {("use.js:before:Function", "lib.js:K.run:Method"), ("use.js:after:Function", "lib.js:K#2.run:Method")}
+@pytest.mark.parametrize(
+    "source",
+    [
+        "class Model { static extend() { return class extends Model {} } } Model = Model.extend().extend(); module.exports = { Model };",
+        "export let Model = class { static use() { return class extends Model {} } }; Model = Model.use().use();",
+    ],
+)
+def test_build_finishes_when_a_reassigned_class_extends_itself_through_methods(tmp_path, source):
+    graph = build_graph(tmp_path, {"package.json": '{"name":"members"}', "lib.js": source})
+    assert graph.get_node("lib.js:Model:Class") is not None
 
 
 @pytest.mark.parametrize(
-    "directive,publish,called",
+    "directive,source",
     [
-        ("", "{ function f() { return inner() } f(); }\nexports.run = f;", "inner"),
-        ("", "exports.run = f;\n{ function f() { return inner() } f(); }", "outer"),
-        ("'use strict';\n", "{ function f() { return inner() } f(); }\nexports.run = f;", "outer"),
+        ("", "var f = () => outer(); { function f() { return inner(); } } exports.run = f;"),
+        ("", "var f = () => outer(); { f = () => outer(); function f() { return inner(); } } exports.run = f;"),
+        ("", "var f = () => outer(); switch (1) { case 1: function f() { return inner(); } } exports.run = f;"),
+        ("", "var f = () => outer(); { function f() { return inner(); } } module.exports = { run: f };"),
+        ("", "var f = () => outer(); { function f() { return inner(); } } const api = { run: f }; module.exports = api;"),
+        ("", "var f = () => outer(); { function f() { return inner(); } } const api = {}; api.run = f; module.exports = api;"),
+        ("", "function make() { var f = () => outer(); { function f() { return inner(); } } return { run: f }; } module.exports = make();"),
+        (
+            "",
+            "function make() { var f = () => outer(); { function f() { return inner(); } } "
+            "const o = {}; o.run = f; return o; } module.exports = make();",
+        ),
+        ("'use strict'; ", "var f = () => outer(); { function f() { return inner(); } } exports.run = f;"),
     ],
 )
-def test_the_export_observes_a_legacy_block_function_only_after_it_runs(tmp_path, directive, publish, called):
+def test_javascript_member_installation_leaves_block_function_collision_unresolved(tmp_path, directive, source):
     graph = build_graph(
         tmp_path,
         {
             "package.json": '{"name":"members"}',
-            "lib.js": directive + "function outer() {}\nfunction inner() {}\nvar f = function () { return outer() };\n" + publish,
-            "use.js": "const lib = require('./lib');\nexport function page() { return lib.run(); }\n",
+            "lib.js": directive + "function outer() {} function inner() {} " + source,
+            "use.js": "const lib = require('./lib'); export function page() { return lib.run(); }",
         },
     )
     calls = graph.get_edges(edge_type=EdgeType.CALLS)
     bodies = {edge.target_id for edge in calls if edge.source_id == "use.js:page:Function"}
-    assert f"lib.js:{called}:Function" in {edge.target_id for edge in calls if edge.source_id in bodies}
+    assert not {edge.target_id for edge in calls if edge.source_id in bodies} & {"lib.js:outer:Function", "lib.js:inner:Function"}
 
 
 def test_javascript_assignments_keep_types_from_an_imported_typescript_module(tmp_path):

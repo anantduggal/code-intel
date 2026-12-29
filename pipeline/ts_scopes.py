@@ -223,6 +223,29 @@ def binder(node: Node, name: str, binds: Callable[[Node], Set[str]] = names_boun
     return None
 
 
+def execution_scope(node: Node) -> Node:
+    while node.parent is not None and node.type not in FUNCTIONS:
+        node = node.parent
+    return node
+
+
+def block_function_binding(node: Node, binds: Callable[[Node], Set[str]]) -> tuple[Node | None, str] | None:
+    """The outer binding that a legacy JavaScript block function can obscure."""
+    block = node.parent
+    if block is not None and block.type in ("switch_case", "switch_default"):
+        block = block.parent
+    if block is None or block.type not in ("statement_block", "switch_body"):
+        return None
+    home = execution_scope(block)
+    if block == home.child_by_field_name("body"):
+        return None
+    name = _text(node.child_by_field_name("name"))
+    outside = binder(block, name, binds)
+    if (outside is not None and execution_scope(outside) == home) or (outside is None and home.type == "program"):
+        return outside, name
+    return None
+
+
 def is_rebound(name: Node) -> bool:
     """Whether something around a name, below the top level of its file, gives it a meaning of its own."""
     return binder(name, _text(name)) is not None
