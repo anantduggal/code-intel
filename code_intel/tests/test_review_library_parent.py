@@ -102,3 +102,33 @@ def test_override_inherits_a_new_signature(tmp_path: Path, local: bool) -> None:
     git(root, "commit", "-qam", "remove permissive overload")
     errors = [s for f in review(root, "HEAD~1..HEAD").findings if f.severity == "error" for s in f.places if s.path == "paid.ts"]
     assert len(errors) == 1 and "incompatible" in errors[0].note
+
+
+@pytest.mark.parametrize(
+    ("params", "broken"),
+    [
+        ("...args: string[]", False),
+        ("...args: [...items: string[]]", False),
+        ("...args: [...string[]]", False),
+        ("...args: number[]", False),
+        ("this: Paid", False),
+        ("value?: string", False),
+        ("...args: [string?]", False),
+        ("...args: [string]", True),
+        ("value: string", True),
+        ("value = 'a'", False),
+        ("...args: [first: string, ...more: string[]]", True),
+        ("...args: [first?: string]", False),
+    ],
+)
+def test_override_minimum_arguments(tmp_path: Path, params: str, broken: bool) -> None:
+    method = "total(...args: any[]): number { return 1; }"
+    order = 'import { Far } from "./parent";\nexport class Order extends Far { ' + method + " }\n"
+    paid = 'import { Order } from "./order";\nexport class Paid extends Order { override total(' + params + "): number { return 2; } }\n"
+    files = {"parent.ts": "export class Far { total(): number { return 0; } }\n", "order.ts": order, "paid.ts": paid}
+    root = write_repo(tmp_path / "repo", files)
+    git(root, "commit", "-qm", "before")
+    (root / "order.ts").write_text(order.replace(method, ""))
+    git(root, "commit", "-qam", "inherit zero argument method")
+    errors = [s for f in review(root, "HEAD~1..HEAD").findings if f.severity == "error" for s in f.places if s.path == "paid.ts"]
+    assert bool(errors) == broken

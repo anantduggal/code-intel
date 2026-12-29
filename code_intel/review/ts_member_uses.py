@@ -15,6 +15,7 @@ from tree_sitter import Language, Node, Query
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import places_of
+from code_intel.review.call_fits import minimum_arguments
 from code_intel.review.model import Evidence, Finding
 from code_intel.review.sources import WORKTREE, Snapshot, SnapshotFiles
 from code_intel.review.ts_declarations import Declarations
@@ -37,6 +38,7 @@ from pipeline.languages.ts_calls import (
     _fixed_text,
     _InCall,
     _is_required,
+    _is_rest,
     _is_static,
     _keys_of,
     _known,
@@ -1043,9 +1045,7 @@ def _incompatible_override(owner: ClassInfo, kept: Node, name: str) -> bool:
     if any(c.type == "accessibility_modifier" and _text(c) == "private" for c in parent.children):
         return True
     old, new = _parameters(parent), _parameters(kept)
-    if not any("..." in _text(p) for p in old) and sum(not _is_optional(p) and p.child_by_field_name("value") is None for p in new) > len(
-        old
-    ):
+    if not any(_is_rest(p) for p in old) and minimum_arguments(new) > len(old):
         return True
     primitives = {"string", "number", "boolean", "symbol", "bigint"}
     for a, b in [(p.child_by_field_name("type"), q.child_by_field_name("type")) for p, q in zip(old, new)] + [
