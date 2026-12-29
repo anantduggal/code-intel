@@ -119,12 +119,30 @@ def test_override_inherits_a_new_signature(tmp_path: Path, local: bool) -> None:
         ("value = 'a'", False),
         ("...args: [first: string, ...more: string[]]", True),
         ("...args: [first?: string]", False),
+        ("value: void", False),
+        ("value: void | string", False),
+        ("value: Empty", False),
+        ("value: undefined", True),
+        ("value: number", True),
+        ("a: void, b: void", False),
+        ("a: void, b: number", True),
+        ("a: number, b: void", True),
+        ("a = 1, b: void", True),
+        ("...args: [void]", False),
+        ("...args: [v: void]", False),
+        ("...args: [value: number, tail: void]", True),
+        ("...args: [...number[], void]", False),
+        ("...args: [...head: number[], last: void]", False),
+        ("...args: [...number[], number]", False),
+        ("...args: [number, ...number[], number]", True),
+        ("...args: [value: void, ...rest: number[], tail: number]", False),
     ],
 )
 def test_override_minimum_arguments(tmp_path: Path, params: str, broken: bool) -> None:
     method = "total(...args: any[]): number { return 1; }"
     order = 'import { Far } from "./parent";\nexport class Order extends Far { ' + method + " }\n"
     paid = 'import { Order } from "./order";\nexport class Paid extends Order { override total(' + params + "): number { return 2; } }\n"
+    paid += "type Empty = void;\n"
     files = {"parent.ts": "export class Far { total(): number { return 0; } }\n", "order.ts": order, "paid.ts": paid}
     root = write_repo(tmp_path / "repo", files)
     git(root, "commit", "-qm", "before")

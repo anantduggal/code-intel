@@ -1036,7 +1036,7 @@ def _primitive(annotation: Node | None) -> str:
     return _text(annotation) if annotation is not None and annotation.type == "predefined_type" else ""
 
 
-def _incompatible_override(owner: ClassInfo, kept: Node, name: str) -> bool:
+def _incompatible_override(tracer: TsCallTracer, module: Module, owner: ClassInfo, kept: Node, name: str) -> bool:
     """Only report a conflict proved by the declarations. A method parameter is bivariant."""
     signatures = owner.functions.get(name, ())
     if len(signatures) != 1:
@@ -1045,8 +1045,14 @@ def _incompatible_override(owner: ClassInfo, kept: Node, name: str) -> bool:
     if any(c.type == "accessibility_modifier" and _text(c) == "private" for c in parent.children):
         return True
     old, new = _parameters(parent), _parameters(kept)
-    if not any(_is_rest(p) for p in old) and minimum_arguments(new) > len(old):
-        return True
+    if not any(_is_rest(p) for p in old):
+        for index in range(len(old), minimum_arguments(new, override=True)):
+            # A trailing void argument can be omitted, including through an alias in the overriding module.
+            annotation = _parameter_type(kept, index)
+            if annotation is None and (index >= len(new) or _is_rest(new[index])):
+                continue
+            if tracer.takes_void(module, annotation) is False:
+                return True
     primitives = {"string", "number", "boolean", "symbol", "bigint"}
     for a, b in [(p.child_by_field_name("type"), q.child_by_field_name("type")) for p, q in zip(old, new)] + [
         (parent.child_by_field_name("return_type"), kept.child_by_field_name("return_type"))
@@ -1299,7 +1305,7 @@ def recheck_member_declarations(
                     if inherited is None:
                         # The old IMPLEMENTS link is no proof that the parent lost this method.
                         continue
-                    if inherited and _incompatible_override(inherited[0][-1], kept, name):
+                    if inherited and _incompatible_override(head, cls.module, inherited[0][-1], kept, name):
                         _declaration_error(
                             ctx,
                             findings,

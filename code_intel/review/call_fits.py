@@ -30,16 +30,19 @@ _GIVES_ONE_SIDE = frozenset({"&&", "||", "??", "void"})
 _MOST = 64  # parameters
 
 
-def minimum_arguments(parameters: list[Node]) -> int:
+def minimum_arguments(parameters: list[Node], *, override: bool = False) -> int:
     """A default before a required argument still takes a slot. Only fixed tuple elements require arguments."""
     least = max((i + 1 for i, p in enumerate(parameters) if _is_required(p)), default=0)
     if not parameters or not _is_rest(parameters[-1]):
         return least
-    required = sum(
-        element.type not in ("rest_type", "optional_type", "optional_parameter")
-        and not any(child.type == "rest_pattern" for child in element.named_children)
-        for element in _rest_elements(parameters[-1]) or ()
-    )
+    required = 0
+    for element in _rest_elements(parameters[-1]) or ():
+        if element.type == "rest_type" or any(child.type == "rest_pattern" for child in element.named_children):
+            # Signature comparison expands only the fixed prefix. An actual call must also supply the fixed suffix.
+            if override:
+                break
+        elif element.type not in ("optional_type", "optional_parameter"):
+            required += 1
     return len(parameters) - 1 + required if required else least
 
 
