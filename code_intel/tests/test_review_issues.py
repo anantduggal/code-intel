@@ -12,13 +12,16 @@ import sys
 import threading
 import time
 import tomllib
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
 import pytest
 from click.testing import CliRunner
 
+from code_intel import extras
 from code_intel.cli import cli
 from code_intel.review import backend, folder_tools, linemap, llm, snapshot
 from code_intel.review.backend import Checking
@@ -1144,6 +1147,49 @@ def _machine(monkeypatch, tmp_path, *, codex: bool, claude: bool, old: bool = Fa
     monkeypatch.setenv("CODEX_HOME", str(home))
     (home / "auth.json").write_text('{"tokens": {"access_token": "made-up"}}')
     monkeypatch.setattr(backend, "_hands_left", lambda _env, _cwd: ["shell_tool"] if old else [])
+
+
+@pytest.mark.parametrize("source", ["api", "claude", "cli_error", "legacy"])
+@pytest.mark.parametrize("prefix", ["", '{"issues": [], "findings": [], "note": "private fragment"}'])
+def test_claude_refusal_is_no_review_even_after_a_complete_list(shop, monkeypatch, tmp_path, source, prefix):
+    _machine(monkeypatch, tmp_path, codex=False, claude=True)
+    if source in ("api", "legacy"):
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "made-up")
+        monkeypatch.setattr(backend, "find_spec", lambda _: object())
+        msg = SimpleNamespace(stop_reason="refusal", content=[SimpleNamespace(text=prefix)], usage=SimpleNamespace(model_dump=dict))
+        stream = nullcontext(SimpleNamespace(get_final_message=lambda: msg))
+        client = SimpleNamespace(get=lambda *a, **kw: {}, messages=SimpleNamespace(stream=lambda **kw: stream))
+        monkeypatch.setattr(extras, "require", lambda *_: SimpleNamespace(Anthropic=lambda: nullcontext(client)))
+        options = ["--no-model", "--llm", "--llm-draws", "1"] if source == "legacy" else ["--backend", "api"]
+    else:
+        data = {"stop_reason": "refusal", "is_error": source == "cli_error", "result": prefix}
+        monkeypatch.setattr(backend, "_run", lambda *_: subprocess.CompletedProcess([], 0, json.dumps(data), ""))
+        options = ["--backend", "claude"]
+    code, out, err = run(shop, *options, "--checker", "none", "--draws", "1", "--format", "json")
+    assert code == 2 and "This change has no review" in out and "no-issues" not in out, (out, err)
+    for text in (out, err):
+        assert "safety check" in text and "Claude" in text and "A second run can go through" in text
+        assert "private fragment" not in text
+
+
+@pytest.mark.parametrize("failure", ["turn.failed", "error"])
+@pytest.mark.parametrize("recovered", [True, False])
+def test_codex_terminal_stop_beats_leftover_text_unless_a_later_turn_completed(shop, monkeypatch, tmp_path, failure, recovered):
+    _machine(monkeypatch, tmp_path, codex=True, claude=False)
+
+    def play(argv, *_):
+        Path(argv[argv.index("-o") + 1]).write_text('{"issues": []}')
+        stop = {"type": failure, "error": {"message": FLAGGED}}
+        success = {"type": "turn.completed"}
+        events = [stop, success] if recovered else [success, stop]
+        return subprocess.CompletedProcess(argv, int(not recovered), "\n".join(map(json.dumps, events)), "")
+
+    monkeypatch.setattr(backend, "_run", play)
+    code, out, err = run(shop, "--plain", "--backend", "codex", "--checker", "none", "--draws", "1", "--format", "json")
+    if recovered:
+        assert code == 0 and "no-issues" in out, (out, err)
+    else:
+        assert code == 2 and "This change has no review" in out and "safety check" in out, (out, err)
 
 
 NEEDS_MORE = ["--fail-on", "major"]

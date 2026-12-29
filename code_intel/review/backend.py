@@ -74,11 +74,14 @@ class WasEnded(RuntimeError):
     *ended* and *why* are what a review tells of it. A safety check says "try rephrasing your request", and that is seldom the user's own: they hear
     whose it is, and what they can do."""
 
-    def __init__(self, by: str, said: object) -> None:
-        words = in_its_words(said)
+    def __init__(self, by: str, said: object, *, refused: bool = False) -> None:
+        words = "refusal" if refused else in_its_words(said)
         self.ended, self.why = "it was ended", f"{by} says why: {words}"
-        self.by_a_check = by == "codex" and _FLAGGED in words
-        if self.by_a_check:
+        self.by_a_check = refused or (by == "codex" and _FLAGGED in words)
+        if refused:
+            self.ended = "The safety check of the service answering for Claude ended the run"
+            self.why = "A second run can go through."
+        elif self.by_a_check:
             whose = "the safety check of the service in your Codex config" if _own_service() else "OpenAI's safety check"
             self.ended = f"{whose} ended the run"
             claude = f", or have Claude read the change: --backend {name}" if (name := _claude_here()) else ""
@@ -281,6 +284,16 @@ CUT_OFF = {
 }
 
 
+def _check_claude_stop(reason: object, *, error: bool = False, result: object = None) -> None:
+    """A refusal can come after a complete list. None of that text is a review."""
+    if reason == "refusal":
+        raise WasEnded("Claude", None, refused=True)
+    if error:
+        raise WasEnded("claude", result)
+    if why := CUT_OFF.get(str(reason)):
+        raise UnreadAnswer(why)
+
+
 def _writes(said: object) -> int:
     """How many tokens the model can write, from what the service *said* of it (None: nothing)."""
     most = said.get("max_tokens") if isinstance(said, dict) else None
@@ -303,8 +316,7 @@ def _over_the_net(prompt: str, model: str) -> str:
         with client.messages.stream(model=model, max_tokens=_writes(said), messages=[{"role": "user", "content": prompt}]) as stream:
             msg = stream.get_final_message()
     # Partial JSON must never look like a clean review.
-    if msg.stop_reason in CUT_OFF:
-        raise UnreadAnswer(CUT_OFF[msg.stop_reason])
+    _check_claude_stop(msg.stop_reason)
     return Reply("".join(getattr(b, "text", "") for b in msg.content), _claude_use(msg.usage.model_dump(), model))
 
 
@@ -390,10 +402,7 @@ def _claude(prompt: str, model: str, cwd: str, *, turns: int, tools: str, timeou
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
         raise RuntimeError(f"claude ended by itself, with exit {proc.returncode}: {_both_ends(proc.stderr or proc.stdout)}") from None
-    if data.get("is_error"):
-        raise WasEnded("claude", data.get("result"))
-    if (why := CUT_OFF.get(str(data.get("stop_reason")))) is not None:
-        raise UnreadAnswer(why)
+    _check_claude_stop(data.get("stop_reason"), error=bool(data.get("is_error")), result=data.get("result"))
     return Reply(str(data.get("result", "")), _claude_use(_table(data.get("usage")), model, data.get("total_cost_usd")))
 
 
@@ -663,13 +672,22 @@ def _codex_exec(
         proc = _run(argv, prompt, cwd, env, timeout)
         if events is not None:
             events.write_text(proc.stdout or "")
+    # The last message or the answer file can precede a failed turn.
+    stream = _events(proc.stdout)
+    for event in reversed(stream):
+        if event.get("type") == "turn.completed":
+            break
+        if event.get("type") in _ENDS:
+            ended = WasEnded("codex", _end_message(event))
+            if ended.by_a_check or event.get("type") == "turn.failed":
+                raise ended if ended.by_a_check else _no_answer(proc)
     text = open(answer).read() if os.path.exists(answer) else ""
     if not text and proc.returncode == 0:
         # a sandbox that hides the answer file's folder: the final message is on stdout (the last one)
         text = last_agent_message(proc.stdout)
     if not text:
         raise _no_answer(proc)
-    return Reply(text, _codex_use(proc.stdout, model, speed))
+    return Reply(text, _codex_use(stream, model, speed))
 
 
 # -- the codex reviewer (``--backend codex``) -------------------------------------------------------------------------
@@ -1139,10 +1157,14 @@ def _both_ends(text: str) -> str:
     return text if len(text) <= _MOST_WORDS else f"{text[: _MOST_WORDS // 2]} … {text[-_MOST_WORDS // 2 :]}"
 
 
+def _end_message(event: dict[str, object]) -> object:
+    return event.get("message") or _table(event.get("error")).get("message")
+
+
 def _no_answer(proc: subprocess.CompletedProcess[str]) -> RuntimeError:
     """Why ``codex exec`` gave no answer: its own error, or, where a review finds no login, what the user can do."""
     if _codex_login():
-        ends = [e.get("message") or _table(e.get("error")).get("message") for e in _events(proc.stdout) if e.get("type") in _ENDS]
+        ends = [_end_message(e) for e in _events(proc.stdout) if e.get("type") in _ENDS]
         if said := [one for one in ends if in_its_words(one)]:
             return WasEnded("codex", said[-1])
         return RuntimeError(f"codex ended by itself, with exit {proc.returncode}: {_both_ends(proc.stderr or proc.stdout)}")
@@ -1228,12 +1250,11 @@ def _events(stdout: str) -> list[dict[str, object]]:
     return [e for e in events if isinstance(e, dict)]
 
 
-def _codex_use(stdout: str, model: str, speed: str = "") -> Use:
+def _codex_use(events: list[dict[str, object]], model: str, speed: str = "") -> Use:
     """:class:`Use` of one ``codex exec --json``: its input count holds the cached tokens too, its output the thinking.
     It reports no cache writes on a ChatGPT login, also when it read from a cache: none is taken for "not said". A turn
     without its counts leaves the whole call without them. *speed*: the one that was asked for. Where the model has it not, codex asks without it and says so in
     an event. If it ever said that in other words, the price would be that of the speed, so too high and never too low."""
-    events = _events(stdout)
     turns = [_table(e.get("usage")) for e in events if e.get("type") == "turn.completed"]
     notes = [str(item.get("message")) for e in events if (item := _table(e.get("item"))).get("type") == "error"]
     lacks = speed if any("service tier" in note and "omitted" in note for note in notes) else ""
