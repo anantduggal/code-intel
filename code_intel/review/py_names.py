@@ -11,7 +11,7 @@ import ast
 import builtins
 import re
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import TypeGuard
@@ -590,6 +590,15 @@ def params(fn: ast.AST) -> list[ast.arg]:
         return []
     a = fn.args
     return [*a.posonlyargs, *a.args, *a.kwonlyargs, *(x for x in (a.vararg, a.kwarg) if x)]
+
+
+def default_class_call(binds: Callable[[str], bool], *, known_bases: bool, default_metaclass: bool) -> bool:
+    """Whether this class contributes only ordinary construction to its lookup order.
+
+    The caller must prove the metaclass and check the same predicate for each resolved project base.
+    An unread binding or base cannot establish what calling the class returns.
+    """
+    return known_bases and default_metaclass and not (binds("__new__") or binds("__call__"))
 
 
 def own_nodes(scope: ast.AST) -> Iterator[ast.AST]:

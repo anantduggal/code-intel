@@ -699,7 +699,8 @@ class Judge:
         if before is not None and before.decorators != one.node.decorators:
             old_attribute = self._base_attributes.of(before)
             new_attribute = self._head_attributes.of(one.node)
-            if old_attribute.descriptor is False and new_attribute.descriptor and new_attribute.callable_value is False and any(calls):
+            cannot_call = new_attribute.callable_value is False or (new_attribute.callable_value is None and _is_property(one.node))
+            if old_attribute.descriptor is False and new_attribute.descriptor and cannot_call and any(calls):
                 return Verdict(_TIER_WILL_BREAK, "it is a property now, and this calls what it gives")
             if old_attribute.descriptor and new_attribute.descriptor is False and (handed_on or None in calls):
                 return Verdict(_TIER_WILL_BREAK, "it is no property any more, and this reads it as one")
