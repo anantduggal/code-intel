@@ -1,0 +1,3 @@
+A Python file notes the files that its calls were typed with, where the answer was worked out for another file before, too: what a constructor keeps in
+fields, and what a function gives back when a type variable has a part in it. Before, only the first file that asked noted them in a whole build, so an
+update left the links of the others as they were. And what a function gives back no longer hangs on what the first caller imports itself.

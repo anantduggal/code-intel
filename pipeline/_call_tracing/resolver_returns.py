@@ -416,17 +416,17 @@ def _callee(
 def _return_type(self: _ClassResolver, fn: Node) -> str | None:
     """``fn``'s return annotation, its classes named as the scope of the ``def`` sees them."""
     self._doubt_what_wraps(fn)
-    if fn.id not in self._return_types:
-        ret: str = (fn.metadata or {}).get("return_type") or ""
-        around = self._class_around(fn)
-        written = (
-            [*(text for _, (_, text, _) in self._parameters(fn) if text), *([self._class_head(around)] if around is not None else ())]
-            if ret
-            else []
-        )
-        ret = self._without_what_others_say(ret, written, fn)
-        self._return_types[fn.id] = self.own_imports.placed(names_in_full(self.graph, ret, fn), fn, inside=False) if ret else None
-    return self._return_types[fn.id]
+    if not (fn.metadata or {}).get("return_type"):
+        return None
+    return self._memo(self._return_types, fn.id, None, self._return_type_read, fn)
+
+
+def _return_type_read(self: _ClassResolver, fn: Node) -> str:
+    around = self._class_around(fn)
+    written = [*(text for _, (_, text, _) in self._parameters(fn) if text), *([self._class_head(around)] if around is not None else ())]
+    with self._read_with(self.own_imports.seen_from(fn.id, inside=False)):  # what the functions around it import, not who asks
+        ret = self._without_what_others_say((fn.metadata or {})["return_type"], written, fn)
+    return self.own_imports.placed(names_in_full(self.graph, ret, fn), fn, inside=False)
 
 
 def _without_what_others_say(self: _ClassResolver, text: str, written: list[str], at: Node) -> str:

@@ -876,8 +876,8 @@ def _is_type_variable(self: _ClassResolver, name: str, fn: Node) -> bool:
 def _type_variables(self: _ClassResolver, file_path: str) -> dict[str, tuple[str, ...]]:
     """The type variables of a file, each with the type it is bound to, or with those that it is one of; none for any type. One that a
     def or a class declares (``def f[C: Command]()``) is there, too, where no other declares it otherwise."""
+    self._note(file_path)
     if file_path not in self._type_variables_of:
-        self._note(file_path)
         tree = cached_parse(Parser(PY_LANGUAGE), self._source(file_path))
         found: dict[str, tuple[str, ...]] = {}
         for definition in self._defs(file_path).values():

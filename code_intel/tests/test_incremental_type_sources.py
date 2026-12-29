@@ -104,3 +104,51 @@ def test_a_base_class_swapped_in_a_file_the_caller_does_not_import(tmp_path: Pat
     edit = {"stock/mid.py": "from stock.b import Cart\n\n\nclass Mid(Cart):\n    pass\n"}
     _, last = _replay(tmp_path, base, edit)
     assert "stock/b.py:Cart.total:Method" in _calls(last.incremental, "use.py:run:Function")
+
+
+def _links_to(graph: KnowledgeGraph, target: str) -> set[str]:
+    return {e.source_id.partition(":")[0] for e in graph.iter_edges() if e.target_id == target and e.source_id.startswith("use_")}
+
+
+def test_each_user_of_a_class_sees_what_a_class_above_it_keeps(tmp_path: Path) -> None:
+    """The constructor is looked up once for all files that make an object. The second edit is in a file that all of them read since the first."""
+    users = {
+        f"use_{name}_{n}.py": f"from stock.{module} import Row\n\n\ndef run():\n    return Row({given})\n"
+        for name, module, given in (("place", "row", "4"), ("name", "row", "size=4"), ("data", "data", "4"))
+        for n in "ab"
+    }
+    base = {
+        "stock/low.py": "class Low:\n    pass\n",
+        "stock/base.py": "class Base:\n    pass\n",
+        "stock/row.py": "from stock.base import Base\n\n\nclass Row(Base):\n    pass\n",
+        "stock/kinds.py": "from dataclasses import dataclass\n\n\n@dataclass\nclass Kind:\n    pass\n",
+        "stock/data.py": "from dataclasses import dataclass\n\nfrom stock.kinds import Kind\n\n\n@dataclass\nclass Row(Kind):\n    pass\n",
+        **users,
+    }
+    keeps = {
+        "stock/base.py": "from stock.low import Low\n\n\nclass Base(Low):\n    pass\n",
+        "stock/kinds.py": "from dataclasses import dataclass\n\n\n@dataclass\nclass Kind:\n    size: int\n",
+    }
+    below = {"stock/low.py": "class Low:\n    def __init__(self, size):\n        self.size = size\n"}
+    steps = run_replay(tmp_path, [("base", _writer({**CARTS, **base})), ("keeps", _writer(keeps)), ("below", _writer(below))])
+    assert all(step.incremental_path_taken for step in steps[1:])
+    data, rest = ({path for path in users if ("data" in path) is is_data} for is_data in (True, False))
+    assert _links_to(steps[1].incremental, "stock/kinds.py:Kind.size:Field") == data
+    assert _links_to(steps[2].incremental, "stock/low.py:Low.size:Field") == rest
+
+
+def test_each_user_of_a_function_sees_what_a_shared_type_variable_becomes(tmp_path: Path) -> None:
+    order = "class Order:\n    def run(self):\n        return 1\n\n\n"
+    find = "from stock.kinds import T\n\n\ndef find(kind: T) -> T:\n    return kind\n\n\ndef each(kind: T) -> list[T]:\n    return [kind]\n"
+    box = "from typing import Generic\n\nfrom stock.kinds import T\n\n\nclass Box(Generic[T]):\n    item: T\n"
+    base = {
+        "stock/kinds.py": f'from typing import TypeVar\n\n\n{order}T = TypeVar("T")\n',
+        "stock/find.py": find,
+        **{f"stock/box_{n}.py": box for n in "ab"},
+        **{f"use_call_{n}.py": "from stock.find import find\n\n\ndef run(x):\n    return find(x).run()\n" for n in "ab"},
+        **{f"use_loop_{n}.py": "from stock.find import each\n\n\ndef run(x):\n    for one in each(x):\n        one.run()\n" for n in "ab"},
+        **{f"use_box_{n}.py": f"from stock.box_{n} import Box\n\n\ndef run(box: Box):\n    return box.item.run()\n" for n in "ab"},
+    }
+    first, last = _replay(tmp_path, base, {"stock/kinds.py": f"{order}T = Order\n"})
+    assert _links_to(first.incremental, "stock/kinds.py:Order.run:Method") == set()
+    assert _links_to(last.incremental, "stock/kinds.py:Order.run:Method") == {path for path in base if path.startswith("use_")}

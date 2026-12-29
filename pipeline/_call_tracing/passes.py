@@ -34,7 +34,7 @@ from pipeline.source import Places, python_literal
 from pipeline.syntax_search import captures
 
 if TYPE_CHECKING:
-    from pipeline._call_tracing.model import RawCall
+    from pipeline._call_tracing.model import RawCall, _Kept
     from pipeline._call_tracing.resolver import _ClassResolver
 
 
@@ -127,7 +127,7 @@ class _FieldUses:
                 classes.fields[(node.metadata or {})["owner"], node.name] = node.id
         self._names = {name for _, name in classes.fields}
         self._links, self._seen = FieldLinks(), dict[tuple[object, ...], list[tuple[str, bool]]]()
-        self._made: dict[str, dict[str, tuple[bool, tuple[str, ...]]]] = {}
+        self._made: dict[str, _Kept] = {}
 
     def note(self, call: RawCall) -> None:
         if call.call_name not in self._names or call.call_type in ("simple", "path", "named") or call.unread or call.postponed:
@@ -205,20 +205,19 @@ class _FieldUses:
 
     def _parameters(self, class_id: str) -> dict[str, tuple[bool, tuple[str, ...]]]:
         """The parameters of a class's constructor, each with whether it can be given by its place, and the fields that it is kept in."""
-        if class_id not in self._made:
-            classes, lineage = self._classes, self._classes._lineage(class_id)
-            own = classes.runs_to_make(class_id, "__init__")
-            if own is not None:
-                self._made[class_id] = self._kept_by(own)
-            elif classes.lookup(class_id, "__new__") is not None:
-                self._made[class_id] = {}
-            else:  # Python makes it, or a library does: by their places only the fields of a dataclass and a named tuple
-                by_place = [cid for cid in lineage if self._is_by_place(cid)]
-                asked = reversed(by_place or lineage)
-                self._made[class_id] = {
-                    name: (place, (name,)) for cid in asked for name, place in self._fields_in(cid, bool(by_place)).items()
-                }
-        return self._made[class_id]
+        return self._classes._memo(self._made, class_id, {}, self._parameters_read, class_id)
+
+    def _parameters_read(self, class_id: str) -> dict[str, tuple[bool, tuple[str, ...]]]:
+        classes, lineage = self._classes, self._classes._lineage(class_id)
+        own = classes.runs_to_make(class_id, "__init__")
+        if own is not None:
+            return self._kept_by(own)
+        if classes.lookup(class_id, "__new__") is not None:
+            return {}
+        # Python makes it, or a library does: by their places only the fields of a dataclass and a named tuple
+        by_place = [cid for cid in lineage if self._is_by_place(cid)]
+        asked = reversed(by_place or lineage)
+        return {name: (place, (name,)) for cid in asked for name, place in self._fields_in(cid, bool(by_place)).items()}
 
     def _matched(self, class_id: str) -> list[tuple[str, bool]]:
         """What ``case Row(a, b)`` reads by its place: the names in ``__match_args__``, or those that a dataclass and a named tuple have there."""
