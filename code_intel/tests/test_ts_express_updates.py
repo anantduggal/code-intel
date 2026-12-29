@@ -4,7 +4,10 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from code_intel.tests.differential import Repo, build, load
+from code_intel.tests.test_frameworks_ts import _routes as _handlers
 from code_intel.tests.test_frameworks_ts import _same_store
 from code_intel.tests.test_ts_chained_apps import _routes
 from pipeline import file_state
@@ -174,3 +177,17 @@ def test_guard_lookup_changes_without_source_edit(tmp_path: Path) -> None:
         )
     assert reads == [{"app.ts"}, {"app.ts"}]
     assert not untracked
+
+
+@pytest.mark.parametrize(("edited", "other"), [("a.ts", "b.ts"), ("b.ts", "a.ts")])
+def test_equal_files_keep_their_own_route_handlers(tmp_path: Path, edited: str, other: str) -> None:
+    # Identical files share a syntax tree. Changing a name at the same byte span must not redirect the other file's saved handler.
+    source = (
+        'import express from "express";\nconst app = express();\napp.get("/x", one);\n'
+        "export function one() { return 1; }\nexport function two() { return 2; }\n"
+    )
+    files = {edited: source, other: source, "package.json": '{"dependencies":{"express":"5"}}'}
+    changed = source.replace('"/x", one', '"/x", two')
+    assert _updates(tmp_path, files, [(edited, changed, {"GET /x"})]) == [{edited}]
+    handlers = _handlers(load(tmp_path / "incremental" / "graph.db"))
+    assert handlers["GET", "/x"] == {f"{edited}:two:Function", f"{other}:one:Function"}
