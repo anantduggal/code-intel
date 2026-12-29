@@ -586,7 +586,8 @@ PREDICATE = "function paid(o: Order): o is Paid { return 'at' in o; }"
 @pytest.mark.parametrize(
     ("asked", "guard", "their", "own", "broken", "unsure"),
     [
-        pytest.param("paid(o)", PREDICATE, KEEPS, "id: number", [], [4], id="name-keeps-member"),
+        pytest.param("paid(o)", PREDICATE, KEEPS, "id: number", [], [], id="name-keeps-member"),
+        pytest.param("paid(o)", PREDICATE, LOSES, "total: number", [4], [], id="name-loses-member"),
         pytest.param("guards()[0](o)", PREDICATE, KEEPS, "id: number", [], [4], id="entry-keeps-member"),
         pytest.param("guards()[0](o)", PREDICATE, LOSES, "total: number", [], [4], id="entry-loses-member"),
         pytest.param(
