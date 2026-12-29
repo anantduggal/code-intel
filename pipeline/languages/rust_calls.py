@@ -3720,8 +3720,70 @@ class CallTracer:
     def _infer_macro(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         mac = node.child_by_field_name("macro")
         name = _t(mac, src) if mac is not None else ""
+        if name and self._is_standard_vec(name, frame):
+            element = self._vec_element(node, src, frame, depth)
+            if element is not None:
+                return _ext("Vec", element)
         made = _MACRO_TYPES.get(name)
         return _ext(made) if made is not None else None
+
+    def _is_standard_vec(self, name: str, frame: Frame) -> bool:
+        """A local macro or an unresolved external import can shadow the standard prelude."""
+        path = tuple(part.strip() for part in name.split("::"))
+        crate = frame.module.crate
+        prelude = path == ("vec",) and crate.std_prelude and not any(
+            names is None or "vec" in names for _, names in crate.macro_imports
+        )
+        standard = all(
+            not home.globs and (
+                (home.path is not None and home.path in (("std", "vec"), ("alloc", "vec")) and home.path[0] not in home.crate.deps)
+                or (home.path is None and not home.is_named and prelude)
+            )
+            for home in self._where_from(path, frame.module, frame.uses)
+        )
+        return standard and self.resolve_macro(name, frame) is None
+
+    def _vec_element(self, node, src: bytes, frame: Frame, depth: int) -> Ty | None:
+        """Read a standard vec's arguments as Rust expressions at the invocation's scope."""
+        tokens = next((child for child in node.named_children if child.type == "token_tree"), None)
+        if tokens is None:
+            return None
+        reread = _reread(src, b"fn __ci_m(){[", (tokens.start_byte + 1, tokens.end_byte - 1), b"]}")
+        tree = self.p._grammar.parse(reread.text)
+        root = tree.root_node
+        if root.has_error:
+            return None
+        body = root.named_children[0].child_by_field_name("body")
+        array = body.named_child(0) if body is not None else None
+        if array is None or array.type != "array_expression":
+            return None
+        elements = [child for child in array.named_children if not child.is_extra]
+        if any(child.type == ";" for child in array.children):
+            elements = elements[:1]  # the other expression is the repeat count
+        if not elements:
+            return None
+        synthetic = reread.text
+        key = id(synthetic)
+        self.read_from[key] = src, reread
+        self.macro_calls[key] = self.macro_calls.get(id(src), (node.start_byte, None))[0], synthetic
+        outside = self.on_a_likely, self.on_an_either
+        try:
+            cache: dict = {}
+            first = self.infer(elements[0], synthetic, frame, cache, depth + 1)
+            if first is None:
+                return None
+            for expr in elements[1:]:
+                other = self.infer(expr, synthetic, frame, cache, depth + 1)
+                if other is None or other.borrowed != first.borrowed or not (
+                    _is_named(first, other) and _is_named(other, first)
+                ):
+                    return None
+            if self.on_a_likely:
+                first = first.as_likely()
+            return first.as_either() if self.on_an_either else first
+        finally:
+            del self.read_from[key], self.macro_calls[key]
+            self.on_a_likely, self.on_an_either = outside
 
     def _infer_match(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         """The type of the first arm whose value can be told, each arm's pattern bound against the scrutinee."""

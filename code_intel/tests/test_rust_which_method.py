@@ -565,3 +565,94 @@ def test_what_an_impl_writes_is_read_once(tmp_path: Path, monkeypatch: pytest.Mo
         )
         assert len(list(graph.get_edges(edge_type=EdgeType.CALLS))) == size
     assert read[40] < 2.2 * read[20]
+
+
+VEC_LOOPS = """\
+mod data {
+    #[derive(Clone, Copy)]
+    pub struct Doc;
+    impl Doc {
+        pub fn new() -> Self { Self }
+        pub fn weight(&self) -> u32 { 4 }
+    }
+    pub struct Other;
+    impl Other { pub fn weight(&self) -> u32 { 9 } }
+}
+
+fn qualified() {
+    for doc in std::vec![data::Doc::new(), data::Doc::new()] {
+        assert_eq!(doc.weight(), 4);
+    }
+}
+fn local_tail() {
+    for doc in {
+        use crate::data::*;
+        let value = Doc::new();
+        vec![value]
+    } {
+        assert_eq!(doc.weight(), 4);
+    }
+}
+fn repeated() {
+    use crate::data::Doc;
+    let value = Doc::new();
+    for doc in vec![value; 2] {
+        assert_eq!(doc.weight(), 4);
+    }
+}
+fn renamed() {
+    use std::vec as collect_docs;
+    for doc in collect_docs![data::Doc::new()] {
+        assert_eq!(doc.weight(), 4);
+    }
+}
+fn declared() {
+    let docs: Vec<data::Doc> = vec![];
+    for doc in docs { assert_eq!(doc.weight(), 4); }
+}
+fn shadowed() {
+    macro_rules! vec { ($value:expr) => { [data::Other] }; }
+    for doc in vec![data::Doc::new()] {
+        assert_eq!(doc.weight(), 9);
+    }
+}
+fn mixed(first: &mut data::Doc, second: &data::Doc) {
+    for doc in vec![first, second] {
+        assert_eq!(doc.weight(), 4);
+    }
+}
+fn main() {
+    let mut first = data::Doc::new();
+    qualified();
+    local_tail();
+    repeated();
+    renamed();
+    declared();
+    shadowed();
+    mixed(&mut first, &data::Doc::new());
+}
+"""
+
+
+def test_vec_loop_uses_the_elements_of_the_standard_macro(tmp_path: Path) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "Cargo.toml": '[package]\nname = "t"\nversion = "0.1.0"\nedition = "2021"\n',
+            "src/main.rs": VEC_LOOPS,
+        },
+    )
+    actual = {(e.source_id, e.target_id) for e in graph.get_edges(edge_type=EdgeType.CALLS) if e.target_id.endswith(".weight:Method")}
+    assert actual == {
+        (f"src/main.rs:{name}:Function", "src/main.rs:data.Doc.weight:Method")
+        for name in ("qualified", "local_tail", "repeated", "renamed", "declared")
+    }
+
+
+@pytest.mark.skipif(shutil.which("rustc") is None, reason="needs rustc")
+def test_vec_loop_fixture_compiles_and_runs(tmp_path: Path) -> None:
+    source = tmp_path / "main.rs"
+    source.write_text(VEC_LOOPS)
+    executable = tmp_path / "main"
+    subprocess.run(["rustc", "--edition", "2021", "-o", str(executable), str(source)], check=True, timeout=60)
+    subprocess.run([str(executable)], check=True, timeout=10)

@@ -1,0 +1,1 @@
+Rust for-loop calls can follow the element type inferred from the standard vec macro.
