@@ -405,13 +405,17 @@ class Settings:
         assert _id(question) in _QUESTIONS and not named
         return self._noted(question, args, lambda: question(self._text, *args, **named))
 
+    def ask_for_update(self, question: Callable[[str], R], context: object) -> R:
+        """One answer for a language, including what it depends on outside the file. Only its update can check the context."""
+        return self._noted(question, (_digest(context),), lambda: question(self._text))
+
     def ask_with_names(self, question: Callable[Concatenate[str, frozenset[str], P], R], *args: P.args, **named: P.kwargs) -> R:
         """The same for one of :func:`asks_with_names`."""
         assert _id(question) in _QUESTIONS_WITH_NAMES and not named
         return self._noted(question, (_named(self._root), *args), lambda: question(self._text, names_of(self._root), *args, **named))
 
     def _noted(self, question: Callable[..., Any], args: tuple[object, ...], answer: Callable[[], R]) -> R:
-        asked = json.dumps([self._most, _id(question), *args])
+        asked = _question(self._most, question, args)
         try:
             found = answer()
         except Exception as error:
@@ -425,6 +429,10 @@ _QUESTIONS: dict[str, Callable[..., Any]] = {}
 _QUESTIONS_WITH_NAMES: dict[str, Callable[..., Any]] = {}
 #: A stage took all of the text; it left the file out, for it is a link; or, with the most bytes that it takes, for its size
 _ALL_OF_IT, _IS_A_LINK, _TOO_LARGE = "text", "link", "too large"
+
+
+def _question(most: int | None, question: Callable[..., object], args: tuple[object, ...]) -> str:
+    return json.dumps([most, _id(question), *args])
 
 
 def _id(question: Callable[..., Any]) -> str:
@@ -525,6 +533,13 @@ def says_the_same(reads: RepoReads, name: str, data: bytes, names: Callable[[str
     return stages is not None and all(
         _is_answered(each, digest, data, names) for asked in stages.values() for each, digest in asked.items()
     )
+
+
+def same_for_update(reads: RepoReads, language: str, path: str, question: Callable[[str], object], context: object, data: bytes) -> bool:
+    """A second question or a read of the whole text would need checking too."""
+    asked = reads.answers.get(path, {}).get(_LANGUAGES + language, {})
+    key = _question(None, question, (_digest(context),))
+    return key in asked and len(asked) == 1 and asked[key] == _digest(question(_decoded(data)))
 
 
 def _is_answered(question: str, digest: str, data: bytes, names: Callable[[str], frozenset[str]]) -> bool:

@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import logging
 import re
-import tomllib
 from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Callable, Container, Generator, Iterable, Iterator
@@ -54,6 +53,7 @@ if TYPE_CHECKING:
     from tree_sitter import Node as SyntaxNode
     from tree_sitter import Tree
 
+    from pipeline.languages.rust_cargo import Cargo
     from pipeline.languages.rust_records import Declared, Head
 
 logger = logging.getLogger(__name__)
@@ -455,6 +455,7 @@ class ForAParameter(metaclass=Sealed):
 
 @dataclass
 class _RepoState:
+    cargo: Cargo | None = None
     files: dict[str, RustFile] = field(default_factory=dict)  # graph path -> file
     reads: Reads = field(default_factory=Reads)  # what is looked up of the declarations
     heads: dict[str, Head] = field(default_factory=dict)  # graph path -> what the text of the file says alone
@@ -556,15 +557,16 @@ class RustPlugin(BaseLanguagePlugin):
         ctx.log(f"Parsing {len(rs)} Rust files...")
         rel_files = {p[len(mount):] for p in file_nodes}
         manifests: dict[str, dict] = {}
+        from pipeline.languages.rust_cargo import Cargo, is_manifest  # only a Rust project needs the crate reader
+
+        st.cargo = Cargo(ctx.root, ctx.log)
         repo_files.look_for("Cargo.toml")
-        for rel in sorted(r for r in rel_files if r == "Cargo.toml" or r.endswith("/Cargo.toml")):
-            if rel.split("/")[0] in ("target", "vendor") and "/" in rel:
-                continue
-            try:
-                manifests[str(PurePosixPath(rel).parent) if "/" in rel else ""] = tomllib.loads(
-                    repo_files.read_text(ctx.root, ctx.root / rel, errors="replace"))
-            except (OSError, tomllib.TOMLDecodeError) as exc:
-                ctx.log(f"Skipping unreadable manifest {rel}: {exc}")
+        for rel in sorted(filter(is_manifest, rel_files)):
+            folder = rel.rpartition("/")[0]
+            # A lock need not be part of the walk. On an ordinary edit its prior answer carries over.
+            if ctx.before is None:
+                st.cargo.lock(ctx.root / folder)
+            manifests[folder] = st.cargo.manifest(ctx.root / folder)[0]
         crates = discover_crates(manifests, {p[len(mount):] for p in rs})
         for c in crates:
             c.root, c.reads = mount + c.root, st.reads

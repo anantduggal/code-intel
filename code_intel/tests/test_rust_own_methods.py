@@ -744,19 +744,61 @@ def test_the_link_says_why_it_is_not_certain(tmp_path: Path, monkeypatch: pytest
         assert [edge.metadata["receiver"] for edge in graph.get_edges(edge_type=EdgeType.CALLS) if edge.confidence == MAY_RUN] == ["unread"]
 
 
-def test_the_version_is_the_one_of_the_package_that_asks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Another package brings an older one in, which has no such method."""
-    monkeypatch.setenv("CARGO_HOME", str(tmp_path / "home"))
-    registry = tmp_path / "home/registry/src/index.crates.io-1949cf8c6b5b557f"
+def _two_versions(registry: Path) -> str:
     _put(registry / "wire-1.2.0")
     _put(registry / "wire-0.9.0", "0.9.0")
     (registry / "wire-0.9.0/src/net.rs").write_text("pub struct Sock;\n")
     older = LOCKED.format(REGISTRY).replace("1.2.0", "0.9.0").removeprefix("version = 4\n")
     asks = '[[package]]\nname = "t"\nversion = "0.1.0"\ndependencies = ["wire {0}"]\n'
+    return LOCKED.format(REGISTRY) + older + asks
+
+
+def test_the_version_is_the_one_of_the_package_that_asks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Another package brings an older one in, which has no such method."""
+    monkeypatch.setenv("CARGO_HOME", str(tmp_path / "home"))
+    registry = tmp_path / "home/registry/src/index.crates.io-1949cf8c6b5b557f"
+    lock = _two_versions(registry)
     for version, sure in (("1.2.0", None), ("0.9.0", 1.0)):
         files = _of_another("it has it")
-        files["Cargo.lock"] += older + asks.format(version)
+        files["Cargo.lock"] = lock.format(version)
         assert _ours(tmp_path / version, files) == sure
+
+
+def test_an_update_uses_the_selected_cargo_home_and_locked_version(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Neither folder changes when the home switches. Then both versions stay installed when the lock changes."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CARGO_HOME", str(tmp_path / "empty"))
+    registry = tmp_path / ".cargo/registry/src/index.crates.io-1949cf8c6b5b557f"
+    lock = _two_versions(registry)
+    repo, db = Repo(tmp_path / "shop"), tmp_path / "updated/graph.db"
+    files = _of_another("it has it")
+    files["Cargo.lock"] = lock.format("1.2.0")
+    files["src/bin/other.rs"] = "fn main() {}"
+    for path, text in files.items():
+        repo.write(path, text)
+    repo.commit("two versions")
+
+    def calls() -> list[float]:
+        return [e.confidence for e in load(db).get_edges(edge_type=EdgeType.CALLS) if e.target_id.endswith("bind:Method")]
+
+    build(repo.path, db, incremental=False)
+    assert calls() == [MAY_RUN]
+    monkeypatch.delenv("CARGO_HOME")
+    for step, (path, text, expected) in enumerate(
+        [
+            ("Cargo.toml", files["Cargo.toml"] + "# same settings\n", []),
+            ("Cargo.lock", lock.format("0.9.0"), [1.0]),
+            ("src/bin/other.rs", "fn main() { let _n = 2; }", [1.0]),
+            ("Cargo.toml", files["Cargo.toml"], [MAY_RUN]),
+        ]
+    ):
+        if step == 3:
+            (registry / "wire-0.9.0").rename(tmp_path / "gone")
+        repo.write(path, text)
+        assert "falling back" not in build(repo.path, db, incremental=True)
+        assert calls() == expected
+        build(repo.path, fresh := tmp_path / f"fresh{step}/graph.db", incremental=False)
+        assert stored_db_diff(db, fresh) == ""
 
 
 @pytest.mark.parametrize("change", ["removed", "another home", "upgrade"])
