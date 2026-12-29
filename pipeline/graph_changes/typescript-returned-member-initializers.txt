@@ -1,0 +1,3 @@
+JavaScript includes callable members installed by the initializer of a returned
+object. CommonJS links use the callable's declaration and record whether a
+dependency comes from an installed member.

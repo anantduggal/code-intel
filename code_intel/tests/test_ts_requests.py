@@ -23,7 +23,7 @@ from code_intel.mcp.tools.api_surface import _unlisted_clients
 from code_intel.synthesis.module_docs import generate_docs
 from code_intel.tests.differential import Repo, load
 from pipeline.languages.http_clients import PACKAGES
-from pipeline.languages.ts_calls import Flow, Marks, Module, TsCallTracer
+from pipeline.languages.ts_calls import ClassInfo, Flow, Marks, Module, TsCallTracer
 
 if TYPE_CHECKING:
     from pipeline.languages.ts_calls import _Walker
@@ -1029,13 +1029,35 @@ def test_the_parsed_files_are_free_when_the_walk_ends(tmp_path: Path, monkeypatc
     repo.write("web/made.ts", MADE)
     for path, text in ANIMALS.items():
         repo.write(path, text)
+    repo.write(
+        "web/members.js",
+        """export function build(initialize) {
+    const api = {};
+    initialize(api);
+    return api;
+}
+export function wrap() {
+    const install = (api) => { api.hooks = { read: () => 1 }; };
+    return install;
+}
+""",
+    )
+    repo.write(
+        "web/member_user.js",
+        """import { build, wrap } from './members';
+export function use() { build(wrap()).hooks.read(); }
+""",
+    )
     repo.commit("base")
     tracers: list[weakref.ref[TsCallTracer]] = []
+    cached_walkers: list[bool] = []
     run = TsCallTracer.run
 
     def watched(self: TsCallTracer, files: set[str] | None = None) -> int:
         tracers.append(weakref.ref(self))
-        return run(self, files)
+        added = run(self, files)
+        cached_walkers.append(bool(self._callable_walkers))
+        return added
 
     texts: set[bytes] = set()
 
@@ -1052,12 +1074,63 @@ def test_the_parsed_files_are_free_when_the_walk_ends(tmp_path: Path, monkeypatc
     gc.disable()
     try:
         for number, how in enumerate(((), ("--incremental",)), 1):
-            texts.update(path.read_bytes() for path in (repo.path / "web").glob("*.ts"))
+            texts.update(path.read_bytes() for path in (repo.path / "web").iterdir() if path.suffix in {".js", ".ts"})
             _build(repo, tmp_path / "graph.db", *how)
+            assert cached_walkers[0]
             assert [tracer() for tracer in tracers] == [None] * number
             assert [held for held in gc.get_objects() if any(map(of_these_files, gc.get_referents(held)))] == []
             repo.write("web/animal.ts", ANIMALS["web/animal.ts"] + f"export const more{number} = new Animal()\n")
             repo.commit("more")
+    finally:
+        gc.enable()
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        """class Shop { constructor() { this.log = function () { return 1; }; } }
+module.exports = Shop;
+""",
+        """const util = require('util');
+class Base { count() { return 1; } }
+function Shop() {}
+util.inherits(Shop, Base);
+Shop.prototype.log = function () { return this.count(); };
+module.exports = Shop;
+""",
+    ],
+    ids=("constructor-receiver", "inherited-prototype"),
+)
+def test_member_installations_release_their_modules_and_classes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+) -> None:
+    repo = Repo(tmp_path / "repo")
+    repo.write("package.json", '{"name":"members"}')
+    repo.write("shop.js", source)
+    repo.write("use.js", "const Shop = require('./shop');\nfunction use() { return new Shop().log(); }\nmodule.exports = use;")
+    repo.commit("installed class members")
+    tracers: list[weakref.ref[TsCallTracer]] = []
+    modules: list[weakref.ref[Module]] = []
+    classes: list[weakref.ref[ClassInfo]] = []
+    let_go = TsCallTracer.let_go
+
+    def watched(tracer: TsCallTracer) -> None:
+        tracers.append(weakref.ref(tracer))
+        for module in tracer.modules.values():
+            if module is not None:
+                modules.append(weakref.ref(module))
+                classes.extend(weakref.ref(info) for info in (*module.classes.values(), *module.class_infos.values()) if info is not None)
+        let_go(tracer)
+
+    monkeypatch.setattr(TsCallTracer, "let_go", watched)
+    gc.collect()
+    gc.disable()
+    try:
+        _build(repo, tmp_path / "graph.db")
+        assert tracers and modules and classes
+        assert all(ref() is None for ref in (*tracers, *modules, *classes))
     finally:
         gc.enable()
 

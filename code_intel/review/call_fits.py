@@ -172,8 +172,8 @@ class Declared:
         return (one.name.lstrip("."), one.type) if one is not None else ("", ())
 
 
-def declared(path: str, tree: Any | None, name: str, first: int, last: int) -> Declared | None:
-    node = _declaration(tree.root_node, name, first, last) if tree is not None else None
+def declared(path: str, tree: Any | None, name: str, first: int, last: int, function_at: tuple[int, int] | None = None) -> Declared | None:
+    node = _declaration(tree.root_node, name, first, last, function_at) if tree is not None else None
     function = next(_functions(node), None) or function_type(node) or node if node is not None else None
     if node is None or function is None:
         return None

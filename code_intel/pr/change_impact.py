@@ -13,7 +13,7 @@ from typing import Any
 from code_intel.advanced.graphview import as_view
 from code_intel.advanced.trace import OVERRIDE_CONFIDENCE
 from code_intel.cli_graph.queries import hub_scores, merge_tiers
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import INSTALLED_FUNCTION_BODY, EdgeType, NodeKind
 from code_intel.graph import SurePlace, each_call, places_of, sure_places
 from code_intel.mcp.tools.impact import (
     _TIER_ORDER,
@@ -118,6 +118,7 @@ def dependents(adapter: Any, change: Change, depth: int) -> Dependents:
     of it, see :class:`_UsesOfFiles`."""
     files = _UsesOfFiles(adapter, change.judge)
     per_seed = batch_bfs_each(adapter, [s["id"] for s in change.code], depth, change.alone, files.without_use)
+    _without_installations(adapter, per_seed, {s["id"]: s["file_path"] for s in change.code}, files.own)
     if change.judge is not None:
         per_seed = change.judge.judged(per_seed, files.own)
     merged = merge_tiers(_by_their_use(per_seed))
@@ -166,6 +167,47 @@ def dependents(adapter: Any, change: Change, depth: int) -> Dependents:
     found = {"direct": [entry["sym"] for entry in merged.values()]}
     name_places(adapter, found, {m: c for m, c in may_run.items() if m not in asked}, files.own)
     return Dependents(per_seed, merged)
+
+
+def _without_installations(
+    adapter: Any, per_seed: dict[str, dict[str, list[dict[str, Any]]]], seeds: dict[str, str], own: dict[Link, list[SurePlace]]
+) -> None:
+    """An installation leads to the code that uses its holder. The holder's row and its locations require an actual use."""
+    holders = {
+        (row["id"], target)
+        for seed in seeds
+        for rows in per_seed[seed].values()
+        for row in rows
+        if row["file_path"] == seeds[seed]
+        for target in row.get("uses", ())
+    }
+    installed: set[tuple[str, str]] = set()
+    used: set[tuple[str, str]] = set()
+    for source, target, via, confidence, metadata in _stored_into(adapter, {target for _, target in holders}):
+        link = source, target
+        if link not in holders or via == EdgeType.DEFINES:
+            continue
+        if via == EdgeType.REFERENCES:
+            references = each_call(Edge(source, target, EdgeType.REFERENCES, confidence, json.loads(metadata)))
+            named = [ref for ref in references if not ref.metadata.get(INSTALLED_FUNCTION_BODY)]
+            if len(named) < len(references):
+                key = source, target, via
+                places = [place for ref in named for place in sure_places(ref.confidence, places_of(ref.metadata))]
+                if key in own:
+                    kept = {place[:2] for place in own[key]}
+                    places = [place for place in places if place[:2] in kept]
+                own[key] = places
+                if not places:
+                    installed.add(link)
+                    continue
+        used.add(link)
+    only_installs = installed - used
+    if only_installs:
+        for seed in seeds:
+            for tier, rows in per_seed[seed].items():
+                per_seed[seed][tier] = [
+                    row for row in rows if not row.get("uses") or any((row["id"], target) not in only_installs for target in row["uses"])
+                ]
 
 
 class _UsesOfFiles:

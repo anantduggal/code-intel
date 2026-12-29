@@ -335,7 +335,7 @@ def _bound_by(statement: Node) -> frozenset[str]:
         called, given = inner.child_by_field_name("function"), inner.child_by_field_name("arguments")
         name = called.child_by_field_name("property") if called is not None else None
         writes = name is None or name.text in _WRITERS
-        return words(" ".join(_text(part) for part in (called, given if writes and name is not None else None) if part is not None))
+        return words(" ".join(_text(part) for part in (called, given if writes else None) if part is not None))
     if statement.type in _VARIABLES:
         parts = [part.child_by_field_name("name") for part in statement.named_children if part.type == "variable_declarator"]
         return frozenset(name for part in parts if part is not None for name in _identifiers(part))

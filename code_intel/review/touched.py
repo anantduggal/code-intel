@@ -18,7 +18,7 @@ from typing import Any
 
 from tree_sitter import Tree
 
-from code_intel.constants import SCOPE_KINDS, NodeKind
+from code_intel.constants import MEMBER_INSTALLATIONS, SCOPE_KINDS, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node, is_unnamed
 from code_intel.review.annotations import Annotated, in_the_words_of
@@ -29,7 +29,19 @@ from code_intel.review.engine import parse_range
 from code_intel.review.fields import _module_names
 from code_intel.review.file_values import VALUE_KINDS, file_values
 from code_intel.review.go_types_same import GoTypes
-from code_intel.review.heads import ASKED, LESS_TO_SET, NEW, TYPE_PARAMETERS, Differs, Head, differs, exported_apart, head_of, is_asked_for
+from code_intel.review.heads import (
+    ASKED,
+    LESS_TO_SET,
+    NEW,
+    TYPE_PARAMETERS,
+    Differs,
+    Head,
+    _function_at,
+    differs,
+    exported_apart,
+    head_of,
+    is_asked_for,
+)
 from code_intel.review.linemap import Diff, LineIndex, git_diff
 from code_intel.review.own_code import Definition, comments_of, dropped_attributes, module_level_lines, python_code, quiet_lines
 from code_intel.review.parameters import TS
@@ -46,6 +58,8 @@ from pipeline.languages.of_file import as_text_says, suffix
 from pipeline.parse_cache import with_parse_session
 from pipeline.scan import leads_out
 from pipeline.source import parse_python, read_source
+from pipeline.ts_parser import ASSIGNED_FUNCTION_AT, MEMBER_BODY
+from pipeline.workspace_graph import FRONTEND
 
 _RUNS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.COMPONENT, NodeKind.HOOK})  # what has code, not fields
 
@@ -66,6 +80,8 @@ class TouchedSymbol:
     differs: Differs | None = None  # what of its declaration is another now; None where that is not known
     before: Node | None = None  # the symbol of the old side
     fields_differ: dict[str, Differs] = field(default_factory=dict)  # the same of each changed field, which an interface's method is, too
+    before_function_at: tuple[int, int] | None = None
+    function_at: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -208,7 +224,9 @@ def _compare(
     for n in now.symbols:
         before = old.pop(now.places[n.id], None)
         if before is None and not was_unread:
-            out.symbols.append(TouchedSymbol(n, "added", sum(b - a + 1 for a, b in now.spans(n)), differs=now.new(n)))
+            out.symbols.append(
+                TouchedSymbol(n, "added", sum(b - a + 1 for a, b in now.spans(n)), differs=now.new(n), function_at=now.function_point(n))
+            )
             came.append((now, len(out.symbols) - 1))
             continue
         added, removed = now.changed_in(n), was.changed_in(before) if before is not None else []
@@ -240,6 +258,8 @@ def _compare(
                     _differs(was, before, now, n, sides, go, implicit) if change == "modified" and before is not None else None,
                     before,
                     fields_differ,
+                    was.function_point(before) if before is not None else None,
+                    now.function_point(n),
                 )
             )
     out.removed.extend(old.values())
@@ -266,7 +286,12 @@ def _pair(out: Touched, sides: Sides, go: GoTypes, came: list[tuple[_File, int]]
             continue
         (now, at), (was, before) = found[0], old[place][0]
         n = out.symbols[at].node
-        out.symbols[at] = replace(out.symbols[at], differs=_differs(was, before, now, n, sides, go, ()), before=before)
+        out.symbols[at] = replace(
+            out.symbols[at],
+            differs=_differs(was, before, now, n, sides, go, ()),
+            before=before,
+            before_function_at=was.function_point(before),
+        )
 
 
 def _differs(was: _File, before: Node, now: _File, n: Node, sides: Sides, go: GoTypes, implicit: Collection[str]) -> Differs | None:
@@ -335,6 +360,7 @@ class _File:
     def __init__(self, side: Index, path: str | None, changed: set[int], variables: Mapping[str, dict[str, Node]] | None = None) -> None:
         nodes = side.by_file.get(path, []) if path else []
         self.symbols = sorted((n for n in nodes if n.kind in SCOPE_KINDS and n.start_line), key=lambda n: (n.start_line or 0, n.id))
+        self.nodes = side.nodes
         self.places = _places(self.symbols)
         self.snap = side.snap
         self.changed = changed
@@ -342,7 +368,10 @@ class _File:
         self.quiet: set[int] = set()
         self.definitions: dict[str, list[Definition]] = {}
         self.members: defaultdict[str, list[Node]] = defaultdict(list)  # qualified name -> the symbols in it, at any depth
+        self.accessors: defaultdict[tuple[int | None, int | None], list[Node]] = defaultdict(list)
         for n in self.symbols:
+            if _installed_accessor(n):
+                self.accessors[n.start_line, n.end_line].append(n)
             around = qual_of(n.id).rpartition(".")[0]
             while around:
                 self.members[around].append(n)
@@ -415,8 +444,28 @@ class _File:
         if self.root is None:
             return None
         members = [s for m in self.members[qual_of(n.id)] for s in self.spans(m)] if n.kind not in _RUNS and field_name is None else []
-        handed = (n.metadata or {}).get("handed") if field_name is None else None
-        return head_of(self.root, self.written, field_name or n.name, *own_span(n, self.snap), members, handed)
+        point = self.function_point(n) if field_name is None else None
+        return head_of(self.root, self.written, field_name or n.name, *own_span(n, self.snap), members, point)
+
+    def _member_body(self, n: Node) -> Node | None:
+        body_id = (n.metadata or {}).get(MEMBER_BODY)
+        if body_id is None:
+            return None
+        # The parser resolves suppliers in this file. Its metadata uses the TS stage's path, before the file is moved to its real path.
+        if body_id.startswith(f"{FRONTEND}/{n.file_path}:"):
+            body_id = body_id.removeprefix(f"{FRONTEND}/")
+        return self.nodes.get(body_id)
+
+    def function_point(self, n: Node) -> tuple[int, int] | None:
+        """The exact syntax point of a supplied function on this side of the diff."""
+        meta = n.metadata or {}
+        body = self._member_body(n)
+        assigned = (body.metadata or {}) if body is not None else meta if MEMBER_INSTALLATIONS in meta else {}
+        if (point := assigned.get(ASSIGNED_FUNCTION_AT)) is not None:
+            return point[0] - 1, point[1]
+        if (handed := meta.get("handed")) is not None:
+            return own_span(n, self.snap)[0] - 1, handed
+        return None
 
     def new(self, n: Node, field_name: str | None = None) -> Differs:
         """What is said of one that was not there before."""
@@ -487,6 +536,15 @@ class _File:
         found = self.lines.within(self.spans(n)) if self.lines is not None else []
         return [f for f in found if not any(a <= f.first and f.last <= b for a, b in members)]
 
+    @staticmethod
+    def _installs_on_receiver(member: Node, owner: Node) -> bool:
+        metadata = member.metadata or {}
+        return (
+            MEMBER_INSTALLATIONS in metadata
+            and metadata.get("nested_in") == owner.id
+            and qual_of(member.id).startswith(f"{qual_of(owner.id)}.this.")
+        )
+
     def declared(self, n: Node, changed: tuple[ChangedField, ...]) -> dict[str, list[int]]:
         names = {f.name for f in changed}
         out: dict[str, list[int]] = {}
@@ -498,7 +556,30 @@ class _File:
     def changed_in(self, n: Node) -> list[int]:
         """The changed lines of the symbol outside its members; a blank line between members is nobody's."""
         spans = self.spans(n)
-        members = [s for m in self.members[qual_of(n.id)] for s in self.spans(m)]
+        if (body := self._member_body(n)) is not None:
+            spans += self.spans(body)
+        # TypeScript code that installs a member on its receiver is affected when the installed function changes.
+        may_install = n.kind in _RUNS and suffix(self.written) in TS
+        members = [
+            span
+            for member in self.members[qual_of(n.id)]
+            if not (may_install and self._installs_on_receiver(member, n))
+            for span in self.spans(member)
+        ]
+        if _installed_accessor(n) and len(siblings := self.accessors[n.start_line, n.end_line]) > 1 and self.root is not None:
+            point = self.function_point(n)
+            function = _function_at(self.root, point) if point is not None else None
+            if function is not None:
+                first, last = function.start_point.row + 1, function.end_point.row + 1
+                for sibling in siblings:
+                    if sibling.id == n.id or (point := self.function_point(sibling)) is None:
+                        continue
+                    if (other := _function_at(self.root, point)) is not None:
+                        # A descriptor's options and its shared lines still belong to both accessors.
+                        members += [
+                            (other.start_point.row + 1, min(first - 1, other.end_point.row + 1)),
+                            (max(last + 1, other.start_point.row + 1), other.end_point.row + 1),
+                        ]
         lines = lines_outside(self.changed, spans, members)
         return [ln for ln in lines if self.snap.line(n.file_path, ln).strip()] if members else lines
 
@@ -509,12 +590,23 @@ def _places(nodes: Iterable[Node]) -> dict[str, str]:
     out, turns = dict[str, str](), Counter[str]()
     for n in nodes:
         place = _place(n)
-        if is_unnamed(n.id, n.name):
+        if accessor := _installed_accessor(n):
+            qualified = n.id.removeprefix(f"{n.file_path}:").rpartition(":")[0]
+            stem, _, turn = qualified.rpartition("#")
+            place = f":{stem if turn.isdecimal() else qualified}:{n.kind}:{accessor}"
+            turns[place] += 1
+            place += f"#{turns[place]}"
+        elif is_unnamed(n.id, n.name):
             place = f":{qual_of(n.id).rpartition('#')[0]}:{n.name}"
             turns[place] += 1
             place += f"#{turns[place]}"
         out[n.id] = place
     return out
+
+
+def _installed_accessor(n: Node) -> str:
+    meta = n.metadata or {}
+    return meta.get("accessor", "") if MEMBER_INSTALLATIONS in meta else ""
 
 
 def _place(n: Node) -> str:

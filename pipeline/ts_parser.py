@@ -19,7 +19,7 @@ from tree_sitter import Language, Parser, Query, QueryCursor, Tree
 from tree_sitter import Node as SyntaxNode
 from tree_sitter_typescript import language_tsx, language_typescript
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import MEMBER_INSTALLATIONS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import ts_shown
@@ -32,11 +32,14 @@ from pipeline.ts_components import COMPONENT_EXTENSIONS, Code, code_of
 from pipeline.ts_fields import fields_of
 from pipeline.ts_file_walker import TS_ONLY_EXTENSIONS, is_ts, is_ts_test_path
 from pipeline.ts_files import frontend_files
+from pipeline.ts_flow import Flow, Marks
 from pipeline.ts_recover import modules_in_types, parse_ts
 from pipeline.ts_scopes import (
     FUNCTIONS,
     array_binding_value,
     binder,
+    block_function_binding,
+    execution_scope,
     in_one_case_only,
     is_rebound,
     member_key,
@@ -292,9 +295,9 @@ def parse_ts_repo(
         PARSED[file_path] = parsed = parse_file(file_path, source)
         source, tree = parsed.source, parsed.tree
 
-        found = found_in(tree)
+        found = found_in(tree, member_writes=True, typed=parsed.typed)
         _update_file_metadata(node, tree, source, found, component=parsed.code is not None)
-        symbol_nodes, defines_edges = _extract_ts_symbols(tree, source, file_path, found)
+        symbol_nodes, defines_edges = _extract_ts_symbols(tree, source, file_path, found, typed=parsed.typed)
         _of_a_program(file_path, symbol_nodes)
         own: dict[str, bool] = {}
         for sym_node in symbol_nodes:
@@ -329,14 +332,15 @@ def parse_ts_repo(
 _Found = Mapping[str, list[SyntaxNode]]  # capture name -> nodes, in no order
 
 
-def found_in(tree: Tree) -> _Found:
+def found_in(tree: Tree, *, member_writes: bool = False, typed: bool = False) -> _Found:
     """The definitions inside functions and objects, the loads of modules and the names of members, all in one walk through a file."""
-    return QueryCursor(_file_query(tree.language)).captures(tree.root_node)
+    return QueryCursor(_file_query(tree.language, member_writes, typed)).captures(tree.root_node)
 
 
 @functools.cache
-def _file_query(language: Language) -> Query:
-    return Query(language, " ".join((_NESTED, _LOADS, *NAMED)))
+def _file_query(language: Language, member_writes: bool, typed: bool) -> Query:
+    writes = (_OBJECT_WRITES if typed else _MEMBER_WRITES) if member_writes else ""
+    return Query(language, " ".join((_NESTED, writes, _LOADS, *NAMED)))
 
 
 def _component(file_path: str, code: Code) -> Node:
@@ -352,7 +356,9 @@ def _component(file_path: str, code: Code) -> Node:
 def read_symbols(file_path: str, source: bytes) -> tuple[Parsed, list[Node]]:
     """A file as a build reads it, and its symbols, without a graph."""
     parsed = parse_file(file_path, source)
-    symbols = _extract_ts_symbols(parsed.tree, parsed.source, file_path, found_in(parsed.tree))[0]
+    symbols = _extract_ts_symbols(
+        parsed.tree, parsed.source, file_path, found_in(parsed.tree, member_writes=True, typed=parsed.typed), typed=parsed.typed
+    )[0]
     return parsed, symbols if parsed.code is None else [*symbols, _component(file_path, parsed.code)]
 
 
@@ -384,6 +390,7 @@ IDLE_LINES = "idle_lines"
 #: On the default export of a file that is exported by its name as well: ``export function Card() {}`` and ``export default Card``
 NAMED_TOO = "named_too"
 ASSIGNED_FUNCTION_AT = "assigned_function_at"
+MEMBER_BODY = "member_body"
 MUTABLE_FUNCTION_AT = "mutable_function_at"
 MUTABLE_FUNCTION_PARAMETERS = "mutable_function_parameters"
 LATE_VALUE_EXPORT = "late_value_export"
@@ -414,6 +421,8 @@ def _extract_ts_symbols(
     source: bytes,
     file_path: str,
     found: _Found | None = None,
+    *,
+    typed: bool = False,
 ) -> tuple[list[Node], list[Edge]]:
     """Extract all symbol nodes and DEFINES edges from a parsed TS tree."""
     nodes: list[Node] = []
@@ -431,7 +440,7 @@ def _extract_ts_symbols(
         if child.child_by_field_name("source") is None and _exports_a_value(child, one.parent):
             exported_at[name] = child.start_point[0] + 1
     value_exports = set(exported_at)
-    found = found if found is not None else found_in(tree)
+    found = found if found is not None else found_in(tree, member_writes=True, typed=typed)
     definitions = found.get("definition", ())
     bound_names = functools.cache(names_bound_by)
     assigned, redeclared = _functions_assigned(definitions, found.get("assignment", ()), bound_names)
@@ -507,9 +516,27 @@ def _extract_ts_symbols(
             marks = node.metadata or {}
             by_name = node.name in named or (marks["exported"] and not marks["default_export"])
             is_default = node.name in defaults or marks["default_export"]
-            node.metadata = {**marks, "exported": True, "default_export": is_default, **({NAMED_TOO: True} if by_name and is_default else {})}
+            node.metadata = {
+                **marks,
+                "exported": True,
+                "default_export": is_default,
+                **({NAMED_TOO: True} if by_name and is_default else {}),
+            }
     _add_nested_symbols(
-        definitions, source, file_path, file_node_id, nodes, edges, exported_at, assigned, redeclared, aliases, bound_names
+        definitions,
+        source,
+        file_path,
+        file_node_id,
+        nodes,
+        edges,
+        exported_at,
+        assigned,
+        redeclared,
+        aliases,
+        bound_names,
+        found.get("member_assignment", ()),
+        () if typed else found.get("member_call", ()),
+        typed=typed,
     )
     return nodes, edges
 
@@ -556,6 +583,16 @@ _NESTED = """[
 [(assignment_expression left: [(identifier) (array_pattern) (object_pattern)] right: (_))
  (for_in_statement left: [(identifier) (array_pattern) (object_pattern)] right: (_))
  (augmented_assignment_expression left: (identifier) operator: ["??=" "&&=" "||="] right: (_))] @assignment
+"""
+
+_MEMBER_WRITES = """
+(assignment_expression left: [(member_expression) (subscript_expression)]) @member_assignment
+(call_expression function: [(member_expression) (identifier)]) @member_call
+"""
+
+
+_OBJECT_WRITES = """
+(assignment_expression left: [(member_expression) (subscript_expression)] right: (object)) @member_assignment
 """
 
 
@@ -696,19 +733,13 @@ def _binding_value(
     value = next((other for other in later if other.type in (
         *_FUNCTION_VALUES, "class", "object", "call_expression", "new_expression", "identifier", "member_expression",
     )), None)
-    if value is None or (value.type == "class" and _execution_scope(value) != _execution_scope(declarator)):
+    if value is None or (value.type == "class" and execution_scope(value) != execution_scope(declarator)):
         return None, {}
     definition = function_or_class_value(value)
     function = definition.definition if definition is not None else None
     if function is None or function.type not in _FUNCTION_VALUES:
         return value, {}
     return value, {ASSIGNED_FUNCTION_AT: [function.start_point.row + 1, function.start_point.column]}
-
-
-def _execution_scope(node: SyntaxNode) -> SyntaxNode:
-    while node.parent is not None and node.type not in FUNCTIONS:
-        node = node.parent
-    return node
 
 
 class _AssignedBody(NamedTuple):
@@ -724,6 +755,10 @@ def _add_nested_symbols(
     definitions: Iterable[SyntaxNode], source: bytes, file_path: str, file_id: str, nodes: list[Node], edges: list[Edge],
     exported_at: dict[str, int], assigned: dict[SyntaxNode, list[SyntaxNode]], redeclared: set[SyntaxNode], aliases: set[SyntaxNode],
     bound_names: Callable[[SyntaxNode], set[str]],
+    member_assignments: Sequence[SyntaxNode],
+    member_calls: Sequence[SyntaxNode],
+    *,
+    typed: bool,
 ) -> None:
     """Named functions and classes inside a function become symbols of the definition that holds them, named
     ``outer.inner``, with ``nested_in`` as in Python (pipeline/parser.py). One inside unnamed functions only, as in a
@@ -834,8 +869,26 @@ def _add_nested_symbols(
         for n in (symbol, *methods):
             at.setdefault((n.start_line, n.name), n)
     _emit_assigned_bodies(pending, len(source), around, source, nodes, edges, file_id)
+    installed = _add_member_assignments(
+        member_assignments,
+        member_calls,
+        definitions,
+        around,
+        bound_names,
+        source,
+        file_path,
+        file_id,
+        taken,
+        turns,
+        nodes,
+        edges,
+        typed=typed,
+    )
     is_component = PurePosixPath(file_path).suffix in COMPONENT_EXTENSIONS
     for node in given:  # after all that have a name: each keeps its turn, ``on#1``, also where a call of that name gets a function
+        value = unwrap_expression(node.child_by_field_name("value")) if node.type == "pair" else node
+        if value in installed:
+            continue
         argument = _argument_with(node)
         place, call = around.of(node), _call_around(argument)
         called = around.called(call)
@@ -856,6 +909,387 @@ def _add_nested_symbols(
         nodes.append(_handed_function(node, function, gets, called, beside, source, file_path, holder, taken, turns, meta))
         around.said_on.setdefault(together, nodes[-1].id)
         edges.append(Edge(source_id=holder_id, target_id=nodes[-1].id, type=EdgeType.DEFINES))
+
+
+def _member_path(target: SyntaxNode) -> tuple[SyntaxNode, list[str]]:
+    """The holder and statically written keys. An expression key stays a row, but cannot name callers by a guessed key."""
+    parts = []
+    while target.type in ("member_expression", "subscript_expression"):
+        obj = target.child_by_field_name("object")
+        key = target.child_by_field_name("property") or target.child_by_field_name("index")
+        if obj is None or key is None:
+            break
+        parts.append(member_key(key) if key.type in ("property_identifier", "private_property_identifier", "string", "number") else "")
+        target = unwrap_expression(obj)
+    return target, list(reversed(parts))
+
+
+class _Installation(NamedTuple):
+    site: SyntaxNode
+    root: SyntaxNode
+    keys: list[str]
+    value: SyntaxNode
+    accessor: str = ""
+    objects: tuple[tuple[int, int], ...] = ()
+    assigned_at: int | None = None
+
+
+def _members_written(
+    site: SyntaxNode,
+    root: SyntaxNode,
+    keys: list[str],
+    value: SyntaxNode | None,
+    objects: tuple[tuple[int, int], ...] = (),
+    *,
+    assigned_at: int | None = None,
+) -> Iterable[_Installation]:
+    if value is None:
+        return
+    if value.type == "object":
+        place = (*objects, (len(keys), value.start_byte)) if keys and keys != ["prototype"] else objects
+        for prop in value.named_children:
+            if (key := _member_name(prop)) is not None:
+                written = unwrap_expression(prop.child_by_field_name("value")) if prop.type == "pair" else prop
+                at = written.start_byte if site.type == "call_expression" and written is not None and written.type == "identifier" else None
+                yield from _members_written(prop, root, [*keys, key], written, place, assigned_at=at)
+    else:
+        yield _Installation(site, root, keys, value, objects=objects, assigned_at=assigned_at)
+
+
+def _property_helper(function: SyntaxNode, bound: Callable[[SyntaxNode], set[str]]) -> str | None:
+    """A project's helper that installs its third argument on its first, under its second."""
+    params = [param.child_by_field_name("pattern") or param for param in parameters(function)]
+    if len(params) < 3 or any(param.type != "identifier" for param in params[:3]):
+        return None
+    owner, key, fn = map(_node_text, params[:3])
+    body = function.child_by_field_name("body")
+    if body is None or len(statements := [n for n in body.named_children if n.type != "comment"]) != 1:
+        return None
+    site = statements[0].named_child(0) if statements[0].type == "expression_statement" else None
+    if site is None or site.type != "call_expression":
+        return None
+    called = site.child_by_field_name("function")
+    if called is None or _node_text(called) != "Object.defineProperty":
+        return None
+    obj = called.child_by_field_name("object")
+    if obj is None or binder(obj, "Object", bound) is not None:
+        return None
+    args = site.child_by_field_name("arguments")
+    if args is None or len(given := [n for n in args.named_children if n.type != "comment"]) != 3:
+        return None
+    if [_node_text(value) for value in given[:2]] != [owner, key] or given[2].type != "object":
+        return None
+    descriptor = given[2].named_children
+    modes = {_member_name(prop) for prop in descriptor if prop.type == "pair" and _node_text(prop.child_by_field_name("value")) == fn}
+    return next(iter(modes)) if len(modes) == 1 and modes <= {"get", "set", "value"} else None
+
+
+def _installation_scope(site: SyntaxNode) -> tuple[SyntaxNode, bool]:
+    """Where the write runs, and whether straight-line execution reaches it."""
+    conditional = False
+    node = site
+    while node.parent is not None:
+        parent = node.parent
+        if parent.type in FUNCTIONS:
+            wrapper = parent
+            while wrapper.parent is not None and wrapper.parent.type == "parenthesized_expression":
+                wrapper = wrapper.parent
+            call = wrapper.parent
+            if call is None or call.type != "call_expression" or call.child_by_field_name("function") != wrapper:
+                return parent, not conditional
+            node = call
+            continue
+        if parent.type in (
+            "if_statement",
+            "else_clause",
+            "switch_case",
+            "switch_default",
+            "ternary_expression",
+            "for_statement",
+            "for_in_statement",
+            "while_statement",
+            "do_statement",
+            "catch_clause",
+            "try_statement",
+        ):
+            conditional = True
+        if parent.type == "binary_expression" and parent.child_by_field_name("right") == node:
+            operator = parent.child_by_field_name("operator")
+            conditional |= operator is not None and operator.type in ("&&", "||", "??")
+        node = parent
+    return node, not conditional
+
+
+def _commonjs_object_at(tree: SyntaxNode, bound: Callable[[SyntaxNode], set[str]]) -> tuple[int, int]:
+    """Offsets of the final replacement of module.exports and the last link to exports.
+
+    A later property write to an old object stays on that object.
+    """
+    replaced, linked = -1, -1
+    for statement in tree.named_children:
+        value = statement.named_child(0) if statement.type == "expression_statement" else None
+        lefts = []
+        while value is not None and value.type == "assignment_expression":
+            left = value.child_by_field_name("left")
+            if left is not None:
+                root, _keys = _member_path(left)
+                if binder(root, _node_text(root), bound) is None:
+                    lefts.append(_node_text(left))
+            value = unwrap_expression(value.child_by_field_name("right"))
+        if not lefts or value is None:
+            continue
+        right = _node_text(value)
+        if "module.exports" in lefts and right != "module.exports":
+            replaced = statement.start_byte
+            if right == "exports" or "exports" in lefts:
+                linked = replaced
+        if "exports" in lefts:
+            linked = statement.start_byte if right == "module.exports" or "module.exports" in lefts else -2
+    return replaced, linked
+
+
+def _add_member_assignments(
+    assignments: Sequence[SyntaxNode],
+    calls: Sequence[SyntaxNode],
+    definitions: Iterable[SyntaxNode],
+    around: _Surroundings,
+    bound_names: Callable[[SyntaxNode], set[str]],
+    source: bytes,
+    file_path: str,
+    file_id: str,
+    taken: set[str],
+    turns: Counter[str],
+    nodes: list[Node],
+    edges: list[Edge],
+    *,
+    typed: bool,
+) -> set[SyntaxNode]:
+    if not assignments and not calls:
+        return set()
+    block_bindings: set[tuple[SyntaxNode | None, str]] = set()
+    hoisted: dict[tuple[SyntaxNode | None, str], SyntaxNode | None] = {}
+    for node in definitions:
+        if node.type not in ("function_declaration", "generator_function_declaration", "variable_declarator"):
+            continue
+        name = node.child_by_field_name("name")
+        if name is None or name.type != "identifier":
+            continue
+        text = _node_text(name)
+        key = binder(name, text, bound_names), text
+        if not typed and node.type == "function_declaration" and (outside := block_function_binding(node, bound_names)) is not None:
+            block_bindings.add(outside)
+        previous = hoisted.setdefault(key, None)
+        if node.child_by_field_name("body") is not None and (previous is None or node.start_byte > previous.start_byte):
+            hoisted[key] = node
+    marks: Marks | None = None
+    flows: dict[tuple[SyntaxNode | None, str], Flow] = {}
+
+    def function_at(ref: SyntaxNode) -> SyntaxNode | None:
+        """A duplicate declaration is hoisted in source order, and a later write takes effect at its use."""
+        nonlocal marks
+        text = _node_text(ref)
+        scope = binder(ref, text, bound_names)
+        key = scope, text
+        if key not in hoisted or key in block_bindings:
+            return None
+        if marks is None:
+            root = ref
+            while root.parent is not None:
+                root = root.parent
+            marks = Marks(root)
+        if key not in flows:
+            flows[key] = Flow(marks, scope or marks.root, text, bound_names)
+        flow = flows[key]
+        if not flow.values:
+            return hoisted[key]
+        held = flow.at(ref)
+        if held is None or len(held) != 1:
+            return None
+        how, node = next(iter(held))
+        if how == "own":
+            return hoisted[key]
+        if how == "declared" and node is not None:
+            node = node.child_by_field_name("value")
+        if how in ("declared", "set") and (made := function_or_class_value(node)) is not None:
+            return made.definition
+        return None
+    writers: list[_Installation] = []
+    uncertain_export = False
+    for installation in assignments:
+        left = installation.child_by_field_name("left")
+        value = unwrap_expression(installation.child_by_field_name("right"))
+        if left is None:
+            continue
+        while value is not None and value.type == "assignment_expression":
+            value = unwrap_expression(value.child_by_field_name("right"))
+        root, keys = _member_path(left)
+        if typed and (_installation_scope(installation)[0].type == "program" or value is None or value.type != "object"):
+            continue
+        if keys == ["exports"] and _node_text(root) == "module" and binder(root, "module", bound_names) is None:
+            scope, direct = _installation_scope(installation)
+            uncertain_export |= not direct or scope.type != "program"
+        if keys and (len(keys) <= 2 or keys[:2] == ["exports", "prototype"]):
+            writers.extend(_members_written(installation, root, keys, value))
+    helpers = {}
+    for call in calls if b"assign" in source or b"defineProperty" in source else ():
+        called = call.child_by_field_name("function")
+        args = call.child_by_field_name("arguments")
+        if called is None or args is None:
+            continue
+        given = [node for node in args.named_children if node.type != "comment"]
+        if len(given) < 2:
+            continue
+        root, keys = _member_path(given[0])
+        called_root, call_keys = _member_path(called)
+        if _node_text(called_root) == "Object" and call_keys == ["assign"]:
+            obj = called_root
+            if obj is not None and binder(obj, "Object", bound_names) is None:
+                for value in given[1:]:
+                    if value.type == "object":
+                        writers.extend(_members_written(call, root, keys, value))
+        elif (
+            _node_text(called_root) == "Object"
+            and call_keys == ["defineProperty"]
+            and binder(called_root, "Object", bound_names) is None
+            and len(given) == 3
+            and given[1].type in ("string", "number")
+            and given[2].type == "object"
+        ):
+            key = member_key(given[1])
+            for pair in given[2].named_children:
+                mode = _member_name(pair) if pair.type == "pair" else None
+                if mode not in ("get", "set", "value"):
+                    continue
+                value = unwrap_expression(pair.child_by_field_name("value"))
+                if value is not None:
+                    writers.append(_Installation(call, root, [*keys, key], value, "" if mode == "value" else mode))
+        elif called.type == "identifier" and len(given) == 3 and given[1].type == "string":
+            helper = function_at(called)
+            if helper is not None:
+                if helper not in helpers:
+                    helpers[helper] = _property_helper(helper, bound_names)
+                if mode := helpers[helper]:
+                    writers.append(_Installation(call, root, [*keys, member_key(given[1])], given[2], "" if mode == "value" else mode))
+    by_value: dict[SyntaxNode, Node] = {}
+    inline_names: dict[SyntaxNode, set[str]] = defaultdict(set)
+    inactive_exports = None
+    stored = {node.id: node for node in nodes} if writers else {}
+    declarations_at = Counter((node.id, node.start_line) for node in nodes) if writers else Counter()
+    for writer in writers:
+        if writer.keys:
+            inline_names[writer.value].add(writer.keys[-1])
+    for writer in sorted(writers, key=lambda item: (item.site.end_byte, -item.site.start_byte)):
+        installation, root, keys, value, accessor, objects, alias_at = writer
+        if not keys or root.type not in ("identifier", "this"):
+            continue
+        if not objects and len(keys) > 1 and keys[:-1] not in (["prototype"], ["exports"]):
+            continue
+        name_of_root = _node_text(root)
+        free = root.type == "identifier" and binder(root, name_of_root, bound_names) is None
+        exported = free and (name_of_root == "exports" or (name_of_root == "module" and keys[0] == "exports"))
+        exports = keys if name_of_root == "exports" else keys[1:] if exported else []
+        made = function_or_class_value(value)
+        function = value if value.type == "method_definition" else made.definition if made is not None else None
+        written = function is not None and function.type in (*_FUNCTION_VALUES, "method_definition")
+        binding = None
+        if not written and value.type == "identifier":
+            binding = _node_text(value)
+            function = function_at(value)
+        if function is None or function.type not in _FUNCTION_NODES:
+            continue
+        own_name = _own_name(function)
+        whole = exported and not exports
+        name = (binding or own_name or _name_of_file(file_path)) if whole else keys[-1] or _node_text(installation)
+        holder = around.of(installation).symbol
+        holder_id = holder.id if holder is not None else file_id
+        path = exports if exported else [name_of_root, *keys]
+        qual = ".".join(part or "[computed]" for part in path) or name
+        if holder is not None and not exported:
+            qual = f"{holder.id.rsplit(':', 2)[1]}.{qual}"
+        scope, direct = _installation_scope(installation)
+        export_name = "default" if whole else exports[0] if len(exports) == 1 else ""
+        if export_name and scope.type == "program":
+            if inactive_exports is None:
+                inactive_exports = _commonjs_object_at(scope, bound_names)
+            replaced, linked = inactive_exports
+            if installation.end_byte < replaced or (name_of_root == "exports" and (linked < replaced or linked == -2)):
+                export_name = ""
+        else:
+            export_name = ""
+        direct = direct and not (exported and uncertain_export)
+        row = [root.start_byte, keys, export_name, direct, scope.start_byte if scope.type != "program" else None]
+        # Keep the exact value in a call so a second pair at the same key still counts as another write.
+        if objects or alias_at is not None:
+            row.append([list(location) for location in objects])
+        if alias_at is not None:
+            row.append(alias_at)
+        original = None if written else around.holder_of(function)
+        if original is not None:
+            # A var initializer and a hoisted function can share an ID. Only the last node of that ID is stored.
+            if stored.get(original.id, original) is not original or declarations_at[original.id, original.start_line] > 1:
+                if function not in by_value:
+                    original_qual = by_turn(original.id.rsplit(":", 2)[1], taken, turns, 1)
+                    taken.add(original_qual)
+                    outer = around.of(function.parent).owner if function.parent is not None else None
+                    owner = outer.id if outer is not None and outer.id != original.id else file_id
+                    exact = _nested_function(
+                        function, function, original_qual.rsplit(".", 1)[-1], original_qual, source, file_path,
+                        {"exported": False, "default_export": False, "repo": "fe", "nested_in": owner,
+                         ASSIGNED_FUNCTION_AT: [function.start_point.row + 1, function.start_point.column]},
+                    )
+                    nodes.append(exact)
+                    around.remember_assigned(exact)
+                    edges.append(Edge(source_id=owner, target_id=exact.id, type=EdgeType.DEFINES))
+                    by_value[function] = exact
+                original = by_value[function]
+            original.metadata = {
+                **(original.metadata or {}),
+                ASSIGNED_FUNCTION_AT: [function.start_point.row + 1, function.start_point.column],
+            }
+            if export_name and original.name == name:
+                original.metadata.setdefault(MEMBER_INSTALLATIONS, []).append(row)
+                original.metadata["exported"] = True
+                original.metadata["default_export"] = export_name == "default"
+                continue
+        if qual in taken:
+            qual = by_turn(qual, taken, turns, 2)
+        taken.add(qual)
+        meta: dict[str, Any] = {
+            "exported": bool(export_name),
+            "default_export": export_name == "default",
+            "repo": "fe",
+            "nested_in": holder_id,
+            MEMBER_INSTALLATIONS: [row],
+        }
+        if accessor and accessor != "value":
+            meta["accessor"] = accessor
+        target = by_value.get(function) if written else original
+        if written and target is None:
+            meta[ASSIGNED_FUNCTION_AT] = [function.start_point.row + 1, function.start_point.column]
+        elif target is not None:
+            meta[MEMBER_BODY] = target.id
+        symbol = _nested_function(installation, function, name, qual, source, file_path, meta)
+        nodes.append(symbol)
+        edges.append(Edge(source_id=holder_id, target_id=symbol.id, type=EdgeType.DEFINES))
+        if written and target is None:
+            by_value[function] = symbol
+        elif target is not None and target.id != symbol.id:
+            edges.append(Edge(source_id=symbol.id, target_id=target.id, type=EdgeType.REFERENCES))
+        if written and own_name and own_name != name and own_name not in inline_names[value]:
+            alias_qual = f"{qual}.{own_name}"
+            if alias_qual in taken:
+                alias_qual = by_turn(alias_qual, taken, turns, 2)
+            taken.add(alias_qual)
+            alias_meta = {"exported": False, "default_export": False, "repo": "fe", "nested_in": holder_id}
+            alias_node = _nested_function(function, function, own_name, alias_qual, source, file_path, alias_meta)
+            nodes.append(alias_node)
+            edges.extend(
+                (
+                    Edge(source_id=holder_id, target_id=alias_node.id, type=EdgeType.DEFINES),
+                    Edge(source_id=alias_node.id, target_id=symbol.id, type=EdgeType.REFERENCES),
+                )
+            )
+    return set(by_value)
 
 
 def _schedule_assigned_functions(

@@ -25,13 +25,15 @@ import logging
 import re
 import sys
 import weakref
+from bisect import bisect_left
 from collections import Counter, defaultdict, deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Container, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from functools import cached_property, lru_cache, partial
 from itertools import chain, zip_longest
+from operator import itemgetter
 from pathlib import Path
-from typing import Any, Literal, NamedTuple, NotRequired, TypedDict, overload
+from typing import Any, Literal, NamedTuple, NotRequired, TypedDict, TypeVar, overload
 
 from tree_sitter import Node
 
@@ -44,6 +46,8 @@ from code_intel.constants import (
     INSTALLED_FUNCTION_BODY,
     LOADS,
     MAY_RUN,
+    MEMBER_DEPENDENCY,
+    MEMBER_INSTALLATIONS,
     EdgeType,
     NodeKind,
 )
@@ -72,8 +76,11 @@ from pipeline.ts_modules import below
 from pipeline.ts_parser import (
     ASSIGNED_FUNCTION_AT,
     LATE_VALUE_EXPORT,
+    MEMBER_BODY,
     MUTABLE_FUNCTION_AT,
     MUTABLE_FUNCTION_PARAMETERS,
+    _installation_scope,
+    _member_path,
     handed_back,
     is_hook_name,
     names_from_react,
@@ -85,7 +92,7 @@ from pipeline.ts_scopes import CLASSES as _CLASSES
 from pipeline.ts_scopes import DECLARATIONS as _DECLARATIONS
 from pipeline.ts_scopes import FUNCTIONS as _FUNCTIONS
 from pipeline.ts_scopes import NO_CALLS as _NO_CALLS
-from pipeline.ts_scopes import array_binding_value, member_key, names_bound_by
+from pipeline.ts_scopes import array_binding_value, block_function_binding, member_key, names_bound_by
 from pipeline.ts_scopes import block_names as _block_names
 from pipeline.ts_scopes import parameters as _all_parameters
 from pipeline.ts_scopes import pattern_names as _pattern_names
@@ -94,6 +101,7 @@ from pipeline.ts_shown import returned_by, shows_its_body
 
 logger = logging.getLogger(__name__)
 
+_NamespaceUse = TypeVar("_NamespaceUse")
 _InCall = Callable[["Module", Any, Any, dict[str, Any]], Any]  # the type of an annotation of a signature, in one call of it, and what stands for
 # the type parameters around it
 _TAKES_IT = ("takes it",)  # what ``(x: Shop) => ...`` says of T where ``(x: T) => void`` is asked for
@@ -320,6 +328,14 @@ class ClassInfo:
             self.parts = [*self.parts, *other.parts]
 
 
+class _MemberInstallation(NamedTuple):
+    root: int
+    keys: list[str]
+    direct: bool
+    scope: int | None
+    objects: tuple[tuple[int, int], ...]
+
+
 @dataclass(eq=False)
 class Module:
     path: str
@@ -358,6 +374,18 @@ class Module:
     # an ``Object`` of the file's own.
     written: dict[str, list[tuple[int, str | None, Any]]] = field(default_factory=dict)
     checks: list[Any] = field(default_factory=list)  # each ``x instanceof Box``
+    installations: dict[str, list[_MemberInstallation]] = field(default_factory=dict)
+    named_installations: dict[str, list[str]] = field(default_factory=dict)
+    prototype_names: set[str] = field(default_factory=set)
+    nested_installation_scopes: set[int] = field(default_factory=set)
+    reexported_members: dict[str, Node | None] | None = None
+    installed_values: dict[str, Node] = field(default_factory=dict)
+    installed_members: dict[tuple[Any, ...], list[str]] | None = None
+    installed_value_offsets: set[int] = field(default_factory=set)
+    installed_objects: dict[tuple[Any, ...], dict[int, bool]] = field(default_factory=dict)
+    uncertain_installations: set[str] = field(default_factory=set)
+    installed_receivers: dict[str, list[Any]] = field(default_factory=dict)
+    installed_bases: dict[tuple[Any, ...], Any] = field(default_factory=dict)
     bound: dict[str, tuple | None] = field(default_factory=dict)  # what ``bind_module_name`` answered
 
 
@@ -369,6 +397,13 @@ class _Symbols(NamedTuple):
     around: dict[int, str]  # line -> the innermost symbol there, filled by ``symbol_at``
     kinds: dict[str, NodeKind]
     functions_at: dict[tuple[int, str], str]  # (line, name) -> symbol
+
+
+class _InitializerDependency(NamedTuple):
+    module: Module
+    function: Node
+    parameters: tuple[int | None, ...]
+
 
 
 class TsCallTracer:
@@ -394,7 +429,7 @@ class TsCallTracer:
         self._real_paths = real_paths
         self.modules: dict[str, Module | None] = {}
         self._targets: dict[tuple[str, str, str | None], Module | None] = {}
-        self._exported: dict[tuple[str, str], tuple | None] = {}
+        self._exported: dict[tuple[str, str, bool, bool], tuple | None] = {}
         self._types: dict[tuple, Any] = {}  # what worked_out found
         self._part_ends: dict[tuple[ClassInfo, int], list[tuple[_Without, list[Any], bool]]] = {}  # see `_ends_of_part`
         self._arguments: dict[tuple[Any, ...], Any] = {}  # what `_as_argument` made of a type and of what stands for the names in it
@@ -402,6 +437,7 @@ class TsCallTracer:
         self._arguments_now: dict[tuple[Any, ...], Any] = {}  # the same by place, while the arguments of one type are being read
         self._applied: dict[tuple[Any, ...], ClassInfo] = {}  # what `with_arguments` made at a place that names nothing of what is given
         self._in_hand: dict[tuple, int] = {}  # what is being worked out, outermost first
+        self._namespace_members_in_hand: set[tuple[str, str, str]] = set()
         self._open: dict[tuple, int] = {}  # found, but part of a circle with one that is still being worked out
         self._low = _MAX_ASKED  # the outermost of those that something asked for since
         self._tables: dict[str, _Symbols] = {}  # file -> what its walkers ask about its symbols
@@ -428,6 +464,10 @@ class TsCallTracer:
         self.constants: set[str] = set()
         self.late_exports: set[str] = set()
         self.nodes_by_file: dict[str, list] = defaultdict(list)
+        self.has_nested_installations = False
+        self.prototype_names: set[str] = set()
+        self._initializer_shapes: dict[tuple[str, int], set[tuple[int, int]]] = {}
+        self._callable_walkers: dict[str, _Walker] = {}
         source_files = []
         for node in graph.iter_nodes():
             if node.kind == NodeKind.CONSTANT and not real_paths:
@@ -444,6 +484,11 @@ class TsCallTracer:
             if node.id in self.constants and (node.metadata or {}).get(LATE_VALUE_EXPORT):
                 self.late_exports.add(node.id)
             self.nodes_by_file[node.file_path].append(node)
+            for row in (node.metadata or {}).get(MEMBER_INSTALLATIONS, ()):
+                if len(row) > 5 and row[5]:
+                    self.has_nested_installations = True
+                if row[4] is None and len(row[1]) == 2 and row[1][0] == "prototype":
+                    self.prototype_names.add(row[1][1])
         if real_paths:
             self.resolver = tsr.ModuleResolver(frontend_root, source_files, repository=repository, source=source)
         else:
@@ -499,7 +544,22 @@ class TsCallTracer:
         ranked: dict[str, tuple[int, str]] = {}
         methods: dict[str, dict[str, str]] = defaultdict(dict)
         numbered: list[tuple[int, str, str, str]] = []
+        installed_at: dict[str, int] = {}
         for n in self.nodes_by_file.get(m.path, ()):
+            for start, keys, exported, direct, scope_at, *places in (n.metadata or {}).get(MEMBER_INSTALLATIONS, ()):
+                locations = tuple(tuple(item) for item in places[0]) if places else ()
+                if len(places) > 1:
+                    m.installed_value_offsets.add(places[1])
+                m.installations.setdefault(n.id, []).append(_MemberInstallation(start, keys, direct, scope_at, locations))
+                if not direct:
+                    m.uncertain_installations.add(n.id)
+                if scope_at is None and len(keys) == 2 and keys[0] == "prototype":
+                    m.prototype_names.add(keys[1])
+                if scope_at is not None and locations:
+                    m.nested_installation_scopes.add(scope_at)
+                if exported and "accessor" not in (n.metadata or {}):
+                    m.named_installations.setdefault(exported, []).append(n.id)
+                    installed_at[exported] = max(start, installed_at.get(exported, -1))
             if (assigned_at := (n.metadata or {}).get(ASSIGNED_FUNCTION_AT)) is not None:
                 m.assigned_functions[assigned_at[0], assigned_at[1]] = n.id
                 m.function_bindings.add(n.id)
@@ -536,8 +596,17 @@ class TsCallTracer:
             self.namesakes[member].append(member)
         m.decls = {k: v for k, (_r, v) in ranked.items()}
         m.methods = methods
-        m.own_require = self._replaces_require(m.tree.root_node)
         marks = marked(m.tree)
+        later = self._latest_named_export_writes(m, marks.get("assigned", ())) if installed_at else {}
+        for name, symbols in m.named_installations.items():
+            if len(symbols) != 1 or symbols[0] in m.uncertain_installations or later.get(name, -1) > installed_at[name]:
+                continue
+            key, symbol = f"module.exports.{name}", symbols[0]
+            m.decls[key] = symbol
+            if (body := self.installed_body(m, symbol)) is not None:
+                m.installed_values[key] = body
+
+        m.own_require = self._replaces_require(m.tree.root_node)
         if m.typed:  # in JavaScript ``a < b > (c)`` compares
             m.prefixed = prefixed(marks.get("call", []))
         for target in marks.get("assigned", []):
@@ -551,6 +620,8 @@ class TsCallTracer:
             target = _unwrap(next(iter(_arguments(call)), None))
             if target is not None and target.type in ("identifier", "this"):
                 m.written.setdefault(_text(target), []).append((call.start_byte, None, call))
+        for writes in m.written.values():
+            writes.sort(key=itemgetter(0))
 
         for child in m.tree.root_node.children:
             if child.type == "ERROR":
@@ -563,11 +634,35 @@ class TsCallTracer:
                 self._index_declaration(m, child)
         for name in _var_names(m.tree.root_node):  # a ``var`` in a block is a name of the whole file
             m.variables.setdefault(name, (None, None))
+        m.functions.update((name, [node]) for name, node in m.installed_values.items())
         m.imports.update((_text(name), (module, "*")) for name, module, _ in modules_in_types(m.tree, m.source))
         if m.component:  # the file itself is what an import of it gives
             m.decls["default"], m.exports["default"], m.has_esm = m.component, ("local", "default"), True
 
+    def _latest_named_export_writes(self, module: Module, targets: Iterable[Node]) -> dict[str, int]:
+        """A later write that isn't a function installation can still replace an exported member."""
+        latest: dict[str, int] = {}
+        for target in targets:
+            if target.type not in ("member_expression", "subscript_expression"):
+                continue
+            root, keys = _member_path(target)
+            if _text(root) == "module" and keys[:1] == ["exports"]:
+                keys = keys[1:]
+            elif _text(root) != "exports":
+                continue
+            if len(keys) == 1 and keys[0] in module.named_installations and self.scope_of(module, root) is None:
+                latest[keys[0]] = max(root.start_byte, latest.get(keys[0], -1))
+        return latest
+
     def _index_import(self, m: Module, stmt: Any) -> None:
+        if (required := next((node for node in stmt.named_children if node.type == "import_require_clause"), None)) is not None:
+            src = required.child_by_field_name("source")
+            name = next((node for node in required.named_children if node.type == "identifier"), None)
+            if src is not None and name is not None and all(node.type != "type" for node in stmt.children):
+                local = _text(name)
+                m.imports[local] = (_text(src).strip("'\""), "*")
+                m.required.add(local)
+            return
         src = stmt.child_by_field_name("source")
         if src is None:
             return
@@ -932,12 +1027,12 @@ class TsCallTracer:
             source.file_path in files and below(ends[1], home) and not below(ends[0], home) for home, files in self.guessed_ways.items()
         )
 
-    def resolve_export(self, m: Module, name: str) -> tuple | None:
+    def resolve_export(self, m: Module, name: str, *, declared_only: bool = False, guess: bool = True) -> tuple | None:
         """What ``name`` exported by module ``m`` is: ("local", module, local name), ("ns", module), or ("package", specifier,
         name) for what a package outside the repository exports; None also where two ``export *`` give different ones. Each
         module is asked once for a name, however many routes lead to it, as in ECMAScript's ResolveExport: barrels that
         export each other double the routes at every step."""
-        key = (m.path, name)
+        key = (m.path, name, declared_only, guess)
         if key not in self._exported:
             found: dict[tuple, tuple] = {}
             unseen: set[tuple | None] = set()  # what an ``export *`` that leads out of the repository may give
@@ -948,7 +1043,7 @@ class TsCallTracer:
                 if (at.path, wanted) in asked:
                     continue
                 asked.add((at.path, wanted))
-                step = self._exported_by(at, wanted)
+                step = self._exported_by(at, wanted, declared_only=declared_only, guess=guess)
                 if step is None and wanted != "default" and wanted not in at.exports:
                     for spec in at.stars:
                         if (t := self.target(at, spec)) is not None:
@@ -963,11 +1058,23 @@ class TsCallTracer:
             self._exported[key] = answers[0] if len(answers) == 1 else None
         return self._exported[key]
 
-    def _exported_by(self, m: Module, name: str) -> tuple | None:
+    def _exported_by(self, m: Module, name: str, *, declared_only: bool, guess: bool) -> tuple | None:
         """What a module says itself of a name it exports: the binding, or ("from", module, name) where to ask next."""
         e = m.exports.get(name)
-        if e is None:  # CommonJS has no list of exports
-            return ("local", m, name) if not m.has_esm and name != "default" and name in m.decls else None
+        if e is None and not declared_only and name in m.named_installations and (installed := f"module.exports.{name}") in m.decls:
+            return "local", m, installed
+        if e is None and not declared_only and name != "default" and (value := self.whole_export(m)) is not None and _is_require(value):
+            given = self.target(m, _require_spec(value), "require")
+            if given is not None:
+                return ("from", given, name)
+        if e is None and not declared_only and not m.typed and not m.has_esm and (value := self._commonjs_member(m, name)) is not None:
+            bound = self.bind_module_name(m, _text(value)) if value.type == "identifier" and _text(value) not in m.assigned else None
+            if bound is not None and bound[0] == "ns":
+                return bound
+            if _is_require(value) and (target := self.target(m, _require_spec(value), "require")) is not None:
+                return "ns", target
+        if e is None:  # CommonJS has no list of exports: a name of the file is a guess
+            return ("local", m, name) if guess and not m.has_esm and name != "default" and name in m.decls else None
         if e[0] == "local":
             return self._bound_by(m, e[1])
         t, name = self.target(m, e[1]), "*" if e[0] == "ns" else e[2]
@@ -1019,6 +1126,55 @@ class TsCallTracer:
             return None
         return b if b is not None and b[0] == "local" else None
 
+    def _commonjs_member(self, module: Module, name: str) -> Node | None:
+        """A member of the exported value that itself carries a locally required module."""
+        if module.reexported_members is None:
+            module.reexported_members = {}
+            exported = self.whole_export(module)
+            if exported is None or exported.type != "identifier" or _text(exported) in module.assigned:
+                return None
+            holder = _text(exported)
+            assignments: dict[str, list[Node]] = defaultdict(list)
+            for assignment in walk_syntax(module.tree.root_node, {"assignment_expression"}):
+                left = _unwrap(assignment.child_by_field_name("left"))
+                if left is None or (taken := _taken(left)) is None:
+                    continue
+                root, prop = taken
+                if root is None or _text(root) != holder or self.scope_of(module, root) is not None:
+                    continue
+                if root.type != "identifier":
+                    continue
+                assignments[prop].append(assignment)
+            for prop, candidates in assignments.items():
+                if len(candidates) != 1:
+                    continue
+                assignment = candidates[0]
+                parent = assignment.parent
+                if parent is not None and parent.type == "expression_statement" and parent.parent == module.tree.root_node:
+                    module.reexported_members[prop] = _unwrap(assignment.child_by_field_name("right"))
+        return module.reexported_members.get(name)
+
+    def whole_export(self, module: Module) -> Node | None:
+        """The final straight-line assignment to the CommonJS export object."""
+        if module.has_esm or "module" in module.variables:
+            return None
+        return self.worked_out(("whole_export", module.path), lambda: self._whole_export(module))
+
+    @staticmethod
+    def _whole_export(module: Module) -> Node | None:
+        if b"module" not in module.source:
+            return None
+        given = None
+        for child in module.tree.root_node.named_children:
+            expr = child.named_child(0) if child.type == "expression_statement" else None
+            is_whole = False
+            while expr is not None and expr.type == "assignment_expression":
+                is_whole |= _text(expr.child_by_field_name("left")) == "module.exports"
+                expr = _unwrap(expr.child_by_field_name("right"))
+            if is_whole:
+                given = expr
+        return given
+
     def whole_module(self, m: Module, ref: Any, seen: frozenset[str] = frozenset()) -> tuple | None:
         """The declaration that a name stands for when it is all that a CommonJS module gives: ``module.exports = Model``, also where a
         module passes on another's, ``module.exports = require('./model')``."""
@@ -1031,18 +1187,555 @@ class TsCallTracer:
         at = self.target(m, spec, "require" if required else None)
         if at is None or at.has_esm or at.path in seen:
             return None
-        given = None
-        for child in at.tree.root_node.named_children:
-            expr = child.named_child(0) if child.type == "expression_statement" else None
-            is_whole = False
-            while expr is not None and expr.type == "assignment_expression":  # exports = module.exports = Model
-                is_whole |= _text(expr.child_by_field_name("left")) == "module.exports"
-                expr = expr.child_by_field_name("right")
-            given = expr if is_whole else given
+        if "module.exports.default" in at.decls:
+            return "local", at, "module.exports.default"
+        given = self.whole_export(at)
         if given is not None and given.type == "class":  # ``module.exports = class Shop {}``
             self._name_class(at, "module.exports", given)
             return "local", at, "module.exports"
         return (self.bind_reference(at, given) or self.whole_module(at, given, seen | {at.path})) if given is not None else None
+
+    def exported_member_value(self, type_: Any, name: str) -> Any:
+        """The object an exported function carries under one of its own properties."""
+        if type_[0] not in ("held", "function", "static"):
+            return None
+        symbol = type_[1].node_id if type_[0] == "static" else type_[1]
+        node = self.graph.get_node(symbol) if symbol is not None else None
+        at = self.modules.get(node.file_path) if node is not None else None
+        if at is None or at.typed or (value := self.whole_export(at)) is None or value.type != "identifier":
+            return None
+        if at.decls.get(_text(value)) != symbol or self._commonjs_member(at, name) is None:
+            return None
+        return self.value_ty(self.resolve_export(at, name))
+
+    def installed_body(self, module: Module, symbol: str) -> Node | None:
+        node = self.graph.get_node(symbol)
+        point = (node.metadata or {}).get(ASSIGNED_FUNCTION_AT) if node is not None else None
+        if point is None:
+            return None
+        line, column = point
+        found = module.tree.root_node.descendant_for_point_range((line - 1, column), (line - 1, column + 1))
+        while found is not None and found.type not in _FUNCTIONS:
+            found = found.parent
+        return found
+
+    @staticmethod
+    def member_identity(ty: Any) -> tuple[Any, ...] | None:
+        if ty is None:
+            return None
+        if ty[0] in ("static", "class"):
+            if (sites := _instance_sites(ty)) and len(sites) == 1 and sites[0] is not None:
+                return ("object", *sites[0])
+            origin = ty[1].node_id
+            return (ty[0], origin) if origin is not None else None
+        if (location := _object_location(ty)) is not None:
+            return ("object", *location)
+        if ty[0] in ("held", "function") and ty[1] is not None:
+            return ("static", ty[1])
+        return None
+
+    def prototype_value(self, ty: Any) -> Any:
+        ty = self.whole_of(ty)
+        identity = self.member_identity(ty)
+        if identity is None or identity[0] != "static":
+            return None
+        if ty[0] == "static":
+            return ("class", ty[1])
+        if (fn := self.graph.get_node(identity[1])) is None:
+            return None
+        return "obj", (fn.file_path, fn.id), {}
+
+    def installed(self, ty: Any, name: str, *, possible_bases: bool = False) -> list[str]:
+        on_instances = []
+        if sites := _instance_sites(ty):
+            for site in sites:
+                if site is not None and (at := self.module(site[0])) is not None and at.installations:
+                    on_instances.extend(self.member_writes(at).get(("object", *site, name), ()))
+            if on_instances and len(sites) == 1:
+                return on_instances
+            ty = ty[:3]
+        identity = self.member_identity(ty)
+        if identity is None:
+            return on_instances
+        pending = [identity]
+        inherited = []
+        seen = set()
+        while pending:
+            identity = pending.pop()
+            if identity in seen:
+                continue
+            seen.add(identity)
+            origin = identity[1] if identity[0] == "object" else str(identity[1]).rsplit(":", 2)[0]
+            at = self.module(origin)
+            if at is None:
+                continue
+            if found := self.member_writes(at).get((*identity, name)):
+                inherited.extend(found)
+                continue
+            base = at.installed_bases.get(identity)
+            options = _options(base) if possible_bases else (base,)
+            pending.extend(key for option in reversed(options) if (key := self.member_identity(option)) is not None)
+        if possible_bases and not (on_instances or inherited) and ty[0] == "obj" and len(ty) > 3:
+            return self.installed(ty[3], name, possible_bases=True)
+        return list(dict.fromkeys((*on_instances, *inherited)))
+
+    def callable_value(self, module: Module, value: Node | None) -> tuple[Module, Node] | None:
+        """Follow the written body that a value holds, past aliases and a returned closure."""
+        value = _unwrap(value)
+        if value is None:
+            return None
+        if value.type in _FUNCTIONS:
+            return (module, value) if value.child_by_field_name("body") is not None else None
+        if value.type not in ("identifier", "call_expression"):
+            return None
+        return self.worked_out(
+            ("callable_value", module.path, value.start_byte, value.end_byte),
+            lambda: self._callable_value(module, value),
+            retain_cycles=False,
+        )
+
+    def _callable_value(self, module: Module, value: Node) -> tuple[Module, Node] | None:
+        if value.type == "call_expression":
+            called = self.callable_value(module, value.child_by_field_name("function"))
+            if called is None:
+                return None
+            source, function = called
+            if not _arguments(value) and (body := _unwrap(function.child_by_field_name("body"))) is not None:
+                if body.type == "ternary_expression" and self.parameter_slot(source, function, body.child_by_field_name("condition")) == 0:
+                    return self.callable_value(source, body.child_by_field_name("alternative"))
+            return self.worked_out(
+                ("returned_callable", source.path, function.start_byte),
+                lambda: self._returned_callable(source, function),
+                retain_cycles=False,
+            )
+        if self.scope_of(module, value) is not None:
+            walker = self._callable_walkers.get(module.path)
+            if walker is None:
+                walker = self._callable_walkers[module.path] = _Walker(self, module)
+            held = walker.standing_at(value, lambda: walker.here(value))
+            return (module, held[2]) if held is not None and held[0] == "function" else None
+        binding = self.bind_module_name(module, _text(value))
+        if binding is None or binding[0] != "local":
+            return None
+        _, at, name = binding
+        if name in at.assigned:
+            return None
+        if (given := at.variables.get(name, (None, None))[1]) is not None:
+            return self.callable_value(at, given)
+        bodies = [body for body in at.functions.get(name, ()) if body.child_by_field_name("body") is not None]
+        return (at, bodies[0]) if len(bodies) == 1 else None
+
+    def _returned_callable(self, module: Module, function: Node) -> tuple[Module, Node] | None:
+        values = iter(self.results(module, function))
+        first = self.callable_value(module, next(values, None))
+        return first if first is not None and all(self.callable_value(module, value) == first for value in values) else None
+
+    def parameter_slot(self, module: Module, function: Node, ref: Node | None) -> int | None:
+        ref = _unwrap(ref)
+        if ref is None or ref.type != "identifier" or self.scope_of(module, ref) != function:
+            return None
+        for index, parameter in enumerate(_parameters(function)):
+            if _text(parameter.child_by_field_name("pattern") or parameter) == _text(ref):
+                return index
+        return None
+
+    def initializer_result(self, module: Module, function: Node) -> tuple[int, int] | None:
+        """Formal callback and receiver slots for a factory that returns the object it passes to the callback."""
+        key = (module.path, function.start_byte)
+        if key not in self._initializer_shapes:
+            lookup = ("initializer_shapes", *key)
+            shapes = self.worked_out(lookup, lambda: self._initializer_graph(module, function), retain_cycles=False)
+            if shapes is None:
+                return None
+            if lookup in self._types:
+                self._initializer_shapes.update(shapes)
+            options = shapes[key]
+        else:
+            options = self._initializer_shapes[key]
+        return next(iter(options)) if len(options) == 1 else None
+
+    def _initializer_graph(self, module: Module, function: Node) -> dict[tuple[str, int], set[tuple[int, int]]]:
+        """Read each reachable factory once, then propagate its concrete shapes through forwarding calls."""
+        shapes: dict[tuple[str, int], set[tuple[int, int]]] = {}
+        callers: dict[tuple[str, int], set[tuple[tuple[str, int], tuple[int | None, ...]]]] = defaultdict(set)
+        pending = [(module, function)]
+        ready: deque[tuple[tuple[str, int], tuple[int, int]]] = deque()
+        while pending:
+            source, factory = pending.pop()
+            key = source.path, factory.start_byte
+            if key in shapes or key in self._initializer_shapes:
+                continue
+            shapes[key] = set()
+            for value in self.results(source, factory):
+                found = self._initializer_source(source, factory, _unwrap(value))
+                if isinstance(found, _InitializerDependency):
+                    child = found.module.path, found.function.start_byte
+                    callers[child].add((key, found.parameters))
+                    if child not in shapes and child not in self._initializer_shapes:
+                        pending.append((found.module, found.function))
+                elif found is not None and found not in shapes[key]:
+                    shapes[key].add(found)
+                    ready.append((key, found))
+        for child in callers.keys() & self._initializer_shapes.keys():
+            ready.extend((child, shape) for shape in self._initializer_shapes[child])
+        while ready:
+            child, (parameter, receiver) = ready.popleft()
+            for key, bindings in callers[child]:
+                if parameter < len(bindings) and (own := bindings[parameter]) is not None:
+                    shape = own, receiver
+                    if shape not in shapes[key]:
+                        shapes[key].add(shape)
+                        ready.append((key, shape))
+        return shapes
+
+    def _initializer_source(self, module: Module, function: Node, value: Node | None) -> tuple[int, int] | _InitializerDependency | None:
+        if value is None:
+            return None
+        if value.type == "call_expression":
+            bindings = tuple(self.parameter_slot(module, function, arg) for arg in _arguments(value))
+            if any(slot is not None for slot in bindings) and (called := self.callable_value(module, value.child_by_field_name("function"))):
+                return _InitializerDependency(*called, bindings)
+            return None
+        if value.type != "identifier" or (scope := self.scope_of(module, value)) is None:
+            return None
+        name = _text(value)
+        flow = self.flow(module, name, scope)
+        held = flow.at(value) if flow is not None else None
+        if flow is not None and (held is None or len(held) != 1):
+            return None
+
+        def same_value(ref: Node) -> bool:
+            ref = _unwrap(ref)
+            return (
+                ref is not None
+                and ref.type == "identifier"
+                and _text(ref) == name
+                and self.scope_of(module, ref) == scope
+                and (flow is None or flow.at(ref) == held)
+            )
+
+        for call in walk_syntax(function, {"call_expression"}):
+            if _function_around(call) != function or call.start_byte >= value.start_byte:
+                continue
+            _, direct = _installation_scope(call)
+            if not direct:
+                continue
+            callee = call.child_by_field_name("function")
+            args = _arguments(call)
+            if (slot := self.parameter_slot(module, function, callee)) is not None:
+                for index, arg in enumerate(args):
+                    if same_value(arg):
+                        return slot, index
+            if len(args) == 2 and same_value(args[0]) and self.of_library(module, callee) == "Object.assign":
+                second = _unwrap(args[1])
+                if second is None or second.type != "identifier":
+                    continue
+                scope = self.scope_of(module, second)
+                if scope is None:
+                    continue
+                for declaration in self.variable(module, _text(second), scope).declarations:
+                    produced = _unwrap(declaration.child_by_field_name("value"))
+                    if produced is not None and produced.type == "call_expression":
+                        if (shape := self._initializer_source(module, function, produced)) is not None:
+                            return shape
+        return None
+
+    def initializer_members(self, module: Module, function: Node, receiver: int) -> dict[str, Any]:
+        """The objects installed on the callback parameter that the factory passes its result into."""
+        fields: dict[str, list[Any]] = defaultdict(list)
+        for symbol, writes in module.installations.items():
+            for write in writes:
+                if write.scope != function.start_byte or not write.objects or write.objects[0][0] != 1:
+                    continue
+                root = module.tree.root_node.descendant_for_byte_range(write.root, write.root + 1)
+                if root is None or self.parameter_slot(module, function, root) != receiver:
+                    continue
+                flow = self.flow(module, _text(root), function)
+                if flow is not None and flow.at(root) != frozenset({Held("own")}):
+                    continue
+                members = self.member_writes(module)
+                for index, position in write.objects:
+                    value = ("obj", (module.path, position), {})
+                    if index == 1:
+                        fields[write.keys[0]].append(value)
+                        if not write.direct:
+                            fields[write.keys[0]].append(_UNKNOWN)
+                    if index == len(write.keys) - 1:
+                        key = ("object", module.path, position, write.keys[-1])
+                        if symbol not in members.setdefault(key, []):
+                            members[key].append(symbol)
+                    elif (next_pos := dict(write.objects).get(index + 1)) is not None:
+                        key = ("object", module.path, position, write.keys[index])
+                        module.installed_objects.setdefault(key, {})[next_pos] = True
+        return {name: _agreed(choices) for name, choices in fields.items()}
+
+    def installed_object(self, type_: Any, name: str) -> Any:
+        if (identity := self.member_identity(type_)) is None:
+            return None
+        path = identity[1] if identity[0] == "object" else str(identity[1]).rsplit(":", 2)[0]
+        module = self.modules.get(path)
+        choices = None
+        if module is not None and not module.typed and module.installations:
+            self.member_writes(module)
+            choices = module.installed_objects.get((*identity, name))
+        if not choices or module is None:
+            return self.installed_object(type_[:3], name) if _instance_sites(type_) else None
+        values = [("obj", (module.path, literal), {}) for literal in choices]
+        return _agreed(values + ([_UNKNOWN] if not all(choices.values()) else []))
+
+    def member_writes(self, m: Module) -> dict[tuple[Any, ...], list[str]]:
+        """Resolve each named installation to the value of its receiver, once per module."""
+        if m.installed_members is not None:
+            return m.installed_members
+        out: dict[tuple[Any, ...], list[str]] = defaultdict(list)
+        m.installed_members = out
+        if not m.installations and b"inherits" not in m.source:
+            return out
+        walker = _Walker(self, m)
+        for symbol, installations in m.installations.items():
+            for first, keys, direct, scope_at, objects in installations:
+                if not keys or not keys[-1]:
+                    continue
+                root = m.tree.root_node.descendant_for_byte_range(first, first + 1)
+                if root is None:
+                    continue
+                ty = walker.standing_at(root, lambda root=root: walker.infer(root))
+                if ty is None and root.type == "this":
+                    function, _ = _whose_this(root)
+                    if (owner := walker.symbol_of(function)) is not None:
+                        ty = self.prototype_value(("held", owner))
+                if ty is not None and ty[0] == "ns":
+                    ty = self.commonjs_value(ty[1])
+                if ty is not None and ty[0] == "one of" and len(keys) == 1:
+                    # Property refinements can give several types for the same object. They still name one receiver.
+                    receiver, *others = ty[1]
+                    location = _object_location(receiver)
+                    if location is not None and all(_object_location(option) == location for option in others):
+                        ty = receiver
+                if (initial := self.member_identity(ty)) is None:
+                    continue
+                certain = direct and (scope_at is None or root.type == "this" or self._made_in(m, initial, scope_at))
+                containers = dict(objects)
+                for index, key in enumerate(keys[:-1], 1):
+                    if (literal := containers.get(index)) is not None and (parent := self.member_identity(ty)) is not None:
+                        m.installed_objects.setdefault((*parent, key), {})[literal] = certain
+                        ty = ("obj", (m.path, literal), {})
+                    elif key == "prototype":
+                        ty = self.prototype_value(ty)
+                    else:
+                        ty = walker.member_ty(ty, key)
+                identity = self.member_identity(ty)
+                if identity is None:
+                    continue
+                if not certain:
+                    m.uncertain_installations.add(symbol)
+                if symbol not in out[*identity, keys[-1]]:
+                    out[*identity, keys[-1]].append(symbol)
+                declared = self.graph.get_node(symbol)
+                body = (declared.metadata or {}).get(MEMBER_BODY, symbol) if declared is not None else symbol
+                m.installed_receivers.setdefault(body, []).append(ty)
+        self._mark_other_writes(m, walker, out)
+        self._inherit_installed(m, walker)
+        return out
+
+    def _mark_other_writes(self, module: Module, walker: _Walker, members: dict[tuple[Any, ...], list[str]]) -> None:
+        """An ordinary write or a computed property can replace an installed function."""
+        if not members:
+            return
+        installed = {(write.root, tuple(write.keys)) for each in module.installations.values() for write in each} | {
+            (write.root, tuple(write.keys[:index]))
+            for each in module.installations.values()
+            for write in each
+            for index, _literal in write.objects
+        }
+        for site in walk_syntax(module.tree.root_node, {"assignment_expression", "call_expression"}):
+            if site.type == "assignment_expression":
+                left = site.child_by_field_name("left")
+                if left is None or left.type not in ("member_expression", "subscript_expression"):
+                    continue
+                root, keys = _member_path(left)
+                writes = [(root, keys)]
+            else:
+                if self.of_library(module, site.child_by_field_name("function")) != "Object.assign":
+                    continue
+                args = _arguments(site)
+                if len(args) < 2:
+                    continue
+                root, keys = _member_path(args[0])
+                writes = [
+                    (root, [*keys, member_key(key)])
+                    for obj in args[1:]
+                    if obj.type == "object"
+                    for pair in obj.named_children
+                    if pair.type == "pair"
+                    if (key := pair.child_by_field_name("key")) is not None
+                    if (value := _unwrap(pair.child_by_field_name("value"))) is not None and value.type not in _FUNCTIONS
+                    if value.start_byte not in module.installed_value_offsets
+                ]
+            for root, keys in writes:
+                if not keys or ((root.start_byte, tuple(keys)) in installed and site.type != "call_expression"):
+                    continue
+                if keys == ["prototype"] and site.type == "assignment_expression":
+                    continue
+                ty = walker.standing_at(root, lambda root=root: walker.infer(root))
+                if keys[:-1] == ["prototype"]:
+                    ty = self.prototype_value(ty)
+                elif len(keys) != 1:
+                    continue
+                if (identity := self.member_identity(ty)) is None:
+                    continue
+                if keys[-1]:
+                    module.uncertain_installations.update(members.get((*identity, keys[-1]), ()))
+                else:
+                    for key, symbols in members.items():
+                        if key[:-1] == identity:
+                            module.uncertain_installations.update(symbols)
+
+    def _made_in(self, module: Module, identity: tuple[Any, ...], scope_at: int) -> bool:
+        if identity[0] != "object" or identity[1] != module.path or not isinstance(identity[2], int):
+            return False
+        at = identity[2]
+        made = module.tree.root_node.descendant_for_byte_range(at, at + 1)
+        return made is not None and _function_around(made).start_byte == scope_at
+
+    def certain_installation(self, symbol: str) -> bool:
+        node = self.graph.get_node(symbol)
+        module = self.modules.get(node.file_path) if node is not None else None
+        return module is not None and symbol not in module.uncertain_installations
+
+    def commonjs_value(self, module: Module) -> Any:
+        """An object exported by CommonJS, including one returned by an immediately invoked factory."""
+        if module.typed or module.has_esm:
+            return None
+        return self.worked_out(("commonjs_value", module.path), lambda: self._commonjs_value(module))
+
+    def whole_of(self, ty: Any) -> Any:
+        """The whole value of a CommonJS require used as a callable, constructor or base class."""
+        return self.commonjs_value(ty[1]) if ty is not None and ty[0] == "ns" and len(ty) > 2 and ty[2] == "require" else ty
+
+    def _commonjs_value(self, module: Module) -> Any:
+        if b"module.exports" not in module.source:
+            return None
+        if (given := self.whole_export(module)) is not None:
+            if _is_require(given) and not module.own_require:
+                target = self.target(module, _require_spec(given), "require")
+                return self.commonjs_value(target) if target is not None else None
+            walker = _Walker(self, module)
+            value = self.whole_of(walker.standing_at(given, lambda: walker.infer(given)))
+            return self._commonjs_object_value(value) if value is not None and value[0] != "ns" else None
+        if not module.installations:
+            return None
+        values = []
+        for assignment in walk_syntax(module.tree.root_node, {"assignment_expression"}):
+            left = assignment.child_by_field_name("left")
+            if left is None or _text(left) != "module.exports":
+                continue
+            name = left.child_by_field_name("object")
+            if name is None or self.scope_of(module, name) is not None or "module" in module.variables:
+                continue
+            wrapper = _function_around(assignment)
+            value = _unwrap(assignment.child_by_field_name("right"))
+            if value is None or value.type != "call_expression" or wrapper == module.tree.root_node:
+                continue
+            call = wrapper.parent
+            while call is not None and call.type == "parenthesized_expression":
+                call = call.parent
+            if call is None or call.type != "call_expression" or _unwrap(call.child_by_field_name("function")) != wrapper:
+                continue
+            factory = _unwrap(value.child_by_field_name("function"))
+            if factory is None or factory.type != "identifier" or self.scope_of(module, factory) != wrapper:
+                continue
+            for parameter, actual in zip(_all_parameters(wrapper), _arguments(call), strict=False):
+                named = parameter.child_by_field_name("pattern") or parameter
+                if _text(named) == _text(factory) and (actual := _unwrap(actual)) is not None and actual.type in _FUNCTIONS:
+                    values.append(self.inferred(module, actual))
+        return _agreed(values) if values else None
+
+    def object_literal(self, value: Any) -> tuple[Module, Node] | None:
+        location = _object_location(value)
+        if location is None or not isinstance(location[1], int) or (module := self.module(location[0])) is None:
+            return None
+        node = module.tree.root_node.descendant_for_byte_range(location[1], location[1] + 1)
+        if node is not None and node.type != "object":
+            node = node.parent
+        return (module, node) if node is not None and node.type == "object" else None
+
+    def block_function_bindings(self, module: Module) -> set[tuple[Node | None, str]]:
+        if module.typed or b"function" not in module.source:
+            return set()
+        return self.worked_out(
+            ("block function bindings", module.path),
+            lambda: {
+                binding
+                for declaration in walk_syntax(module.tree.root_node, {"function_declaration"})
+                if (binding := block_function_binding(declaration, lambda scope: self.bound_in(module, scope).keys())) is not None
+            },
+        )
+
+    def _commonjs_object_value(self, value: Any) -> Any:
+        """Take only the values the export lookup can follow."""
+        if not isinstance(value, tuple):
+            return value
+        if value[0] in ("class", "static") and self._class_binding_changed(value[1]):
+            return None
+        if value[0] == "obj":
+            unknown = {}
+            if (declared := self.object_literal(value)) is not None and (bindings := self.block_function_bindings(declared[0])):
+                unknown = self.object_members(*declared, block_bindings=bindings)
+            members = {key: self._commonjs_object_value(item) for key, item in value[2].items() if unknown.get(key) is not _UNKNOWN}
+            return (*value[:2], members, *value[3:])
+        if value[0] == "one of":
+            return _agreed([self._commonjs_object_value(option) for option in value[1]])
+        return value
+
+    def _class_binding_changed(self, klass: ClassInfo) -> bool:
+        """Check bindings behind the legacy class lookup without inferring a replacement."""
+        seen: set[ClassInfo] = set()
+        while klass not in seen:
+            seen.add(klass)
+            module, heritage = klass.module, klass.heritage
+            declaration = (klass.whose or klass).declaration
+            if declaration is not None:
+                binding = declaration.child_by_field_name("name")
+                parent = declaration.parent
+                if declaration.type == "class" and parent is not None and parent.type == "variable_declarator":
+                    binding = parent.child_by_field_name("name")
+                if _text(binding) in module.assigned and self.scope_of(module, binding) is None:
+                    return True
+            if heritage is None:
+                break
+            for ref in walk_syntax(heritage, {"identifier"}):
+                name = _text(ref)
+                if name in module.classes and (name in module.assigned or self.scope_of(module, ref) is not None):
+                    return True
+            base = klass.above or self.class_named(module, heritage)
+            if base is None:
+                break
+            klass = base
+        return False
+
+    def _inherit_installed(self, module: Module, walker: _Walker) -> None:
+        """``util.inherits(Child, Parent)`` installs the same instance methods that the parent value has."""
+        if b"inherits" not in module.source:
+            return
+        for call in walk_syntax(module.tree.root_node, {"call_expression"}):
+            fn = _unwrap(call.child_by_field_name("function"))
+            if fn is None or fn.type != "member_expression" or _text(fn.child_by_field_name("property")) != "inherits":
+                continue
+            obj = _unwrap(fn.child_by_field_name("object"))
+            if obj is None or obj.type != "identifier" or self.scope_of(module, obj) is not None:
+                continue
+            spec, name = module.imports.get(_text(obj), ("", ""))
+            if spec not in ("util", "node:util") or name not in ("*", "default") or _text(obj) in module.assigned:
+                continue
+            args = _arguments(call)
+            scope, direct = _installation_scope(call)
+            if len(args) != 2 or not direct or scope.type != "program":
+                continue
+            child, parent = (self.prototype_value(walker.standing_at(arg, lambda arg=arg: walker.infer(arg))) for arg in args)
+            if (identity := self.member_identity(child)) is not None and parent is not None:
+                previous = module.installed_bases.get(identity)
+                module.installed_bases[identity] = _agreed([previous, parent]) if previous is not None else parent
 
     def outside_name(self, m: Module, ref: Any, is_local: bool) -> dict[str, str]:
         """What a type or value that is none of the project's is called: its ``name``, with the ``package`` that exports it under this name,
@@ -1580,7 +2273,7 @@ class TsCallTracer:
         """The class of any other expression behind ``extends``: ``extends walks(Animal)``, or a name for what that gave."""
         if c.shape or c.heritage.type not in _GIVES_A_CLASS:
             return None
-        ty = self.worked_out((c.module.path, c.heritage.start_byte, "base"), lambda: _Walker(self, c.module).infer_there(c.heritage))
+        ty = self.whole_of(self.worked_out((c.module.path, c.heritage.start_byte, "base"), lambda: _Walker(self, c.module).infer_there(c.heritage)))
         return ty[1] if ty is not None and ty[0] == "static" else None
 
     @staticmethod
@@ -2179,12 +2872,21 @@ class TsCallTracer:
         ty = self.with_added(m, home, name, ty)
         if not _has_object(ty):
             return ty
-        written = {
-            member
-            for at, member, call in m.written.get(name, ())
-            if function.start_byte <= at < function.end_byte
-            and (call is None or self.of_library(m, call.child_by_field_name("function")) in builtin.WRITES_FIRST_ARGUMENT)
-        }
+        writes = m.written.get(name)
+        if not writes:
+            return ty
+        first = bisect_left(writes, function.start_byte, key=itemgetter(0))
+        last = bisect_left(writes, function.end_byte, lo=first, key=itemgetter(0))
+        if first == last:
+            return ty
+        written = self.worked_out(
+            ("written_member_names", m.path, name, first, last),
+            lambda: {
+                member
+                for _, member, call in writes[first:last]
+                if call is None or self.of_library(m, call.child_by_field_name("function")) in builtin.WRITES_FIRST_ARGUMENT
+            },
+        )
         if not written:
             return ty
         options = ty[1] if ty[0] == "one of" else [ty]
@@ -2304,7 +3006,7 @@ class TsCallTracer:
             return value.type == "null"
         return self.scope_of(m, value) is None and not any("undefined" in names for names in (m.decls, m.variables, m.imports))
 
-    def worked_out(self, key: tuple, compute: Callable[[], Any]) -> Any:
+    def worked_out(self, key: tuple, compute: Callable[[], Any], *, retain_cycles: bool = True) -> Any:
         """The type *compute* gives, worked out once. One that needs itself is not known, and neither is any other of
         that circle, whichever of them is asked for first."""
         if key in self._types:
@@ -2318,6 +3020,10 @@ class TsCallTracer:
         ty = compute()
         del self._in_hand[key]
         low = self._low
+        if low <= at and not retain_cycles:
+            # The result may use a base case, but cannot be reused after a different entry into the cycle.
+            self._low = min(before, low)
+            return ty
         self._types[key] = ty if low > at else None
         if low < at:
             self._open[key] = low
@@ -2370,7 +3076,8 @@ class TsCallTracer:
         if name in m.classes and not m.classes[name].shape:
             return ("static", m.classes[name])
         is_function = name in m.functions and name in m.decls and name not in m.assigned
-        return ("held", m.decls[name]) if is_function else None
+        is_installed = name.startswith("module.exports.") and name in m.decls
+        return ("held", m.decls[name]) if is_function or is_installed else None
 
     def return_ty(self, b: tuple | None, args: list[Any], read: _InCall | None = None) -> Any:
         if b is not None and b[0] == "package":
@@ -2427,9 +3134,18 @@ class TsCallTracer:
                 found.append(value)
         return found
 
-    def object_members(self, m: Module, obj: Any, infer: Callable[[Any], Any] = lambda value: None) -> dict[str, Any]:
+    def object_members(
+        self, m: Module, obj: Any, infer: Callable[[Any], Any] = lambda value: None, *,
+        block_bindings: Container[tuple[Node | None, str]] = (),
+    ) -> dict[str, Any]:
         """Name -> function (its node id) or type of the members an object literal shows, None where that is not known.
         The last one of a name counts, and a spread or a computed name may replace any before it."""
+        def named(value: Node) -> Any:
+            if block_bindings and value.type in ("identifier", "shorthand_property_identifier"):
+                if (self.scope_of(m, value), _text(value)) in block_bindings:
+                    return _UNKNOWN
+            return self.member_function(m, value) or infer(value)
+
         members: dict[str, Any] = {}
         for p in obj.named_children:
             if p.type == "comment":
@@ -2438,7 +3154,7 @@ class TsCallTracer:
             if key is None or key.type == "computed_property_name":
                 members = dict.fromkeys(members)
             elif key is p:
-                members[_text(p)] = self.member_function(m, p) or infer(p)
+                members[_text(p)] = named(p)
             elif any(c.type in ("get", "set") for c in p.children):
                 members[_member_at(p)[1]] = None  # what a getter gives is not known
             else:
@@ -2448,9 +3164,9 @@ class TsCallTracer:
                     installed = m.assigned_functions.get((value.start_point.row + 1, value.start_point.column))
                     members[_member_at(p)[1]] = m.members.get(_member_at(p)) or installed
                 elif value.type == "object":
-                    members[_member_at(p)[1]] = ("obj", (m.path, value.start_byte), self.object_members(m, value, infer))
+                    members[_member_at(p)[1]] = ("obj", (m.path, value.start_byte), self.object_members(m, value, infer, block_bindings=block_bindings))
                 else:
-                    members[_member_at(p)[1]] = self.member_function(m, value) or infer(value)
+                    members[_member_at(p)[1]] = named(value)
         return members
 
     def member_function(self, m: Module, value: Any) -> str | None:
@@ -2478,6 +3194,8 @@ class TsCallTracer:
 
     def _decl_node(self, m: Module, name: str) -> Any:
         """The function that a file declares at its top by this name."""
+        if name in m.installed_values:
+            return m.installed_values[name]
         if m.path not in self._declared:
             found = self._declared[m.path] = {}
             for child in m.tree.root_node.children:
@@ -2690,8 +3408,9 @@ class TsCallTracer:
         for stands in list(self.stand_in_types):
             stands.types.clear()
         for m in modules:
-            for held in (m.classes, m.class_infos, m.bound):
+            for held in (m.classes, m.class_infos, m.bound, m.installed_receivers, m.installed_bases):
                 held.clear()
+        self._callable_walkers.clear()
 
     def walk_again(self, path: str) -> None:
         """A file that this update leaves as it is, for what it gives to functions (:mod:`pipeline.languages.ts_given`). Its links are in
@@ -3523,6 +4242,18 @@ def _member_written(left: Any) -> tuple[str, str | None] | None:
     return (_text(target), member) if target is not None and target.type in ("identifier", "this") else None
 
 
+def _object_location(ty: Any) -> tuple[str, int | str] | None:
+    """The source location of an ordinary object. Framework boxes carry a kind before their location."""
+    if ty is not None and ty[0] == "obj" and len(ty[1]) == 2:
+        return ty[1]
+    return None
+
+
+def _instance_sites(ty: Any) -> tuple[tuple[str, int] | None, ...]:
+    """Construction sites carried beside an ordinary class type, for its instance-local writes."""
+    return ty[3] if ty is not None and ty[0] == "class" and len(ty) > 3 else ()
+
+
 def _agreed(types: list[Any]) -> Any:
     """The type every candidate gives, ``("one of", types)`` when they give different ones or some cannot be read, or
     None when none can. One that is only nothing says nothing."""
@@ -3535,14 +4266,18 @@ def _agreed(types: list[Any]) -> Any:
     if len(types) == 1:
         return types[0]
     options: list[Any] = []
-    classes: set[ClassInfo] = set()  # most types are classes, and a union can have hundreds
+    classes: dict[ClassInfo, int] = {}  # most types are classes, and a union can have hundreds
     for ty in (t or _UNKNOWN for t in types):
         for option in ty[1] if ty[0] == "one of" else [ty]:
             if option[0] != "class":
                 options += [option] if option not in options else []
-            elif option[1] not in classes:
-                classes.add(option[1])
+            elif (index := classes.get(option[1])) is None:
+                classes[option[1]] = len(options)
                 options.append(option)
+            elif (prior_sites := _instance_sites(options[index])) or _instance_sites(option):
+                sites = tuple(dict.fromkeys((*(prior_sites or (None,)), *(_instance_sites(option) or (None,)))))
+                prior = options[index]
+                options[index] = (*prior[:2], prior[2] if len(prior) > 2 else None, sites)
     if all(option[0] == "unknown" for option in options):
         return _UNKNOWN
     return options[0] if len(options) == 1 else ("one of", options)
@@ -3893,6 +4628,18 @@ class _Walker:
             )
         )
         self.tr.stats[f"{kind}:{tier}"] += 1
+        if caller in self.m.installations and (installed := self.tr.graph.get_node(caller)) is not None:
+            enclosing = (installed.metadata or {}).get("nested_in")
+            if enclosing and enclosing != target:
+                self.edges.append(
+                    Edge(
+                        source_id=enclosing,
+                        target_id=target,
+                        type=EdgeType.REFERENCES,
+                        confidence=conf,
+                        metadata={**place, MEMBER_DEPENDENCY: True, "language": "typescript"},
+                    )
+                )
 
     def _tier(self, mod: Module) -> str:
         return "same_file" if mod is self.m else "import_resolved"
@@ -4088,11 +4835,14 @@ class _Walker:
 
     def of_file(self, name: Any) -> Any:
         """The type of a name that is not bound around the place that reads it."""
-        bound = self.tr.bind_module_name(self.m, _text(name))
+        text = _text(name)
+        bound = self.tr.bind_module_name(self.m, text)
         if bound is not None and bound[0] == "local" and bound[1] is self.m and (bound[2] in self.m.variables or bound[2] in self.m.taken):
             flow = self.tr.flow(self.m, bound[2], self.m.tree.root_node)
             if flow is not None and (found := flow.at(name)) is not None:
                 return self.held(flow, found)
+        if bound is not None and bound[0] == "ns" and text in self.m.required and text not in self.m.assigned and self.m.imports[text][1] == "*":
+            return (*bound, "require")
         return self.tr.value_ty(bound)
 
     def held(self, flow: Flow, values: frozenset[Held]) -> Any:
@@ -4317,10 +5067,17 @@ class _Walker:
         by_other_name = holder in self.m.imports and self.m.imports[holder][1] == "*"  # ``export { check as verify }``: ``all.verify``
         if by_other_name or taken[1] in self.tr.used_uncalled:
             target, tier = self._resolved(node) if node.type == "member_expression" else self.member(self.infer(taken[0]), taken[1])
+            uses = _uses(node)
             if target is not None:
-                self.used_without_a_call(node, target, tier, _uses(node))
-                return
-            self.may_be_read(node, self.infer(taken[0]), taken[1], _uses(node))
+                if taken[1] in self.tr.prototype_names:
+                    receiver = self.type_of_receiver(taken[0])
+                    if (replacement := self.prototype_member(receiver, taken[1], node)) and target == self.declared_method(receiver, taken[1])[0]:
+                        target, tier = replacement, "receiver_method"
+                self.used_without_a_call(node, target, tier, uses)
+                if self.tr.kind_of(target)[1] is not None:
+                    return
+            else:
+                self.may_be_read(node, self.infer(taken[0]), taken[1], uses)
         if taken[1] in self.tr.fields:
             self.fields.member(node, *taken)
 
@@ -4592,7 +5349,7 @@ class _Walker:
         if holder is not None:
             in_a_symbol = self.holders or self.m.component or any(self.tr.constant((self.m.path, name)) for name in self.building)
             installed = self.installed(node) is not None
-            if in_a_symbol and (self.handed(node) is not None or installed):
+            if holder in self.m.installations or (in_a_symbol and (self.handed(node) is not None or installed)):
                 self.hand_on(node, holder, installed=installed)
             self.holders.append(holder)
         try:
@@ -5178,14 +5935,28 @@ class _Walker:
             if c is None:
                 made = self.infer(ctor, depth + 1)
                 if not made or made[0] != "package":
+                    obj = self.tr.prototype_value(made)
+                    if obj is not None:
+                        location = _object_location(obj)
+                        module = obj[1].module if obj[0] == "class" else None
+                        if location is not None:
+                            module = self.tr.module(location[0])
+                        if module is not None and (module.installations or b"inherits" in module.source):
+                            return "obj", (self.m.path, expr.start_byte), {}, obj
                     return None
                 return ("package", made[1], _FURTHER if len(made) > 3 or made[2] == _FURTHER else f"new {made[2]}()")
-            return ("class", c)
+            instance = ("class", c)
+            if not self.m.typed and self.m.installations:
+                return (*instance, None, ((self.m.path, expr.start_byte),))
+            return instance
         if (taken := _taken(expr)) is not None:
             ot = self.infer(taken[0], depth + 1)
             if ot and ot[0] in ("elem", "map") and t == "subscript_expression":
                 return ot[1]
-            return self.member_ty(ot, taken[1]) or (self.tr.entry_ty(ot) if ot and ot[0] == "class" else None)
+            prop = taken[1]
+            if (replacement := self.prototype_member(ot, prop, expr)) and self.member(ot, prop)[0] == self.declared_method(ot, prop)[0]:
+                return ("held", replacement)
+            return self.member_ty(ot, prop) or (self.tr.entry_ty(ot) if ot and ot[0] == "class" else None)
         if t == "object":
             return ("obj", (self.m.path, expr.start_byte), self.tr.object_members(self.m, expr, lambda v: self.tr.seen_by_all(self.m, self.infer(v, depth + 1))))
         if t == "array":
@@ -5239,20 +6010,106 @@ class _Walker:
         listed = ("elem", ty) if ty is not None and (is_kept or ty != _NOTHING) else None
         return listed if values.parent.type != "array" else self.tr.seen_by_all(self.m, listed)  # whoever has the outer list has this one
 
+    def imported_member_writes(self, ot: Any, prop: str) -> list[str]:
+        """Installations in this file that refer to an imported object's own identity."""
+        if not self.m.installations or ot is None:
+            return []
+        found = []
+        for receiver in _options(ot):
+            if receiver[0] == "ns":
+                receiver = self.tr.commonjs_value(receiver[1])
+            if (location := _object_location(receiver)) is not None and location[0] != self.m.path:
+                found.extend(self.tr.member_writes(self.m).get(("object", *location, prop), ()))
+        return found
+
+    def written_commonjs_member(self, obj: Any, prop: str) -> tuple | None:
+        """A single known write supplies the key on the object of a required module."""
+        declared = self.tr.object_literal(obj)
+        if declared is None or declared[0] is self.m or self.tr.whole_export(declared[0]) is None:
+            return None
+        at, literal = declared
+        given = self.tr.requests.changes.given(at, literal, prop)
+        if len(given) != 1:
+            return None
+        source, value = given[0]
+        value = _unwrap(value)
+        if value is None or value.type != "identifier" or self.tr.scope_of(source, value) is not None:
+            return None
+        name = _text(value)
+        if name in source.assigned or (None, name) in self.tr.block_function_bindings(source):
+            return None
+        return self.tr.bind_module_name(source, name)
+
+    def from_namespace(
+        self, module: Module, name: str, by_binding: Callable[[tuple | None], _NamespaceUse], by_value: Callable[[tuple | None], _NamespaceUse]
+    ) -> _NamespaceUse:
+        """Read a named use of a module once along a path through its whole export."""
+        key = (self.m.path, module.path, name)
+        active = self.tr._namespace_members_in_hand
+        if key in active:  # The value may require itself, including through its prototype.
+            return by_binding(self.tr.resolve_export(module, name))
+        active.add(key)
+        try:
+            bound = self.given_out(module, name)
+            return by_binding(bound) if bound is not None else by_value(self.tr.commonjs_value(module))
+        finally:
+            active.remove(key)
+
+    def given_out(self, module: Module, name: str) -> tuple | None:
+        """What a file gives out as *name*: by its exports, or its own declaration of that name, which CommonJS does not say to be given out.
+        None where the value that it exports is known to hold another one."""
+        if (bound := self.tr.resolve_export(module, name, guess=False)) is not None:
+            return bound
+        if (guess := self.tr.resolve_export(module, name)) is None:
+            return None
+        whole = self.tr.commonjs_value(module)
+        if installed := self.tr.installed(whole, name):
+            return None if len(installed) == 1 and self.tr.certain_installation(installed[0]) else guess
+        declared = guess[1].decls.get(guess[2])
+        for ty in _options(self.member_ty(whole, name)):
+            held = ty[1].node_id if ty[0] == "static" else ty[1] if ty[0] in ("held", "function") else None
+            if held is not None and held != declared and self.tr.certain_installation(held):
+                return None
+        return guess
+
     def member_ty(self, ot: Any, prop: str) -> Any:
         """The type of a member of a value of this type; ``("held", function)`` for a member that is a function."""
+        prior = self._member_ty(ot, prop)
+        if writes := self.imported_member_writes(ot, prop):
+            return _agreed([prior, *(("held", symbol) for symbol in writes), _UNKNOWN])
+        return prior
+
+    def _member_ty(self, ot: Any, prop: str) -> Any:
         if ot is None:
             return None
         if ot[0] == "one of":
             return _agreed([self.member_ty(o, prop) for o in _in_one_way(self.with_member(ot, prop))])
         if ot[0] == "ns":
-            return self.tr.value_ty(self.tr.resolve_export(ot[1], prop))
+            return self.from_namespace(ot[1], prop, self.tr.value_ty, lambda whole: self.member_ty(whole, prop))
         if ot[0] == "package":
             return _then(ot, prop)
-        if ot[0] == "obj" and isinstance(ot[2].get(prop), tuple):
-            return ot[2][prop]
-        if ot[0] == "obj" and len(ot) > 3 and not isinstance(ot[2].get(prop), str):
-            return self.member_ty(ot[3], prop)
+        if (exported := self.tr.exported_member_value(ot, prop)) is not None:
+            return exported
+        if prop == "prototype" and ot[0] in ("static", "held", "function"):
+            return self.tr.prototype_value(ot)
+        if not self.m.typed:
+            written = self.tr.field_ty(ot[1].side(ot[0]), prop) if ot[0] in ("class", "static") else None
+            if (written is None or written == _UNKNOWN) and (value := self.tr.installed_object(ot, prop)) is not None:
+                return value
+        installed = self.tr.installed(ot, prop)
+        if installed and (declared := self.declared_method(ot, prop)[0]) is not None:
+            installed = [constructor] if (constructor := self.constructor_member(ot, installed, declared)) else []
+        if installed:
+            uncertain = len(_instance_sites(ot)) > 1 or any(not self.tr.certain_installation(symbol) for symbol in installed)
+            options = [("held", symbol) for symbol in installed]
+            return _agreed([*options, _UNKNOWN] if uncertain else options)
+        if ot[0] == "obj" and isinstance(value := ot[2].get(prop), (str, tuple)):
+            return ("held", value) if isinstance(value, str) else value
+        if ot[0] == "obj":
+            if (written := self.written_commonjs_member(ot, prop)) is not None:
+                return self.tr.value_ty(written)
+            if len(ot) > 3:
+                return self.member_ty(ot[3], prop)
         held = self.member(ot, prop)[0] if ot[0] in ("class", "static", "obj") else None
         declared = self.tr.field_ty(ot[1].side(ot[0]), prop) if ot[0] in ("class", "static") else None
         if declared is None:
@@ -5342,7 +6199,12 @@ class _Walker:
         if obj is None:
             if function.type in ("function_declaration", "function_expression", "generator_function", "generator_function_declaration"):
                 given = self.given_this(function)  # what calls it decides
-                return self.infer(given) if given is not None else None
+                if given is not None:
+                    return self.infer(given)
+                if (symbol := self.symbol_of(function)) is not None and self.m.installations:
+                    self.tr.member_writes(self.m)
+                    return _agreed(self.m.installed_receivers.get(symbol, []))
+                return None
             c = self.cls()
             if self.called_on is not None and c is self.called_on[0]:
                 c = self.called_on[1]
@@ -5390,11 +6252,55 @@ class _Walker:
     def call_result(self, call: Any, depth: int) -> Any:
         """What a call gives. A class that extends what the function was given stands on that."""
         ty = self._call_result(call, depth)
+        fields = self._initialized_fields(call) if not self.m.typed and self.tr.has_nested_installations else {}
+        if fields and ty is not None:
+            fields = {name: field for name, field in fields.items() if self.member_ty(ty, name) in (None, _UNKNOWN)}
+        if fields:
+            value = ("obj", (self.m.path, call.start_byte), fields)
+            return (*value, ty) if ty is not None else value
         if ty is None or ty[0] != "static" or (index := self.tr.base_parameter(ty[1])) is None:
             return ty
         args = _arguments(call)
-        base = self.infer(args[index], depth + 1) if index < len(args) else None
+        base = self.tr.whole_of(self.infer(args[index], depth + 1)) if index < len(args) else None
         return ("static", self.tr.on_base(ty[1], base[1])) if base is not None and base[0] == "static" else ty
+
+    def _initialized_fields(self, call: Node) -> dict[str, Any]:
+        callee = _unwrap(self.callee(call))
+        if callee is None or callee.type not in (*_FUNCTIONS, "identifier", "call_expression"):
+            return {}
+        args = _arguments(call)
+        if not any(
+            (value := _unwrap(arg)) is not None
+            and (value.type == "call_expression" or (self.m.installations and value.type in _FUNCTIONS))
+            for arg in args
+        ):
+            return {}
+        return self.tr.worked_out(
+            ("initializer_call", self.m.path, call.start_byte),
+            lambda: self._fields_from_initializer(callee, args),
+        ) or {}
+
+    def _fields_from_initializer(self, callee: Node, args: list[Node]) -> dict[str, Any] | None:
+        factory = self.tr.callable_value(self.m, callee)
+        if factory is None:
+            return None
+        at, function = factory
+        shape = self.tr.initializer_result(at, function)
+        if shape is None or shape[0] >= len(args):
+            return None
+        value = _unwrap(args[shape[0]])
+        if value is None or value.type not in (*_FUNCTIONS, "call_expression"):
+            return None
+        initializer = self.tr.callable_value(self.m, value)
+        if initializer is None:
+            return None
+        source, implementation = initializer
+        if implementation.start_byte not in source.nested_installation_scopes:
+            return None
+        return self.tr.worked_out(
+            ("initializer_members", source.path, implementation.start_byte, shape[1]),
+            lambda: self.tr.initializer_members(source, implementation, shape[1]),
+        )
 
     def _call_result(self, call: Any, depth: int) -> Any:
         fn = self.callee(call)
@@ -5412,16 +6318,31 @@ class _Walker:
             return ("promise", loaded) if loaded is not None else None
         if (ty := kept(self, call, fn, args)) is not None:
             return ty
+        if not self.m.typed and self.tr.of_library(self.m, fn) == "Object.create":
+            base = self.infer(args[0], depth + 1) if args else None
+            if self.m.installations or (base is not None and base[0] in ("obj", "ns")):
+                value = "obj", (self.m.path, call.start_byte), {}
+                return (*value, base) if base is not None else value
         if fn.type == "identifier":
             local = self.here(fn)
             if local is not None:
                 if local[0] == "package":
                     return _then(local, "()")
                 return self.tr.returned([(self.m, local[2])], args, read=self.reading(call)) if local[0] == "function" else None
-            return self.tr.return_ty(self.tr.bind_module_name(self.m, _text(fn)), args, self.reading(call))
+            bound = self.tr.bind_module_name(self.m, _text(fn))
+            if bound is not None and bound[0] == "ns" and _text(fn) in self.m.required:
+                bound = self.tr.whole_module(self.m, fn) or bound
+            return self.tr.return_ty(bound, args, self.reading(call))
         if (taken := _taken(fn)) is not None:
-            prop = taken[1]
-            return self.returned_by_member(self.infer(taken[0], depth + 1), prop, args, self.reading(call))
+            obj, prop = taken
+            ot = self.infer(obj, depth + 1)
+            read = self.reading(call)
+            if (replacement := self.prototype_member(ot, prop, call)) and self.member(ot, prop)[0] == self.declared_method(ot, prop)[0]:
+                module = self.tr.module(replacement.rsplit(":", 2)[0])
+                if module is not None and (body := self.tr.installed_body(module, replacement)) is not None:
+                    return self.tr.returned([(module, body)], args, read=read)
+                return None
+            return self.returned_by_member(ot, prop, args, read)
         return None
 
     def returned_by_member(self, ot: Any, prop: str, args: list[Any], read: _InCall | None = None) -> Any:
@@ -5430,9 +6351,19 @@ class _Walker:
             if ot[0] == "one of":
                 return _agreed([self.returned_by_member(o, prop, args, read) for o in _in_one_way(self.with_member(ot, prop))])
             if ot[0] in ("class", "static"):
-                return self.tr.method_return(ot[1].side(ot[0]), prop, args, read)
+                if (result := self.tr.method_return(ot[1].side(ot[0]), prop, args, read)) is not None:
+                    return result
             if ot[0] == "ns":
-                return self.tr.return_ty(self.tr.resolve_export(ot[1], prop), args, read)
+                return self.from_namespace(
+                    ot[1], prop, lambda bound: self.tr.return_ty(bound, args, read),
+                    lambda whole: self.returned_by_member(whole, prop, args, read),
+                )
+            if (symbol := self.member(ot, prop)[0]) is not None:
+                module = self.tr.modules.get(symbol.rsplit(":", 2)[0])
+                if module is not None and (body := self.tr.installed_body(module, symbol)) is not None:
+                    return self.tr.returned([(module, body)], args, read=read)
+            if ot[0] == "obj" and len(ot) > 3 and prop not in ot[2] and not self.tr.installed(ot, prop):
+                return self.returned_by_member(ot[3], prop, args, read)
             if ot[0] == "package":
                 return _then(_then(ot, prop), "()")
             if (ot[0], prop) in (("elem", "map"), ("promise", "then")):
@@ -5492,16 +6423,19 @@ class _Walker:
         if ref.type == "identifier":
             local = self.here(ref)
             if local is not None:
-                return local[1] if local[0] == "static" else None
+                ty = self.tr.whole_of(local)
+                return ty[1] if ty is not None and ty[0] == "static" else None
             c = self.tr.class_named(self.m, ref)
             if c is not None and c.node_id is not None:
                 self.node_of(self.tr.bind_module_name(self.m, _text(ref)))  # notes a second name
-            if c is None and (ty := self.infer(ref)) is not None and ty[0] == "static":  # ``const Cat = walks(Animal)``
+            if c is None and (ty := self.tr.whole_of(self.infer(ref))) is not None and ty[0] == "static":  # ``const Cat = walks(Animal)``
                 return ty[1]
             return c
         if ref.type == "member_expression":
             ot = self.infer(ref.child_by_field_name("object"))
             if ot and ot[0] == "ns":
+                if (ty := self.member_ty(ot, _text(ref.child_by_field_name("property")))) is not None and ty[0] == "static":
+                    return ty[1]
                 b = self.tr.resolve_export(ot[1], _text(ref.child_by_field_name("property")))
                 if b and b[0] == "local":
                     return b[1].classes.get(b[2])
@@ -5530,16 +6464,21 @@ class _Walker:
                     return local[1], "same_file"
                 if local[0] == "static":
                     return local[1].node_id, "same_file"
-                if (run := _run_by_a_call(local)) is not None:
+                value = self.tr.whole_of(local)
+                if value is not None and value[0] == "function":
+                    return value[1], "receiver_method"
+                if (run := _run_by_a_call(value)) is not None:
                     return run, "receiver_method"
                 self.tr.stats["skip:local"] += 1
                 return None, ""
             bound = self.tr.bind_module_name(self.m, _text(fn))
+            if bound is not None and bound[0] == "ns" and _text(fn) in self.m.required:
+                bound = self.tr.whole_module(self.m, fn) or bound
             node, tier = self.node_of(bound)
             symbol = self.tr.graph.get_node(node) if node is not None else None
             if symbol is None or (symbol.kind == NodeKind.CONSTANT and MUTABLE_FUNCTION_AT not in (symbol.metadata or {})):
-                ty = self.tr.value_ty(bound)
-                if ty is not None and ty[0] == "held":  # ``const f = book.seal``: a second name of that function
+                ty = self.tr.whole_of(self.tr.value_ty(bound))
+                if ty is not None and ty[0] in ("held", "function"):  # ``const f = book.seal``: a second name of that function
                     (self.typed_names if bound is not None and bound[0] == "local" and self.tr.has_own_type(bound) else self.names).append(node)
                     return ty[1], "receiver_method"
                 if symbol is not None and bound is not None and bound[0] == "local":
@@ -5583,25 +6522,172 @@ class _Walker:
             return None
         return "", ".".join(way if way and _text(first) == "globalThis" else [_text(first), *way])
 
+    def class_receiver(self, ot: Any) -> Any:
+        """The class side of a receiver, including an instance with separately tracked own members."""
+        while ot is not None and ot[0] == "obj" and len(ot) > 3:
+            ot = ot[3]
+        return ot if ot is not None and ot[0] in ("class", "static") else None
+
+    def declared_method(self, ot: Any, prop: str) -> tuple[str | None, str]:
+        """The method declared by a class, at the certainty of its ordinary lookup."""
+        if (ot := self.class_receiver(ot)) is None:
+            return None, ""
+        side = ot[0]
+        method = self.tr.method_of(ot[1].side(side), prop)
+        if method is None:
+            return None, ""
+        tier = self._tier(ot[1].module) if side == "static" else "receiver_method"
+        return self.tr.of_that_name(method[1], static=side == "static"), tier
+
+    def constructor_member(self, ot: Any, writes: list[str], declared: str) -> str | None:
+        """A straight-line write on this in the constructor supplies the method to every instance."""
+        if (side := self.class_receiver(ot)) is None or side[0] != "class" or self.tr.kind_of(declared)[1] is not None:
+            return None
+        module = side[1].module
+        own = [
+            (symbol, write)
+            for symbol in writes
+            for write in module.installations.get(symbol, ())
+            if write.keys[0] != "prototype" or len(write.keys) == 1
+        ]
+        for symbol, write in own if len(own) == 1 else ():
+            if not self.tr.certain_installation(symbol):
+                continue
+            if write.scope is None or not write.direct:
+                continue
+            root = module.tree.root_node.descendant_for_byte_range(write.root, write.root + 1)
+            if root is not None and root.type == "this":
+                method = _function_around(root)
+                if method.type != "method_definition" or _text(method.child_by_field_name("name")) != "constructor":
+                    continue
+                first_return = self.tr.worked_out(
+                    ("constructor_return", module.path, method.start_byte),
+                    lambda method=method: next(
+                        (ret.start_byte for ret in walk_syntax(method, {"return_statement"}) if _function_around(ret) == method),
+                        method.end_byte,
+                    ),
+                )
+                if first_return is not None and first_return > write.root:
+                    return symbol
+        return None
+
+    def _prototype_writes(self, klass: ClassInfo, prop: str) -> list[tuple[int, str, bool]]:
+        if klass.node_id is None or not klass.module.installations:
+            return []
+        module = klass.module
+        members = self.tr.member_writes(module)
+        return sorted(
+            (write.root, symbol, write.direct and self.tr.certain_installation(symbol))
+            for symbol in members.get(("class", klass.node_id, prop), ())
+            for write in module.installations.get(symbol, ())
+            if write.scope is None and write.keys == ["prototype", prop]
+        )
+
+    def _is_body_method(self, klass: ClassInfo, prop: str, declared: str) -> bool:
+        return self.tr.kind_of(declared)[1] is None and any(node.type == "method_definition" for node in klass.functions.get(prop, ()))
+
+    def prototype_member(self, ot: Any, prop: str, site: Node) -> str | None:
+        """The latest unconditional write to a declared method's prototype slot before this call."""
+        if prop not in self.tr.prototype_names or (side := self.class_receiver(ot)) is None or side[0] != "class":
+            return None
+        method = self.tr.method_of(side[1], prop)
+        if method is None:
+            return None
+        owner, declared = method
+        if not self._is_body_method(owner, prop, declared):
+            return None
+        for klass in self.tr._chain(side[1], prop):
+            if prop in klass.module.prototype_names:
+                sites = self.tr.worked_out(
+                    ("prototype_writes", klass.module.path, klass.node_id, prop),
+                    lambda klass=klass: self._prototype_writes(klass, prop),
+                )
+                stop = len(sites) if sites else 0
+                if stop and klass.module is self.m and _function_around(site).type == "program":
+                    stop = bisect_left(sites, site.start_byte, key=itemgetter(0))
+                if stop:
+                    _, symbol, direct = sites[stop - 1]
+                    return symbol if direct and not self._before_installation(site, symbol) else None
+            if klass is owner:
+                break
+        return None
+
     def member(self, ot: Any, prop: str) -> tuple[str | None, str]:
         """Graph node and tier of a member of a value of this type."""
-        if ot is None:
+        if ot is None or self.imported_member_writes(ot, prop):
             return None, ""
         if ot[0] == "one of":  # one method for all of them, as when a subclass does not replace it
             found = {self.member(o, prop) for o in self.with_member(ot, prop)}
             return found.pop() if len(found) == 1 else (None, "")
-        if ot[0] == "class":
-            r = self.tr.method_of(ot[1], prop)
-            return (self.tr.of_that_name(r[1], static=False), "receiver_method") if r else (None, "")
-        if ot[0] == "static":
-            r = self.tr.method_of(ot[1].side("static"), prop)
-            return (self.tr.of_that_name(r[1], static=True), self._tier(ot[1].module)) if r else (None, "")
+        declared = self.declared_method(ot, prop)
+        if installed := self.tr.installed(ot, prop):
+            if declared[0] is not None:
+                constructor = self.constructor_member(ot, installed, declared[0])
+                return (constructor, "receiver_method") if constructor is not None else declared
+            if len(installed) == 1 and len(_instance_sites(ot)) < 2 and self.tr.certain_installation(installed[0]):
+                return installed[0], "receiver_method"
+            if ot[0] == "obj" and isinstance(own := ot[2].get(prop), str):
+                return own, "receiver_method"
+            return None, ""
+        if declared[0] is not None and ot[0] != "obj":
+            return declared
         if ot[0] == "ns":
-            return self.node_of(self.tr.resolve_export(ot[1], prop))
+            return self.from_namespace(ot[1], prop, self.node_of, lambda whole: self.member(whole, prop))
         if ot[0] == "obj" and isinstance(ot[2].get(prop), str):
             return ot[2][prop], "receiver_method"
-        if ot[0] == "obj" and len(ot) > 3 and ot[2].get(prop) is None:
-            return self.member(ot[3], prop)
+        if ot[0] == "obj":
+            if (bound := self.written_commonjs_member(ot, prop)) is not None:
+                return self.node_of(bound)
+            if len(ot) > 3 and ot[2].get(prop) is None:
+                return self.member(ot[3], prop)
+        return None, ""
+
+    def _before_installation(self, site: Node, symbol: str) -> bool:
+        writes = self.m.installations.get(symbol, ())
+        if not writes:
+            return False
+        home = _function_around(site)
+        if any(write.root > site.start_byte and write.scope == (None if home.type == "program" else home.start_byte) for write in writes):
+            return True
+        if home.type != "function_declaration" or home.parent != self.m.tree.root_node:
+            return False
+        first = min((write.root for write in writes if write.scope is None), default=None)
+        if first is None:
+            return False
+        name = _text(home.child_by_field_name("name"))
+        calls = self.tr.worked_out(("early_calls", self.m.path), self._top_calls) or {}
+        return calls.get(name, first) < first
+
+    def _top_calls(self) -> dict[str, int]:
+        """Where the file itself first calls each of its functions, in one walk for all names."""
+        first: dict[str, int] = {}
+        for call in walk_syntax(self.m.tree.root_node, {"call_expression"}):
+            callee = self.callee(call)
+            if callee is not None and callee.type == "identifier" and _function_around(call).type == "program" and self.tr.scope_of(self.m, callee) is None:
+                name = _text(callee)
+                first[name] = min(call.start_byte, first.get(name, call.start_byte))
+        return first
+
+    def required_member(self, obj: Any, ot: Any, prop: str) -> tuple[str | None, str]:
+        """The named export of the module requested at this call site."""
+        obj = _unwrap(obj)
+        if not self.m.required or obj is None or obj.type != "identifier" or self.imported_member_writes(ot, prop):
+            return None, ""
+        name = _text(obj)
+        if self.tr.scope_of(self.m, obj) is not None:
+            return None, ""
+        seen = set()
+        while name not in seen and name not in self.m.assigned:
+            seen.add(name)
+            bound = self.tr.bind_module_name(self.m, name)
+            if bound is not None and bound[0] == "ns" and name in self.m.required:
+                return self.node_of(self.tr.resolve_export(bound[1], prop, declared_only=True))
+            if bound is None or bound[0] != "local" or bound[1] is not self.m:
+                break
+            value = _unwrap(self.m.variables.get(bound[2], (None, None))[1])
+            if value is None or value.type != "identifier":
+                break
+            name = _text(value)
         return None, ""
 
     def call(self, node: Any) -> None:
@@ -5622,19 +6708,78 @@ class _Walker:
             obj, prop = taken
             if prop in ("call", "apply") and obj is not None:
                 called = _unwrap(obj)
-                target, tier = self._resolved(called)
-                if target is not None and self.kinds.get(target, NodeKind.FUNCTION) != NodeKind.CLASS:
-                    self.edge(node, obj, target, tier, "call")
-                    self.call_mutable_values(node, called, target)
-                    return
+                if (member := _taken(called)) is None:
+                    target, tier = self._resolved(called)
+                    if target is not None and self.kinds.get(target, NodeKind.FUNCTION) != NodeKind.CLASS:
+                        self.edge(node, called, target, tier, "call")
+                        self.call_mutable_values(node, called, target)
+                        return
+                else:
+                    taken = member
+                    obj, prop = taken
             ot = self.infer(obj)
             self.receiver = (obj, ot)
-            self.hand_in(ot, prop, _arguments(node))
-        target, tier = self._resolved(fn)
-        if target is not None:
+            if called == fn:
+                self.hand_in(ot, prop, _arguments(node))
+        legacy, legacy_tier = self.required_member(taken[0], ot, prop) if taken is not None else (None, "")
+        legacy_names, legacy_typed_names = self.names, self.typed_names
+        target, tier = self._resolved(called)
+        forwarded = called
+        if called != fn:
+            if target is not None and self.kinds.get(target, NodeKind.FUNCTION) == NodeKind.CLASS:
+                target, tier = None, ""
+            if legacy is not None and self.kinds.get(legacy, NodeKind.FUNCTION) == NodeKind.CLASS:
+                legacy, legacy_tier = None, ""
+            if target is None and legacy is None and (taken := _taken(fn)) is not None:
+                # The receiver has its own method named call or apply.
+                called = fn
+                obj, prop = taken
+                ot = self.infer(obj)
+                self.receiver = (obj, ot)
+                self.hand_in(ot, prop, _arguments(node))
+                self.names, self.typed_names = [], []
+                legacy, legacy_tier = self.required_member(obj, ot, prop)
+                legacy_names, legacy_typed_names = self.names, self.typed_names
+                target, tier = self._resolved(fn)
+        if target is not None and (replacement := self.prototype_member(ot, prop, node)) and target == self.declared_method(ot, prop)[0]:
+            target, tier = replacement, "receiver_method"
+        early = target if target is not None and self._before_installation(node, target) else None
+        installed = target if early is None else None
+        installed_tier = tier
+        if legacy is not None and legacy != early:
+            target, tier = legacy, legacy_tier
+            self.names, self.typed_names = legacy_names, legacy_typed_names
+        if target is not None and (early is None or target != early):
             hook = fn.type == "identifier" and is_hook_name(_text(fn)) and self.kinds.get(self.owner(self.line_of(node))) in _REACT
-            self.edge(node, fn, target, tier, "call", EdgeType.USES_HOOK if hook else EdgeType.CALLS)
-            self.call_mutable_values(node, fn, target)
+            kind = EdgeType.USES_HOOK if hook else EdgeType.CALLS
+            self.edge(node, called, target, tier, "call", kind)
+            if (side := self.class_receiver(ot)) is not None and self.declared_method(side, prop)[0] == target:
+                writes = self.tr.installed(side, prop, possible_bases=True)
+                if ot is not side:
+                    writes = [*writes, *self.tr.installed(ot, prop, possible_bases=True)]
+                method = self.tr.method_of(side[1].side(side[0]), prop)
+                if side[0] == "class" and method is not None and not self._is_body_method(method[0], prop, method[1]):
+                    writes = [
+                        write for write in writes
+                        if not any(
+                            row.keys == ["prototype", prop]
+                            for row in side[1].module.installations.get(write, ())
+                        )
+                    ]
+                self.may_run(node, called, (write for write in writes if write != target and not self._before_installation(node, write)))
+            if installed is not None:
+                self.names, self.typed_names = [], []
+                if installed != target:
+                    self.edge(node, called, installed, installed_tier, "call", kind)
+                symbol = self.tr.graph.get_node(installed)
+                metadata = (symbol.metadata or {}) if symbol is not None else {}
+                if (body := metadata.get(MEMBER_BODY)) is not None and body != target:
+                    self.edge(node, called, body, installed_tier, "call", kind)
+                if taken is not None and prop in self.tr.fields and MEMBER_INSTALLATIONS in metadata:
+                    self.fields.member(called, *taken)
+            self.call_mutable_values(node, called, target)
+            if called != fn:
+                return
             self.tr.given.inside(self, node, target)
             self.give_bases(node, target)
             self.tr.sends.inside(self, node, target)
@@ -5648,12 +6793,20 @@ class _Walker:
         self.tr.requests.call(self, node, arguments)
         self.tr.loads.call(self, node, arguments)
         self.tr.given.outside(self, node, arguments)
-        found: list[str | None] = []
-        options = _options(self.infer(called)) if taken is None or called != fn else []
+        found: list[str | None] = [early] if early is not None else []
+        if taken is not None:
+            found.extend(self.tr.installed(ot, prop, possible_bases=True))
+            if ot and ot[0] == "ns":
+                found.extend(ot[1].named_installations.get(prop, ()))
+        if taken is not None and called == fn and self.imported_member_writes(ot, prop):
+            options = _options(self.member_ty(ot, prop))
+        else:
+            options = _options(self.infer(forwarded)) if taken is None or forwarded != fn else []
         if any(option[0] == "held" for option in options):
             found = [option[1] if option[0] == "held" else None for option in options]
         elif ot and ot[0] == "one of":
             found = [self.member(option, prop)[0] for option in ot[1]]
+            found += [write for option in ot[1] for write in self.tr.installed(option, prop, possible_bases=True)]
             found += [way for option in ot[1] if option[0] == "class" for way in self.tr.choices(option[1], prop)]
         elif ot and ot[0] == "class":
             found += self.tr.choices(ot[1], prop)
@@ -5675,9 +6828,9 @@ class _Walker:
         m = self.tr.modules.get(target.partition(":")[0])
         for index in self.tr.bases_asked(m).get(target, ()) if m is not None else ():
             args = _arguments(call)
-            for how, *given in _options(self.infer(args[index])) if index < len(args) else ():
-                if how == "static" and given[0].node_id is not None:
-                    self.tr.bases_given[self.m.path].add((target, index, given[0].node_id))
+            for option in _options(self.infer(args[index])) if index < len(args) else ():
+                if (given := self.tr.whole_of(option)) is not None and given[0] == "static" and given[1].node_id is not None:
+                    self.tr.bases_given[self.m.path].add((target, index, given[1].node_id))
 
     def may_run(self, site: Any, named: Any, found: Iterable[str | None]) -> None:
         """Notes what a call may run: one of several, or something that is not known. *named*: what is called, as it is written."""

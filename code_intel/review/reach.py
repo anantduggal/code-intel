@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from code_intel.advanced.budget import Budget, estimate_tokens
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import MEMBER_DEPENDENCY, MEMBER_INSTALLATIONS, EdgeType, NodeKind
 from code_intel.review.checks import REACHES, SYMBOL_KINDS, Context, Index, qual_of, span
 
 if TYPE_CHECKING:
@@ -80,7 +80,23 @@ def walk(
 
 def _neighbours(ix: Index, sid: str, direction: str, edges: Collection[EdgeType], kinds: Collection[NodeKind]) -> list[str]:
     links, end = _WALK[direction]
-    ends = {getattr(e, end) for e in links(ix, sid) if e.type in edges}
+    ends = {
+        getattr(e, end)
+        for e in links(ix, sid)
+        if e.type in edges
+        or (
+            EdgeType.CALLS in edges
+            and e.type == EdgeType.REFERENCES
+            and (
+                (e.metadata or {}).get(MEMBER_DEPENDENCY)
+                or (
+                    (member := ix.nodes.get(e.target_id)) is not None
+                    and (meta := member.metadata or {}).get(MEMBER_INSTALLATIONS)
+                    and meta.get("nested_in") == e.source_id
+                )
+            )
+        )
+    }
     return sorted(n for n in ends if (node := ix.nodes.get(n)) is not None and node.kind in kinds and not ix.is_test(node))
 
 

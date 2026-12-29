@@ -261,6 +261,28 @@ def test_the_symbol_grader_finds_a_typescript_definition_behind_its_modifiers(tm
     assert not facts.check_sym({"path": "box.ts", "line": 1, "name": "gone"}, src)[0]  # called there, not defined
 
 
+@pytest.mark.parametrize(
+    ("path", "text", "defined"),
+    [
+        ("sample.mjs", "globalThis.fetch = (url, init) => {};", True),
+        ("sample.ts", 'api [ "fetch" ] = function () {};', True),
+        ("sample.js", "api['fetch'] = function () {};", True),
+        ("sample.tsx", "api[`fetch`] = () => null;", True),
+        ("sample.cjs", "api.first = api.fetch = function () {};", True),
+        ("sample.ts", "api.fetch();", False),
+        ("sample.ts", "api.fetch === 1;", False),
+        ("sample.js", "x = api.fetch;", False),
+        ("sample.js", "api.fetch.more = () => {};", False),
+        ("sample.js", "head();\napi.fetch = () => {};", False),
+        ("sample.py", "def load(self):\n    self.fetch = lambda: None", False),
+    ],
+)
+def test_the_symbol_grader_finds_a_function_assigned_to_a_member(tmp_path, path, text, defined):
+    write_repo(tmp_path, {path: text + "\n"})
+    facts = _facts_module()
+    assert facts.check_sym({"path": path, "line": 1, "name": "fetch"}, facts.Checkout(tmp_path))[0] is defined
+
+
 def test_output_is_deterministic_and_stale_pages_are_removed(shop, tmp_path):
     root, graph = shop
     out = tmp_path / "docs"
