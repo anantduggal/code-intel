@@ -458,6 +458,10 @@ def _url_use_scope(
     return ""
 
 
+# Only a dotted decorator call can name a route. Leave continued heads to the parser.
+_FLASK_DECORATOR = re.compile(rb"@[^@(\r\n]*(?:\.\s*(?:route|get|post|put|delete|patch)\b|\\)")
+
+
 def flask_link_names(file: PyFile) -> dict[str, list]:
     """Facts for Flask endpoint references, cached independently of the HTTP test-request notes."""
     builders = set()
@@ -471,14 +475,12 @@ def flask_link_names(file: PyFile) -> dict[str, list]:
                 builders.add(local)
             constructors.add(local)
     has_objects = any(word in file.source for word in (b"Flask", b"Blueprint", b"Quart"))
-    has_routes = b"@" in file.source and (
-        _has_routes(file, _FLASK) or file.has(b".route", b".get", b".post", b".put", b".delete", b".patch")
-    )
+    has_routes = _FLASK_DECORATOR.search(file.source) is not None
     has_rules = b"add_url_rule" in file.source
     has_mounts = b"register_blueprint" in file.source
     if not (builders or has_objects or has_mounts or has_rules or has_routes) or file.root is None:
         return {}
-    definitions = list(pyast.iter_definitions(file.root))
+    definitions = list(pyast.iter_definitions(file.root)) if builders or has_objects else []
     functions = [d for d in definitions if d.kind == "function"]
     constructors.update(d.local.partition(".")[0] for d in definitions if d.kind == "class")
     use_sites = []
@@ -500,7 +502,6 @@ def flask_link_names(file: PyFile) -> dict[str, list]:
                 use_sites.append((ref, endpoint, owner, node))
 
     objects = []
-    reads = file.reads
     if has_objects:
         assigned: Counter[tuple[str, str]] = Counter()
         # A nested assignment is visible in each enclosing body. Count its syntax node once,
@@ -530,7 +531,10 @@ def flask_link_names(file: PyFile) -> dict[str, list]:
     rules.extend([line, more.get("name"), local.rpartition(".")[0]] for _, _, local, line, more in decorations)
     named = [[recv, local, line] for recv, _, local, line, _ in decorations]
     mounts = _mounts(file, "register_blueprint", "blueprint", "url_prefix", registration_name=True)
-    scope_functions = file.functions if objects or mounts or use_sites or rules else functions
+    if not (objects or mounts or use_sites or rules):
+        return {}
+    reads = file.reads
+    scope_functions = file.functions
     scopes_by_id = {function.node.id: function.local for function in scope_functions}
     lambda_bindings: dict[int, frozenset[str]] = {}
     uses = []

@@ -21,6 +21,7 @@ from code_intel.constants import EdgeType
 from code_intel.tests.differential import Repo, build, load, stored_db_diff
 from code_intel.tests.graph_fixture import build_graph, build_python_graph
 from pipeline.frameworks.context import FrameworkCtx
+from pipeline.frameworks.pynotes import PyFile, flask_link_names
 from pipeline.frameworks.test_clients import TIER, link_test_clients
 from pipeline.frameworks.wrapped_calls import TIER as UNWRAP
 from pipeline.invariants import check_invariants
@@ -1053,3 +1054,28 @@ def home():
         for edge in graph.get_edges(EdgeType.REFERENCES, source_id="app.py:home:Function")
         if edge.metadata and edge.metadata.get("reference_kind") == "flask_url_for"
     } == {"app.py:item:Function", "app.py:page:Function"}
+
+
+def test_flask_decoration_read_skips_unrelated_get_calls() -> None:
+    source = b"@cache\ndef name(row):\n    return row.get('name')\n"
+    assert flask_link_names(PyFile("users.py", source, lambda: pytest.fail("unrelated file parsed"))) == {}
+
+
+@pytest.mark.parametrize("head", ["café . get", "café.\\\n    get"])
+def test_flask_decoration_read_keeps_dotted_verbs(tmp_path: Path, head: str) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "app.py": f"""from flask import Flask, url_for
+café = Flask(__name__)
+
+@{head}("/", endpoint="front")
+def home():
+    return url_for("front")
+"""
+        },
+    )
+    assert any(
+        e.metadata and e.metadata.get("reference_kind") == "flask_url_for" and e.target_id == "app.py:home:Function"
+        for e in graph.get_edges(EdgeType.REFERENCES)
+    )
