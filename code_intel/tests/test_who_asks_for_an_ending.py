@@ -44,6 +44,7 @@ WHY = {
     "code_intel/advanced/tests_for.py:commands_for_files": COLLECTED,
     "code_intel/advanced/tests_for.py:_cases": COLLECTED,
     "code_intel/pr/report.py:build_report": COLLECTED,
+    "code_intel/pr/python_tests.py:discovers": COLLECTED,
     "code_intel/advanced/tests_for.py:runner_id": COLLECTED,
     "code_intel/pr/property_values.py:_imported": BY_NAME,
     "code_intel/pr/report.py:_edited_tests": COLLECTED,

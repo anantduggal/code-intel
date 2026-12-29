@@ -191,19 +191,7 @@ def build_report(
     }
 
 
-_CHANGED_KEYS = (
-    "id",
-    "name",
-    "kind",
-    "file_path",
-    "start_line",
-    "end_line",
-    "change",
-    "lines_changed",
-    "callers",
-    "dead_status",
-    "is_test",
-)
+_CHANGED_KEYS = ("id", "name", "kind", "file_path", "start_line", "end_line", "change", "lines_changed", "callers", "dead_status", "is_test")
 _SYMBOL_KEYS = ("id", "name", "kind", "file_path", "start_line")
 
 
@@ -240,9 +228,7 @@ def _affected(
 def _row(entry: dict[str, Any], name_of: dict[str, Any], diffs: list[FileDiff], edited: set[str]) -> dict[str, Any]:
     """One dependent: the symbol, its tier, the changed symbols it reaches, and whether the diff touches it."""
     sym = entry["sym"]
-    lines = (
-        [place[0] for place in sym.get("called_at", ())] if sym.get("kind") == "File" else []
-    )  # each is as far from the others as a caller is
+    lines = [place[0] for place in sym.get("called_at", ())] if sym.get("kind") == "File" else []  # each is as far from the others as a caller is
     return {
         **_slim(sym),
         "tier": TIER_KEYS[entry["tier"]],
