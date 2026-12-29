@@ -16,6 +16,8 @@ from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph_diff import load_graph
 from code_intel.models import Node
+from code_intel.tests.differential import Repo, build, load, stored_db_diff
+from pipeline.languages import kotlin
 from pipeline.languages.kotlin import KotlinPlugin
 
 needs_grammar = pytest.mark.skipif(importlib.util.find_spec("tree_sitter_kotlin") is None, reason="tree-sitter-kotlin not installed")
@@ -197,6 +199,54 @@ def built(tmp_path_factory: pytest.TempPathFactory):
     res = CliRunner().invoke(cli, ["build", "--repo", str(_repo(root)), "--db", str(db)])
     assert res.exit_code == 0, res.output
     return db, load_graph(db.parent)
+
+
+@needs_grammar
+def test_update_reads_changed_and_previously_unreadable_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = Repo(tmp_path / "shop")
+    db = tmp_path / "update" / "graph.db"
+    repo.write(CART, textwrap.dedent(FILES[CART]))
+    repo.write("Lost.kt", "package shop.cart\nclass Lost\n")
+    repo.write("Empty.kt", "package shop.cart\n")
+    repo.write("Generated.kt", "// DO NOT EDIT\nclass Generated\n")
+    repo.write("Old.kt", "package shop.cart\nclass Old\n")
+    repo.write("Item.kt", "package shop.cart\nclass Item\n")
+    repo.write("Price.java", "package shop.cart; class Price {}")
+    repo.commit("shop")
+    reads: list[str] = []
+    original = kotlin.read_source
+    fail = True
+
+    def read(path: Path) -> bytes:
+        reads.append(path.name)
+        if path.name == "Lost.kt" and fail:
+            raise OSError
+        return original(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(kotlin, "read_source", read)
+        build(repo.path, db, incremental=False)
+        assert not any(n.name == "Lost" for n in load(db).iter_nodes())
+        (repo.path / "Old.kt").rename(repo.path / "New.kt")
+        repo.write("Item.kt", "package shop.cart\nclass Goods\n")
+        repo.write("More.kt", "package shop.cart\nfun Cart.total() = 1\n")
+        repo.commit("rename, add and edit")
+        reads.clear()
+        fail = False
+        assert "Incremental build complete" in build(repo.path, db, incremental=True)
+        assert sorted(reads) == ["Empty.kt", "Generated.kt", "Item.kt", "Lost.kt", "More.kt", "New.kt"]
+        assert any(n.name == "Lost" for n in load(db).iter_nodes())
+        after_edit = tmp_path / "after_edit" / "graph.db"
+        build(repo.path, after_edit, incremental=False)
+        assert not stored_db_diff(db, after_edit)
+        repo.write("Price.java", "package shop.cart; class Price { int value; }")
+        repo.commit("Java alone")
+        reads.clear()
+        assert "Incremental build complete" in build(repo.path, db, incremental=True)
+        assert sorted(reads) == ["Empty.kt", "Generated.kt"]
+    fresh = tmp_path / "fresh" / "graph.db"
+    build(repo.path, fresh, incremental=False)
+    assert not stored_db_diff(db, fresh)
 
 
 def _meta(node: Node) -> dict[str, Any]:
