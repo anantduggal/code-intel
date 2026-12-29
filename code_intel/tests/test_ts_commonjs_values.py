@@ -7,8 +7,10 @@ from click.testing import CliRunner
 
 from code_intel.commands import cli
 from code_intel.constants import EdgeType
+from code_intel.graph import places_of, sure_places
 from code_intel.graph_diff import load_graph
 from code_intel.tests.differential import Repo, build, stored_db_diff
+from code_intel.tests.graph_fixture import build_graph
 from pipeline.ts_parser import MEMBER_BODY
 
 
@@ -670,3 +672,134 @@ def test_passing_a_whole_commonjs_import_references_its_value(tmp_path, declarat
     for caller in uses:
         references = graph.get_edges(edge_type=EdgeType.REFERENCES, source_id=f"use.js:{caller}:Function")
         assert target in {edge.target_id for edge in references}
+
+
+@pytest.mark.parametrize(
+    ("key", "target"),
+    (("'f'", "f"), ('"on-end"', "onEnd"), ("['f']", "f"), ("[key]", None)),
+)
+def test_destructuring_default_uses_the_property_key(tmp_path, key, target):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"property-keys"}',
+            "lib.js": "function f() {}\nfunction onEnd() {}\nmodule.exports = { f, 'on-end': onEnd };",
+            "use.js": "const lib = require('./lib');\nfunction fallback() {}\n"
+            f"function use(key) {{ const {{ {key}: run = fallback }} = lib; run(); }}",
+        },
+    )
+    calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id="use.js:use:Function")
+    if target:
+        expected = f"lib.js:{target}:Function"
+        resolved = {
+            (graph.get_node(edge.target_id).metadata or {}).get(MEMBER_BODY, edge.target_id).removeprefix("frontend/"): edge.confidence
+            for edge in calls
+        }
+        assert expected in resolved
+        assert all(symbol == expected or confidence < 0.8 for symbol, confidence in resolved.items())
+    else:
+        assert not calls
+
+
+def test_an_imported_object_member_use_does_not_read_its_siblings(tmp_path):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"schema-members"}',
+            "schema.js": """function assertSeverity() {}
+function mergeOptions() {}
+const rules = { validate() { assertSeverity(); } };
+const languageOptions = { merge: mergeOptions };
+const schema = { rules, languageOptions };
+module.exports = { schema, assertSeverity };
+""",
+            "user.js": """const { schema } = require('./schema');
+function consume(value) { return value; }
+function use() {
+    consume(schema);
+    schema.languageOptions.merge();
+    return schema.languageOptions.merge;
+}
+module.exports = { use };
+""",
+        },
+    )
+    source = "user.js:use:Function"
+    calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id=source)
+    references = graph.get_edges(edge_type=EdgeType.REFERENCES, source_id=source)
+
+    def lines(edges, name):
+        return {
+            line
+            for edge in edges
+            if edge.target_id == f"schema.js:{name}:Function"
+            for line, _, _ in sure_places(edge.confidence, places_of(edge.metadata))
+        }
+
+    assert lines(calls, "mergeOptions") == {5}
+    assert lines(references, "assertSeverity") == {4}
+    assert 6 in lines(references, "mergeOptions")
+
+
+def test_a_quoted_require_key_binds_the_export(tmp_path):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"property-keys"}',
+            "lib.js": "function f() {}\nmodule.exports = { f };",
+            "use.js": "const { 'f': h } = require('./lib');\nfunction use() { h(); }",
+        },
+    )
+    calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id="use.js:use:Function")
+    assert {edge.target_id for edge in calls} == {"lib.js:f:Function"}
+
+
+def test_a_quoted_outer_destructuring_key_preserves_the_getter(tmp_path):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"property-keys"}',
+            "lib.js": "class Box { get x() { return 1; } }\nconst a = new Box();\nmodule.exports = { a };",
+            "use.js": "const lib = require('./lib');\nfunction g() {}\nfunction use() { const { 'a': { x = g } } = lib; return x; }",
+        },
+    )
+    calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id="use.js:use:Function")
+    assert {edge.target_id for edge in calls} == {"lib.js:Box.x:Method"}
+
+
+@pytest.mark.parametrize("write", ["K ||= Other;", "K ??= Other;", "if (!K) K = Other;", "K = K || Other;"])
+def test_a_surviving_legacy_commonjs_class_keeps_its_caller_confidence(tmp_path, write):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"class-options"}',
+            "lib.js": "let K = class { go() {} static inspect() {} };\n"
+            f"class Other {{ go() {{}} static inspect() {{}} }}\n{write}\nmodule.exports = {{ K }};",
+            "use.js": "const lib = require('./lib');\nfunction use() { new lib.K().go(); lib.K.inspect(); }",
+        },
+    )
+    calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id="use.js:use:Function")
+    certainty = {edge.target_id: edge.confidence for edge in calls}
+    assert certainty.get("lib.js:K:Class") == 1.0
+    assert certainty.get("lib.js:K.go:Method") == 0.8
+    assert certainty.get("lib.js:K.inspect:Method") == 1.0
+    assert all(certainty.get(f"lib.js:{name}", 0) <= 0.6 for name in ("Other:Class", "Other.go:Method", "Other.inspect:Method"))
+
+
+@pytest.mark.parametrize("binding", ["const { K } = require('./lib');", "const lib = require('./lib'); const K = lib.K;"])
+def test_an_imported_class_alias_keeps_the_other_possible_constructors(tmp_path, binding):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"class-options"}',
+            "lib.js": "let K = class { go() {} };\nclass Other { go() {} }\nif (process.env.REPLACE) K = Other;\nmodule.exports = { K };",
+            "use.js": binding + "\nfunction use() { new K().go(); }",
+        },
+    )
+    calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id="use.js:use:Function")
+    assert {edge.target_id: edge.confidence for edge in calls} == {
+        "lib.js:K:Class": 1.0,
+        "lib.js:K.go:Method": 0.8,
+        "lib.js:Other:Class": 0.6,
+        "lib.js:Other.go:Method": 0.6,
+    }

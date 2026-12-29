@@ -826,8 +826,8 @@ class TsCallTracer:
                             m.required.add(_text(p))
                         elif p.type == "pair_pattern":
                             key, val = p.child_by_field_name("key"), p.child_by_field_name("value")
-                            if key is not None and val is not None and val.type == "identifier":
-                                m.imports[_text(val)] = (spec, _text(key))
+                            if val is not None and val.type == "identifier" and (prop := _pattern_key(key)) is not None:
+                                m.imports[_text(val)] = (spec, prop)
                                 m.required.add(_text(val))
             return names
         if t in ("interface_declaration", "type_alias_declaration"):
@@ -1155,9 +1155,36 @@ class TsCallTracer:
             )
         ):
             return found
+        if found[0] == "cjs" and value is not None and value[0] == "one of" and self.commonjs_class_choice(module, name) is not None:
+            return "cjs", module, name, False
         if value == original or any(option[0] in ("unknown", "package") for option in _options(value)):
             return legacy
         return found
+
+    def commonjs_class_choice(self, module: Module, name: str) -> Any:
+        """Retain the originally declared class when the exported member can still hold it."""
+        nominal = module.classes.get(name)
+        if nominal is None:
+            return None
+        return self.worked_out(
+            ("commonjs_class_choice", module.path, name), lambda: self._commonjs_class_choice(module, name, nominal), retain_cycles=False
+        )
+
+    def _commonjs_class_choice(self, module: Module, name: str, nominal: ClassInfo) -> Any:
+        value = self.commonjs_member_value(module, name)
+        declared = ("static", nominal)
+        if value is None or value[0] != "one of":
+            return None
+        if declared not in value[1]:
+            member = self._commonjs_member(module, name)
+            if (
+                member is None or member.type not in _READS or _text(member) != name
+                or self.scope_of(module, member) is not None or self.commonjs_member_paths(module, name)
+            ):
+                return None
+            # Look at what the binding held at this read, before the object view removed possibly rebound classes.
+            value = _Walker(self, module).infer_there(member)
+        return (*value[:2], None, declared) if value is not None and value[0] == "one of" and declared in value[1] else None
 
     def of_package(self, m: Module, specifier: str, name: str) -> tuple | None:
         """``name`` of the package outside the repository that ``specifier`` means in ``m``: ``*`` is all it exports. None
@@ -1254,7 +1281,8 @@ class TsCallTracer:
         held = self.held_by(b) if b is not None else None
         if held is not None and held[0] == "cjs":
             ty = self.value_ty(held)
-            return ty[1] if ty is not None and ty[0] == "static" else None
+            chosen = _preferred_class(ty) or ty
+            return chosen[1] if chosen is not None and chosen[0] == "static" else None
         return held[1].classes.get(held[2]) if held is not None else None
 
     def bind_reference(self, m: Module, ref: Any) -> tuple | None:
@@ -3638,6 +3666,8 @@ class TsCallTracer:
         _, m, name, *property_ = b
         if b[0] == "cjs":
             if property_:
+                if property_[0] is False:
+                    return self.commonjs_class_choice(m, name)
                 return self.worked_out(("cjs_export_property", m.path, name), lambda: self.commonjs_written_value(m, name))
             if name == "default":
                 value = self.commonjs_value(m)
@@ -4678,6 +4708,19 @@ def _taken(node: Node) -> tuple[Node | None, str] | None:
     return node.child_by_field_name("object"), member_key(index)
 
 
+def _pattern_key(key: Node | None) -> str | None:
+    """The property an object binding names, when its spelling is known."""
+    if key is None:
+        return None
+    if key.type in _TAKEN_NAMES or key.type in ("identifier", "number"):
+        return member_key(key)
+    value = key.named_child(0) if key.type == "computed_property_name" else key
+    if value is None or value.type != "string" or any(child.type == "escape_sequence" for child in value.named_children):
+        return None
+    name = member_key(value)
+    return name if name != _text(value) else None
+
+
 def _fixed_text(node: Node) -> str | None:
     """The text of a string, also of one in backticks without ``${..}``; None for anything else."""
     if node.type not in ("string", "template_string") or any(c.type == "template_substitution" for c in node.children):
@@ -4910,6 +4953,11 @@ def _awaited(ty: Any) -> list[Any]:
 def _options(ty: Any) -> list[Any]:
     """Each type that a value of this type can have; one that is not known counts."""
     return ty[1] if ty is not None and ty[0] == "one of" else [ty or _UNKNOWN]
+
+
+def _preferred_class(ty: Any) -> Any:
+    """The declared class preserved among concrete CommonJS alternatives."""
+    return ty[3] if ty is not None and ty[0] == "one of" and len(ty) > 3 else None
 
 
 def _run_by_a_call(ty: Any) -> str | None:
@@ -5264,7 +5312,8 @@ class _Walker:
     def node_of(self, b: tuple | None) -> tuple[str | None, str]:
         """(graph node id, tier) of a module-level binding."""
         if b is not None and b[0] == "cjs":
-            ty = self.tr.value_ty(b)
+            value = self.tr.value_ty(b)
+            ty = _preferred_class(value) or value
             node = ty[1].node_id if ty is not None and ty[0] == "static" else _run_by_a_call(ty)
             return node, self._tier(b[1]) if node is not None else ""
         if b is None or b[0] != "local":
@@ -5702,7 +5751,7 @@ class _Walker:
     def taken_apart(self, pattern: Any) -> None:
         """``const { size } = box`` and ``({ size }: Box) => size`` read ``box.size``."""
         keys = [part.child_by_field_name("key") or part.child_by_field_name("left") or part for part in pattern.named_children]
-        named = {name: key for key in keys if (name := _text(key) if key.type in _TAKEN_NAMES else _fixed_text(key)) is not None}
+        named = {name: key for key in keys if (name := _pattern_key(key)) is not None}
         names = {name: key for name, key in named.items() if name in self.tr.used_uncalled or name in self.tr.fields}
         ty = self.of_pattern(pattern) if names else None
         for name, key in names.items() if ty is not None else ():
@@ -5719,8 +5768,8 @@ class _Walker:
         if around.type == "assignment_pattern" and around.parent.type != "formal_parameters":  # ``{ first: { size } = none }``
             pattern, around = around, around.parent
         if around.type == "pair_pattern":
-            whole = self.of_pattern(around.parent)
-            return self.member_ty(whole, _text(around.child_by_field_name("key"))) if whole is not None else None
+            prop = _pattern_key(around.child_by_field_name("key"))
+            return self.member_ty(self.of_pattern(around.parent), prop) if prop is not None else None
         if around.type == "array_pattern":
             whole = self.of_pattern(around)
             return whole[1] if whole is not None and whole[0] == "elem" else None
@@ -5809,12 +5858,36 @@ class _Walker:
             self.hand_on(node, symbol)  # ``fetchChunks(all, assertCoversKeys)``, ``createApp(App)``
             if b[2] in b[1].mutable_functions:
                 self.use_mutable_values(node, whole, symbol)
+        if name in self.m.required and b[1] is not self.m and self.read_imported_member(whole):
+            if (constant := self.tr.constant(used)) is not None:
+                self.hand_on(node, constant)
+            return
         for built in self.building:
             if (self.m.path, built) != used:
                 self.tr.built[self.m.path, built].append((used, 1.0, self.place(node, node)))
         if self.functions or not any(self.tr.constant((self.m.path, built)) for built in self.building):
             at = self.written_at(node)
             self.tr.reads[self.owner(at[0] + 1), used].append((self.lines, at))
+
+    def read_imported_member(self, root: Node) -> bool:
+        """Track the selected value of an imported object in place of all its dependencies."""
+        selected = root
+        while (around := selected.parent) is not None and (taken := _taken(around)) is not None and taken[0] == selected:
+            selected = around
+        if selected == root or (uses := _uses(selected)) == (True,):
+            return False
+        value = self.infer(selected)
+        if value is None:
+            return False
+        symbol = value[1].node_id if value[0] == "static" else _run_by_a_call(value)
+        if symbol is None:
+            return False
+        if not _is_called(selected):
+            if value[0] == "static":
+                self.hand_on(selected, symbol)
+            else:
+                self.used_without_a_call(selected, symbol, "receiver_method", uses)
+        return True
 
     def mutable_local(self, node: Any, name: str) -> str | None:
         """The symbol of a reassigned lexical binding, by its declaration."""
@@ -5840,13 +5913,14 @@ class _Walker:
 
     def is_named(self, name: Any, whole: Any, symbol: str) -> bool:
         """Whether code names a function, a class or an enum itself, as in ``show(Shop)``, ``[Shop]`` and ``x instanceof Shop``. A call, a base
-        of a class and a member that is a symbol, ``Shop.make()``, have a link of their own. *whole*: ``shop.Kind`` for the name ``Kind``."""
+        of a class and a member read that resolves, ``Shop.make()``, have a link of their own. A member write still uses its receiver.
+        *whole*: ``shop.Kind`` for the name ``Kind``."""
         named, around = self.tr.graph.get_node(symbol), whole.parent
         if named is None or _is_called(whole) or around.type in ("extends_clause", "class_heritage"):
             return False
         if named.kind not in (NodeKind.CLASS, NodeKind.ENUM):
             return True
-        return (taken := _taken(around)) is None or taken[0] != whole or self._resolved(around)[0] is None
+        return (taken := _taken(around)) is None or taken[0] != whole or _uses(around) == (True,) or self._resolved(around)[0] is None
 
     def visit(self, node: Any, depth: int) -> None:
         t = node.type
@@ -5976,8 +6050,9 @@ class _Walker:
         holder = self.symbol_of(node)
         if holder is not None:
             in_a_symbol = self.holders or self.m.component or any(self.tr.constant((self.m.path, name)) for name in self.building)
-            installed = self.installed(node) is not None
-            if holder in self.m.installations or (in_a_symbol and (self.handed(node) is not None or installed)):
+            by_its_name = node.type in ("function_declaration", "generator_function_declaration") or node.parent.type == "variable_declarator"
+            installed = self.installed(node) is not None and not by_its_name  # ``exports.save = save`` names it at the export
+            if (holder in self.m.installations and not by_its_name) or (in_a_symbol and (self.handed(node) is not None or installed)):
                 self.hand_on(node, holder, installed=installed)
             self.holders.append(holder)
         try:
@@ -6239,9 +6314,10 @@ class _Walker:
                     name, other = name.child_by_field_name("left"), name.child_by_field_name("right")
             elif p.type != "shorthand_property_identifier_pattern":
                 continue
-            if key is None or name is None or name.type not in ("identifier", "shorthand_property_identifier_pattern"):
+            if name is None or name.type not in ("identifier", "shorthand_property_identifier_pattern"):
                 continue
-            prop = _text(key)
+            if (prop := _pattern_key(key)) is None:
+                continue
             found = self.member_ty(ty, prop)
             if found is None and source is not None:
                 found = self.tr.value_ty(self.required_export(source, ty, prop))
@@ -6580,9 +6656,12 @@ class _Walker:
                             return "obj", (self.m.path, expr.start_byte), {}, obj
                     return None
                 return ("package", made[1], _FURTHER if len(made) > 3 or made[2] == _FURTHER else f"new {made[2]}()")
-            instance = ("class", c)
+            instance: tuple = ("class", c)
             if not self.m.typed and self.m.installations:
-                return (*instance, None, ((self.m.path, expr.start_byte),))
+                instance = (*instance, None, ((self.m.path, expr.start_byte),))
+            made = self.tr.whole_of(self.infer(ctor, depth + 1)) if c.module is not self.m else None
+            if made is not None and _preferred_class(made) is not None:
+                return ("one of", [("class", option[1]) if option[0] == "static" else _UNKNOWN for option in made[1]], None, instance)
             return instance
         if (taken := _taken(expr)) is not None:
             receiver, prop = taken
@@ -7067,16 +7146,18 @@ class _Walker:
             local = self.here(ref)
             if local is not None:
                 whole = self.tr.whole_of(local)
-                return whole[1] if whole is not None and whole[0] == "static" else None
+                chosen = _preferred_class(whole) or whole
+                return chosen[1] if chosen is not None and chosen[0] == "static" else None
             c = self.tr.class_named(self.m, ref)
             if c is not None and c.node_id is not None:
                 self.node_of(self.tr.bind_module_name(self.m, _text(ref)))  # notes a second name
-            if c is None and (ty := self.tr.whole_of(self.infer(ref))) is not None and ty[0] == "static":  # ``const Cat = walks(Animal)``
-                return ty[1]
-            return c
-        if ref.type in _GIVES_A_CLASS and (ty := self.tr.whole_of(self.infer(ref))) is not None and ty[0] == "static":  # ``new (swims(Animal))()``
-            return ty[1]
-        return None
+            if c is not None:
+                return c
+        if ref.type not in _GIVES_A_CLASS:
+            return None
+        ty = self.tr.whole_of(self.infer(ref))
+        chosen = _preferred_class(ty) or ty
+        return chosen[1] if chosen is not None and chosen[0] == "static" else None
 
     # -- sites -----------------------------------------------------------------------------------------------------
 
@@ -7264,6 +7345,8 @@ class _Walker:
         if ot is None or self.imported_member_writes(ot, prop):
             return None, ""
         if ot[0] == "one of":  # one method for all of them, as when a subclass does not replace it
+            if (chosen := _preferred_class(ot)) is not None:
+                return self.member(chosen, prop)
             found = {self.member(o, prop) for o in self.with_member(ot, prop)}
             return found.pop() if len(found) == 1 else (None, "")
         explicit = self.tr.exported_member_value(ot, prop, consumer=self.m, explicit_only=True)
@@ -7463,6 +7546,9 @@ class _Walker:
             hook = fn.type == "identifier" and is_hook_name(_text(fn)) and self.kinds.get(self.owner(self.line_of(node))) in _REACT
             kind = EdgeType.USES_HOOK if hook else EdgeType.CALLS
             self.edge(node, called, target, tier, "call", kind)
+            if _preferred_class(ot) is not None:
+                alternatives = {self.member(option, prop)[0] for option in _options(ot)}
+                self.may_run(node, called, sorted(symbol for symbol in alternatives if symbol is not None and symbol != target))
             if (side := self.class_receiver(ot)) is not None and self.declared_method(side, prop)[0] == target:
                 writes = self.tr.installed(side, prop, possible_bases=True)
                 if ot is not side:
@@ -7568,6 +7654,9 @@ class _Walker:
         c = self.class_value(made)
         if c is not None and c.node_id is not None:
             self.edge(node, made, c.node_id, self._tier(c.module), "new")
+            choices = self.tr.whole_of(self.infer(made)) if c.module is not self.m else None
+            if choices is not None and _preferred_class(choices) is not None:
+                self.may_run(node, made, (option[1].node_id for option in choices[1] if option[0] == "static" and option[1] is not c))
             self.fields.made(node, c, _arguments(node))
         elif c is None and (own := self.own_class(made)) is not None:
             self.edge(node, made, own.node_id, "receiver_method", "new")

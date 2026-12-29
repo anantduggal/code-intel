@@ -14,6 +14,39 @@ from code_intel.tests.graph_fixture import build_graph
 from pipeline import ts_parser
 
 
+@pytest.mark.parametrize(
+    ("source", "receiver", "member", "line"),
+    [
+        (
+            "class Base { static set run(value) {} }\nclass Holder extends Base {}\nHolder.run = function () {};",
+            "Holder:Class",
+            "Holder.run:Function",
+            3,
+        ),
+        ("function Holder() {}\nHolder.run = function () {};", "Holder:Function", "Holder.run:Function", 2),
+        ("export const holder = {};\nholder.run = function () {};", "holder:Constant", "holder.run:Function", 2),
+        ("class Holder {}\nHolder.prototype['run'] = function () {};", "Holder:Class", "Holder.prototype.run:Function", 2),
+        ("class Holder {}\nHolder.run = function () {};\nmodule.exports = Holder;", "Holder:Class", "Holder.run:Function", 2),
+    ],
+)
+def test_member_installations_keep_the_use_of_the_receiver(tmp_path, source, receiver, member, line):
+    graph = build_graph(tmp_path, {"package.json": '{"name":"members"}', "lib.js": source})
+    references = {
+        edge.target_id
+        for edge in graph.get_edges(edge_type=EdgeType.REFERENCES)
+        if edge.source_id == "lib.js:lib.js:File"
+        and any(at == line and confidence == 1.0 for at, _, confidence in sure_places(edge.confidence, places_of(edge.metadata)))
+    }
+    assert {f"lib.js:{receiver}", f"lib.js:{member}"} <= references
+    if line == 3:
+        assert any(
+            edge.source_id == "lib.js:lib.js:File"
+            and edge.target_id.startswith("lib.js:Base.run")
+            and any(at == line for at, _, _ in sure_places(edge.confidence, places_of(edge.metadata)))
+            for edge in graph.get_edges(edge_type=EdgeType.CALLS)
+        )
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_member_installations_use_the_binding_at_the_assignment(tmp_path, monkeypatch, reverse):
     if reverse:
@@ -1023,3 +1056,28 @@ function use() {
         for edge in graph.get_edges(edge_type=EdgeType.CALLS)
         if edge.source_id.endswith(":use:Function") and edge.confidence > MAY_RUN
     } >= {"Middleware.apply", "Middleware.call", "Middleware.ready"}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "function H() {}\n\n\nmodule.exports = H;",
+        "function H() {}\n\n\nexports.H = H;",
+        "const H = () => 1;\n\n\nmodule.exports = H;",
+    ],
+)
+def test_exporting_a_named_function_does_not_reference_its_declaration(tmp_path, source):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"function-exports"}',
+            "lib.js": source,
+            "use.js": "const lib = require('./lib');",
+        },
+    )
+    assert {
+        line
+        for edge in graph.get_edges(edge_type=EdgeType.REFERENCES)
+        if edge.target_id == "lib.js:H:Function" and edge.source_id.startswith("lib.js:")
+        for line, _, _ in sure_places(edge.confidence, places_of(edge.metadata))
+    } == {4}
