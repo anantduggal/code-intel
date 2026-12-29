@@ -2219,6 +2219,7 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- `code-intel build --incremental` reuses NestJS app settings when an edit inside a controller method leaves their inputs unchanged.
 - Owner pull requests start their ten test parts from the timing snapshot in the checkout. The final check verifies every assigned file, including reports kept from earlier attempts.
 - Review and update tests reuse the same starting project across cases. Each test edits its own copy. Repeated checks that caught the same mistakes have been removed.
 - Builds and updates do less work when checking for unused code, especially in projects with large settings files
