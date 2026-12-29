@@ -216,6 +216,20 @@ def test_the_report_preserves_the_script_selection(
     assert _said(report, capsys) == ([command], [command])
 
 
+def test_the_report_runs_vitest_in_the_package_that_declares_it(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    files = {
+        "package.json": '{"name": "parent"}',
+        "app.py": "def health(): return True\n",
+        "frontend/package.json": '{"scripts":{"test:unit":"vitest run"},"devDependencies":{"vitest":"5.1.2"}}',
+        "frontend/src/pay.ts": "export function price(x: number) { return 2 * x; }\n",
+        "frontend/src/pay.test.ts": "import { test } from 'vitest';\nimport { price } from './pay';\ntest('unit price', () => price(2));\n",
+    }
+    _, report = _changed(tmp_path, files, "frontend/src/pay.ts", ("2 * x", "x * 2"))
+    assert report["tests"] == ["frontend/src/pay.test.ts"]
+    command = "(cd frontend && CI=true npm run test:unit -- src/pay.test.ts)"
+    assert _said(report, capsys) == ([command], [command])
+
+
 def test_what_its_reader_has_to_know_stands_outside_of_what_is_copied(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     adapter, report = _changed(tmp_path, TS, "pay.ts", ("x * 2", "x * 3"))
     command, note = "npx vitest run pay.test.ts", "Or, if the project uses jest: `npx jest pay.test.ts`"

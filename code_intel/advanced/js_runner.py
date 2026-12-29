@@ -199,23 +199,36 @@ def _way(path: str, files: Files, others: OthersRead) -> Way:
     by_itself = Way((folders or [""])[0], own, program=_takes_files(own.split())) if own else Way("", "")
     if not _UNIT_TESTS & imported and _is_for_playwright(path, files, others, by_name="@playwright/test" in imported):
         by_itself = _with_settings(path, files) or Way((folders or [""])[0], _PLAYWRIGHT, program="playwright")
+    identified = (imported & _UNIT_TESTS) or (imported & NAMED.keys())
+    programs = {name for name, _ in _TAKES_FILES}
+    runner = by_itself.program or next(
+        (name for module in sorted(identified) if (name := module.partition("/")[0].removeprefix("@")) in programs),
+        "",
+    )
     for folder in folders:
         scripts = _scripts(_in(folder, "package.json"), files)
-        if (script := scripts.get("test", "")) in ("", _NONE):
-            continue
-        if folder != folders[0] and re.search(r"(?<![\w./-])test(?![\w./-])", script):
-            break  # ``turbo run test``, ``npm test --workspaces``: it starts the script of this name in each package, and here is none
         manager = next(
             (command for above in _folders(_in(folder, "x")) for lock, command in _LOCKS if files.has(_in(above, lock))), "npm test --"
         )
+        if (script := scripts.get("test", "")) in ("", _NONE):
+            if folder == folders[0] and not by_itself.command:
+                named = [
+                    (name, program)
+                    for name in scripts
+                    if name != "test" and (program := _takes_files(_last_command(scripts, name))) and runner in ("", program)
+                ]
+                if len(named) == 1:
+                    name, program = named[0]
+                    executable = manager.partition(" ")[0]
+                    end = " --" if executable == "npm" else ""
+                    return Way(folder, f"CI=true {executable} run {shell_word(name)}{end}", program=program)
+            continue
+        if folder != folders[0] and re.search(r"(?<![\w./-])test(?![\w./-])", script):
+            break  # ``turbo run test``, ``npm test --workspaces``: it starts the script of this name in each package, and here is none
         # with CI set vitest does not stay open and watch (https://vitest.dev/config/watch)
         whole = Way(folder, f"CI=true {manager}")
         last = _last_command(scripts)
         taken = _takes_files(last)
-        runner = by_itself.program or next(
-            (name for module, name in (("vitest", "vitest"), ("@jest/globals", "jest"), ("mocha", "mocha")) if module in imported),
-            "",
-        )
         if plan := _compound_way(path, folder, runner, scripts, files, manager.partition(" ")[0]):
             return plan
         if by_itself.program == "playwright" and taken not in ("", "playwright"):
@@ -235,6 +248,9 @@ def _way(path: str, files: Files, others: OthersRead) -> Way:
             return by_itself._replace(folder=folder, note=note, together=False)
         why = "a name with [ in it is a pattern to it" if by_glob else "it takes no names of files"
         return whole._replace(note=f"This is the whole test script: {why}, so it says nothing of a file that it does not run")
+    if not by_itself.command and runner:
+        command = f"npx {runner}" + (" run" if runner == "vitest" else "")
+        return Way((folders or [""])[0], command, program=runner)
     return by_itself
 
 
