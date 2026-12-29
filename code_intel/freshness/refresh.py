@@ -63,7 +63,7 @@ from pipeline.import_resolver import STAR, loaders, resolve_imports, waits_for
 from pipeline.languages import UPDATED_BY_FILE, LanguagePlugin, cgo, load_plugins
 from pipeline.languages.of_file import is_python, language_of
 from pipeline.languages.python_checker import ask_again, ask_ahead
-from pipeline.languages.ts_calls import trace_ts_calls
+from pipeline.languages.ts_calls import known_constructors, trace_ts_calls
 from pipeline.name_cascade import (
     Definition,
     GraphBindings,
@@ -387,9 +387,9 @@ def _update_sources(
         previous = PreviousNotes(work.graph, changes.fe.modified)
     cascade = _invalidate(work, changes, typescript, repo_path, log)
     _reparse(work, changes, before, cascade.reparse, repo_path, frontend_root, ts_walk, scan, log, disabled, ts_real_paths)
-    resolved = _reresolve(work, changes, cascade, repo_path, frontend_root, scan, log)
+    resolved = _reresolve(work, changes, cascade, repo_path, frontend_root, scan, log, typescript.constructors)
     if ts_real_paths and (changes.ts_settings or not changes.fe.is_empty):  # the settings also say what a package gives its users
-        _redo_own_typescript(work, changes, cascade.reparse, typescript.quiet, repo_path, log)
+        _redo_own_typescript(work, changes, cascade.reparse, typescript, repo_path, log)
     _reanalyze_changed(work, changes, resolved, repo_path, frontend_root, log, previous)
     release_build_trees()
     return changes
@@ -698,6 +698,7 @@ class _TypeScript:
 
     importers: set[str] = field(default_factory=set)  # unchanged files to be read again
     quiet: dict[str, list[Node]] = field(default_factory=dict)  # changed files that show others what they did before -> their symbols
+    constructors: dict[str, str | None] = field(default_factory=dict)
 
 
 def _ts_importers(graph: KnowledgeGraph, changes: _Changes, moved: set[str], own: Path | None) -> _TypeScript:
@@ -712,8 +713,12 @@ def _ts_importers(graph: KnowledgeGraph, changes: _Changes, moved: set[str], own
             importers.setdefault(target.file_path, set()).add(source.file_path)
     edits = _ts_edits(graph, set(changes.fe.modified) - moved, own) if own is not None else {}
     loud = _reached((changes.fe_paths | moved) - edits.keys(), importers)
+    # Use the whole import chain, even through files whose public names stayed the same. A new file that
+    # takes over a name changes its importer (in moved). Settings can also change how a base is resolved.
+    affected = _reached(set(edits), importers) | loud if edits else loud
+    constructors = {} if changes.ts_settings else known_constructors(graph, affected)
     if own is None or not edits:
-        return _TypeScript(loud - changes.fe_paths - moved, {})
+        return _TypeScript(loud - changes.fe_paths - moved, constructors=constructors)
     files = {node.file_path: node for node in graph.iter_nodes() if node.kind == NodeKind.FILE}
     text = functools.cache(lambda path: read_source(own / path))
 
@@ -740,7 +745,7 @@ def _ts_importers(graph: KnowledgeGraph, changes: _Changes, moved: set[str], own
         user = graph.get_node(edge.source_id) if edge.target_id in gone else None
         if user is not None and user.file_path != gone[edge.target_id] and is_ts(user):
             again.add(user.file_path)
-    return _TypeScript((loud | again) - changes.fe_paths - moved, {path: edit.symbols for path, edit in edits.items()})
+    return _TypeScript((loud | again) - changes.fe_paths - moved, {path: edit.symbols for path, edit in edits.items()}, constructors)
 
 
 def _reached(begin: set[str], importers: Mapping[str, set[str]]) -> set[str]:
@@ -1142,15 +1147,13 @@ def _forget_symbols(graph: KnowledgeGraph, files: set[str]) -> None:
     graph.remove_nodes(symbols)
 
 
-def _redo_own_typescript(
-    work: SourceState, changes: _Changes, cascade: set[str], quiet: Mapping[str, list[Node]], root: Path, log: Log
-) -> None:
+def _redo_own_typescript(work: SourceState, changes: _Changes, cascade: set[str], typescript: _TypeScript, root: Path, log: Log) -> None:
     """Parse and trace the repository’s TS/JS through the same view as the full build."""
     log("Redoing the repository's own TypeScript...")
     own = {node.file_path for node in work.graph.iter_nodes() if node.kind == NodeKind.FILE and is_ts(node)}
     files = (changes.fe_paths | (cascade & own)) - set(changes.fe.removed)
     stage("parse")
-    for symbol in chain.from_iterable(quiet.values()):  # so that the links of the files that are not read again lead there
+    for symbol in chain.from_iterable(typescript.quiet.values()):  # so that the links of the files that are not read again lead there
         work.graph.add_node(symbol)
     graph = ts_alone(work.graph)
     _forget_symbols(graph, files)
@@ -1158,7 +1161,7 @@ def _redo_own_typescript(
     stage("resolve_imports")
     resolve_ts_imports(graph, symbols, root, changed_files=files)
     stage("ts_trace_calls")
-    trace_ts_calls(graph, root, changed_files=files)
+    trace_ts_calls(graph, root, changed_files=files, constructors=typescript.constructors)
     work.symbols.merge(symbols)
 
 
@@ -1205,6 +1208,7 @@ def _reresolve(
     frontend_root: Path | None,
     scan: ScanContext,
     log: Log,
+    constructors: Mapping[str, str | None],
 ) -> set[str]:
     """Re-resolve imports and calls of the changed and cascade files. Returns the unchanged files among them."""
     cascade = invalid.resolve
@@ -1237,7 +1241,7 @@ def _reresolve(
         stage("resolve_imports")
         work.graph = resolve_ts_imports(work.graph, work.symbols, frontend_root, changed_files=typescript)
         stage("ts_trace_calls")  # its own mark, so --profile shows the tracer's cost apart from Python's
-        trace_ts_calls(work.graph, frontend_root, changed_files=typescript)
+        trace_ts_calls(work.graph, frontend_root, changed_files=typescript, constructors=constructors)
     return cascade
 
 

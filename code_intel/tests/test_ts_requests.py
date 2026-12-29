@@ -8,6 +8,7 @@ from __future__ import annotations
 import gc
 import json
 import weakref
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -1053,9 +1054,9 @@ export function use() { build(wrap()).hooks.read(); }
     cached_walkers: list[bool] = []
     run = TsCallTracer.run
 
-    def watched(self: TsCallTracer, files: set[str] | None = None) -> int:
+    def watched(self: TsCallTracer, files: set[str] | None = None, *, constructors: Mapping[str, str | None] | None = None) -> int:
         tracers.append(weakref.ref(self))
-        added = run(self, files)
+        added = run(self, files, constructors=constructors)
         cached_walkers.append(bool(self._callable_walkers))
         return added
 
