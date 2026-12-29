@@ -151,6 +151,16 @@ class ModuleResolver:
     def of_settings(self, question: str, text: str, importing: str) -> bool | list[str]:
         """The answer to one of four questions about a text that is no import. A file notes what it asked, and an update asks it again.
         ``folders``: which stand near the file *text*, or near the one that asks, as one digest."""
+        if question == "commonjsDefault":
+            options = next(iter(self._governing(posixpath.dirname(importing))), {})
+            mode = self._statement_loads(importing)
+            common = str(options.get("module", "commonjs")).lower() == "commonjs"
+            interop = options.get("esModuleInterop")
+            return (
+                mode != "import"
+                and (mode == "require" or common)
+                and (text == "__esModule" or interop is False or (common and interop is None))
+            )
         if question == "package":
             return self.is_dependency(text, importing)
         if question == "folders":

@@ -11,7 +11,9 @@ import functools
 import heapq
 import re
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
 
@@ -23,6 +25,7 @@ from code_intel.constants import MEMBER_INSTALLATIONS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import ts_shown
+from pipeline.frameworks.tsast import walk
 from pipeline.languages.of_file import LANGUAGE, as_text_says, suffix
 from pipeline.references import NAMED, declares, is_script, names_read, places_of, shared_lines
 from pipeline.source import Places, read_source
@@ -32,7 +35,7 @@ from pipeline.ts_components import COMPONENT_EXTENSIONS, Code, code_of
 from pipeline.ts_fields import fields_of
 from pipeline.ts_file_walker import TS_ONLY_EXTENSIONS, is_ts, is_ts_test_path
 from pipeline.ts_files import frontend_files
-from pipeline.ts_flow import Flow, Marks
+from pipeline.ts_flow import Flow, Held, Marks
 from pipeline.ts_recover import modules_in_types, parse_ts
 from pipeline.ts_scopes import (
     FUNCTIONS,
@@ -394,6 +397,552 @@ MEMBER_BODY = "member_body"
 MUTABLE_FUNCTION_AT = "mutable_function_at"
 MUTABLE_FUNCTION_PARAMETERS = "mutable_function_parameters"
 LATE_VALUE_EXPORT = "late_value_export"
+
+
+def require_alias(statement: SyntaxNode) -> tuple[SyntaxNode, SyntaxNode] | None:
+    """Local name and source of a TypeScript ``import Name = require("...")``."""
+    if any(node.type == "type" for node in statement.children):
+        return None
+    clause = next((node for node in statement.named_children if node.type == "import_require_clause"), None)
+    if clause is None:
+        return None
+    name = next((node for node in clause.named_children if node.type == "identifier"), None)
+    source = clause.child_by_field_name("source")
+    return (name, source) if name is not None and source is not None else None
+
+
+def _assignment_chain(value: SyntaxNode | None) -> tuple[list[SyntaxNode], SyntaxNode | None]:
+    """Targets and final value of a chained assignment."""
+    targets = []
+    while value is not None and value.type == "assignment_expression":
+        if (target := value.child_by_field_name("left")) is not None:
+            targets.append(target)
+        value = unwrap_expression(value.child_by_field_name("right"))
+    return targets, value
+
+
+def _commonjs_writes(statement: SyntaxNode) -> Iterator[tuple[list[SyntaxNode], SyntaxNode]]:
+    """Writes in statements and initializers such as ``const app = exports = module.exports = {}``."""
+    if statement.type == "expression_statement":
+        targets, value = _assignment_chain(statement.named_child(0))
+        if targets and value is not None:
+            yield targets, value
+    elif statement.type in ("lexical_declaration", "variable_declaration"):
+        for declaration in statement.named_children:
+            if declaration.type != "variable_declarator":
+                continue
+            targets, value = _assignment_chain(unwrap_expression(declaration.child_by_field_name("value")))
+            name = declaration.child_by_field_name("name")
+            if value is not None and (targets or (name is not None and name.type == "identifier")):
+                yield ([name, *targets] if name is not None and name.type == "identifier" else targets), value
+
+
+class CommonJS(NamedTuple):
+    values: tuple[SyntaxNode | None, ...]
+    members: dict[str, SyntaxNode]
+    flow: _CommonJSFlow | None = None
+
+    @property
+    def whole_import(self) -> str:
+        """The export used when the module is taken whole."""
+        return "default" if self.values else "*"
+
+    @property
+    def has_exports(self) -> bool:
+        return bool(self.values or self.members or (self.flow is not None and self.flow.writes))
+
+    @property
+    def value(self) -> SyntaxNode | None:
+        """The value when all paths give the same expression."""
+        return self.values[0] if len(self.values) == 1 else None
+
+
+def _commonjs_path(target: SyntaxNode) -> tuple[str, ...]:
+    """The written path to an export, with an empty key for a computed member."""
+    root, keys = _member_path(target)
+    return (_node_text(root), *keys) if root.type == "identifier" else ()
+
+
+@dataclass
+class _CommonJSFlow:
+    marks: Marks
+    bound: Callable[[SyntaxNode], Set[str]]
+    writes: dict[str, dict[SyntaxNode, tuple[Held, bool]]]
+    whole: dict[SyntaxNode, tuple[Held, bool]]
+    shadowed: Set[str]
+    effects: dict[str, frozenset[Held]] = dataclass_field(default_factory=dict)
+    deferred: dict[str, frozenset[Held]] = dataclass_field(default_factory=dict)
+    local_members: dict[str, dict[SyntaxNode, tuple[Held, bool]]] = dataclass_field(default_factory=dict)
+    local_export: SyntaxNode | None = None
+    variables: dict[str, Flow] = dataclass_field(default_factory=dict)
+    conditions: dict[SyntaxNode, bool | None] = dataclass_field(default_factory=dict)
+    whole_state: Flow | None = None
+
+    def whole_flow(self) -> Flow:
+        if self.whole_state is None:
+            self.whole_state = Flow(
+                self.marks, self.marks.root, "", self.bound, writes=self.whole,
+                reads=[site for site in self.whole if site.type == "augmented_assignment_expression"],
+                takes_right=lambda _, operator, prior: self.takes_right(operator, prior, None),
+                initial=Held("loader_object"), condition=self.condition, cannot_throw=self.cannot_throw,
+            )
+        return self.whole_state
+
+    def final(self, writes: dict[SyntaxNode, tuple[Held, bool]], member: str, initial: Held | None = None) -> frozenset[Held]:
+        flow = Flow(
+            self.marks, self.marks.root, "", self.bound, writes=writes,
+            takes_right=lambda site, operator, prior: self.member_takes_right(site, operator, prior, member),
+            initial=initial, condition=self.condition, cannot_throw=self.cannot_throw,
+        )
+        found = flow.at_last()
+        if later := flow.written_later - flow.ends:
+            self.deferred[member] = later
+        return found
+
+    def cannot_throw(self, body: SyntaxNode) -> bool:
+        return all(
+            statement.type == "comment" or (
+                statement.type == "expression_statement"
+                and (site := statement.named_child(0)) is not None
+                and site in self.whole
+                and site.type == "assignment_expression"
+                and (value := self.whole[site][0].node) is not None
+                and self.safe_value(value)
+            )
+            for statement in body.named_children
+        )
+
+    def safe_value(self, value: SyntaxNode) -> bool:
+        if value.type != "object":
+            return self.typeof(value) is not None
+        return all(
+            part.type == "comment" or (
+                part.type in ("pair", "shorthand_property_identifier")
+                and _commonjs_copy_key(part)
+                and self.safe_value(part.child_by_field_name("value") or part)
+            )
+            for part in value.named_children
+        )
+
+    def condition(self, node: SyntaxNode) -> bool | None:
+        if node not in self.conditions:
+            self.conditions[node] = self.condition_value(unwrap_expression(node))
+        return self.conditions[node]
+
+    def condition_value(self, expression: SyntaxNode | None) -> bool | None:
+        if expression is None:
+            return None
+        if expression.type in ("true", "false"):
+            return expression.type == "true"
+        if expression.type != "binary_expression":
+            return None
+        operator = _node_text(expression.child_by_field_name("operator"))
+        if operator not in ("==", "===", "!=", "!=="):
+            return None
+        left = unwrap_expression(expression.child_by_field_name("left"))
+        right = unwrap_expression(expression.child_by_field_name("right"))
+        if left is not None and left.type == "string":
+            left, right = right, left
+        if (
+            left is None or right is None or right.type != "string"
+            or (kind := left.child_by_field_name("operator")) is None or _node_text(kind) != "typeof"
+        ):
+            return None
+        actual = self.typeof(unwrap_expression(left.child_by_field_name("argument")))
+        return (actual == _node_text(right)[1:-1]) == operator.startswith("=") if actual is not None else None
+
+    def loader_binding(self, name: str) -> Flow:
+        if name not in self.variables:
+            initial = None
+            if name not in self.shadowed:
+                if name in ("module", "exports"):
+                    initial = Held("loader_object")
+                elif name == "require":
+                    initial = Held("loader_function")
+            self.variables[name] = Flow(self.marks, self.marks.root, name, self.bound, initial=initial)
+        return self.variables[name]
+
+    def typeof(self, value: SyntaxNode | None, depth: int = 0) -> str | None:
+        if value is None or depth >= 8:
+            return None
+        if value.type in (*FUNCTIONS, "class", "class_declaration"):
+            return "function"
+        if value.type in ("object", "array", "null"):
+            return "object"
+        if value.type in ("string", "number", "true", "false"):
+            return "boolean" if value.type in ("true", "false") else value.type
+        if value.type not in ("identifier", "shorthand_property_identifier"):
+            return None
+        name = _node_text(value)
+        if binder(value, name, self.bound) is not None:
+            return None
+        flow = self.loader_binding(name)
+        results = set()
+        for prior in flow.at(value) or ():
+            if prior.how == "loader_object":
+                results.add("object")
+            elif prior.how == "loader_function":
+                results.add("function")
+            elif prior.how == "own" and name in self.marks.hoisted(self.marks.root):
+                results.add("function")
+            elif prior.how == "declared" and prior.node is not None:
+                results.add(self.typeof(unwrap_expression(prior.node.child_by_field_name("value")), depth + 1))
+            elif prior.how == "set":
+                results.add(self.typeof(unwrap_expression(prior.node), depth + 1))
+            else:
+                results.add(None)
+        return next(iter(results)) if len(results) == 1 else None
+
+    def whole_takes_right(self, site: SyntaxNode, operator: str) -> bool | None:
+        prior = self.whole_flow().at(site) or ()
+        decisions = {self.takes_right(operator, held, None) for held in prior}
+        return next(iter(decisions)) if len(decisions) == 1 else None
+
+    def member_takes_right(self, site: SyntaxNode, operator: str, prior: Held, member: str | None) -> bool | None:
+        if site in self.whole:
+            return self.whole_takes_right(site, operator)
+        return self.takes_right(operator, prior, member)
+
+    def takes_right(self, operator: str, prior: Held, member: str | None) -> bool | None:
+        if prior.how == "loader_object":
+            return operator == "&&="
+        if prior.how == "nothing":
+            return operator != "&&="
+        value = prior.node if prior.how in ("set", "whole") else None
+        if value is not None and prior.how == "whole" and member is not None:
+            if value.type != "object":
+                return None
+            for part in reversed(value.named_children):
+                if part.type == "comment":
+                    continue
+                name = _commonjs_copy_key(part)
+                if not name:
+                    return None
+                if name == member:
+                    value = unwrap_expression(part.child_by_field_name("value")) if part.type == "pair" else part
+                    break
+            else:
+                return operator != "&&="
+        if value is None:
+            return None
+        if value.type in (*FUNCTIONS, "object", "array", "class", "class_declaration", "true"):
+            return operator == "&&="
+        if value.type in ("false", "null"):
+            return operator == "||=" or (operator == "??=" and value.type == "null")
+        if value.type == "identifier" and _node_text(value) in self.marks.hoisted(self.marks.root):
+            flow = Flow(self.marks, self.marks.root, _node_text(value), self.bound)
+            if not flow.values:
+                return operator == "&&="
+        return None
+
+    def member(self, name: str) -> frozenset[Held]:
+        if name not in self.effects:
+            own = {**self.writes.get("", {}), **self.writes.get(name, {})}
+            local = {**self.local_members.get("", {}), **self.local_members.get(name, {})}
+            if local:
+                first = min(site.start_byte for site in self.whole)
+                own = {site: write for site, write in own.items() if site.start_byte >= first}
+                self.effects[name] = self.final({**local, **own}, name, Held("whole", self.local_export))
+            else:
+                self.effects[name] = self.final({**self.whole, **own}, name)
+        return self.effects[name]
+
+
+def _commonjs_copy_key(part: SyntaxNode) -> str:
+    return (_node_text(part) if part.type == "shorthand_property_identifier" else _member_name(part)) or ""
+
+
+def _commonjs_copy_keys(site: SyntaxNode) -> set[str]:
+    """Keys written by a copy, with an empty key when its source is read at run time."""
+    arguments = site.child_by_field_name("arguments")
+    assert arguments is not None
+    args = [part for part in arguments.named_children if part.type != "comment"]
+    keys = set()
+    for source in args[1:]:
+        if source.type == "object":
+            keys.update(_commonjs_copy_key(part) for part in source.named_children if part.type != "comment")
+        else:
+            keys.add("")
+    return keys
+
+
+def _symbol_key(target: SyntaxNode, shadowed: Set[str]) -> bool:
+    """A built-in Symbol key never names one of the string export properties."""
+    key = unwrap_expression(target.child_by_field_name("index"))
+    if key is None or key.type != "call_expression":
+        return False
+    function = unwrap_expression(key.child_by_field_name("function"))
+    if function is None or _commonjs_path(function) not in (("Symbol",), ("Symbol", "for")) or "Symbol" in shadowed:
+        return False
+    owner, _ = _member_path(function)
+    return binder(owner, "Symbol") is None
+
+
+def _commonjs_descriptor_value(descriptor: SyntaxNode) -> Held:
+    for part in reversed(descriptor.named_children) if descriptor.type == "object" else ():
+        if part.type == "comment":
+            continue
+        key = _commonjs_copy_key(part)
+        value = unwrap_expression(part.child_by_field_name("value")) if part.type == "pair" else part
+        if key == "value":
+            return Held("set", value)
+        if key == "get" and value is not None and value.type in FUNCTIONS:
+            returned = ts_shown.returned_by(value)
+            return Held("set", returned[0]) if len(returned) == 1 else Held("getter", value)
+        if not key:
+            break
+    return Held("changed")
+
+
+def _commonjs_mutation(site: SyntaxNode, shadowed: Set[str]) -> tuple[SyntaxNode, dict[str, Held]] | None:
+    function = site.child_by_field_name("function")
+    args = site.child_by_field_name("arguments")
+    if function is None or args is None:
+        return None
+    owner, names = _member_path(function)
+    root = _node_text(owner)
+    path = names if root == "globalThis" else [root, *names]
+    if len(path) != 2 or path[0] not in ("Object", "Reflect"):
+        return None
+    if root in shadowed or binder(owner, root) is not None:
+        return None
+    given = [child for child in args.named_children if child.type != "comment"]
+    if len(given) < 2:
+        return None
+    api, operation = path
+    target, source = given[:2]
+    if (api, operation) == ("Object", "assign"):
+        return target, {name: Held("copy", site) for name in _commonjs_copy_keys(site)}
+    if (api, operation) == ("Object", "defineProperties"):
+        if source.type != "object":
+            return target, {"": Held("changed")}
+        return target, {
+            _commonjs_copy_key(part): _commonjs_descriptor_value(part.child_by_field_name("value") or part)
+            for part in source.named_children if part.type != "comment"
+        }
+    name = member_key(source) if source.type in ("string", "number") else ""
+    if operation == "defineProperty" and len(given) >= 3:
+        return target, {name: _commonjs_descriptor_value(given[2])}
+    if (api, operation) == ("Reflect", "set") and len(given) == 3:
+        return target, {name: Held("set", unwrap_expression(given[2]))}
+    if (api, operation) == ("Reflect", "deleteProperty"):
+        return target, {name: Held("changed")}
+    return None
+
+
+def _export_write_sites(
+    root: SyntaxNode, language: Language | None, shadowed: Set[str],
+) -> Iterator[tuple[SyntaxNode, list[SyntaxNode], Held | None, dict[str, Held] | None]]:
+    types = {
+        "assignment_expression", "augmented_assignment_expression", "update_expression",
+        "for_in_statement", "unary_expression", "call_expression",
+    }
+    for site in walk(root, types, language):
+        kind = site.type
+        if kind == "call_expression":
+            if (mutation := _commonjs_mutation(site, shadowed)) is not None:
+                target, properties = mutation
+                yield site, [target], None, properties
+            continue
+        if kind == "unary_expression":
+            operator = site.child_by_field_name("operator")
+            if operator is None or _node_text(operator) != "delete":
+                continue
+        target = unwrap_expression(site.child_by_field_name("left") or site.child_by_field_name("argument"))
+        if target is None:
+            continue
+        right = unwrap_expression(site.child_by_field_name("right"))
+        if kind == "assignment_expression":
+            parent = site.parent
+            while parent is not None and parent.type in _TRANSPARENT_EXPRESSIONS:
+                parent = parent.parent
+            if parent is not None and parent.type == kind and unwrap_expression(parent.child_by_field_name("right")) == site:
+                continue
+            targets, right = _assignment_chain(site)
+            yield site, targets, Held("set", right), None
+            continue
+        sets = kind == "augmented_assignment_expression" and _node_text(site.child_by_field_name("operator")) in ("&&=", "||=", "??=")
+        yield site, [target], Held("set", right) if sets else Held("changed"), None
+
+
+def commonjs_exports(
+    root: SyntaxNode,
+    shadowed: Set[str],
+    marks: Marks | None = None,
+    *,
+    language: Language | None = None,
+) -> CommonJS:
+    """Read actual export writes with the same control flow used for local variables."""
+    if b"exports" not in (root.text or b""):
+        return CommonJS((), {})
+    marks = marks or Marks(root)
+    whole, alias = ("module", "exports"), ("exports",)
+    writes: dict[str, dict[SyntaxNode, tuple[Held, bool]]] = defaultdict(dict)
+    assignments: dict[SyntaxNode, tuple[Held, bool]] = {}
+    aliases: dict[SyntaxNode, tuple[Held, bool]] = {}
+    alias_members: list[tuple[SyntaxNode, str, Held]] = []
+    local_members: dict[str, list[tuple[SyntaxNode, str, Held]]] = defaultdict(list)
+    for site, targets, held, mutation in _export_write_sites(root, language, shadowed):
+        paths = set()
+        for left in targets:
+            if _symbol_key(left, shadowed):
+                continue
+            base, keys = _member_path(left)
+            local = _node_text(base)
+            if local in ("exports", "module") and local not in shadowed and base.type == "identifier" and binder(base, local) is None:
+                paths.add((local, *keys))
+            elif local not in ("exports", "module") and base.type == "identifier":
+                properties = (
+                    mutation if mutation is not None and not keys else {keys[0]: held} if held is not None and len(keys) == 1 else {}
+                )
+                if properties and binder(base, local) is None:
+                    local_members[local].extend((site, name, write) for name, write in sorted(properties.items()))
+        rhs = _commonjs_path(held.node) if held is not None and held.how == "set" and held.node is not None else ()
+        replaces = whole in paths and rhs != whole and held is not None
+        rebinds = alias in paths and rhs != alias and held is not None
+        if replaces and held is not None:
+            assignments[site] = (Held("whole", held.node), False)
+        if replaces or rebinds:
+            linked = (whole in paths and alias in paths) or (rhs == whole and alias in paths) or (rhs == alias and whole in paths)
+            aliases[site] = (Held("linked" if linked else "detached"), False)
+        for path in sorted(paths):
+            if mutation is not None and path in (whole, alias):
+                properties = mutation
+            elif held is not None and path[:-1] in (whole, alias):
+                properties = {path[-1]: held}
+                path = path[:-1]
+            else:
+                continue
+            for name, write in sorted(properties.items()):
+                if not name and write.how == "set":
+                    write = Held("computed", write.node)
+                if site in assignments and rhs != alias:
+                    # The assignment evaluates the property receiver before it replaces the object.
+                    writes[name][site] = assignments[site]
+                elif path == whole:
+                    writes[name][site] = (write, not name)
+                elif path == alias:
+                    alias_members.append((site, name, write))
+    flow = _CommonJSFlow(marks, names_bound_by, writes, assignments, shadowed)
+    if alias_members:
+        state = Flow(
+            marks,
+            root,
+            "",
+            names_bound_by,
+            writes=aliases,
+            reads=[site for site, _, _ in alias_members],
+            condition=flow.condition,
+            takes_right=lambda site, operator, _: flow.whole_takes_right(site, operator) if site in assignments else None,
+            cannot_throw=flow.cannot_throw,
+        )
+        for site, name, held in alias_members:
+            reaches = state.at(site)
+            if reaches is None or any(value.how != "detached" for value in reaches):
+                writes[name][site] = (held, not name or reaches is None or Held("detached") in reaches)
+    outcomes = flow.whole_flow().at_last() if assignments else frozenset()
+    values = (
+        tuple(dict.fromkeys(held.node for held in sorted(outcomes, key=lambda item: item.node.start_byte if item.node is not None else -1)))
+        if any(held.how == "whole" for held in outcomes)
+        else ()
+    )
+    aliased_members: set[str] = set()
+    if len(values) == 1 and (value := values[0]) is not None and value.type == "identifier":
+        local = _node_text(value)
+        if local_members:
+            origins = {name: _stable_commonjs_origin(marks, root, name) for name in local_members.keys() | {local}}
+            if (origin := origins[local]) is not None:
+                flow.local_export = value
+                local_writes: dict[str, dict[SyntaxNode, tuple[Held, bool]]] = defaultdict(dict)
+                for receiver, members_for_receiver in local_members.items():
+                    if origins[receiver] == origin:
+                        for site, name, held in members_for_receiver:
+                            local_writes[name][site] = (held, not name)
+                            if receiver != local:
+                                aliased_members.add(name)
+                flow.local_members = local_writes
+    members = {}
+    for name in sorted((writes.keys() | aliased_members) - {""}):
+        states = flow.member(name)
+        if len(states) == 1 and (held := next(iter(states))).how == "set" and held.node is not None:
+            members[name] = held.node
+    if "" not in writes and "" not in flow.local_members and len(values) <= 1:
+        for name, node in _commonjs_alias_members(root, shadowed).items():
+            if name not in writes and name not in flow.local_members:
+                members[name] = node
+    return CommonJS(values, members, flow)
+
+
+def _stable_commonjs_origin(marks: Marks, root: SyntaxNode, name: str) -> str | None:
+    """The original module-level variable shared by bindings that keep their initial value."""
+    seen: set[str] = set()
+    while name not in seen:
+        seen.add(name)
+        variable = Flow(marks, root, name, names_bound_by)
+        if variable.values > 1:
+            return None
+        if len(variable.declarations) != 1:
+            return name
+        declaration = variable.declarations[0]
+        bound = declaration.child_by_field_name("name")
+        value = unwrap_expression(declaration.child_by_field_name("value"))
+        if bound is None or bound.type != "identifier" or value is None or value.type != "identifier":
+            return name
+        other = _node_text(value)
+        if binder(value, other) is not None:
+            return name
+        name = other
+    return None
+
+
+def _commonjs_alias_members(root: SyntaxNode, shadowed: Set[str]) -> dict[str, SyntaxNode]:
+    """Properties set through an identifier whose initializer takes the exported object."""
+    members: dict[str, SyntaxNode] = {}
+    aliases: set[tuple[str, ...]] = set()
+    whole, alias = ("module", "exports"), ("exports",)
+    linked = "exports" not in shadowed
+    for statement in root.named_children:
+        if statement.type == "if_statement" and "module" not in shadowed and b"exports" in (statement.text or b""):
+            branches = []
+            for field in ("consequence", "alternative"):
+                branch = statement.child_by_field_name(field)
+                if branch is not None and branch.type == "else_clause":
+                    branch = branch.named_child(0)
+                children = branch.named_children if branch is not None and branch.type == "statement_block" else (branch,)
+                given = None
+                for child in children:
+                    if child is not None:
+                        for targets, value in _commonjs_writes(child):
+                            if any(_commonjs_path(target) == whole for target in targets):
+                                given = value
+                branches.append(given)
+            if any(value is not None for value in branches):
+                members.clear()
+                aliases.clear()
+                linked = False
+            continue
+        for targets, value in _commonjs_writes(statement):
+            names = {_commonjs_path(target) for target in targets}
+            local = {name for name in names if len(name) == 1 and name not in (("module",), alias)}
+            right = _commonjs_path(value)
+            same_object = right == whole or right in aliases or (linked and right == alias)
+            replaces = "module" not in shadowed and whole in names
+            if replaces and not same_object:
+                members.clear()
+                aliases.clear()
+                linked = False
+            if alias in names and "exports" not in shadowed:
+                linked = "module" not in shadowed and (replaces or same_object)
+            aliases.difference_update(local)
+            if "module" not in shadowed and (replaces or same_object):
+                aliases.update(local)
+            for path in names:
+                if path and path[:-1] in aliases:
+                    if path[-1]:
+                        members[path[-1]] = value
+                    else:
+                        members.clear()
+    return members
 
 
 def _default_of(statement: SyntaxNode) -> SyntaxNode | None:
@@ -1027,24 +1576,20 @@ def _commonjs_object_at(tree: SyntaxNode, bound: Callable[[SyntaxNode], set[str]
     """
     replaced, linked = -1, -1
     for statement in tree.named_children:
-        value = statement.named_child(0) if statement.type == "expression_statement" else None
-        lefts = []
-        while value is not None and value.type == "assignment_expression":
-            left = value.child_by_field_name("left")
-            if left is not None:
-                root, _keys = _member_path(left)
-                if binder(root, _node_text(root), bound) is None:
-                    lefts.append(_node_text(left))
-            value = unwrap_expression(value.child_by_field_name("right"))
-        if not lefts or value is None:
-            continue
-        right = _node_text(value)
-        if "module.exports" in lefts and right != "module.exports":
-            replaced = statement.start_byte
-            if right == "exports" or "exports" in lefts:
-                linked = replaced
-        if "exports" in lefts:
-            linked = statement.start_byte if right == "module.exports" or "module.exports" in lefts else -2
+        for targets, value in _commonjs_writes(statement):
+            lefts = {
+                text
+                for target in targets
+                if (text := _node_text(target)) in ("exports", "module.exports")
+                and binder(root := _member_path(target)[0], _node_text(root), bound) is None
+            }
+            right = _node_text(value)
+            if "module.exports" in lefts and right != "module.exports":
+                replaced = targets[0].start_byte
+                if right == "exports" or "exports" in lefts:
+                    linked = replaced
+            if "exports" in lefts:
+                linked = targets[0].start_byte if right == "module.exports" or "module.exports" in lefts else -2
     return replaced, linked
 
 
@@ -1115,6 +1660,7 @@ def _add_member_assignments(
         return None
     writers: list[_Installation] = []
     uncertain_export = False
+    whole_writes: _CommonJSFlow | None = None
     for installation in assignments:
         left = installation.child_by_field_name("left")
         value = unwrap_expression(installation.child_by_field_name("right"))
@@ -1127,6 +1673,13 @@ def _add_member_assignments(
             continue
         if keys == ["exports"] and _node_text(root) == "module" and binder(root, "module", bound_names) is None:
             scope, direct = _installation_scope(installation)
+            op = installation.child_by_field_name("operator")
+            operator = _node_text(op) if op is not None else ""
+            if operator in ("&&=", "||=", "??=") and scope.type == "program":
+                if whole_writes is None:
+                    whole_writes = commonjs_exports(scope, set()).flow
+                if whole_writes is not None and whole_writes.whole_takes_right(installation, operator) is False:
+                    continue
             uncertain_export |= not direct or scope.type != "program"
         if keys and (len(keys) <= 2 or keys[:2] == ["exports", "prototype"]):
             writers.extend(_members_written(installation, root, keys, value))

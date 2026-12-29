@@ -206,7 +206,7 @@ def test_commonjs_local_destructuring_reads_names_beside_an_unknown_whole_export
     assert calls == {"lib.js:f:Function": 0.8, "lib.js:K:Class": 1.0, "lib.js:K.go:Method": 0.8, "lib.js:K.make:Method": 1.0}
 
 
-def test_commonjs_destructuring_considers_the_default_when_only_the_module_names_the_member(tmp_path):
+def test_commonjs_destructuring_uses_the_default_for_a_member_missing_from_the_whole_export(tmp_path):
     graph = build_graph(
         tmp_path,
         {
@@ -218,7 +218,7 @@ def test_commonjs_destructuring_considers_the_default_when_only_the_module_names
     calls = {
         edge.target_id: edge.confidence for edge in graph.get_edges(edge_type=EdgeType.CALLS) if edge.source_id == "use.js:page:Function"
     }
-    assert calls == {"lib.js:f:Function": 0.6, "use.js:fallback:Function": 0.6}
+    assert calls == {"use.js:fallback:Function": 0.8}
 
 
 @pytest.mark.parametrize(
@@ -652,7 +652,7 @@ module.exports = use;
     assert confidence["assign.js:api.f:Function"] == 0.8
 
 
-def test_commonjs_export_keeps_the_legacy_target_when_installations_disagree(tmp_path):
+def test_commonjs_export_uses_the_last_assignment_on_each_path(tmp_path):
     repo = Repo(tmp_path / "repo")
     repo.write("package.json", '{"name":"members"}')
     functions = "function f(x) { return x; }\nfunction other(x) { return -x; }\n"
@@ -687,7 +687,9 @@ function make() { K.make(); }
     }
     assert {("ordered.js:f:Function", 6, True), ("ordered.js:f:Function", 8, True)} <= found
     assert not any(target == "ordered.js:other:Function" and line in (6, 8) for target, line, _ in found)
-    assert {("branched.js:f:Function", 7, True), ("branched.js:f:Function", 9, True)} <= found
+    assert {(f"branched.js:{name}:Function", line, False) for name in ("f", "other") for line in (7, 9)} == {
+        row for row in found if row[1] in (7, 9)
+    }
     assert any(
         edge.source_id == "use.js:make:Function" and edge.target_id == "classlast.js:K.make:Method" and edge.confidence == 1
         for edge in graph.get_edges(edge_type=EdgeType.CALLS)
