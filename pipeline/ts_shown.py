@@ -117,12 +117,12 @@ class Statement:
         return " ".join((hashlib.blake2b(self.text, digest_size=6).hexdigest(), *sorted(self.offers), *own))
 
 
-def digest(tree: Tree, source: bytes, *, component: bool = False) -> list[str]:
+def digest(tree: Tree, source: bytes, *, component: bool = False, groups: dict[str, list[Node]] | None = None) -> list[str]:
     """What :func:`changed` compares a later text of the file with. Empty for a file with a syntax error, which shows all of itself.
     ``component``: the file as a whole is its default export."""
     if tree.root_node.has_error:
         return []
-    return [_kind(tree.root_node), *map(str, statements(tree, source, component=component))]
+    return [_kind(tree.root_node), *map(str, statements(tree, source, component=component, groups=groups))]
 
 
 def changed(before: list[str], tree: Tree, source: bytes, *, component: bool = False, unknown: Set[str] = frozenset()) -> frozenset[str]:
@@ -219,10 +219,10 @@ def _kind(root: Node) -> str:
     return "".join(sorted({c.type[0] for c in root.named_children if c.type in ("import_statement", "export_statement")})) or "-"
 
 
-def statements(tree: Tree, source: bytes, *, component: bool = False) -> list[Statement]:
+def statements(tree: Tree, source: bytes, *, component: bool = False, groups: dict[str, list[Node]] | None = None) -> list[Statement]:
     """The statements of a file, without the comments between them. What stands on one line with what is kept, for by its line and
     column a function in it is known."""
-    in_it = _found_in(tree)
+    in_it = _found_in(tree, groups)
     writes, own, hidden = in_it.writes, in_it.own, _hidden(tree.root_node, in_it)
     script = _kind(tree.root_node) == "-"
     found, at, seen, end, declared = list[Statement](), 0, 0, 0, frozenset(own)
@@ -364,8 +364,9 @@ class _Found(NamedTuple):
     own: set[str]  # the names that the file declares
 
 
-def _found_in(tree: Tree) -> _Found:
-    parts = captures(_query(tree.language), tree.root_node)
+def _found_in(tree: Tree, parts: dict[str, list[Node]] | None = None) -> _Found:
+    if parts is None:
+        parts = captures(_query(tree.language), tree.root_node)
     functions = parts.get("function", [])
     own, handed = _own_names([*functions, *parts.get("declares", ())]), parts.get("handed", ())
     written = [*parts.get("written", ()), *filter(None, map(_written_by_a_call, handed))]
@@ -568,16 +569,17 @@ def _text(node: Node) -> str:
 
 @functools.cache
 def _query(language: Language) -> Query:
+    return Query(language, patterns())
+
+
+def patterns() -> str:
     """Every function, what else declares a name, what is given another value or another member (``x = 1``, ``x.a ??= 1``, ``[x] = y``, ``x++``, ``delete x.a``,
     ``for (x of y)``), what a class is built on, and what is handed to a method as its first argument."""
     functions = " ".join(f"({kind}) @function" for kind in sorted(FUNCTIONS))
     names = " ".join(f'"{name.decode()}"' for name in sorted(_WRITERS))
     declares = " ".join(f"({kind}) @declares" for kind in sorted({"variable_declarator", *CLASSES, *_NAMED} - FUNCTIONS))
-    return Query(
-        language,
-        f"""{functions} {declares}
+    return f"""{functions} {declares}
         (assignment_expression left: (_) @written) (augmented_assignment_expression left: (_) @written)
         (update_expression argument: (_) @written) (unary_expression operator: "delete" argument: (_) @written)
         (for_in_statement !kind left: (_) @written) (class_heritage) @built
-        (call_expression function: (member_expression property: (_) @_name) arguments: (arguments . (_) @handed) (#any-of? @_name {names}))""",
-    )
+        (call_expression function: (member_expression property: (_) @_name) arguments: (arguments . (_) @handed) (#any-of? @_name {names}))"""

@@ -189,9 +189,13 @@ POSTFIX = frozenset({"call_expression", "member_expression", "subscript_expressi
 
 @functools.cache
 def _marked_query(language: Language) -> Query:
+    return Query(language, marked_patterns())
+
+
+def marked_patterns() -> str:
     calls = "(call_expression function: [" + " ".join(f"({kind})" for kind in sorted(_PREFIXED)) + "]) @call"
     assignments = "[(assignment_expression left: (_) @assigned) (augmented_assignment_expression left: (_) @assigned)]"
     names = " ".join(f'"{name.partition(".")[2]}"' for name in sorted(WRITES_FIRST_ARGUMENT))
     writers = f"((call_expression function: (member_expression property: (_) @named)) @writer (#any-of? @named {names}))"
     checks = '(binary_expression operator: "instanceof") @check'
-    return Query(language, f"{calls} {assignments} (for_in_statement !kind left: (_) @assigned) {writers} {checks}")
+    return f"{calls} {assignments} (for_in_statement !kind left: (_) @assigned) {writers} {checks}"

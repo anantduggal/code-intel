@@ -22,9 +22,11 @@ from code_intel.tests.test_ts_components import SHOP as COMPONENT_SHOP
 from code_intel.tests.test_ts_components import SVELTE, VUE
 from pipeline import ts_shown
 from pipeline.languages.ts_calls import trace_ts_calls
+from pipeline.parse_cache import parse_session
 from pipeline.ts_file_walker import walk_ts_repo
 from pipeline.ts_import_resolver import resolve_ts_imports, taken_from, unknown_packages
-from pipeline.ts_parser import PARSED, Parsed, parse_file, parse_ts_repo
+from pipeline.ts_parser import Parsed, parse_file, parse_ts_repo
+from pipeline.ts_recover import marked
 
 SHOP = {
     "src/shop.ts": """import { log } from "./log"
@@ -706,21 +708,21 @@ COMPONENTS = {
 
 def _built(root: Path) -> tuple[KnowledgeGraph, dict[str, Parsed]]:
     """The graph of TypeScript files before their calls are followed, and the files as they were parsed."""
-    PARSED.clear()  # of the tests before
     graph = walk_ts_repo(root)
-    graph, symbols = parse_ts_repo(graph, root)
-    return resolve_ts_imports(graph, symbols, root), dict(PARSED)
+    with parse_session() as session:
+        graph, symbols = parse_ts_repo(graph, root)
+        return resolve_ts_imports(graph, symbols, root), {path: parsed for path, (parsed, _) in session.typescript.items()}
 
 
 def _links_with(
     graph: KnowledgeGraph, root: Path, path: str, own: Parsed, others: dict[str, Parsed]
 ) -> Counter[tuple[str, str, str, float, str]]:
     """The links that the tracer finds for one file beside these others."""
-    PARSED.clear()
-    PARSED.update(others)
-    PARSED[path] = own
     traced = deepcopy(graph)
-    trace_ts_calls(traced, root, changed_files={path})
+    with parse_session() as session:
+        for name, parsed in {**others, path: own}.items():
+            session.typescript[name] = parsed, marked(parsed.tree)
+        trace_ts_calls(traced, root, changed_files={path})
     links = Counter((str(e.type), e.source_id, e.target_id, e.confidence, str(e.metadata)) for e in traced.iter_edges())
     # what is linked later, a request with its address, is noted at the file until then
     noted = Counter(

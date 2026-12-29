@@ -19,11 +19,14 @@ import contextlib
 import functools
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
-from tree_sitter import Language, Parser, Tree
+from tree_sitter import Language, Node, Parser, Tree
 
 from pipeline.source import each_file_once
+
+if TYPE_CHECKING:
+    from pipeline.ts_parser import Parsed
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -31,12 +34,18 @@ F = TypeVar("F", bound=Callable[..., Any])
 @dataclass
 class _Session:
     trees: dict[tuple[bytes, Language | None], Tree] = field(default_factory=dict)
+    typescript: dict[str, tuple[Parsed, dict[str, list[Node]]]] = field(default_factory=dict)
     hits: int = 0
     misses: int = 0
     owned_by_build: bool = False
 
 
 _session: _Session | None = None
+
+
+def typescript_files() -> dict[str, tuple[Parsed, dict[str, list[Node]]]] | None:
+    """A parse and its call captures travel together, never across builds."""
+    return _session.typescript if _session is not None else None
 
 
 @contextlib.contextmanager
@@ -50,6 +59,7 @@ def parse_session() -> Iterator[_Session]:
     try:
         yield _session
     finally:
+        _session.typescript.clear()
         _session = None
 
 
@@ -63,7 +73,14 @@ def with_parse_session(fn: F) -> F:
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         with each_file_once():
             if _session is not None:
-                return fn(*args, **kwargs)
+                # Trees indexed by content can be shared. A handover by graph
+                # path belongs to this build, even in a caller's parse session.
+                session = _session
+                outer, session.typescript = session.typescript, {}
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    session.typescript = outer
             with parse_session() as session:
                 if session is not None:
                     session.owned_by_build = True
@@ -80,6 +97,7 @@ def release_build_trees() -> None:
     """
     if _session is not None and _session.owned_by_build:
         _session.trees.clear()
+        _session.typescript.clear()
 
 
 def cached_parse(parser: Parser, source: bytes) -> Tree:
