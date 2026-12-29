@@ -103,12 +103,12 @@ def test_a_long_file_makes_no_variable_of_it_dearer(tmp_path: Path, monkeypatch:
             super().__init__(root)
             marks.append(self)
 
-    def counted(flow: Flow, node: Node | None, state: object, run: Callable[..., object] = Flow._run) -> object:
+    def counted(flow: Flow, node: Node | None, state: object, run: Callable[..., object] = Flow._step) -> object:
         steps[0] += 1
         return run(flow, node, state)
 
     monkeypatch.setattr(ts_calls, "Marks", Counted)
-    monkeypatch.setattr(Flow, "_run", counted)
+    monkeypatch.setattr(Flow, "_step", counted)
     each = []
     for count in (50, 400):
         marks.clear()
@@ -151,3 +151,31 @@ def test_code_as_deep_as_it_is_long(code: str) -> None:
     marks = Marks(root)
     assert marks.calls(body) == ("then" in code)
     assert {how for how, _ in marks.outcomes(body)} == {"on"} | ({"return"} if "return" in code else set())
+
+
+@pytest.mark.parametrize(
+    "expression",
+    ["{" * 1500 + "r(x)" + "}" * 1500, "r(x)" + "+1" * 1500, "if(a){}else " * 1500 + "r(x)", "a" + ".f()" * 1500 + ".f(r(x))"],
+    ids=["blocks", "sum", "branches", "chain"],
+)
+def test_deep_expression_retains_assignment(expression: str) -> None:
+    assert _held("let x=1; x=2; " + expression) == "2"
+
+
+@pytest.mark.parametrize("length", [2, 1000])
+def test_watched_receiver_and_callable_guard_inside_chain(length: int) -> None:
+    code = "function f(){let x=()=>1; if (x) a.start(x ||= other)" + ".next()" * length + "; r(x)}"
+    root = Parser(TSX_LANGUAGE).parse(code.encode()).root_node
+    assert not root.has_error
+    body = root.named_children[0].child_by_field_name("body")
+    assert body is not None
+    start = code.index("a.start")
+    receiver = root.descendant_for_byte_range(start, start + len("a.start"))
+    last = code.rindex("x")
+    read = root.descendant_for_byte_range(last, last + 1)
+    assert receiver is not None and receiver.type == "member_expression" and read is not None
+    marks = Marks(root)
+    watched = Flow(marks, body, "", names_bound_by, writes={}, reads=[receiver])
+    assert {h.how for h in watched.at(receiver) or ()} == {"nothing"}
+    guarded = Flow(marks, body, "x", names_bound_by, callable_guards=True)
+    assert {h.how for h in guarded.at(read) or ()} == {"declared"}
