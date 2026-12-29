@@ -4,6 +4,7 @@ joined with what the program noticed by itself (:mod:`code_intel.review.certain`
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import posixpath
@@ -34,7 +35,7 @@ from code_intel.review.backend import (
     is_a_stop,
     why_it_ended,
 )
-from code_intel.review.checks import Context, build_context, is_test_path, span
+from code_intel.review.checks import Context, Index, build_context, is_test_path, span
 from code_intel.review.code_of import lines_given, named_place
 from code_intel.review.coverage import coverage
 from code_intel.review.describe import parse
@@ -46,7 +47,6 @@ from code_intel.review.llm import _answer_object, _exact_answer_object, as_json,
 from code_intel.review.model import IN_A_REPORT, Report
 from code_intel.review.price import Reply, Use
 from code_intel.review.replies import closes_a_row, object_of, repaired
-from code_intel.review.resident import index_for
 from code_intel.review.scratch import scratch_folder
 from code_intel.review.snapshot import WORKTREE, SnapshotBuilder, resolve_ref
 from code_intel.review.start import PLACES, Lead
@@ -83,6 +83,26 @@ def left_after(question: int) -> int:
 # -- the question and its answer ------------------------------------------------------------------------------------------
 
 
+def _release_pages() -> None:
+    """Return free pages once between the last refresh and indexing, where the allocator supports it."""
+    if sys.platform not in ("linux", "darwin"):
+        return
+    try:
+        libc = ctypes.CDLL(None)
+        if sys.platform == "linux":
+            trim = libc.malloc_trim
+            trim.argtypes = [ctypes.c_size_t]
+            trim(0)
+        else:
+            relieve = libc.malloc_zone_pressure_relief
+            relieve.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            relieve.restype = ctypes.c_size_t
+            relieve(None, 0)
+    except (AttributeError, OSError):
+        # Some allocators, including musl, do not expose a release operation.
+        return
+
+
 @contextmanager
 def graphs(
     repo: Path,
@@ -112,8 +132,12 @@ def graphs(
             say("the graph of the base is there")
             after = builder.at(shas[1], seed=before, judged=judged)
             say("the graph of the head is there")
+            # The last refresh and any cache writes have finished. Only refresh needs these records.
+            before.graph.kept = {}
+            after.graph.kept = {}
+            _release_pages()
             with loading():
-                was, now = index_for(before, shas[0]), index_for(after, shas[1])
+                was, now = Index.of(before, defer=True), Index.of(after, defer=True)
             parsed = coverage(diff, was, now)
             report.context, report.not_in_graph = build_context(was, now, diff, parsed), parsed.not_in_graph
         yield report, text

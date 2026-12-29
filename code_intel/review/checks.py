@@ -17,6 +17,7 @@ from collections.abc import Callable, Collection, Container, Iterable, Iterator,
 from dataclasses import dataclass, field, replace
 from functools import cached_property, lru_cache, partial
 from pathlib import Path, PurePosixPath
+from threading import Lock
 from typing import TYPE_CHECKING
 
 from tree_sitter import Parser, Tree
@@ -160,12 +161,12 @@ class Index:
     incoming: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))
     outgoing: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))
     other_in: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))  # of OTHER_USES, by their target
-    other_out: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))
+    _other_out: dict[str, list[Edge]] | None = None
     #: called method -> its calls on a value that nothing types: shown as possible, and no finding or count stands on one
     may_call: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))
     by_file: dict[str, list[Node]] = field(default_factory=lambda: defaultdict(list))
-    by_qual: dict[tuple[str, str], list[Node]] = field(default_factory=lambda: defaultdict(list))
-    by_name: dict[str, list[Node]] = field(default_factory=lambda: defaultdict(list))
+    _by_qual: dict[tuple[str, str], list[Node]] | None = None
+    _by_name: dict[str, list[Node]] | None = None
     routes: dict[str, list[Node]] = field(default_factory=lambda: defaultdict(list))  # handler -> what routes to it
     siblings: SiblingIndex | None = None
     walked: set[str] = field(default_factory=set)
@@ -178,6 +179,42 @@ class Index:
     _view: MemoryView | None = None
     _selector: Selector | None = None
     _selected: dict[str, list[SelectedTest]] = field(default_factory=dict)
+    _pending: list[Edge] = field(default_factory=list)
+    _group_lock: Lock = field(default_factory=Lock, repr=False, compare=False)
+
+    @property
+    def by_name(self) -> dict[str, list[Node]]:
+        if self._by_name is None:
+            with self._group_lock:
+                if self._by_name is None:
+                    names: dict[str, list[Node]] = defaultdict(list)
+                    for node in self.symbols.values():
+                        names[node.name].append(node)
+                    self._by_name = names
+        return self._by_name
+
+    @property
+    def by_qual(self) -> dict[tuple[str, str], list[Node]]:
+        if self._by_qual is None:
+            with self._group_lock:
+                if self._by_qual is None:
+                    qualified: dict[tuple[str, str], list[Node]] = defaultdict(list)
+                    for node in self.symbols.values():
+                        qualified[qual_of(node.id), str(node.kind)].append(node)
+                    self._by_qual = qualified
+        return self._by_qual
+
+    @property
+    def other_out(self) -> dict[str, list[Edge]]:
+        if self._other_out is None:
+            with self._group_lock:
+                if self._other_out is None:
+                    outgoing: dict[str, list[Edge]] = defaultdict(list)
+                    for edge in self._pending:
+                        outgoing[edge.source_id].append(edge)
+                    self._other_out = outgoing
+                    self._pending.clear()
+        return self._other_out
 
     def spans_in(self, path: str) -> list[tuple[int, int, Node]]:
         """The first and the last line of each symbol of a file, its decorators with it; kept, for a name can stand in thousands of its lines."""
@@ -186,35 +223,40 @@ class Index:
         return self._spans[path]
 
     @classmethod
-    def of(cls, snap: Snapshot) -> Index:
+    def of(cls, snap: Snapshot, *, defer: bool = False) -> Index:
         ix = cls(snap)
+        nodes, symbols, walked, by_file = ix.nodes, ix.symbols, ix.walked, ix.by_file
+        incoming, outgoing, may_call = ix.incoming, ix.outgoing, ix.may_call
+        other_in, pending, routes = ix.other_in, ix._pending, ix.routes
+        refs, others, kinds = frozenset(REF_EDGES), frozenset(OTHER_USES), frozenset(SYMBOL_KINDS)
         imported: set[str] = set()
         for n in snap.graph.iter_nodes():
-            ix.nodes[n.id] = n
+            nodes[n.id] = n
             if n.kind == NodeKind.FILE:
-                ix.walked.add(n.file_path)
+                walked.add(n.file_path)
             elif n.kind == NodeKind.EXTERNAL_MODULE:
                 imported.add(n.name.partition("/")[0].partition(".")[0])
-            elif n.kind in SYMBOL_KINDS:
-                ix.symbols[n.id] = n
-                ix.by_file[n.file_path].append(n)
-                ix.by_qual[(qual_of(n.id), str(n.kind))].append(n)
-                ix.by_name[n.name].append(n)
+            elif n.kind in kinds:
+                symbols[n.id] = n
+                by_file[n.file_path].append(n)
         # A framework may also import itself. Only consumers need its checks.
         imported.intersection_update(pack.library for pack in RULE_PACKS)
         if imported:
             ix.frameworks = frozenset(imported.difference(own_names(ix.walked)))
         for e in snap.graph.iter_edges():
             if (e.metadata or {}).get("resolution_tier") == USED_ON_VALUE:
-                ix.may_call[e.target_id].append(e)
-            elif e.type in REF_EDGES:
-                ix.incoming[e.target_id].append(e)
-                ix.outgoing[e.source_id].append(e)
-            elif e.type in OTHER_USES and e.source_id in ix.nodes:
-                ix.other_in[e.target_id].append(e)
-                ix.other_out[e.source_id].append(e)
+                may_call[e.target_id].append(e)
+            elif e.type in refs:
+                incoming[e.target_id].append(e)
+                outgoing[e.source_id].append(e)
+            elif e.type in others and e.source_id in nodes:
+                other_in[e.target_id].append(e)
+                pending.append(e)  # grouping other_in again would reorder interleaved targets
                 if e.type == EdgeType.ROUTES_TO:
-                    ix.routes[e.target_id].append(ix.nodes[e.source_id])
+                    routes[e.target_id].append(nodes[e.source_id])
+        if not defer:
+            # Prepared sides share complete lookups across revisions.
+            _ = ix.by_name, ix.by_qual, ix.other_out
         return ix
 
     def made_on(self, name: str) -> dict[str, dict[int, set[str]]]:
