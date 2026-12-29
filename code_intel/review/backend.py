@@ -1167,7 +1167,12 @@ def _no_answer(proc: subprocess.CompletedProcess[str]) -> RuntimeError:
         ends = [_end_message(e) for e in _events(proc.stdout) if e.get("type") in _ENDS]
         if said := [one for one in ends if in_its_words(one)]:
             return WasEnded("codex", said[-1])
-        return RuntimeError(f"codex ended by itself, with exit {proc.returncode}: {_both_ends(proc.stderr or proc.stdout)}")
+        text = proc.stderr or proc.stdout
+        # A PATH warning before the failed servers and a long transport trace after them can hide their names.
+        if len(text) > _MOST_WORDS:
+            _, failure, details = text.rpartition("required MCP servers failed to initialize:")
+            text = failure + details
+        return RuntimeError(f"codex ended by itself, with exit {proc.returncode}: {_both_ends(text)}")
     return NoBackend(f"codex gave no answer, and there is no login in its auth.json: {LOG_IN}")
 
 
