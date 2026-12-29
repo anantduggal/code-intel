@@ -352,7 +352,7 @@ def test_implementing_a_removed_type_member_is_not_a_remaining_use(tmp_path: Pat
     ],
     ids=("quoted-key", "imported-predicate", "imported-predicate-type", "instanceof"),
 )
-def test_a_narrowing_cue_affects_only_its_file(tmp_path: Path, body: str) -> None:
+def test_a_narrowing_cue_affects_only_the_access_it_reaches(tmp_path: Path, body: str) -> None:
     root = write_repo(
         tmp_path / "repo",
         {
@@ -380,8 +380,8 @@ def test_a_narrowing_cue_affects_only_its_file(tmp_path: Path, body: str) -> Non
     result = review(root, "HEAD~1..HEAD")
     [finding] = [f for f in result.findings if f.rule == "removed-still-referenced"]
     assert finding.severity == "error"
-    assert [(place.path, place.line) for place in finding.places] == [("separate.ts", 2)]
-    assert "before.ts:3" in finding.facts["may_be"]
+    assert [(place.path, place.line) for place in finding.places] == [("before.ts", 3), ("separate.ts", 2)]
+    assert "before.ts:4" in finding.facts["may_be"]
 
 
 def test_an_extensionless_javascript_program_can_declare_the_same_type(tmp_path: Path) -> None:

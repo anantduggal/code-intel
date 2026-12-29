@@ -156,6 +156,7 @@ WHY = {
 ADDED = "the endings that an import leaves out; a program is found by its whole name before, where the language does so (by_whole_name)"
 RESOLVED = "how an import is written: a file without an ending is found by its whole name before"
 TS_WHY = {
+    "code_intel/review/ts_declarations.py:_file": "a JavaScript package entry can have a TypeScript declaration beside it",
     "pipeline/ts_file_walker.py:is_ts": "the place itself",
     "pipeline/ts_file_walker.py:is_ts_path": "the place itself, for a path alone",
     "pipeline/ts_file_walker.py:source_files": IS_ASKED,

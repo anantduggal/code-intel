@@ -17,18 +17,23 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import places_of
 from code_intel.review.model import Evidence, Finding
 from code_intel.review.sources import WORKTREE, Snapshot, SnapshotFiles
+from code_intel.review.ts_declarations import Declarations
+from code_intel.review.ts_narrowing import ReceiverChecks, _FilteredItem
 from code_intel.review.ts_types import _is_optional
 from code_intel.review.word_search import lines_with
+from pipeline.languages.ts_builtins import OBJECT_MEMBERS
 from pipeline.languages.ts_calls import (
+    _FUNCTIONS,
     _TAKEN_NAMES,
     ClassInfo,
     Module,
     TsCallTracer,
-    _arguments,
     _at,
     _Ends,
     _fixed_text,
+    _InCall,
     _is_static,
+    _keys_of,
     _known,
     _member_name,
     _On,
@@ -45,13 +50,14 @@ from pipeline.languages.ts_calls import (
 )
 from pipeline.languages.ts_field_uses import FieldUses
 from pipeline.syntax_search import captures
-from pipeline.ts_parser import parse_file, unwrap_expression
+from pipeline.ts_parser import parse_file
 from pipeline.ts_scopes import member_key
 
 if TYPE_CHECKING:
     from code_intel.models import Node as GraphNode
     from code_intel.review.checks import Context, Index
     from code_intel.review.linemap import FileDiff
+    from pipeline.ts_flow import Flow, Held
 
 _TYPES = frozenset({NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.TYPE_ALIAS})
 _LINKS = frozenset({EdgeType.READS, EdgeType.WRITES, EdgeType.CALLS, EdgeType.REFERENCES})
@@ -62,11 +68,19 @@ _NOCHECK = re.compile(r"^\s*(?://|/\*+)\s*@ts-nocheck\b")
 _DECLARATION = re.compile(rb"\b(?:class|interface|type|enum)\b")
 
 
+class _ReturnedType(NamedTuple):
+    required: frozenset[str]
+    missing: frozenset[str]
+    weak_mismatch: bool
+
+
 class MemberType(NamedTuple):
     owner: str | None
     bases: frozenset[str]
     has: bool | None
     supplied_by: frozenset[str]
+    narrowed: bool = False
+    returned: _ReturnedType | None = None
 
 
 MemberObserver = Callable[[str, int, int | None, str, list[MemberType] | None, bool], None]
@@ -118,14 +132,51 @@ def _cast_around(node: Node) -> bool:
     return parent is not None and parent.type in _CASTS
 
 
+def _inferred_return(literal: Node) -> bool:
+    """The literal flows into a function's inferred return, without a direct annotation check."""
+    node = literal
+    parent = node.parent
+    while parent is not None and parent.type in (_WRAPPED | {"pair", "object", "array", "ternary_expression", "spread_element"}):
+        if parent.type == "ternary_expression" and parent.child_by_field_name("condition") == node:
+            return False
+        node, parent = parent, parent.parent
+    if parent is None:
+        return False
+    if parent.type == "return_statement":
+        while parent is not None and parent.type not in _FUNCTIONS:
+            parent = parent.parent
+    elif parent.type != "arrow_function" or parent.child_by_field_name("body") != node:
+        return False
+    return parent is not None and parent.child_by_field_name("return_type") is None
+
+
+def _known_literal_keys(literal: Node) -> frozenset[str] | None:
+    """Include literal spreads. An unread spread or key can supply any required member."""
+    keys: set[str] = set()
+    pending = [literal]
+    while pending:
+        obj = pending.pop()
+        keys.update(_keys_of(obj))
+        for part in obj.named_children:
+            if part.type == "spread_element":
+                value = next((child for child in part.named_children if child.type != "comment"), None)
+                while value is not None and value.type in _WRAPPED:
+                    value = next((child for child in value.named_children if child.type != "comment"), None)
+                if value is None or value.type != "object":
+                    return None
+                pending.append(value)
+            else:
+                key = part.child_by_field_name("key") or part.child_by_field_name("name") or part
+                if key.type == "computed_property_name":
+                    return None
+    return frozenset(keys)
+
+
 @lru_cache(maxsize=2)
 def _guard_queries(language: Language) -> Query:
     return Query(
         language,
         """
-        [(string) (template_string)] @name
-        (binary_expression operator: "instanceof") @narrowing
-        [(call_expression) (new_expression)] @call
         (type_predicate type: (_) @predicate_type)
     """,
     )
@@ -182,15 +233,37 @@ class _MemberFields(FieldUses):
 
 class _MemberTracer(TsCallTracer):
     def __init__(self, snapshot: Snapshot, type_sources: Callable[[], set[str]]) -> None:
-        repository = _source_files(snapshot)
+        self.declarations = Declarations(snapshot)
+        self._snapshot_files = _source_files(snapshot)
         super().__init__(
             snapshot.graph,
             snapshot.root,
             real_paths=True,
-            repository=repository,
-            source=repository.source if repository is not None else None,
+            repository=self._snapshot_files,
+            source=self._read_source,
         )
         self.type_sources = type_sources
+
+    def _read_source(self, name: str) -> bytes | None:
+        if name in self.declarations.sources:
+            return self.declarations.sources[name]
+        if self._snapshot_files is not None:
+            return self._snapshot_files.source(name)
+        return self.declarations.side.source(name) or None
+
+    def target(self, m: Module, spec: str, loaded_by: str | None = None) -> Module | None:
+        key = m.path, spec, loaded_by
+        if key not in self._targets and super().target(m, spec, loaded_by) is None:
+            path = self.declarations.resolve(self.resolver, m.path, spec)
+            if path is not None:
+                self._targets[key] = self.module(path)
+        return self._targets[key]
+
+    def _bound_by(self, m: Module, name: str) -> tuple | None:
+        bound = super()._bound_by(m, name)
+        if bound is None and name not in m.imports and name in m.functions:
+            return ("local", m, name)  # An ambient signature may have no graph node.
+        return bound
 
     @cached_property
     def _project_type_nodes(self) -> dict[str, GraphNode]:
@@ -332,6 +405,26 @@ class _MemberWalker(_Walker):
     ) -> None:
         super().__init__(tracer, module, cls, called_on)
         self.observer: MemberObserver | None = None
+        self.receiver_checks: ReceiverChecks | None = None
+
+    def held(self, flow: Flow, values: frozenset[Held]) -> TypeValue:
+        value = super().held(flow, values)
+        if (
+            value is not None
+            and value[0] == "elem"
+            and any(held.how == "set" for held in values)
+            and all(declaration.child_by_field_name("type") is None for declaration in flow.declarations)
+        ):
+            initial = self.first_type(flow)
+            if initial is not None and initial[0] == "elem":
+                # TypeScript keeps a non-union array's inferred type on a later assignment.
+                return initial
+        return value
+
+    def returned_by_member(self, ot: TypeValue, prop: str, args: list[Node], read: _InCall | None = None) -> TypeValue:
+        if ot is not None and ot[0] == "elem" and prop == "filter" and args and self.receiver_checks is not None:
+            return ("elem", self.receiver_checks.filtered(args[0], ot[1], lambda info: _public_members(self.tr, info).names))
+        return super().returned_by_member(ot, prop, args, read)
 
     def observe(
         self,
@@ -343,7 +436,7 @@ class _MemberWalker(_Walker):
         self.fields = _MemberFields(self)
         self.wanted, self.sites, self.observer, self.narrow = wanted, set(sites), observer, narrow
         self.checked_file = _module_is_checked(self.m)
-        self.guarded = self.file_guards() if narrow and self.checked_file else set()
+        self.receiver_checks = ReceiverChecks(self) if self.checked_file else None
         self.run()
 
     def link_bases(self, declaration: Node, info: ClassInfo | None, node_id: str | None = None) -> None:
@@ -368,53 +461,49 @@ class _MemberWalker(_Walker):
         if not matched:
             return
         allowed = receiver is not None and _asserts_any(receiver)
-        answers = None if allowed else self.member_types(name, read(), contextual)
+        refined = (
+            self.receiver_checks.at(receiver, name) if receiver is not None and self.receiver_checks is not None and not allowed else None
+        )
+        structural = literal is not None and _inferred_return(literal)
+        keys = _known_literal_keys(literal) if literal is not None and structural else None
+        answers = (
+            None
+            if allowed
+            else self.member_types(
+                name,
+                [refined.type] if refined is not None else read(),
+                contextual,
+                refined.checked if refined is not None else False,
+                keys,
+            )
+        )
         proven_site = (
             self.narrow
             and self.checked_file
-            and name not in self.guarded
             and (literal is None or not _cast_around(literal))
             and (receiver is None or not _cast_at(receiver))
+            and (
+                not structural
+                or (
+                    bool(answers)
+                    and all(answer.returned and (answer.returned.missing or answer.returned.weak_mismatch) for answer in answers)
+                )
+            )
         )
         for row in {row for row, _ in matched}:
             self.observer(self.m.path, row, column if row == line else None, name, answers, proven_site)
 
-    def file_guards(self) -> set[str]:
-        """Use of a predicate can narrow types anywhere in the file, including inside callbacks."""
-        found = captures(_guard_queries(self.m.tree.language), self.m.tree.root_node)
-        named = {member_key(key) for key in found.get("name", ())} & self.wanted.keys()
-        if found.get("narrowing") or (named != self.wanted.keys() and any(self.uses_predicate(call) for call in found.get("call", ()))):
-            return set(self.wanted)
-        return named
-
-    def uses_predicate(self, call: Node) -> bool:
-        def predicate(fn: Node | None) -> bool:
-            annotation = fn.child_by_field_name("return_type") if fn is not None else None
-            if annotation is not None and annotation.type == "asserts_annotation":
-                annotation = next(iter(annotation.named_children), None)
-            return annotation is not None and (
-                annotation.type in ("type_predicate", "type_predicate_annotation")
-                or any(child.type == "type_predicate" for child in annotation.named_children)
-            )
-
-        for expression in (self.callee(call), *_arguments(call)):
-            if (value := unwrap_expression(expression)) is None:
-                continue
-            functions = self.given_functions(value)
-            if value.type == "identifier" and not functions:
-                functions = self.tr.functions_of(self.written_for(value))
-            if any(predicate(fn) for _, fn in functions):
-                return True
-        return False
-
-    def member_types(self, name: str, types: list[TypeValue], contextual: bool) -> list[MemberType]:
+    def member_types(
+        self, name: str, types: list[TypeValue], contextual: bool, narrowed: bool, keys: frozenset[str] | None
+    ) -> list[MemberType]:
         answers = []
         for ty in types:
             for option in _options(ty):
-                if option[0] not in ("class", "static"):
+                side = option[0]
+                if side not in ("class", "static"):
                     answers.append(MemberType(None, frozenset(), None, frozenset()))
                     continue
-                info = option[1].side(option[0])
+                info = option[1].side(side)
                 owner = _owner(self.tr, info)
                 bases = frozenset(key for key, parent in self.wanted[name].items() if key != owner and self.tr.is_one(info, parent))
                 supplied = (
@@ -429,16 +518,18 @@ class _MemberWalker(_Walker):
                     and has is False
                     and (
                         self.tr._ways(info, name) != []
+                        or (isinstance(option, _FilteredItem) and owner is None and bool(bases))
                         or (
-                            name not in self.guarded
+                            not narrowed
                             and owner in self.wanted[name]
                             and isinstance(self.tr, _MemberTracer)
-                            and self.tr.subtype_may_supply(info, option[0], name)
+                            and self.tr.subtype_may_supply(info, side, name)
                         )
                     )
                 ):
                     has = None
-                answers.append(MemberType(owner, bases, has, supplied))
+                returned = _returned_type(self.tr, info, keys) if keys is not None else None
+                answers.append(MemberType(owner, bases, has, supplied, narrowed, returned))
         return answers
 
     def used_member(self, node: Node) -> None:
@@ -478,15 +569,7 @@ class MemberRecheck:
 
     @cached_property
     def base(self) -> TsCallTracer:
-        snap = self.ctx.base
-        repository = _source_files(snap)
-        return TsCallTracer(
-            snap.graph,
-            snap.root,
-            real_paths=True,
-            repository=repository,
-            source=repository.source if repository is not None else None,
-        )
+        return _MemberTracer(self.ctx.base, set)
 
     @cached_property
     def head(self) -> TsCallTracer:
@@ -728,6 +811,26 @@ def _public_members(tracer: TsCallTracer, info: ClassInfo | None) -> _ContractMe
     if info is None:
         return _UNREAD_CONTRACT
     return tracer.worked_out((info, "public contract members"), partial(_read_public_members, tracer, info)) or _UNREAD_CONTRACT
+
+
+def _returned_type(tracer: TsCallTracer, info: ClassInfo, keys: frozenset[str]) -> _ReturnedType | None:
+    contract = _public_members(tracer, info)
+    if contract.unread:
+        return None
+    required = frozenset(name for name, needed in contract.names.items() if needed)
+    declaration = info.declaration
+    body = declaration.child_by_field_name("body") if declaration is not None else None
+    weak = (
+        not required
+        and bool(keys and contract.names)
+        and keys.isdisjoint(contract.names)
+        and info.heritage is None
+        and not info.parts
+        and body is not None
+        and all(part.type in ("property_signature", "method_signature", "comment") for part in body.named_children)
+        and not _merged_interfaces(tracer, info)
+    )
+    return _ReturnedType(required, required - keys - OBJECT_MEMBERS, weak)
 
 
 def _read_public_members(tracer: TsCallTracer, info: ClassInfo) -> _ContractMembers:
@@ -1133,7 +1236,7 @@ def recheck_members(
         return result
 
     wanted: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
-    pending: dict[str, dict[tuple[int, int | None, str], set[tuple[str, str, int, frozenset[str]]]]] = defaultdict(lambda: defaultdict(set))
+    pending: dict[str, dict[tuple[int, int | None, str], set[_PendingMember]]] = defaultdict(lambda: defaultdict(set))
 
     def observe(path: str, line: int, column: int | None, name: str, answers: list[MemberType] | None, proven_site: bool) -> None:
         for use in sites[path].get((line, column, name), set()) | sites[path].get((line, None, name), set()):
@@ -1145,8 +1248,12 @@ def recheck_members(
             related = [answer for answer in answers if answer.owner == owner or owner in answer.bases]
             absent = frozenset(answer.owner for answer in related if answer.owner is not None and answer.has is False)
             if absent:
-                if use.path and proven_site and len(set(answers)) == 1 and owner in absent:
-                    pending[use.path][use.line, use.column, name].add((sid, path, line, absent))
+                missing = (len(set(answers)) == 1 and (owner in absent or answers[0].narrowed)) or all(
+                    answer.narrowed and answer.has is False for answer in answers
+                )
+                if use.path and proven_site and missing:
+                    returns = tuple(answer.returned for answer in answers if answer.returned is not None)
+                    pending[use.path][use.line, use.column, name].add(_PendingMember(sid, path, line, absent, returns))
                 else:
                     result[sid].open.add((path, line))
             elif (
@@ -1172,10 +1279,18 @@ def recheck_members(
     return result
 
 
+class _PendingMember(NamedTuple):
+    sid: str
+    path: str
+    line: int
+    absent: frozenset[str]
+    returns: tuple[_ReturnedType, ...]
+
+
 def _confirm_receivers(
     ctx: Context,
     owners: Mapping[str, tuple[str, str]],
-    pending: Mapping[str, Mapping[tuple[int, int | None, str], set[tuple[str, str, int, frozenset[str]]]]],
+    pending: Mapping[str, Mapping[tuple[int, int | None, str], set[_PendingMember]]],
     result: Mapping[str, MemberUses],
     competing: set[str],
     base: TsCallTracer,
@@ -1190,7 +1305,7 @@ def _confirm_receivers(
         if answers is None:
             return
         for candidate in pending[path].get((line, column, name), set()) | pending[path].get((line, None, name), set()):
-            sid, local, at, absent = candidate
+            sid, local, at, absent, returns = candidate
             owner = owners[sid][0]
             previous = {
                 current
@@ -1203,7 +1318,12 @@ def _confirm_receivers(
             if previous:
                 unresolved.discard(candidate)
                 if previous & absent:
-                    if ctx.hix.nodes[owners[sid][1]].name in competing:
+                    before = frozenset(name for answer in answers if answer.returned is not None for name in answer.returned.required)
+                    still_proven = not returns or (
+                        all(answer.returned is not None for answer in answers)
+                        and all(answer.weak_mismatch or answer.missing - before for answer in returns)
+                    )
+                    if not still_proven or ctx.hix.nodes[owners[sid][1]].name in competing:
                         result[sid].open.add((local, at))
                     else:
                         result[sid].broken.add((local, at))
@@ -1214,5 +1334,5 @@ def _confirm_receivers(
         for (_, _, name), hits in sites.items():
             wanted[path][name].update(owners[sid][0] for sid, *_ in hits)
     observe_members(base, wanted, observe, sites=pending, narrow=False)
-    for sid, path, line, _ in unresolved:
-        result[sid].open.add((path, line))
+    for candidate in unresolved:
+        result[candidate.sid].open.add((candidate.path, candidate.line))

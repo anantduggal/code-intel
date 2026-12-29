@@ -6789,6 +6789,23 @@ class _Walker:
         checks = self.tr.checks(self.m).get(path, ()) if path is not None else ()
         if path is None or not checks:
             return ty
+        said: set[tuple[bool, str]] = set()  # the same check again says nothing new
+        for check in self.checks_seen(expr, path, checks):
+            if (check.holds, _text(check.cls)) not in said:
+                said.add((check.holds, _text(check.cls)))
+                cls = self.class_value(check.cls)
+                if cls is not None:
+                    options = [] if ty is None else ty[1] if ty[0] == "one of" else [ty]
+                    kept = [o for o in options if check.holds == (o[0] == "class" and self.tr.is_one(o[1], cls))]
+                    if check.holds and (_ANYTHING in options or any(self.tr.leaves_room(o, cls) for o in options)):
+                        kept = [*(kept if _ANYTHING not in options else []), ("class", cls)]
+                    if not kept and check.holds:  # of a written type that is not read, one that is built on it may be meant
+                        kept = [("class", cls), *([] if ty is not None or self.says_nothing(expr) else [_UNKNOWN])]
+                    ty = _agreed(kept) if kept else ty
+        return ty
+
+    def checks_seen(self, expr: Node, path: tuple[str, ...], checks: Iterable[Check]) -> Iterator[Check]:
+        """Use the shared binding and assignment boundaries for checks at this expression."""
         places = self.m.assigned.get(path[0], []) + [at for at, member, _ in self.m.written.get(path[0], ()) if member in (None, *path[1:2])]
 
         def written(start: int, end: int) -> bool:
@@ -6810,20 +6827,7 @@ class _Walker:
             return False
 
         use = Use(expr, written, changes, lambda node: path[0] in self.tr.bound_in(self.m, node))
-        said: set[tuple[bool, str]] = set()  # the same check again says nothing new
-        for check in checks:
-            if (check.holds, _text(check.cls)) not in said and use.sees(check):
-                said.add((check.holds, _text(check.cls)))
-                cls = self.class_value(check.cls)
-                if cls is not None:
-                    options = [] if ty is None else ty[1] if ty[0] == "one of" else [ty]
-                    kept = [o for o in options if check.holds == (o[0] == "class" and self.tr.is_one(o[1], cls))]
-                    if check.holds and (_ANYTHING in options or any(self.tr.leaves_room(o, cls) for o in options)):
-                        kept = [*(kept if _ANYTHING not in options else []), ("class", cls)]
-                    if not kept and check.holds:  # of a written type that is not read, one that is built on it may be meant
-                        kept = [("class", cls), *([] if ty is not None or self.says_nothing(expr) else [_UNKNOWN])]
-                    ty = _agreed(kept) if kept else ty
-        return ty
+        return (check for check in checks if use.sees(check))
 
     def says_nothing(self, expr: Any) -> bool:
         """Whether no type is written for a name or a member, or one that is nothing but ``any`` or ``unknown``."""
