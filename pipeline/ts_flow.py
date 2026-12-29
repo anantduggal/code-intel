@@ -526,7 +526,12 @@ class Flow:
     def _chain(self, node: Node, state: State) -> tuple[State, State]:
         """``a.b(c)``: what it holds after all of it, and what it holds where a ``?.`` ends it early: then nothing behind that runs."""
         head = node.child_by_field_name("function") or node.child_by_field_name("object") or node.named_children[0]
-        state, ended = self._chain(head, state) if head.type in _CHAINED and head not in self.writes else (self._run(head, state), None)
+        if head.type in _CHAINED and head not in self.writes:
+            if state is not None and head.id in self.watched:
+                self.reads.setdefault(head.start_byte, set()).update(state)
+            state, ended = self._chain(head, state)
+        else:
+            state, ended = self._run(head, state), None
         if any(c.type in ("?.", "optional_chain") for c in node.children):  # the grammar's names for one sign
             ended = _join(ended, state)
         for c in node.named_children:

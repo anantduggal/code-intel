@@ -1464,6 +1464,33 @@ class TsCallTracer:
         """The value exported whole when all paths give the same expression."""
         return self.commonjs_exports(module).value
 
+    def own_commonjs_read(self, module: Module, place: Node) -> Any:
+        """The property a file reads through its own CommonJS loader binding."""
+        root, keys = _member_path(place)
+        name = _text(root)
+        if root.type != "identifier" or not (
+            (name == "exports" and len(keys) == 1) or (name == "module" and len(keys) == 2 and keys[0] == "exports")
+        ) or not keys[-1]:
+            return None
+        flow = self.commonjs_exports(module).flow
+        if flow is None or name in flow.shadowed or self.scope_of(module, root) is not None:
+            return None
+        return self.worked_out(("own_cjs_member", module.path, place.id), lambda: self._own_commonjs_read(module, name, keys[-1], place))
+
+    def _own_commonjs_read(self, module: Module, receiver: str, name: str, place: Node) -> Any:
+        flow = self.commonjs_exports(module).flow
+        assert flow is not None
+        values = []
+        for held in sorted(flow.own_member(receiver, name, place), key=lambda value: (value.node.start_byte if value.node else -1, value.how)):
+            if held.how == "whole":
+                present, value = self.copied_commonjs_property(module, held.node, name)
+                values.append(_ABSENT_MEMBER if present is False else value)
+            elif held.how in ("nothing", "loader_object"):
+                values.append(_ABSENT_MEMBER)
+            else:
+                values.extend(self._commonjs_write_values(module, held, name))
+        return _agreed(values) or _UNKNOWN
+
     def required_module(self, module: Module, ref: Any) -> Module | None:
         """The project module read by the local CommonJS loader."""
         if not _is_require(ref) or module.own_require or self.scope_of(module, ref.child_by_field_name("function")) is not None:
@@ -1642,13 +1669,7 @@ class TsCallTracer:
             if held.how == "nothing":
                 continue  # This path supplies no call target.
             before = len(values)
-            if held.how == "set":
-                values.append(self.expression_value(module, node))
-            elif held.how == "computed":
-                values.extend([None, self.expression_value(module, node)])
-            elif held.how == "getter" and node is not None:
-                values.append(_agreed([self.expression_value(module, result) for result in returned_by(node)]))
-            elif held.how == "whole":
+            if held.how == "whole":
                 if (target := self.commonjs_reexport(module, node)) is not None:
                     forwarded = self.commonjs_member_value(target, name)
                     if forwarded != _ABSENT_MEMBER:
@@ -1657,23 +1678,32 @@ class TsCallTracer:
                     present, value = self.commonjs_whole_member(walker, module, node, name)
                     if present is not False:
                         values.append(value)
-            elif held.how == "copy":
-                sources = _arguments(node)[1:]
-                value = None
-                for source in sources:
-                    has, incoming = self.copied_commonjs_property(module, _unwrap(source), name)
-                    if has is True:
-                        value = incoming
-                    elif has is None:
-                        value = _agreed([value, incoming])
-                values.append(value)
             else:
-                values.append(None)
+                values.extend(self._commonjs_write_values(module, held, name))
             during_load |= held not in deferred and len(values) > before
         if deferred and values and not during_load:
             values.append(None)  # The property can first appear after the loader returns.
         values = [value for value in values if value != _ABSENT_MEMBER]
         return _agreed(values) if values else _ABSENT_MEMBER
+
+    def _commonjs_write_values(self, module: Module, held: Held, name: str) -> list[Any]:
+        node = held.node
+        if held.how == "set":
+            return [self.expression_value(module, node)]
+        if held.how == "computed":
+            return [None, self.expression_value(module, node)]
+        if held.how == "getter" and node is not None:
+            return [_agreed([self.expression_value(module, result) for result in returned_by(node)])]
+        if held.how == "copy":
+            value = None
+            for source in _arguments(node)[1:]:
+                has, incoming = self.copied_commonjs_property(module, _unwrap(source), name)
+                if has is True:
+                    value = incoming
+                elif has is None:
+                    value = _agreed([value, incoming])
+            return [value]
+        return [None]
 
     def commonjs_whole_member(self, walker: _Walker, module: Module, node: Node | None, name: str) -> tuple[bool | None, Any]:
         """Property of one whole export, including writes through its original binding."""
@@ -6919,6 +6949,8 @@ class _Walker:
             return instance
         if (taken := _taken(expr)) is not None:
             receiver, prop = taken
+            if (own := self.tr.own_commonjs_read(self.m, expr)) is not None:
+                return own
             ot = self.infer(receiver, depth + 1)
             if ot and ot[0] in ("elem", "map") and t == "subscript_expression":
                 return ot[1]
@@ -7480,6 +7512,8 @@ class _Walker:
             return node, tier
         if (taken := _taken(fn)) is not None:
             obj, prop = taken
+            if (own := self.tr.own_commonjs_read(self.m, fn)) is not None:
+                return _run_by_a_call(own), "same_file"
             if obj is not None and obj.type == "super":
                 ot = self.infer(obj)
                 r = self.tr.method_of(ot[1].side(ot[0]), prop) if ot is not None else None
@@ -7881,7 +7915,10 @@ class _Walker:
             found.extend(self.tr.installed(ot, prop, possible_bases=True))
             if ot and ot[0] == "ns":
                 found.extend(ot[1].named_installations.get(prop, ()))
-        if taken is not None and called == fn and self.imported_member_writes(ot, prop):
+        own = self.tr.own_commonjs_read(self.m, called) if taken is not None else None
+        if own is not None:
+            options = _options(own)
+        elif taken is not None and called == fn and self.imported_member_writes(ot, prop):
             options = _options(self.member_ty(ot, prop))
         else:
             options = (

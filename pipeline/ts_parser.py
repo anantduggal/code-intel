@@ -499,6 +499,78 @@ class _CommonJSFlow:
     variables: dict[str, Flow] = dataclass_field(default_factory=dict)
     conditions: dict[SyntaxNode, bool | None] = dataclass_field(default_factory=dict)
     whole_state: Flow | None = None
+    language: Language | None = None
+    receiver_writes: dict[str, dict[SyntaxNode, tuple[Held, bool]]] = dataclass_field(default_factory=dict)
+    own_writes: dict[str, list[tuple[str, SyntaxNode, Held]]] = dataclass_field(default_factory=dict)
+    property_reads: dict[str, list[SyntaxNode]] | None = None
+    receiver_states: dict[str, Flow] = dataclass_field(default_factory=dict)
+    property_states: dict[tuple[Held, str], Flow] = dataclass_field(default_factory=dict)
+
+    def own_member(self, receiver: str, name: str, place: SyntaxNode) -> frozenset[Held]:
+        """The property on the object a loader binding names at this read."""
+        if self.property_reads is None:
+            grouped: dict[str, list[SyntaxNode]] = defaultdict(list)
+            for node in walk(self.marks.root, {"member_expression", "subscript_expression"}, self.language):
+                path = _commonjs_path(node)
+                if (len(path) == 2 and path[0] == "exports") or (len(path) == 3 and path[:2] == ("module", "exports")):
+                    grouped[path[-1]].append(node)
+            self.property_reads = grouped
+        reads = self.property_reads.get(name, ())
+        values: set[Held] = set()
+        for identity in self._receiver_at(receiver, place, set()):
+            if identity.how == "changed":
+                values.add(identity)
+                continue
+            key = identity, name
+            if key not in self.property_states:
+                writes = {}
+                for writer, site, held in (*self.own_writes.get("", ()), *self.own_writes.get(name, ())):
+                    receivers = self._receiver_at(writer, site, set())
+                    if identity in receivers or Held("changed") in receivers:
+                        writes[site] = held, receivers != {identity} or held.how == "computed"
+                self.property_states[key] = Flow(
+                    self.marks, self.marks.root, "", self.bound, writes=writes, reads=reads, initial=identity,
+                    takes_right=lambda site, operator, prior: self.member_takes_right(site, operator, prior, name),
+                    condition=self.condition, cannot_throw=self.cannot_throw,
+                )
+            values.update(self.property_states[key].at(place) or ())
+        return frozenset(values)
+
+    def _receiver_at(
+        self, receiver: str, place: SyntaxNode, visiting: set[tuple[str, SyntaxNode]],
+    ) -> frozenset[Held]:
+        key = receiver, place
+        if key in visiting:
+            return frozenset({Held("changed")})
+        if receiver not in self.receiver_states:
+            # A copy sees the other receiver at its RHS, even if it is rebound later.
+            copies = [
+                held.node for writes in self.receiver_writes.values() for held, _ in writes.values()
+                if held.node is not None and _commonjs_path(held.node) in (("exports",), ("module", "exports"))
+            ]
+            reads = [
+                *copies,
+                *(site for writes in self.own_writes.values() for _, site, _ in writes),
+                *(site for places in (self.property_reads or {}).values() for site in places),
+            ]
+            self.receiver_states[receiver] = Flow(
+                self.marks, self.marks.root, "", self.bound, writes=self.receiver_writes.get(receiver, {}), reads=reads,
+                takes_right=lambda _, operator, prior: self.takes_right(operator, prior, None),
+                initial=Held("loader_object"), condition=self.condition, cannot_throw=self.cannot_throw,
+            )
+        values: set[Held] = set()
+        visiting.add(key)
+        for held in self.receiver_states[receiver].at(place) or ():
+            if held.how == "whole" and held.node is not None:
+                path = _commonjs_path(held.node)
+                if path in (("exports",), ("module", "exports")):
+                    root, _ = _member_path(held.node)
+                    if path[0] not in self.shadowed and binder(root, path[0], self.bound) is None:
+                        values.update(self._receiver_at(path[0], held.node, visiting))
+                        continue
+            values.add(held)
+        visiting.remove(key)
+        return frozenset(values)
 
     def whole_flow(self) -> Flow:
         if self.whole_state is None:
@@ -804,6 +876,8 @@ def commonjs_exports(
     aliases: dict[SyntaxNode, tuple[Held, bool]] = {}
     alias_members: list[tuple[SyntaxNode, str, Held]] = []
     local_members: dict[str, list[tuple[SyntaxNode, str, Held]]] = defaultdict(list)
+    receiver_writes: dict[str, dict[SyntaxNode, tuple[Held, bool]]] = defaultdict(dict)
+    own_writes: dict[str, list[tuple[str, SyntaxNode, Held]]] = defaultdict(list)
     for site, targets, held, mutation in _export_write_sites(root, language, shadowed):
         paths = set()
         bindings: dict[str, SyntaxNode | None] = {}
@@ -841,6 +915,9 @@ def commonjs_exports(
         rebinds = alias in paths and rhs != alias and held is not None
         if replaces and held is not None:
             assignments[site] = (Held("whole", held.node), False)
+            receiver_writes["module"][site] = (Held("whole", held.node) if held.how == "set" else held, False)
+        if rebinds and held is not None:
+            receiver_writes["exports"][site] = (Held("whole", held.node) if held.how == "set" else held, False)
         if replaces or rebinds:
             linked = (whole in paths and alias in paths) or (rhs == whole and alias in paths) or (rhs == alias and whole in paths)
             aliases[site] = (Held("linked" if linked else "detached"), False)
@@ -855,6 +932,7 @@ def commonjs_exports(
             for name, write in sorted(properties.items()):
                 if not name and write.how == "set":
                     write = Held("computed", write.node)
+                own_writes[name].append((path[0], site, write))
                 if site in assignments and rhs != alias:
                     # The assignment evaluates the property receiver before it replaces the object.
                     writes[name][site] = assignments[site]
@@ -862,7 +940,10 @@ def commonjs_exports(
                     writes[name][site] = (write, not name)
                 elif path == alias:
                     alias_members.append((site, name, write))
-    flow = _CommonJSFlow(marks, names_bound_by, writes, assignments, shadowed)
+    flow = _CommonJSFlow(
+        marks, names_bound_by, writes, assignments, shadowed,
+        language=language, receiver_writes=receiver_writes, own_writes=own_writes,
+    )
     if alias_members:
         state = Flow(
             marks,

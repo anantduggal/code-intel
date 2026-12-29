@@ -124,6 +124,59 @@ def test_a_long_commonjs_assignment_only_resolves_scope_at_the_start(tmp_path, m
     assert not lookup_sites
 
 
+def test_own_commonjs_reads_follow_the_object_reaching_each_place(tmp_path):
+    repo = Repo(tmp_path / "repo")
+    repo.write("package.json", '{"name":"own-commonjs-exports"}')
+    for index in range(8):
+        repo.write(f"other{index}.js", f"export function other{index}() {{ return {index} }}")
+    db = tmp_path / "updated" / "graph.db"
+    for edit, replacement in enumerate(("replacement", "edited")):
+        lines = [
+            "function original() { return 'original' }",
+            "function replacement() { return 'replacement' }",
+            "const edited = () => 'edited';",
+            "try { exports.a() } catch {}",
+            "exports.a = original;",
+            f"module.exports = {{a: {replacement}}};",
+            "exports.a();",
+            "module.exports.a();",
+            "exports = module.exports;",
+            "exports.a();",
+            "exports = {a: original};",
+            "exports.a();",
+            "module.exports.a();",
+            "function shadow(exports) { exports.a(); }",
+            "const detached = exports.a;",
+            "detached();",
+        ]
+        repo.write("lib.js", "\n".join(lines) + "\n")
+        repo.commit(f"install {replacement} on module.exports")
+        args = ["build", "--repo", str(repo.path), "--db", str(db), "--json"]
+        result = CliRunner().invoke(cli, args + (["--incremental"] if edit else []))
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["mode"] == ("incremental" if edit else "full")
+        graph = load_graph(db)
+        relevant = {4, 7, 8, 10, 12, 13, 14, 16}
+        assert {
+            (line, _body(graph, edge.target_id), confidence)
+            for edge in graph.get_edges(edge_type=EdgeType.CALLS)
+            if edge.source_id.removeprefix("frontend/").startswith("lib.js:")
+            for line, _, confidence in sure_places(edge.confidence, places_of(edge.metadata))
+            if line in relevant
+        } == {
+            (7, "lib.js:original:Function", 1.0),
+            (8, f"lib.js:{replacement}:Function", 1.0),
+            (10, f"lib.js:{replacement}:Function", 1.0),
+            (12, "lib.js:original:Function", 1.0),
+            (13, f"lib.js:{replacement}:Function", 1.0),
+            (16, "lib.js:original:Function", 0.8),
+        }
+        if edit:
+            fresh = tmp_path / "fresh" / "graph.db"
+            build(repo.path, fresh, incremental=False)
+            assert not (difference := stored_db_diff(db, fresh)), difference
+
+
 @pytest.mark.parametrize(
     ("exported", "targets"),
     (
