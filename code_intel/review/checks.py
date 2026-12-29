@@ -2483,13 +2483,16 @@ def _untested_hub(ctx: Context, n: Node) -> Finding | None:
     )
 
 
-def _caller_evidence(ctx: Context, sid: str, quote: bool) -> list[Evidence]:
+def _caller_evidence(ctx: Context, sid: str, quote: bool, *, name_caller: bool = False) -> list[Evidence]:
     """The first 6 call sites of *sid* on the head side, with the calling line when *quote*."""
     out = []
     for e in ctx.hix.callers(sid)[:6]:
         path, line = ctx.hix.file_of(e.source_id), (e.metadata or {}).get("call_line")
         snippet = ctx.head.line(path, line).strip()[:160] if quote else ""
-        out.append(Evidence(path, line, "caller", snippet, "RIGHT", f"{_ev_fact(e)} from {qual_of(e.source_id)}"))
+        caller = qual_of(e.source_id)
+        note = f"`{caller}` calls it here" if name_caller else "caller"
+        out.append(Evidence(path, line, note, snippet, "RIGHT", f"{_ev_fact(e)} from {caller}",
+                            in_diff=name_caller and ctx.in_diff(path, line)))
     return out
 
 
@@ -2526,10 +2529,13 @@ def check_new_dead_code(ctx: Context) -> list[Finding]:
         was = (bix.symbols.get(sid).metadata or {}).get("dead_status") if sid in bix.symbols else None
         lost = [e for e in bix.callers(sid) if e.source_id in ctx.removed_ids or e.source_id in ctx.modified_ids]
         newly_dead = status == "dead" and sid in bix.symbols and was != "dead" and bool(lost)
+        callers = ix.fan_in(sid)
         if is_new and status == "dead":
-            conf, sev, why = 0.9, "warning", "is new and nothing calls, imports or exports it"
+            conf, sev = 0.9, "warning"
+            why = "is new and has callers but none are reachable" if callers else "is new and has no callers"
         elif newly_dead:
-            conf, sev, why = 0.85, "warning", "lost its last caller in this change"
+            conf, sev = 0.85, "warning"
+            why = "still has callers but none are reachable" if callers else "lost its last caller in this change"
         elif is_new and status == "suspected":
             conf, sev, why = 0.5, "info", f"is new and only suspected live ({meta.get('dead_reason', '')})"
         elif is_new and not ix.incoming.get(sid) and str(meta.get("alive_reason", "")).startswith("alive_public_api") \
@@ -2542,19 +2548,23 @@ def check_new_dead_code(ctx: Context) -> list[Finding]:
         if (cid := class_id_of(n)) is not None and cid in dead_classes and is_new:
             members[cid] += 1
             continue  # its new class is dead too: that finding carries it
+        ev = _caller_evidence(ctx, sid, quote=True, name_caller=True) if status == "dead" and callers else []
         if newly_dead:
-            ev = [Evidence(bix.file_of(e.source_id), (e.metadata or {}).get("call_line"), "former caller", "", "LEFT",
-                           f"base {_ev_fact(e)} from {qual_of(e.source_id)}") for e in lost[:6]]
+            ev.extend(Evidence(bix.file_of(e.source_id), (e.metadata or {}).get("call_line"), "former caller", "", "LEFT",
+                               f"base {_ev_fact(e)} from {qual_of(e.source_id)}") for e in lost[:6])
+        if status == "dead" and (callers or meta.get("dead_detail") == "orphaned_chain"):
+            suggestion = "Make the calling code reachable, or remove the references along with this code."
+        elif newly_dead:
+            suggestion = "Delete it too, or keep it on purpose (and say why)."
         else:
-            ev = []
+            suggestion = "Call it from where it is needed, or delete it."
         out.append(Finding(
             rule="new-dead-code", severity=sev, confidence=conf,
             title=f"`{qual_of(sid)}` {why}",
             message=f"Nothing in the graph reaches `{qual_of(sid)}` ({meta.get('dead_reason') or status or 'no callers'}).",
             path=n.file_path, line=n.start_line, side="RIGHT", symbol=sid, evidence=ev,
-            facts={"callers": 0, "dead_status": status, "dead_reason": meta.get("dead_reason")},
-            suggestion="Call it from where it is needed, or delete it." if not newly_dead
-            else "Delete it too, or keep it on purpose (and say why).",
+            facts={"callers": callers, "dead_status": status, "dead_reason": meta.get("dead_reason")},
+            suggestion=suggestion,
         ))
     for f in out:
         if members.get(f.symbol or ""):
