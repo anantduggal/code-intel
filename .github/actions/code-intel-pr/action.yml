@@ -74,16 +74,35 @@ runs:
       run: python -P -m pip install --quiet "${{ inputs.install }}"
 
     - name: Check out the pull request head (not the merge commit)
+      id: checkout
       if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
       shell: bash
       run: |
         head="${{ github.event.pull_request.head.sha }}"
+        base="${{ github.event.pull_request.base.sha }}"
         if [ "$(git rev-parse HEAD)" != "$head" ]; then
-          git fetch --quiet --no-tags origin "$head" "${{ github.event.pull_request.base.sha }}" || true
+          git fetch --quiet --no-tags origin "$head" "$base" || true
           git checkout --quiet --detach "$head"
         fi
-        git cat-file -e "${{ github.event.pull_request.base.sha }}^{commit}" \
+        git cat-file -e "$base^{commit}" \
           || { echo "::error::base commit missing: use actions/checkout with fetch-depth: 0"; exit 1; }
+        # A PR compares from its fork. If history is incomplete leave the original cache order alone.
+        if fork=$(git merge-base "$base" "$head") && [ "$fork" != "$base" ]; then
+          echo "fork=$fork" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Identify graphs made with these build settings
+      id: settings
+      shell: bash
+      run: |
+        # The action and installed builder may be pinned to different releases.
+        if digest=$(code-intel build --cache-key --repo . --db "${{ inputs.graph-dir }}/graph.db" --incremental --json ${{ inputs.build-args }} 2>/dev/null) &&
+           [[ "$digest" =~ ^[0-9a-f]{32}$ ]]; then
+          echo "prefix=code-intel-build-$RUNNER_OS-$digest-" >> "$GITHUB_OUTPUT"
+        else
+          echo "The installed builder did not provide a settings key. Using commit-only graph keys."
+          echo "prefix=code-intel-graph-$RUNNER_OS-" >> "$GITHUB_OUTPUT"
+        fi
 
     - name: Restore the base graph
       id: cache
@@ -93,9 +112,13 @@ runs:
         path: |
           ${{ inputs.graph-dir }}
           .git/code-intel
-        # The default branch saves one graph per commit; a PR takes its base's, else the newest one.
-        key: code-intel-graph-${{ runner.os }}-${{ github.event.pull_request.base.sha || github.sha }}
-        restore-keys: code-intel-graph-${{ runner.os }}-
+        # Prefer the fork, tip and newest graph with matching settings, then the old tip and old cache namespace.
+        key: ${{ steps.settings.outputs.prefix }}${{ steps.checkout.outputs.fork || github.event.pull_request.base.sha || github.sha }}
+        restore-keys: |
+          ${{ steps.settings.outputs.prefix }}${{ github.event.pull_request.base.sha || github.sha }}
+          ${{ steps.settings.outputs.prefix }}
+          code-intel-graph-${{ runner.os }}-${{ github.event.pull_request.base.sha || github.sha }}
+          code-intel-graph-${{ runner.os }}-
 
     - name: Build the graph
       id: build
@@ -120,7 +143,7 @@ runs:
         path: |
           ${{ inputs.graph-dir }}
           .git/code-intel
-        key: code-intel-graph-${{ runner.os }}-${{ github.sha }}
+        key: ${{ steps.settings.outputs.prefix }}${{ github.sha }}
 
     - name: Commit regenerated docs to their own branch and pull request (docs = commit-pr)
       if: >-

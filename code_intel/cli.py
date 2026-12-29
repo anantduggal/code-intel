@@ -42,7 +42,7 @@ from code_intel.extras import LOCAL_SEARCH, how_to_add
 from code_intel.for_others import for_others
 from code_intel.freshness import copies
 from code_intel.freshness.ask import OVERTAKEN, leaving_a_note, up_to_date
-from code_intel.freshness.current import inputs_digest, matching_revision, mounts
+from code_intel.freshness.current import build_inputs, inputs_digest, matching_revision, mounts
 from code_intel.freshness.made_here import MadeHere, hand_on_what_costs, keep_sums
 from code_intel.freshness.options import BuildOptions
 from code_intel.freshness.refresh import refresh
@@ -253,6 +253,7 @@ def _ts_source(
 @click.option("--no-language", "no_language", multiple=True, metavar="ID", help="Skip a language plug-in (repeatable); see `code-intel languages`")
 @click.option("--wait", is_flag=True, default=False, help="Wait while another build runs here, instead of ending with exit code 3")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Print a JSON summary (progress goes to stderr)")
+@click.option("--cache-key", is_flag=True, hidden=True, help="Print the build settings digest without building a graph")
 @click.option("--for-a-question", is_flag=True, default=False, hidden=True, help="Only what a question waits for")
 @click.option("--in-place-of", default=None, hidden=True, help="The revision that the question looked at, if any: no other one is replaced")
 @profile_build  # times the whole publication: lock, stage, build, publish
@@ -273,6 +274,7 @@ def build(
     as_json: bool = False,
     for_a_question: bool = False,
     in_place_of: str | None = None,
+    cache_key: bool = False,
 ) -> None:
     """Build the code graph of a repository into .code-intel/ (or --db): parse, resolve, analyse, index.
 
@@ -289,6 +291,11 @@ def build(
     if repo_path != asked:
         click.echo(f"{asked} is a folder of the repository {repo_path}: all of it is built", err=True)
         repo = str(repo_path)
+    if cache_key:
+        # Pinned actions ask the installed builder before restoring anything into its state directory.
+        _, digest = build_inputs(repo_path, frontend, exclude, exclude_file, config, no_language, relative_to=repo_path)
+        click.echo(digest)
+        return
     # Fail before any state is created when --repo can be nothing we build. A folder with a config may list [[repos]]
     # and need not be a repository itself; _build_into decides once the config is read.
     if not (config or find_config(repo_path)):
