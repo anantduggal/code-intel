@@ -1343,7 +1343,8 @@ def _class_namespace(node: SyntaxNode) -> str:
     names = []
     parent = node.parent
     while parent is not None:
-        if parent.type == "export_statement":
+        # The grammar wraps a plain nested namespace in an expression statement.
+        if parent.type in ("export_statement", "expression_statement"):
             parent = parent.parent
         if parent is None or parent.type != "statement_block":
             break

@@ -979,7 +979,12 @@ def test_class_contract_under_member_mapper(tmp_path: Path, variant: str) -> Non
 
 @pytest.mark.parametrize(
     ("in_namespace", "same_line"),
-    [("export namespace Orders", False), ("export namespace Outer { export namespace Orders", False), ("export namespace Orders", True)],
+    [
+        ("export namespace Orders", False),
+        ("export namespace Outer { export namespace Orders", False),
+        ("namespace Outer { namespace Orders", False),
+        ("export namespace Orders", True),
+    ],
 )
 def test_class_contract_names_the_class_inside_a_namespace(tmp_path: Path, in_namespace: str, same_line: bool) -> None:
     contract = "export interface Order { total(): number }\n"
