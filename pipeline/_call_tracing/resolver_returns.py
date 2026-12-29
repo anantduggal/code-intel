@@ -587,8 +587,7 @@ def _decorator_names(
     if len(prior) > 1:
         earliest = min((node.start_byte for node in assignments), default=-1)
         if any(
-            node.start_byte > earliest and node.type in ("function_definition", "class_definition", "named_expression")
-            for node in prior
+            node.start_byte > earliest and node.type in ("function_definition", "class_definition", "named_expression") for node in prior
         ):
             return {None}
     if not assignments:
