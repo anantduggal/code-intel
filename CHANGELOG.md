@@ -2221,6 +2221,7 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- Tests check that six independent builds of the same project produce the same graph, including calls and their metadata.
 - The review and `diff-impact` answer sooner when a pull request changes many fields of one type.
 - **`code-intel pr` and `code-intel prepush` can reuse the report's graph for review.** When the graph matches the commit or open edits
   under review, the checks can use it without applying the change again. For edits that wait for a build, such as Rust changes, the checks
