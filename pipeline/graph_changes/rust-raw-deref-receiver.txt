@@ -1,0 +1,1 @@
+Rust method lookup keeps each raw pointer layer through Deref and checks typed receivers against the wrapper chain.
