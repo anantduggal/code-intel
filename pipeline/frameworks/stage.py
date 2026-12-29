@@ -25,7 +25,7 @@ from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.frameworks import EndpointHit, FrameworkPlugin, load_frameworks
 from pipeline.frameworks.click_parameters import link_click_parameters
-from pipeline.frameworks.context import FileCache, FrameworkCtx
+from pipeline.frameworks.context import FileCache, FrameworkCtx, PreviousNotes
 from pipeline.frameworks.test_clients import link_test_clients
 from pipeline.frameworks.wrapped_calls import link_wrapped_calls
 
@@ -113,6 +113,7 @@ def detect_framework_endpoints(
     *,
     sections: Mapping[str, Mapping[str, Any]] | None = None,
     plugins: list[FrameworkPlugin] | None = None,
+    previous: PreviousNotes | None = None,
 ) -> int:
     """Make the graph's framework Endpoint nodes and their ROUTES_TO edges the routes every plug-in finds in every
     file; returns the number of routes found.
@@ -126,7 +127,7 @@ def detect_framework_endpoints(
         sections = repo_sections(roots[0][1] if roots else None)
     plugins = plugins if plugins is not None else load_frameworks(sections)
     t_start = time.perf_counter()
-    ctx = FrameworkCtx(graph, roots, config=sections)
+    ctx = FrameworkCtx(graph, roots, config=sections, previous=previous)
     _hand_over(graph, roots, ctx.file_cache)
     hits: list[EndpointHit] = []
     path_texts: dict[str, set[tuple[int, str]]] = defaultdict(set)

@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, TypeVar
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, places_of
@@ -88,6 +88,21 @@ def _reader_name(read: Callable[[PyFile], object]) -> str:
     return f"{read.__module__}.{read.__qualname__}"
 
 
+_T = TypeVar("_T")
+
+
+class PreviousNotes:
+    """Notes of the files about to be replaced. Never serve these as current answers in note()."""
+
+    def __init__(self, graph: KnowledgeGraph, paths: Iterable[str]) -> None:
+        ctx = FrameworkCtx(graph, [])
+        self._notes = {path: ctx.noted(path).get(FRAMEWORK_NOTES, {}) for path in paths}
+
+    def for_reader(self, read: Callable[[PyFile], _T]) -> dict[str, _T | None]:
+        reader = _reader_name(read)
+        return {path: notes.get(reader) for path, notes in self._notes.items()}
+
+
 class FrameworkCtx:
     """One build's view for framework plug-ins.
 
@@ -101,8 +116,11 @@ class FrameworkCtx:
         roots: Sequence[tuple[str, Path]],
         config: Mapping[str, Any] | None = None,
         file_cache: FileCache | None = None,
+        *,
+        previous: PreviousNotes | None = None,
     ) -> None:
         self.graph = graph
+        self.previous = previous
         self.roots = sorted(((m, Path(r)) for m, r in roots), key=lambda mr: len(mr[0]), reverse=True)
         self.config = config or {}
         # Everything derived from the graph below is per context.

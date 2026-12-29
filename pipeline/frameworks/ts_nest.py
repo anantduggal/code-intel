@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from itertools import product
@@ -28,7 +29,7 @@ from pipeline.frameworks import routes, tsast
 from pipeline.frameworks.base import BaseFrameworkPlugin, EndpointHit
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.pynotes import PyFile
-from pipeline.frameworks.ts_nest_apps import APP_WORD, Decorated, NestApps, Versions, versions
+from pipeline.frameworks.ts_nest_apps import APP_WORD, Decorated, Front, NestApps, Prefix, Versioning, Versions, versions
 from pipeline.frameworks.tsindex import LANG, TsIndex, ts_index
 
 _ROUTE_DECORATORS = {
@@ -143,6 +144,33 @@ class _Path(TypedDict):
     dynamic: bool
 
 
+class _Front(TypedDict):
+    module: str
+    prefix: str
+    excluded: list[tuple[str | None, str, int]]
+    in_path: bool | None
+    version_prefix: str
+    default: list[str]
+
+
+def _save(front: Front) -> _Front:
+    version = front.versioning
+    return _Front(
+        module=front.module,
+        prefix=front.prefix.text,
+        excluded=[(verb, pattern.pattern, pattern.flags) for verb, pattern in front.prefix.excluded],
+        in_path=version.in_path,
+        version_prefix=version.prefix,
+        default=list(version.default),
+    )
+
+
+def _restore(saved: _Front) -> Front:
+    excluded = tuple((verb, re.compile(pattern, flags)) for verb, pattern, flags in saved["excluded"])
+    version = Versioning(saved["in_path"], saved["version_prefix"], tuple(saved["default"]))
+    return Front(Prefix(saved["prefix"], excluded), version, saved["module"])
+
+
 class _Note(TypedDict, total=False):
     nest: Required[bool]
     app_words: Required[list[str]]
@@ -154,6 +182,8 @@ class _Note(TypedDict, total=False):
     used: bool
     inputs: str
     paths: list[_Path]
+    body_key: str
+    fronts: list[_Front]
 
 
 def _nest(file: PyFile) -> _Note:
@@ -178,6 +208,44 @@ def _declaration(classes: list[Decorated]) -> str:
     source = parent.text
     start, end = body.start_byte - parent.start_byte, body.end_byte - parent.start_byte
     return hashlib.sha256(source[:start] + b"{}" + source[end:]).hexdigest()
+
+
+def _body_key(idx: TsIndex, fp: str, note: _Note, classes: list[Decorated]) -> str:
+    """What a single controller says outside the bodies of its routed methods.
+
+    Precompute only the two lookups covered here. module_info collects bindings even inside methods.
+    Neither cache may give a later reader a syntax node from which it could reach a body.
+    """
+    if len(classes) != 1 or note.get("module") or note["app_words"]:
+        return ""
+    cls = classes[0][1]
+    root = cls.parent.parent if cls.parent.type == "export_statement" else cls.parent
+    body = cls.child_by_field_name("body")
+    if root.type != "program" or root.has_error or body is None or b"require" in body.text:
+        return ""
+    info = idx.module(fp)
+    if info.default_node is not None or info.named_nodes or idx.values(fp):
+        return ""
+    bindings = [(name, b.module, b.imported) for name, b in info.bindings.items()]
+    digest = hashlib.sha256(json.dumps([bindings, info.default_export, list(info.named_exports.items()), info.hands_on]).encode())
+    source = idx.ctx.source(fp)
+    if source is None or source[root.start_byte : root.end_byte] != root.text:
+        return ""
+    start = 0
+    for method in body.named_children:
+        if method.type != "method_definition" or not any(tsast.decorator_call(d)[0] in _ROUTE_DECORATORS for d in tsast.decorators(method)):
+            continue
+        block = method.child_by_field_name("body")
+        if block is None or any(n.is_named for n in tsast.walk(block, {"class"})):
+            return ""
+        digest.update((block.start_byte - start).to_bytes(8, "big"))
+        digest.update(source[start : block.start_byte])
+        start = block.end_byte
+    if not start:
+        return ""
+    digest.update((len(source) - start).to_bytes(8, "big"))
+    digest.update(source[start:])
+    return digest.hexdigest()
 
 
 class _Inputs(FrameworkCtx):
@@ -214,13 +282,22 @@ def _inputs(ctx: FrameworkCtx, notes: dict[str, _Note]) -> str:
             note.get("declaration"),
             note.get("controller"),
             note.get("used"),
+            note.get("body_key"),
+            note.get("fronts"),
             [(item["source"], bool(item.get("type_only"))) for item in ctx.noted(path).get("imports", ())],
         ]
         for path, note in notes.items()
     ]
     loads = sorted((path, sorted(sources)) for path, sources in ctx._of_tests._loaded_by.items())
-    inputs = [files, ctx.file_paths, sorted(ctx._ts_imports.items()), loads, sorted(ctx._of_tests.tests)]
-    return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+    inputs = [
+        files,
+        ctx.file_paths,
+        sorted(ctx._ts_imports.items()),
+        loads,
+        sorted(ctx._of_tests.tests),
+        sorted(ctx._of_tests.loaded_by_tests_alone),
+    ]
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
 
 class NestPlugin(BaseFrameworkPlugin):
@@ -309,7 +386,8 @@ class NestPlugin(BaseFrameworkPlugin):
         else:
             signatures = {note.get("inputs") for note in controllers.values()}
             if None in signatures or signatures != {_inputs(ctx, notes)}:
-                self._resolve(ctx, notes)
+                if not self._resolve_bodies(ctx, notes):
+                    self._resolve(ctx, notes)
         if ctx.discard_unread_notes(_nest):
             for note in controllers.values():
                 note.pop("inputs", None)
@@ -324,39 +402,92 @@ class NestPlugin(BaseFrameworkPlugin):
                 for path in dict.fromkeys(routes.canonical(form, "colon") for form in routes.colon_forms(full)):
                     yield EndpointHit(route["verb"], path, handler.id if handler else None, fp, route["line"], self.id, meta, tests=tests)
 
+    @staticmethod
+    def _routes(c: _Controller, fronts: list[Front]) -> list[_Path]:
+        paths: list[_Path] = []
+        for method in c.methods:
+            served = [
+                routes.join(front.prefix.before(method.verb, routes.join(*own) or "/"), version, *own)
+                for front in fronts
+                for version in front.versioning.parts(method.versions or c.versions)
+                for own in product([front.module], c.paths, method.paths)
+                if not routes.is_unread(own[-1])
+            ]
+            for full, is_open in dict.fromkeys(map(routes.known_end, served)):
+                paths.append(
+                    _Path(controller=c.name, method=method.name, line=method.line, verb=method.verb, full=full or "/", dynamic=is_open)
+                )
+        return paths
+
+    def _resolve_bodies(self, ctx: FrameworkCtx, notes: dict[str, _Note]) -> bool:
+        """Only the edited controllers, if the last resolution never looked inside them and still has the same inputs."""
+        if ctx.previous is None or None in ctx.file_cache.sources.values():
+            return False
+        previous = ctx.previous.for_reader(_nest)
+        read = _Inputs(ctx)
+        idx = TsIndex(read)
+        edited: list[Decorated] = []
+        for fp, old in previous.items():
+            note = notes.get(fp)
+            if not note or not note.get("controller") or not old:
+                return False
+            key, fronts = old.get("body_key"), old.get("fronts")
+            if not key or not fronts:
+                return False
+            classes = self._classes(ctx, fp)
+            if _body_key(idx, fp, note, classes) != key:
+                return False
+            note.update(paths=[], body_key=key, fronts=fronts, used=True)
+            edited.extend(classes)
+        inputs = _inputs(ctx, notes)
+        if any((previous.get(fp) or note).get("inputs") != inputs for fp, note in notes.items() if note.get("controller")):
+            return False
+        read.used.clear()
+        controllers = self._controllers(idx, edited)
+        if read.used or len(controllers) != len(previous):
+            return False
+        for c in controllers:
+            note = notes[c.file]
+            if "fronts" not in note:
+                return False
+            note["paths"] = self._routes(c, [_restore(front) for front in note["fronts"]])
+            note["inputs"] = inputs
+        return True
+
     def _resolve(self, ctx: FrameworkCtx, notes: dict[str, _Note]) -> None:
         read = _Inputs(ctx)
-        classes = [cls for fp, note in notes.items() if note.get("classes") for cls in self._classes(ctx, fp)]
-        # These two lookups are covered by the declaration alone. Any deeper use of the tree or a
-        # search for callers in the body makes the whole file an input, including an unsuccessful search.
+        classes: list[Decorated] = []
         # Keep this private index local. Caching it on read would make the two hold each other and all the trees.
         idx = TsIndex(read)
         for fp, note in notes.items():
+            local = self._classes(ctx, fp) if note.get("classes") else []
+            classes.extend(local)
             if note.get("declaration"):
                 idx.module(fp)
                 idx.values(fp)
+            if note.get("controller"):
+                # A stored row includes the order of the note's keys, even on a second edit.
+                note.pop("used", None)
+                note.pop("inputs", None)
+                note.pop("fronts", None)
+                note.pop("body_key", None)
+                note["paths"] = []
+                if key := _body_key(idx, fp, note, local):
+                    note["body_key"] = key
+        # The lookups above are covered by the declaration or body key. A deeper use of the tree or
+        # even an unsuccessful search for a caller makes the whole file an input.
         read.used.clear()
         apps = NestApps(idx, classes, {fp: note["app_words"] for fp, note in notes.items() if note["app_words"]})
-        paths = {fp: list[_Path]() for fp, note in notes.items() if note.get("controller")}
         for c in self._controllers(idx, classes):
             fronts = apps.fronts((c.file, c.name))
-            for method in c.methods:
-                served = [
-                    routes.join(front.prefix.before(method.verb, routes.join(*own) or "/"), version, *own)
-                    for front in fronts
-                    for version in front.versioning.parts(method.versions or c.versions)
-                    for own in product([front.module], c.paths, method.paths)
-                    if not routes.is_unread(own[-1])
-                ]
-                for full, is_open in dict.fromkeys(map(routes.known_end, served)):
-                    paths[c.file].append(
-                        _Path(controller=c.name, method=method.name, line=method.line, verb=method.verb, full=full or "/", dynamic=is_open)
-                    )
+            notes[c.file].setdefault("paths", []).extend(self._routes(c, fronts))
+            if "body_key" in notes[c.file]:
+                notes[c.file]["fronts"] = [_save(front) for front in fronts]
         used = read.used | apps.factories
-        for fp, entries in paths.items():
-            notes[fp].pop("inputs", None)
-            notes[fp]["paths"] = entries
         for fp, note in notes.items():
+            if fp in used:
+                note.pop("body_key", None)
+                note.pop("fronts", None)
             if fp in used or note.get("controller") or (note.get("module") and not note.get("declaration")):
                 note["used"] = True
             else:
