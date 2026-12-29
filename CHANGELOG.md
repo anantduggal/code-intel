@@ -514,6 +514,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Python diff impact checks calls to a saved method using the receiver from its assignment, including calls that pass the instance explicitly.
 - Updates keep Python files and their links under `frontend/`, including when `--frontend` points elsewhere. A build no longer counts a Python call in that folder a second time as TypeScript.
 - When you edit TypeScript or JavaScript in your repository, the update now traces calls directly in the graph at the files’ own paths.
 - **The test commands that a report suggests run the tests they name.** This covers test scripts of several steps, tests in a nested
