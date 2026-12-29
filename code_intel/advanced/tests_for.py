@@ -60,6 +60,7 @@ from pipeline.languages.grammars import syntax_tree
 from pipeline.languages.of_file import suffix
 from pipeline.languages.rust import _gates as _rust_cfg_attributes
 from pipeline.py_imports import bound_by
+from pipeline.test_paths import is_python_test
 from pipeline.ts_import_resolver import files_behind
 from search.text_repr import resolve_source_path
 
@@ -365,7 +366,9 @@ class Source:
         """Only a folder suggests a test here. A test name takes precedence over the contents."""
         if not self or not path.endswith(_JS_EXTS) or _TEST_FILE_RE.search(path):
             return False
-        if os.path.splitext(os.path.basename(path))[0] in {"test", "spec"}:
+        # The diff also selects edited files by the Python naming convention, regardless of language.
+        name = os.path.basename(path)
+        if is_python_test(name) or os.path.splitext(name)[0] in {"test", "spec"}:
             return False
         if path not in self._only_values:
             self._only_values[path] = js_runner.only_values(path, "\n".join(self.lines(path)))

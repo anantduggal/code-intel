@@ -365,3 +365,9 @@ def test_only_values_in_a_test_folder(tmp_path: Path, path: str, body: str, keep
     path = "tests/data/" + path
     _, report = _changed(tmp_path, {path: body}, path, ("1", "2"))
     assert report["tests"] == ([path] if keep else [])
+
+
+@pytest.mark.parametrize("path", ["src/test_orders.js", "tests/test_orders.ts"])
+def test_a_test_name_takes_precedence_over_data(tmp_path: Path, path: str) -> None:
+    _, report = _changed(tmp_path, {path: "export const orders = [1];"}, path, ("1", "2"))
+    assert report["tests"] == [path]
