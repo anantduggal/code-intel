@@ -287,6 +287,7 @@ class Flow:
         initial: Held | None = None,
         condition: Callable[[Node], bool | None] | None = None,
         cannot_throw: Callable[[Node], bool] | None = None,
+        callable_guards: bool = False,
     ) -> None:
         self.marks, self.scope, self.name = marks, scope, name
         self.reads: dict[int, set[Held]] = {}
@@ -314,6 +315,7 @@ class Flow:
         self.initial = initial
         self.condition = condition
         self.cannot_throw = cannot_throw
+        self.callable_guards = callable_guards
         places = (
             sorted({*self.writes, *read_sites}, key=lambda node: (node.start_byte, node.end_byte))
             if writes is not None
@@ -569,6 +571,16 @@ class Flow:
     def _assignment(self, node: Node, state: State) -> State:
         left, right = _bare(node.child_by_field_name("left")), node.child_by_field_name("right")
         if left is not None and left.type == "identifier":
+            guarded = _bare(right) if self.callable_guards else None
+            if state and self._binds(left) and guarded is not None and guarded.type == "binary_expression":
+                first = _bare(guarded.child_by_field_name("left"))
+                operator = _text(guarded.child_by_field_name("operator"))
+                if (
+                    operator in ("||", "??", "&&")
+                    and self._is_guarded_name(first)
+                    and any(self._is_known_callable(prior) for prior in state)
+                ):
+                    return self._guarded_write(guarded.child_by_field_name("right"), self._run(first, state), operator)
             state = self._run(right, state)
             return self._put(Held("set", right)) if state is not None and self._binds(left) else state
         state = self._run(right, self._run(left, state))
@@ -590,11 +602,35 @@ class Flow:
             after = self._run(right, apply)
             written = self._put(held) if after is not None else None
             return _join(_join(kept, written), after) if possible else _join(kept, written)
+        if self.callable_guards and state and operator in ("&&=", "||=", "??=") and self._is_guarded_name(left):
+            return self._guarded_write(right, state, operator[:-1])
         after = self._run(right, state)
         may_stop = operator in ("&&=", "||=", "??=")
         if after is not None and left is not None and left.type == "identifier" and self._binds(left):
             after = self._put(Held("set", right) if may_stop else _CHANGED)
         return _join(state, after) if may_stop else after
+
+    def _is_guarded_name(self, node: Node | None) -> bool:
+        return node is not None and node.type == "identifier" and self._binds(node)
+
+    @staticmethod
+    def _is_known_callable(held: Held) -> bool:
+        value = held.node
+        if value is not None and held.how == "declared":
+            value = value.child_by_field_name("value")
+        value = _bare(value)
+        return held.how in ("declared", "set") and value is not None and value.type in (*FUNCTIONS, "class")
+
+    def _guarded_write(self, right: Node | None, state: State, operator: str) -> State:
+        if state is None:
+            return None
+        proven = frozenset(prior for prior in state if self._is_known_callable(prior))
+        if operator == "&&":
+            keep, apply = state - proven, state
+        else:
+            keep, apply = state, state - proven
+        after = self._run(right, apply or None)
+        return _join(keep or None, self._put(Held("set", right)) if after is not None else None)
 
     def _binary(self, node: Node, state: State) -> State:
         state = self._run(node.child_by_field_name("left"), state)
@@ -606,6 +642,17 @@ class Flow:
         condition = node.child_by_field_name("condition")
         state = self._run(condition, state)
         known = self.condition(condition) if state is not None and condition is not None and self.condition is not None else None
+        if self.callable_guards and known is None and state:
+            test = _bare(condition)
+            negated = test is not None and test.type == "unary_expression" and _text(test.child_by_field_name("operator")) == "!"
+            name = _bare(test.child_by_field_name("argument")) if negated and test is not None else test
+            if self._is_guarded_name(name):
+                unknown = frozenset(prior for prior in state if not self._is_known_callable(prior))
+                yes_state, no_state = (unknown or None, state) if negated else (state, unknown or None)
+                return _join(
+                    self._run(node.child_by_field_name("consequence"), yes_state),
+                    self._run(node.child_by_field_name("alternative"), no_state),
+                )
         yes = self._run(node.child_by_field_name("consequence"), state) if known is not False else None
         no = self._run(node.child_by_field_name("alternative"), state) if known is not True else None
         return _join(yes, no)

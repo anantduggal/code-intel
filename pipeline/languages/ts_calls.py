@@ -3618,7 +3618,7 @@ class TsCallTracer:
     def variable(self, m: Module, name: str, scope: Any) -> Flow:
         flows, key = self._flows[m.path], (scope.id, name)
         if key not in flows:
-            flow = flows[key] = Flow(self.marks(m), scope, name, lambda node: self.bound_in(m, node))
+            flow = flows[key] = Flow(self.marks(m), scope, name, lambda node: self.bound_in(m, node), callable_guards=True)
             if bindings := m.mutable_functions.get(name):
                 flow.track_iterated = any(
                     (declaration.start_point.row + 1, declaration.start_point.column) in bindings for declaration in flow.declarations

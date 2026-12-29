@@ -1034,7 +1034,7 @@ def test_a_quoted_outer_destructuring_key_preserves_the_getter(tmp_path):
 
 
 @pytest.mark.parametrize("write", ["K ||= Other;", "K ??= Other;", "if (!K) K = Other;", "K = K || Other;"])
-def test_a_surviving_legacy_commonjs_class_keeps_its_caller_confidence(tmp_path, write):
+def test_a_proven_commonjs_class_skips_an_unreachable_guarded_replacement(tmp_path, write):
     graph = build_graph(
         tmp_path,
         {
@@ -1046,10 +1046,38 @@ def test_a_surviving_legacy_commonjs_class_keeps_its_caller_confidence(tmp_path,
     )
     calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id="use.js:use:Function")
     certainty = {edge.target_id: edge.confidence for edge in calls}
-    assert certainty.get("lib.js:K:Class") == 1.0
-    assert certainty.get("lib.js:K.go:Method") == 0.8
-    assert certainty.get("lib.js:K.inspect:Method") == 1.0
-    assert all(certainty.get(f"lib.js:{name}", 0) <= 0.6 for name in ("Other:Class", "Other.go:Method", "Other.inspect:Method"))
+    assert certainty == {
+        "lib.js:K:Class": 1.0,
+        "lib.js:K.go:Method": 0.8,
+        "lib.js:K.inspect:Method": 1.0,
+    }
+
+
+def test_editing_a_constructor_guard_keeps_fresh_and_incremental_calls_equal(tmp_path):
+    repo = Repo(tmp_path / "repo")
+    repo.write("package.json", '{"name":"constructor-guard"}')
+    repo.write("use.js", "const { K } = require('./lib'); function use() { return new K().go(); }")
+    for index in range(8):
+        repo.write(f"other{index}.js", f"export function other{index}() {{ return {index} }}")
+    db = tmp_path / "updated" / "graph.db"
+    definition = "let K = class { go() {} };\nclass Other { go() {} }\n"
+    for edit, write in enumerate(("if (process.env.REPLACE) K = Other;", "if (!K) K = Other;")):
+        repo.write("lib.js", definition + write + "\nmodule.exports = { K };")
+        repo.commit(f"constructor choice {edit}")
+        args = ["build", "--repo", str(repo.path), "--db", str(db), "--json"]
+        result = CliRunner().invoke(cli, args + (["--incremental"] if edit else []))
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["mode"] == ("incremental" if edit else "full")
+        graph = load_graph(db)
+        calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id="use.js:use:Function")
+        expected = {"lib.js:K:Class": 1.0, "lib.js:K.go:Method": 0.8}
+        if not edit:
+            expected.update({"lib.js:Other:Class": 0.6, "lib.js:Other.go:Method": 0.6})
+        assert {edge.target_id: edge.confidence for edge in calls} == expected
+        if edit:
+            fresh = tmp_path / "fresh" / "graph.db"
+            build(repo.path, fresh, incremental=False)
+            assert not (difference := stored_db_diff(db, fresh)), difference
 
 
 @pytest.mark.parametrize("binding", ["const { K } = require('./lib');", "const lib = require('./lib'); const K = lib.K;"])
