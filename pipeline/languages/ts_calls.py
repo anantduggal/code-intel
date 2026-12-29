@@ -72,12 +72,12 @@ from pipeline.ts_checks import REPEATS, Check, Use, checks_of, path_of
 from pipeline.ts_components import Code
 from pipeline.ts_fields import alias_of
 from pipeline.ts_file_walker import is_ts
+from pipeline.ts_files import note_prefix, ts_mount
 from pipeline.ts_flow import Flow, Held, Marks
 from pipeline.ts_modules import below
 from pipeline.ts_parser import (
     ASSIGNED_FUNCTION_AT,
     LATE_VALUE_EXPORT,
-    MEMBER_BODY,
     MUTABLE_FUNCTION_AT,
     MUTABLE_FUNCTION_PARAMETERS,
     CommonJS,
@@ -87,6 +87,7 @@ from pipeline.ts_parser import (
     commonjs_exports,
     handed_back,
     is_hook_name,
+    member_body,
     names_from_react,
     require_alias,
 )
@@ -434,7 +435,8 @@ class TsCallTracer:
         self.root = frontend_root
         self._source = source
         self._replaces_require = replaces_require
-        self._mount = "" if real_paths else "frontend/"
+        self.mount = "" if real_paths else ts_mount(graph)
+        self.note_prefix = note_prefix(graph)
         self._real_paths = real_paths
         self.modules: dict[str, Module | None] = {}
         self._targets: dict[tuple[str, str, str | None], Module | None] = {}
@@ -492,7 +494,7 @@ class TsCallTracer:
                     source_files.append(node.file_path)
                 elif node.kind == NodeKind.CONSTANT:
                     self.constants.add(node.id)
-            elif not node.file_path.startswith(self._mount):
+            elif not node.file_path.startswith(self.mount):
                 continue
             if node.id in self.constants and (node.metadata or {}).get(LATE_VALUE_EXPORT):
                 self.late_exports.add(node.id)
@@ -518,7 +520,7 @@ class TsCallTracer:
         self.own_built: dict[str, set[tuple[int, int]]] = {}  # class -> the places where a field of its own builds one
         self.used: list[tuple[_Place, str, str, float]] = []  # (where, user, symbol, confidence) for a name used as a value
         for e in graph.iter_edges() if not real_paths else ():
-            if e.type in (EdgeType.CALLS, EdgeType.RENDERS, EdgeType.USES_HOOK) and e.source_id.startswith("frontend/"):
+            if e.type in (EdgeType.CALLS, EdgeType.RENDERS, EdgeType.USES_HOOK) and e.source_id.startswith(self.mount):
                 self.called[e.source_id, e.target_id] += places_of(e.metadata)
         self.guessed_ways = self._guessed_ways()
         self.stats: Counter = Counter()
@@ -540,7 +542,7 @@ class TsCallTracer:
         # compare cost one open per file (0.1 s on 510 files) and could only disagree if it changed mid-build.
         parsed = None if self._real_paths else PARSED.pop(path, None)
         if parsed is None:
-            name = path.removeprefix(self._mount)
+            name = self.relative(path)
             try:
                 source = self._source(name) if self._source is not None else read_source(self.root / name)
             except OSError:
@@ -563,7 +565,7 @@ class TsCallTracer:
                 locations = tuple(tuple(item) for item in places[0]) if places else ()
                 offset = places[1] if len(places) > 1 else self._assigned_member_offset(m, start, keys)
                 if offset is not None:
-                    body = (n.metadata or {}).get(MEMBER_BODY, n.id)
+                    body = member_body(n) or n.id
                     if m.installed_value_offsets.setdefault(offset, body) != body:
                         m.installed_value_offsets[offset] = None
                 m.installations.setdefault(n.id, []).append(_MemberInstallation(start, keys, direct, scope_at, locations))
@@ -1034,8 +1036,8 @@ class TsCallTracer:
         if key in self._targets:
             return self._targets[key]
         self._targets[key] = None
-        found = self.resolver.resolve(spec, m.path.removeprefix(self._mount), loaded_by)
-        result = self.module(self._mount + found.path) if found is not None else None
+        found = self.resolver.resolve(spec, self.relative(m.path), loaded_by)
+        result = self.module(self.mount + found.path) if found is not None else None
         self._targets[key] = result
         return result
 
@@ -1050,7 +1052,7 @@ class TsCallTracer:
         for e in imports if guessed else ():
             importers[files[e.target_id]].add(files[e.source_id])
         for e in guessed:
-            home, todo = self.resolver.package_around(files[e.target_id].removeprefix(self._mount)), [files[e.source_id]]
+            home, todo = self.resolver.package_around(self.relative(files[e.target_id])), [files[e.source_id]]
             while todo:
                 path = todo.pop()
                 if path not in ways[home]:
@@ -1065,7 +1067,7 @@ class TsCallTracer:
         source, node = self.graph.get_node(user), self.graph.get_node(target)
         if source is None or node is None:
             return False
-        ends = source.file_path.removeprefix(self._mount), node.file_path.removeprefix(self._mount)
+        ends = self.relative(source.file_path), self.relative(node.file_path)
         return any(
             source.file_path in files and below(ends[1], home) and not below(ends[0], home) for home, files in self.guessed_ways.items()
         )
@@ -1207,7 +1209,7 @@ class TsCallTracer:
     def of_package(self, m: Module, specifier: str, name: str) -> tuple | None:
         """``name`` of the package outside the repository that ``specifier`` means in ``m``: ``*`` is all it exports. None
         when the specifier means no package, as an alias to a file that another program generates."""
-        return ("package", specifier, name) if self.resolver.is_package(specifier, m.path.removeprefix(self._mount)) else None
+        return ("package", specifier, name) if self.resolver.is_package(specifier, self.relative(m.path)) else None
 
     def _bound_by(self, m: Module, name: str) -> tuple | None:
         """As ``_exported_by``, for a module-level name: its own declaration, or what it imports under that name."""
@@ -2156,7 +2158,7 @@ class TsCallTracer:
                 if symbol not in out[*identity, keys[-1]]:
                     out[*identity, keys[-1]].append(symbol)
                 declared = self.graph.get_node(symbol)
-                body = (declared.metadata or {}).get(MEMBER_BODY, symbol) if declared is not None else symbol
+                body = (member_body(declared) or symbol) if declared is not None else symbol
                 m.installed_receivers.setdefault(body, []).append(ty)
         self._mark_other_writes(m, walker, out)
         self._inherit_installed(m, walker)
@@ -3953,6 +3955,10 @@ class TsCallTracer:
                     self._tables.pop(path, None)
                     info.methods[name] = node.id
 
+    def relative(self, path: str) -> str:
+        """A graph path or symbol id as it appears in a repository-relative note."""
+        return path.removeprefix(self.mount)
+
     def run(self, files: set[str] | None = None) -> int:
         if self._real_paths:
             raise ValueError("a review graph is read-only")
@@ -4081,7 +4087,7 @@ class TsCallTracer:
 
     def of_settings(self, path: str, question: str, text: str) -> bool | list[str]:
         """An answer of the project's settings about a text in the file that is walked: noted, for an update to ask again."""
-        answer = self.resolver.of_settings(question, text, path.removeprefix(self._mount))
+        answer = self.resolver.of_settings(question, text, self.relative(path))
         self._asked.setdefault(path, {})[question, text] = answer
         return answer
 
@@ -5453,7 +5459,7 @@ class _Walker:
                         outside.append(self.tr.outside_name(self.m, name, is_local=local is not None))
                     continue
                 metadata = {"is_direct": True, "language": "typescript"}
-                on = list(_stands_on(c))
+                on = [self.tr.note_prefix + base for base in _stands_on(c)]
                 said = metadata | nth_base(nth) | ({"on": on} if on else {})
                 self.edges.append(Edge(source_id=node_id, target_id=used.id, type=kind, metadata=said))
                 for how, mine in sides:
@@ -5467,13 +5473,13 @@ class _Walker:
                             more = {**metadata, **({"replaces_code": True} if has_code else {})}
                             self.edges.append(Edge(own, replaced[1], EdgeType.IMPLEMENTS, confidence=TAKES_PLACE, metadata=more))
                         elif self.is_asked_for(theirs, own):
-                            found = {**self.place(name, name), "language": "typescript", "asked_for": used.id}
+                            found = {**self.place(name, name), "language": "typescript", "asked_for": self.tr.note_prefix + used.id}
                             self.edges.append(Edge(source_id=node_id, target_id=own, type=EdgeType.REFERENCES, metadata=found))
         if node_id is not None and (node := self.tr.graph.get_node(node_id)) is not None:
             kept = {key: held for key, held in (node.metadata or {}).items() if key not in (OUTSIDE_BASES, BASE_ASKED)}
             index = self.tr.base_parameter(info) if info is not None else None
             if index is not None and (function := self.symbol_of(_function_around(declaration))) is not None:
-                kept[BASE_ASKED] = [function, index]
+                kept[BASE_ASKED] = [self.tr.note_prefix + function, index]
             node.metadata = {**kept, OUTSIDE_BASES: outside} if outside else kept
 
     def is_asked_for(self, base: ClassInfo, method: str) -> bool:
@@ -7288,7 +7294,7 @@ class _Walker:
             self.names, self.typed_names = [], []
             member = self.member(self.tr.whole_of(receiver) or receiver, prop)
             if member[0] is not None and (node := self.tr.graph.get_node(member[0])) is not None:
-                if (node.metadata or {}).get(MEMBER_BODY) == selected[0]:
+                if member_body(node) == selected[0]:
                     return member
             self.names, self.typed_names = selected_names, selected_typed_names
             return selected
@@ -7638,7 +7644,7 @@ class _Walker:
                     self.edge(node, called, installed, installed_tier, "call", kind)
                 symbol = self.tr.graph.get_node(installed)
                 metadata = (symbol.metadata or {}) if symbol is not None else {}
-                if (body := metadata.get(MEMBER_BODY)) is not None and body != target:
+                if symbol is not None and (body := member_body(symbol)) is not None and body != target:
                     self.edge(node, called, body, installed_tier, "call", kind)
                 if taken is not None and prop in self.tr.fields and MEMBER_INSTALLATIONS in metadata:
                     self.fields.member(called, *taken)
@@ -7707,7 +7713,8 @@ class _Walker:
             args = _arguments(call)
             for option in _options(self.infer(args[index])) if index < len(args) else ():
                 if (given := self.tr.whole_of(option)) is not None and given[0] == "static" and given[1].node_id is not None:
-                    self.tr.bases_given[self.m.path].add((target, index, given[1].node_id))
+                    prefix = self.tr.note_prefix
+                    self.tr.bases_given[self.m.path].add((prefix + target, index, prefix + given[1].node_id))
 
     def may_run(self, site: Any, named: Any, found: Iterable[str | None]) -> None:
         """Notes what a call may run: one of several, or something that is not known. *named*: what is called, as it is written."""

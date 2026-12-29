@@ -35,7 +35,6 @@ _INNER |= dict.fromkeys(("parenthesized_expression", "non_null_expression"), "")
 _WHOLE = ("http://", "https://", "//")  # an address with its host: no base stands before it
 _MOST_WAYS = 8  # addresses of one request
 _MOST_TRIED = 200  # of the ways to put one together
-_FRONTEND = "frontend/"
 _GLOBAL_NAMES = frozenset({"globalThis", "require", *(name.split(".")[0] for name in GLOBALS)})
 Beyond = Callable[["Module", "Node", int], str]
 Written = dict[str, list[str]]  # ``api.ts:API`` that an address is read from -> the files that write into it
@@ -106,7 +105,7 @@ class Requests:
 
     def file(self, path: str) -> None:
         """A file that the walk begins with."""
-        file = path.removeprefix("frontend/")
+        file = self.tr.relative(path)
         if app := self.tr.resolver.package_around(file):
             self.inside[path] = file.removeprefix(f"{app}/")
 
@@ -185,7 +184,7 @@ class Requests:
             return ""
         key = (m.path, specifier)
         if key not in self._foreign:
-            self._foreign[key] = self.tr.resolver.is_package(specifier, m.path.removeprefix("frontend/"))
+            self._foreign[key] = self.tr.resolver.is_package(specifier, self.tr.relative(m.path))
         return specifier if self._foreign[key] else ""
 
     @staticmethod
@@ -364,7 +363,7 @@ class Requests:
     def ways_of_key(self, read: Written, held: tuple[Module, Node], key: str) -> list[tuple[Module, Node] | None] | None:
         """The same for a key of an object literal."""
         if (of := self.names.name_of(*held)) is not None:
-            read[of] = [_plain(path) for path in self.changes.writers(*held)]
+            read[of] = [self.tr.relative(path) for path in self.changes.writers(*held)]
         own, given = member(held[1], key), self.changes.given(*held, key)
         ways = [*([(held[0], own)] if own is not None else []), *((at, value) if value is not None else None for at, value in given)]
         return self._any_number(ways) if given else None
@@ -382,10 +381,10 @@ class Requests:
             if files is not None and path not in files
             if (objects := self.names.noted(path))
         }
-        now, changed = dict[str, list[str]](), {_plain(path) for path in files or ()}
+        now, changed = dict[str, list[str]](), {self.tr.relative(path) for path in files or ()}
         for name in {name for objects in noted.values() for name in objects}:
             held = self.names.object_named(name)
-            now[name] = [_plain(path) for path in self.changes.writers(*held)] if held is not None else []
+            now[name] = [self.tr.relative(path) for path in self.changes.writers(*held)] if held is not None else []
         return {
             path
             for path, objects in noted.items()
@@ -598,7 +597,7 @@ class _NamesOfTheTracer:
                 seen.add(path)
                 if path in self._handing_on:
                     todo.append(path)
-                is_asked = known is None or _plain(path) in known or path in (self.files or ())
+                is_asked = known is None or self.tr.relative(path) in known or path in (self.files or ())
                 m = self.tr.module(path) if is_asked else None
                 if m is None:
                     continue
@@ -649,10 +648,10 @@ class _NamesOfTheTracer:
         name = _text(around.child_by_field_name("name")) if around is not None else "default"
         value = at.variables.get(name, (None, None))[1]
         is_in_it = value is not None and value.start_byte <= literal.start_byte and literal.end_byte <= value.end_byte
-        return f"{_plain(at.path)}:{name}" if is_in_it else None
+        return f"{self.tr.relative(at.path)}:{name}" if is_in_it else None
 
     def object_named(self, name: str) -> tuple[Module, Node] | None:
-        path, _, constant = f"{_FRONTEND}{name}".rpartition(":")
+        path, _, constant = f"{self.tr.mount}{name}".rpartition(":")
         m = self.tr.module(path) if path in self.tr.nodes_by_file else None
         value = _unwrap(m.variables.get(constant, (None, None))[1]) if m is not None else None
         return (m, value) if m is not None and value is not None and value.type == "object" else None
@@ -665,11 +664,6 @@ class _NamesOfTheTracer:
         for read in notes.get(SENDS, {}).get("read", {}).values():
             found |= read
         return found
-
-
-def _plain(path: str) -> str:
-    """Without the folder that the tracer reads all under."""
-    return path.removeprefix(_FRONTEND)
 
 
 def _value_of(at: Module, held: Held) -> tuple[Module, Node] | None:

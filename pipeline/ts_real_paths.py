@@ -1,32 +1,25 @@
 """A repository's own TS/JS, at its real paths.
 
-The TS stages (walk, parse, imports, calls and the requests they send) read TS/JS under ``frontend/``: the layout of
-the deprecated ``build --frontend``. So a repository's TS/JS is built there, alone, then moved to its real paths and
-joined to the repository's other languages. Built alone, every ``frontend/`` path in it is a TS/JS path, so a real
-top-level ``frontend/`` folder of the repository never mixes with it.
+The walker uses the mount of a separate frontend. Join the skeleton once, then parse, resolve and trace through
+the same writable view as an update. A real frontend/ folder can contain files of other languages.
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection
 from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from code_intel.constants import NodeKind
-from code_intel.dispatch import DISPATCHES
 from code_intel.graph import KnowledgeGraph
-from pipeline.api_client_mapper import ASKED_ANEW, OF_REQUESTS, put_notes
 from pipeline.build import LanguageBuild, RepoPlan, apply_post_calls, build_languages, language_phases, select_plugins
-from pipeline.languages.ts_public_api import take_over_marks
-from pipeline.languages.ts_sends import take_over_notes
 from pipeline.symbol_table import SymbolTable
-from pipeline.ts_file_walker import SourceFiles, is_ts, reads_its_own, source_files
+from pipeline.ts_file_walker import SourceFiles, reads_its_own, source_files
+from pipeline.ts_files import OwnTypeScript, belongs
 from pipeline.workspace_graph import FRONTEND, RepoGraph, WorkspaceGraph, _Move
 
 if TYPE_CHECKING:
-    from code_intel.models import Node
     from pipeline.languages import LanguagePlugin
     from pipeline.scan import ScanContext
 
@@ -84,17 +77,22 @@ def ts_source(
 
 
 def build_languages_at_real_paths(plans: list[RepoPlan]) -> LanguageBuild:
-    """``build_languages`` for one repository whose TS/JS plan (side ``fe``) is mounted at ``frontend/``
-    (``legacy_plans`` over the repository itself, ``repo_plans``), with that TS/JS built alone and then joined to
-    the other languages at its real paths. The ``POST_CALLS`` overlays (precise mode) run once, on the join."""
+    """Put the TS walk at its real paths before parsing. Apply overlays once, to the whole graph."""
     ts = [plan for plan in plans if plan.ctx.side == "fe"]
     rest = language_phases([plan for plan in plans if plan.ctx.side != "fe"])
     if not ts:
         rest.graph = apply_post_calls(rest.graph, rest.symtab, plans)
         return rest
-    built = language_phases(ts)
-    graph, ts_symbols = _join(rest.graph, built.graph, built.symtab)
-    rest.symtab.merge(ts_symbols)  # the other languages' table stays as built, bare-name entries included
+
+    def joined(walk: KnowledgeGraph) -> OwnTypeScript:
+        rest.graph = skeleton_at_real_paths(rest.graph, walk)
+        return ts_alone(rest.graph)
+
+    built = language_phases(ts, after_walk=joined)
+    graph = rest.graph
+    graph._unanswered |= built.graph.unanswered
+    graph.kept.update(built.graph.kept)
+    rest.symtab.merge(built.symtab)
     return LanguageBuild(apply_post_calls(graph, rest.symtab, _as_joined(plans)), rest.symtab, rest.ran + built.ran)
 
 
@@ -108,15 +106,10 @@ def _as_joined(plans: list[RepoPlan]) -> list[RepoPlan]:
 def skeleton_at_real_paths(root_walk: KnowledgeGraph, ts_walk: KnowledgeGraph) -> KnowledgeGraph:
     """``root_walk`` (the repository's full walk) joined with its TS/JS walk at real paths: the File/Folder skeleton
     of a build of the repository's own TS/JS, for an incremental build to sync against."""
-    return _join(root_walk, ts_walk, SymbolTable())[0]
-
-
-def _join(rest: KnowledgeGraph, ts: KnowledgeGraph, ts_symtab: SymbolTable) -> tuple[KnowledgeGraph, SymbolTable]:
-    """One repository's two halves as one graph: ``ts`` (built under ``frontend/``) moved to its real paths. Only
-    folders meet (both walks make ``src/``): one node, one CONTAINS edge per child. Nothing is stamped."""
+    rest, ts = root_walk, ts_walk
     joined = WorkspaceGraph(stamp_repo=False)
     joined.add(RepoGraph("", "", rest, SymbolTable()))
-    joined.add(RepoGraph("", "", ts, ts_symtab, ts_under_frontend=True))
+    joined.add(RepoGraph("", "", ts, SymbolTable(), ts_under_frontend=True))
     # Only TS paths move. A Python receiver can depend on declarations it
     # never imports. Dropping these reads here would leave a stale call target
     # on the next edit just because an unrelated JS file exists in the tree.
@@ -126,7 +119,7 @@ def _join(rest: KnowledgeGraph, ts: KnowledgeGraph, ts_symtab: SymbolTable) -> t
     joined.graph._checked = {**rest.checked()}
     joined.graph._unanswered = rest.unanswered | ts.unanswered
     joined.graph.kept = {**rest.kept, **ts.kept}
-    return joined.graph, joined.symtab
+    return joined.graph
 
 
 def ts_file_paths(graph: KnowledgeGraph) -> set[str]:
@@ -136,65 +129,10 @@ def ts_file_paths(graph: KnowledgeGraph) -> set[str]:
     return {
         path
         for node in graph.iter_nodes()
-        if node.kind == NodeKind.FILE and _in_ts(node) and (path := move.path(node.file_path)).startswith(mount)
+        if node.kind == NodeKind.FILE and belongs(node) and (path := move.path(node.file_path)).startswith(mount)
     }
 
 
-def ts_alone(graph: KnowledgeGraph) -> KnowledgeGraph:
-    """The repository's own TS/JS in ``graph`` as the TS stages build it: alone, under ``frontend/``. For an update, which
-    gives it back with ``put_ts_back``. A link to something else (an endpoint) keeps the id it has."""
-    part = KnowledgeGraph()
-    for node in _ts_nodes(graph):
-        part.add_node(node)
-    for edge in graph.iter_edges():
-        if part.get_node(edge.source_id) is not None:
-            part.add_edge(edge)
-    alone = WorkspaceGraph(stamp_repo=False)
-    alone.add(RepoGraph("", FRONTEND + "/", part, SymbolTable()))
-    return alone.graph
-
-
-def put_ts_back(
-    graph: KnowledgeGraph,
-    symbols: SymbolTable,
-    ts: KnowledgeGraph,
-    ts_symbols: SymbolTable,
-    files: set[str],
-    asked_again: Collection[str] = (),
-) -> None:
-    """Take the files that an update did again, and all links of the TS/JS, from ``ts`` (``ts_alone``) into ``graph``. Every
-    other file keeps the nodes it has, which ``symbols`` holds too, but for the requests of those *asked_again*."""
-    moved = WorkspaceGraph(stamp_repo=False)
-    moved.add(RepoGraph("", "", ts, ts_symbols, ts_under_frontend=True))
-    before = _ts_nodes(graph)
-    graph.remove_edges_for_sources({node.id for node in before})
-    requests = [node for node in graph.iter_nodes() if node.kind == NodeKind.API_CALL]  # the call tracer found them, too
-    of_requests = {*files, *asked_again}
-    gone = {node.id for node in before if node.file_path in files} | {node.id for node in requests if node.file_path in of_requests}
-    graph.remove_nodes(gone)
-    for node in moved.graph.iter_nodes():
-        if node.file_path in (of_requests if node.kind == NodeKind.API_CALL else files):
-            graph.add_node(node)
-    for edge in moved.graph.iter_edges():
-        graph.add_edge(edge)
-    take_over_marks(graph, moved.graph)
-    keys = (*ASKED_ANEW, *OF_REQUESTS)
-    for node in moved.graph.iter_nodes():
-        own = graph.get_node(node.id) if node.kind == NodeKind.FILE and node.file_path not in files else None
-        if own is not None and any((own.metadata or {}).get(key) != (node.metadata or {}).get(key) for key in keys):
-            put_notes(own, {key: (node.metadata or {}).get(key) for key in keys})
-    for node in moved.graph.iter_nodes():  # whether another method takes a method's place is said by any file
-        own = graph.get_node(node.id) if node.kind == NodeKind.METHOD else None
-        if own is not None and (own.metadata or {}).get(DISPATCHES) != (mark := (node.metadata or {}).get(DISPATCHES)):
-            own.metadata = {k: v for k, v in (own.metadata or {}).items() if k != DISPATCHES} | ({DISPATCHES: mark} if mark else {})
-    take_over_notes(graph, moved.graph)
-    symbols.merge(moved.symtab)
-
-
-def _ts_nodes(graph: KnowledgeGraph) -> list[Node]:
-    return [n for n in graph.iter_nodes() if n.kind != NodeKind.FOLDER and _in_ts(n)]
-
-
-def _in_ts(node: Node) -> bool:
-    """The files and symbols of the TS/JS. An endpoint and a request in it have an id of their own."""
-    return is_ts(node) and node.id.startswith(f"{node.file_path}:")
+def ts_alone(graph: KnowledgeGraph) -> OwnTypeScript:
+    """A view for the TS stages. No rows move in either direction."""
+    return OwnTypeScript(graph)

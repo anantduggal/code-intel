@@ -37,6 +37,7 @@ from pipeline.frameworks.route_match import ANY, Route, RouteTable, SegmentScore
 from pipeline.languages.http_clients import VERBS
 from pipeline.of_tests import FilesOfTests
 from pipeline.own_clients import Leads, OwnRequest, Way, own_requests
+from pipeline.ts_files import ts_mount
 
 logger = logging.getLogger(__name__)
 
@@ -130,7 +131,7 @@ def put_requests(graph: KnowledgeGraph, files: Collection[str] | None, requests:
     graph.remove_nodes({n.id for n in graph.iter_nodes() if n.kind == NodeKind.API_CALL and (files is None or n.file_path in files)})
     for request in requests:
         if files is None or request.file in files:
-            graph.add_node(_node(request, built_in="frontend/"))
+            graph.add_node(_node(request, built_in=ts_mount(graph)))
 
 
 def put_notes(node: Node, notes: Mapping[str, object]) -> None:

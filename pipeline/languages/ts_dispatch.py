@@ -15,6 +15,7 @@ from code_intel.dispatch import DISPATCHES
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge
 from pipeline.ts_file_walker import is_ts
+from pipeline.ts_files import note_prefix
 from pipeline.ts_parser import is_declared
 
 #: A method takes the place of another for sure. That no other can is not known, which a link of 1.0 would say: an object literal fits, too.
@@ -36,7 +37,9 @@ def link_given_bases(graph: KnowledgeGraph, given: Mapping[str, Iterable[tuple[s
     graph.remove_edges([e for e in extends if (e.metadata or {}).get("given")])
     written = {(e.source_id, e.target_id) for e in extends if not (e.metadata or {}).get("given")}
     bases: dict[str, set[str]] = defaultdict(set)
-    for function, index, base in (one for each in said.values() for one in each):
+    prefix = note_prefix(graph)
+    for function, index, stored in (one for each in said.values() for one in each):
+        base = stored.removeprefix(prefix)
         for cls in asked.get((function, index), ()):
             if cls != base and graph.get_node(base) is not None:
                 bases[cls].add(base)
@@ -63,7 +66,8 @@ def link_dispatch(graph: KnowledgeGraph) -> None:
     graph.remove_edges([e for e, metadata in links if not metadata.get("is_direct")])
     direct = [e for e, metadata in links if metadata.get("is_direct")]
     known = {(e.source_id, e.target_id) for e in direct}
-    bases, extended, certain = _Bases(), _Bases(), _Bases()
+    prefix = note_prefix(graph)
+    bases, extended, certain = _Bases(prefix), _Bases(prefix), _Bases(prefix)
     for e in direct:
         if not e.source_id.endswith(f":{NodeKind.METHOD}"):
             bases.add(e)
@@ -101,7 +105,8 @@ def link_dispatch(graph: KnowledgeGraph) -> None:
 class _Bases:
     """What classes are built on, one step each."""
 
-    def __init__(self) -> None:
+    def __init__(self, prefix: str) -> None:
+        self.prefix = prefix
         self.written: dict[str, list[tuple[str, list[str]]]] = defaultdict(
             list
         )  # class -> each base, and what that stands on in this place
@@ -114,7 +119,8 @@ class _Bases:
             self.given[link.source_id].append(link.target_id)
             self.is_open |= link.confidence <= MAY_RUN
         else:
-            self.written[link.source_id].append((link.target_id, about.get("on", [])))
+            on = [base.removeprefix(self.prefix) for base in about.get("on", ())]
+            self.written[link.source_id].append((link.target_id, on))
 
     def with_all(self, cls: str) -> Iterator[str]:
         """A class and all that it is built on, the nearest first. ``class Dog extends walks(Animal)`` stands on the class of ``walks`` and on Animal,

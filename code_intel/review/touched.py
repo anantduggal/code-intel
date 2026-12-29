@@ -59,8 +59,7 @@ from pipeline.languages.of_file import as_text_says, suffix
 from pipeline.parse_cache import with_parse_session
 from pipeline.scan import leads_out
 from pipeline.source import parse_python, read_source
-from pipeline.ts_parser import ASSIGNED_FUNCTION_AT, MEMBER_BODY
-from pipeline.workspace_graph import FRONTEND
+from pipeline.ts_parser import ASSIGNED_FUNCTION_AT, member_body
 
 _RUNS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.COMPONENT, NodeKind.HOOK})  # what has code, not fields
 
@@ -460,13 +459,7 @@ class _File:
         return head_of(self.root, self.written, field_name or n.name, *own_span(n, self.snap), members, point, fields=fields)
 
     def _member_body(self, n: Node) -> Node | None:
-        body_id = (n.metadata or {}).get(MEMBER_BODY)
-        if body_id is None:
-            return None
-        # The parser resolves suppliers in this file. Its metadata uses the TS stage's path, before the file is moved to its real path.
-        if body_id.startswith(f"{FRONTEND}/{n.file_path}:"):
-            body_id = body_id.removeprefix(f"{FRONTEND}/")
-        return self.nodes.get(body_id)
+        return self.nodes.get(body_id) if (body_id := member_body(n)) is not None else None
 
     def function_point(self, n: Node) -> tuple[int, int] | None:
         """The exact syntax point of a supplied function on this side of the diff."""

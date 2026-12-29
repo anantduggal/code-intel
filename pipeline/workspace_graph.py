@@ -122,6 +122,11 @@ class WorkspaceGraph:
             self.graph.add_edge(Edge(source_id=folder, target_id=child, type=EdgeType.CONTAINS))
 
 
+def movable_path(path: str) -> bool:
+    """Whether a path belongs to a repository mount. External names stay outside it."""
+    return bool(path) and not path.startswith("<")
+
+
 class _Move:
     """Graph paths and node ids of one repository, from its own layout to its mount."""
 
@@ -132,7 +137,7 @@ class _Move:
         self.dropped: set[str] = set()  # ids with no node at the mount (the TS root folder at the root mount)
 
     def path(self, path: str) -> str:
-        if not path or path.startswith("<"):
+        if not movable_path(path):
             return path
         if self.fold_frontend and (path == FRONTEND or path.startswith(FRONTEND + "/")):
             path = path[len(FRONTEND) + 1 :]

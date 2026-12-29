@@ -65,7 +65,7 @@ class Loads:
 
     def _add(self, path: str, load: Load) -> None:
         # without the folder that the TypeScript stages put before a path: a graph that is joined to another moves the paths
-        held = self.found.setdefault(path, {"file": _inside(path), "loads": []})["loads"]
+        held = self.found.setdefault(path, {"file": self.tr.relative(path), "loads": []})["loads"]
         assert isinstance(held, list)
         held.append(load)
 
@@ -148,13 +148,13 @@ class Loads:
             return  # the text of the files or their addresses; none of them runs
         wanted = requests.option(walker.m, options, "import")
         takes = requests.text(walker.m, wanted) if wanted is not None else WHOLE
-        app, places, without = self.tr.resolver.package_around(_inside(walker.m.path)), [], []
+        app, places, without = self.tr.resolver.package_around(self.tr.relative(walker.m.path)), [], []
         for text in texts:
             pattern = text.removeprefix("!")
             if pattern.startswith("/"):  # from the root of the project
                 pattern = f"{HERE}{posixpath.join(app, pattern.lstrip('/'))}"
             elif pattern.startswith("**"):
-                pattern = f"{HERE}{posixpath.join(posixpath.dirname(_inside(walker.m.path)), pattern)}"
+                pattern = f"{HERE}{posixpath.join(posixpath.dirname(self.tr.relative(walker.m.path)), pattern)}"
             found = self._places(walker.m.path, pattern, is_glob=True)
             if text.startswith("!"):
                 without += [place for place, _ in found]
@@ -190,7 +190,7 @@ class Loads:
     def _places(self, path: str, text: str, is_glob: bool = False) -> list[tuple[str, bool]]:
         """The globs that a path means, from the root of the repository, each with whether it says which files are meant. What stands before
         the first computed part has to say it: a start that the file itself has, too, as in ``./${name}`` beside it, says nothing."""
-        file = _inside(path)
+        file = self.tr.relative(path)
         write = str if is_glob else literal
         if text.startswith(HERE):
             whole = [text[1:]]
@@ -216,7 +216,7 @@ class Loads:
     def path(self, walker: _Walker, m: Module, node: SyntaxNode, steps: int, beyond: Beyond | None = None) -> str:
         """The path that an expression gives: ``path.join(__dirname, "plugins", name)``, ``new URL("./x.ts", import.meta.url).href``."""
         read = partial(self.tr.requests.text, m, steps=steps + 1, beyond=beyond or partial(self.path, walker))
-        file = _inside(m.path)
+        file = self.tr.relative(m.path)
         if node.type == "identifier" and self.tr.is_builtin(m, node):
             return {"__dirname": f"{HERE}{posixpath.dirname(file)}", "__filename": f"{HERE}{file}"}.get(_text(node), ANY)
         if node.type == "member_expression":
@@ -260,10 +260,6 @@ def _text(node: SyntaxNode | None) -> str:
 
 def _text_of(value: object) -> str | None:
     return value if isinstance(value, str) else None
-
-
-def _inside(path: str) -> str:
-    return path.removeprefix("frontend/")
 
 
 def _joined(parts: list[str]) -> str:

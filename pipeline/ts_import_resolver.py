@@ -15,7 +15,7 @@ from code_intel.graph import KnowledgeGraph, add_places
 from code_intel.models import Edge, Node
 from pipeline.languages import http_clients, ts_kept
 from pipeline.symbol_table import SymbolTable
-from pipeline.ts_files import frontend_files
+from pipeline.ts_files import frontend_files, ts_mount
 from pipeline.ts_import_liveness import _find_symbol_in_file, _Import, _Lead, _leads_to, _Specifier
 from pipeline.ts_modules import GUESSED, ModuleResolver
 from pipeline.ts_shown import DEFAULT, EVERYBODY
@@ -33,7 +33,8 @@ LOADED: dict[Path, ModuleResolver] = {}
 
 
 def module_resolver(graph: KnowledgeGraph, frontend_root: Path) -> ModuleResolver:
-    return ModuleResolver(frontend_root, [node.file_path.removeprefix("frontend/") for node in frontend_files(graph, None)])
+    mount = ts_mount(graph)
+    return ModuleResolver(frontend_root, [node.file_path.removeprefix(mount) for node in frontend_files(graph, None)])
 
 
 def resolve_ts_imports(
@@ -82,20 +83,20 @@ def _look_up(item: _Import, importing: str, modules: ModuleResolver) -> _Lead:
 _OF_SETTINGS, _FOLDERS = frozenset({"package", "places", "sources", "commonjsDefault"}), frozenset({"folders"})  # `ModuleResolver.of_settings`
 
 
-def _asks_otherwise(node: Node, modules: ModuleResolver, questions: Set[str]) -> bool:
+def _asks_otherwise(node: Node, modules: ModuleResolver, questions: Set[str], mount: str) -> bool:
     """Whether one of these questions that the file asked beside its imports has another answer now."""
-    asked, path = (node.metadata or {}).get(ASKED_OF_SETTINGS, ()), node.file_path.removeprefix("frontend/")
+    asked, path = (node.metadata or {}).get(ASKED_OF_SETTINGS, ()), node.file_path.removeprefix(mount)
     return any(modules.of_settings(question, text, path) != answer for question, text, answer in asked if question in questions)
 
 
-def _reads_otherwise(node: Node, modules: ModuleResolver) -> bool:
+def _reads_otherwise(node: Node, modules: ModuleResolver, mount: str) -> bool:
     """Whether an import of the file leads elsewhere than the graph says, another text of it means something else, or the file belongs to
     another package."""
-    notes, path = node.metadata or {}, node.file_path.removeprefix("frontend/")
+    notes, path = node.metadata or {}, node.file_path.removeprefix(mount)
     package = modules.package_around(path)
     if notes.get(INSIDE) != (path.removeprefix(f"{package}/") if package else None):
         return True
-    if _asks_otherwise(node, modules, _OF_SETTINGS):
+    if _asks_otherwise(node, modules, _OF_SETTINGS, mount):
         return True
     return any(_look_up(item, path, modules) != {key: item[key] for key in _LEAD if key in item} for item in notes.get("imports", []))
 
@@ -111,6 +112,7 @@ def _link_imports(
 ) -> None:
     # One file-level edge per destination. Named specifiers in subsequent
     # imports of the same module can still contribute new symbol edges.
+    mount = ts_mount(graph)
     seen: dict[str, Edge] = {}
     source = f"{node.file_path}:{Path(node.file_path).name}:File"
     looked_up: list[_Import] = []
@@ -119,12 +121,12 @@ def _link_imports(
         parsed.pop("leads_to", None)  # of the last time, where the file was not parsed since
         parsed.pop("outside", None)
         parsed.pop("named", None)
-        looked_up.append({**parsed, **_look_up(parsed, node.file_path.removeprefix("frontend/"), modules)})
+        looked_up.append({**parsed, **_look_up(parsed, node.file_path.removeprefix(mount), modules)})
     for item in looked_up:
         if "leads_to" not in item:
             continue
         path, how, *guess = item["leads_to"]
-        target = f"frontend/{path}"
+        target = mount + path
         confidence = GUESSED if guess else 0.95
         marks = {mark: True for mark in ("reexport", "deferred") if item.get(mark)}
         if guess:
@@ -202,6 +204,7 @@ def imports_that_move(graph: KnowledgeGraph, now: KnowledgeGraph, frontend_root:
     is opened: the graph keeps what a file imports, and where that led.
 
     And those for which only the folders near them are others: what they show to who imports them stays."""
+    mount = ts_mount(graph)
     modules = module_resolver(now, frontend_root)
-    moved = {node.file_path for node in frontend_files(graph, None) if _reads_otherwise(node, modules)}
-    return moved, {node.file_path for node in frontend_files(graph, None) if _asks_otherwise(node, modules, _FOLDERS)} - moved
+    moved = {node.file_path for node in frontend_files(graph, None) if _reads_otherwise(node, modules, mount)}
+    return moved, {node.file_path for node in frontend_files(graph, None) if _asks_otherwise(node, modules, _FOLDERS, mount)} - moved
