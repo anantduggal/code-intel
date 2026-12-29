@@ -27,13 +27,13 @@ from __future__ import annotations
 import re
 from bisect import bisect_right
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Container, Iterable, Iterator
 from contextlib import contextmanager
 from copy import copy
 from functools import cache
 from itertools import combinations, groupby, starmap, zip_longest
 from operator import itemgetter
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, TypeGuard, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, TypeGuard, TypeVar, overload
 
 from tree_sitter import Node
 
@@ -51,8 +51,11 @@ from pipeline.languages.rust import (
     Resolved,
     Use,
     _flatten_use,
+    _Name,
     _RepoState,
     borrows,
+    of_a_module,
+    of_a_type,
     said_twice,
 )
 from pipeline.languages.rust_blankets import Asked, Blankets, Bounds, all_of, any_of, by_std_itself
@@ -74,7 +77,9 @@ from pipeline.languages.rust_fields import (
 from pipeline.languages.rust_own_methods import STD, Own, OwnMethods
 from pipeline.languages.rust_tokens import A_NAME, unbound_names
 from pipeline.languages.rust_unplaced import MadeOn, UnplacedCall, calls_in_tokens, methods_they_may_mean, opening_of
+from pipeline.languages.rust_update import CHOICE, METHODS, TRAITS, Uses
 from pipeline.source import Places
+from pipeline.what_was_read import Answers, Entry, Watched
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -657,6 +662,7 @@ class _BodyType(NamedTuple):
     no_struct: bool  # it stands where only a variant is meant for certain
 
 
+_Named = TypeVar("_Named")
 _Unit = tuple[Any, dict[tuple[int, str], set[int]]]  # what is read in one go, a function mostly, and the names it met (`Resolver.met`)
 
 
@@ -680,17 +686,19 @@ class CallTracer:
         self.constants_blocks = {(self.file_of[id(item)], *item.holds) for held in st.fn_items.values() for item in held if item.kind in CONSTANTS and item.holds}
         self.function_impls = self._function_impls()
         self.blankets = Blankets(st, self._trait_named, self.trait_member)
-        self.in_scope_of: dict[tuple, set[int]] = {}  # a module, a function with items of its own, the `use`s in force -> the traits in scope
-        # a method, a type as it or its impl writes it, and who asks (its crate, its `cfg`s) -> that type, with the names that it met (`Resolver.kept`)
-        self.written: dict[tuple, tuple[Ty | None, dict]] = {}
+        self.in_scope_of: Answers[tuple, set[int]] = Answers(st.reads)  # a module, a function with items of its own, the `use`s in force -> the traits in scope
+        self.written: Answers[tuple, tuple[Ty | None, dict[_Name, set[int]]]] = Answers(st.reads)
         self.own_methods = OwnMethods(ctx.root, self._has_the_trait)
-        self.came_from: dict[tuple, list[_Home]] = {}  # a path and where it stands -> `_where_from`
+        self.came_from: Answers[tuple, list[_Home]] = Answers(st.reads)  # a path and where it stands -> `_where_from`
         self.all_deps = {name: package for crate in st.crates for name, package in crate.deps.items()}
         self.asked_of: dict[int, Asked] = {}  # a type of the workspace -> what is known of its traits
-        self.traits_outside, self.impls_outside = self._traits_of_types_outside(), self._impls_of_traits_outside()
+        self.trait_methods_of: dict[int, tuple[dict[str, list[tuple[int, Item]]], list[tuple[int, Item]]]] = {}
+        self.traits_outside = Watched(self._traits_of_types_outside(), st.reads, of_a_type)
+        self.impls_outside = self._impls_of_traits_outside()
         # the names by which a function can be handed on: its own, and those that a `use` gives it
         self.function_names = {item.name for item in st.items.values() if item.kind in ("fn", "method")} | {u.name for u in st.uses}
-        self.attribute_macros = self._names_of_attribute_macros()
+        assert st.update is not None
+        self.attribute_macros = st.update.attribute_macros
         # `const _: () = ..` has none: `_` is a type to be told, a pattern (Rust Reference, unnamed constant)
         self.constant_names = {item.name for item in st.items.values() if item.kind in CONSTANTS and item.name != "_"}
         renamed = [use for use in st.uses if use.path and use.name not in ("_", use.path[-1])]
@@ -733,6 +741,8 @@ class CallTracer:
         self.possible_types: set[tuple[str, str]] = set()  # (user, type) that is no more than possible
         self.body_types: dict[str, list[_BodyType]] = defaultdict(list)  # a macro -> the types that its rules' bodies name
         self.body_constants: dict[str, list[tuple[str, int]]] = defaultdict(list)  # a macro -> the paths in its rules' bodies that may name one
+        self.reads_of: dict[str, set[Entry]] = defaultdict(set)  # by file, and by macro for the names in its rules: what was looked up
+        self.macro_places: dict[str, set[Uses]] = defaultdict(set)  # by file: the macros that it uses, and where their names are looked up
         self.macro_users: dict[str, dict[tuple, Frame]] = defaultdict(dict)  # a macro -> one frame for each place that its names are looked up in
         self.macro_at = {(nid.rsplit(":", 2)[0], start): nid for nid, start in st.macro_defs}
 
@@ -741,14 +751,35 @@ class CallTracer:
         macro_files = {p for p, _b in self.macro_at} | {p for p, _b in self.st.item_macros} | (self.st.macro_attributes.keys() if self.attribute_macros else set())
         for path in sorted(macro_files - self.st.bodies.keys()):
             self.st.bodies[path] = []  # a file of macros only: its macro bodies are walked too
+        assert self.st.update is not None
+        self._read_files(self.st.bodies.keys() - self.st.update.as_before)
+        self.late = self.st.update.also_read(self.graph, self.macro_places)
+        self._read_files(self.late)
+        self._ask_as((None, "", ()))
+        self._link_body_types()
+        self._link_body_constants()
+        self.st.reads.now = set()
+
+    def publish(self) -> None:
+        for edge in self.seen.values():
+            self.graph.add_edge(edge)
+        self._link_type_uses()
+        self._link_handed_over()
+        self.stats["constant_uses"] = self.constants.publish()
+        self.stats["field_links"] = self.fields.publish()
+
+    def _read_files(self, paths: Container[str]) -> None:
+        """Follow the calls of these files, in the order of all."""
         for path, bodies in self.st.bodies.items():
             rf = self.st.files.get(path)
-            if rf is None or rf.module is None:
+            if rf is None or rf.module is None or path not in paths:
                 continue
             try:
                 src = rf.read()
             except OSError:
                 continue
+            self.macro_places[path] = set()
+            self.st.reads.now = self.reads_of[path]
             spans: dict[tuple[int, int], str] = {}
             for node_id, a, b in bodies:
                 spans.setdefault((a, b), node_id)
@@ -764,13 +795,7 @@ class CallTracer:
             for use in self.st.macro_attributes.get(path, ()):
                 if use.path.rsplit("::", 1)[-1] in self.attribute_macros:
                     self._attribute_edge(use)
-        self._ask_as((None, "", ()))
-        self._link_body_types()
-        self._link_body_constants()
-        self._link_type_uses()
-        self._link_handed_over()
-        self.stats["constant_uses"] = self.constants.publish()
-        self.stats["field_links"] = self.fields.publish()
+        self.st.reads.now = set()
 
     def _under_other_cfgs(self, units: list[_Unit], src: bytes, spans) -> None:
         """Read each function again that uses a name which is something else under another `cfg` (`Resolver`): its calls lead there, too."""
@@ -1396,16 +1421,20 @@ class CallTracer:
         if target is not None and target.node_id:
             by_place = (frame.caller, frame.passed, *map(id, frame.uses)) if frame.uses or frame.scope.locals else ()
             self.macro_users[target.node_id].setdefault((id(frame.module), *by_place), frame.as_here())
+            self.macro_places[self.path].add((target.node_id, self._place_of_names(frame)))
             in_a_body, self.ref_only = self.ref_only, self.ref_only and not target.is_macro  # a macro whose rule calls one is its user
             self.edge(frame.caller, target, self.tier(frame, target), line, {"macro": True}, at)
             self.ref_only = in_a_body
 
-    def _names_of_attribute_macros(self) -> set[str]:
-        """The names by which an attribute or a derive can mean a macro of the workspace: its own, and those that a `use` gives it."""
-        names = {name[:-1] for module in self.st.modules.values() for name in module.items if name.endswith("#")}
-        while more := {use.name for use in self.st.uses if use.path and use.path[-1] in names} - names if names else set():
-            names |= more
-        return names
+    def _place_of_names(self, frame: Frame) -> str:
+        """What the names in a macro's rules are looked up in there, the same in each build: the module; the function, where it has names of its own; the macro."""
+        in_a_macro = frame.caller in self.st.items and self.st.items[frame.caller].kind == "macro"
+        if in_a_macro or not (frame.uses or frame.scope.locals):
+            return frame.caller if in_a_macro else f"{frame.module.file} {frame.module.qual}"
+        # Keep the block boundaries used by _by_uses. Inside one block a named import wins over a glob,
+        # but a glob in an inner block wins over either kind of import in the surrounding one.
+        imports = [[(u.name, u.path, u.glob, u.gates) for u in block] for block in self._blocks_of(frame.uses)]
+        return f"{frame.caller} {frame.passed} {imports} {[*frame.scope.locals]}"
 
     def _attribute_edge(self, use: MacroAttribute) -> None:
         """`#[traced]` and `#[derive(Show)]`: the item that they stand on uses the macro, of an `impl` its type."""
@@ -1413,6 +1442,7 @@ class CallTracer:
         target = _macro_of(self.res.resolve(use.module, ("", *segs) if use.path.startswith("::") else segs, macro="#"))
         if target is None:
             return
+        self.st.reads.now.add((of_a_module(target.module.real), target.name))  # edge() also looks up the function's cfg twins
         user = use.on if isinstance(use.on, str) else None
         if user is None:
             of = self.res.resolve(use.module, use.on, ns="type") if use.on else None
@@ -1706,9 +1736,17 @@ class CallTracer:
                     for target, sure in self._each_of(self._constant_at(name, frame)):
                         self.constants.add(frame.caller, target, place, sure=sure and at is not None)
 
+    def _anew(self, by_macro: dict[str, list[_Named]]) -> Iterator[tuple[str, list[_Named]]]:
+        """The macros whose names are looked up in this update, each with what is noted for it."""
+        assert self.st.update is not None
+        for macro, names in by_macro.items():
+            if self.st.update.is_anew(macro):
+                self.st.reads.now = self.reads_of[macro]
+                yield macro, names
+
     def _link_body_constants(self) -> None:
         """The constants in macros' bodies, looked up where the types are (`_link_body_types`)."""
-        for macro, names in self.body_constants.items():
+        for macro, names in self._anew(self.body_constants):
             own, users = self.push(macro, 0, None), self._users_of(macro)
 
             def link(macro=macro, names=names, own=own, users=users) -> None:
@@ -1773,7 +1811,7 @@ class CallTracer:
     def _link_body_types(self) -> None:
         """The types in macros' bodies. rustc looks such a name up where the macro is used, and `$crate::..` from the root of the macro's own
         crate. A macro that nobody here calls may build the type that its own module knows by that name."""
-        for macro, names in self.body_types.items():
+        for macro, names in self._anew(self.body_types):
             own, users = self.push(macro, 0, None), self._users_of(macro)
 
             def link(macro=macro, names=names, own=own, users=users) -> None:
@@ -2000,21 +2038,28 @@ class CallTracer:
         self.hint_from_signature(node, found[0], recv, cache)
         return out
 
+    def _extensions(self) -> dict[str, list[tuple]]:
+        """The traits of the project that declare a method of each name, but for names that a type of the project has itself."""
+        found = defaultdict(list)
+        own = {it.name for it in self.st.items.values() if it.kind == "method" and it.trait is None and it.owner_item is not None
+               and it.owner_item.kind != "trait"}
+        for trait in self.st.items.values():
+            for method, members in trait.members.items() if trait.kind == "trait" else ():
+                if method not in own and members:
+                    found[method].append((trait, members[0]))
+        return found
+
     def _extension_method(self, call, name: str, frame: Frame):
         """The method of a project's trait that a call may be where nobody can say what type its receiver has (`parts.extract()` with parts of
         another crate): Rust looks for a trait's method in the traits that are in scope. Of those, exactly one has a method of that name with as
         many arguments; it is implemented for a type of another crate or for a type parameter; and no type of the project has such a method
         of its own. Counted against rust-analyzer in axum and itertools, that is the method meant."""
         if self.extensions is None:
-            self.extensions = defaultdict(list)
-            own = {it.name for it in self.st.items.values() if it.kind == "method" and it.trait is None and it.owner_item is not None
-                   and it.owner_item.kind != "trait"}
-            for trait in self.st.items.values():
-                for method, members in trait.members.items() if trait.kind == "trait" else ():
-                    if method not in own and members:
-                        self.extensions[method].append((trait, members[0]))
+            with self.st.reads.apart():  # of all types: whoever asks notes the name that they ask for
+                self.extensions = self._extensions()
         args = call.child_by_field_name("arguments")
         count = sum(not c.is_extra for c in args.named_children) if args is not None else 0
+        self.st.reads.now.add((METHODS, name))
         found = [(trait, member) for trait, member in self.extensions.get(name, ()) if len(member.params) == count and self._visible_trait(trait, frame)]
         return found[0][1] if len(found) == 1 and found[0][0].for_outside else None
 
@@ -2157,7 +2202,16 @@ class CallTracer:
         """The type that a method or the head of its impl writes: n impls of one trait are asked again by each of n calls."""
         crate, *under = self.asker
         key = id(method), text, self_ty is None, id(crate), *under
-        return self.res.kept(self.written, key, lambda: self.ty_text(text, Scope(method.module, method.generics, self_ty() if self_ty is not None else None)))
+
+        def note_choices() -> None:
+            # Keep this key stable across builds so callers that share the lookup are updated together.
+            stable = method.node_id, text, self_ty is None, crate.root if crate is not None else None, *under
+            self.st.reads.now.add((CHOICE, repr(stable)))
+
+        return self.res.kept(
+            self.written, key, lambda: self.ty_text(text, Scope(method.module, method.generics, self_ty() if self_ty is not None else None)),
+            note_choices,
+        )
 
     def _is_the_trait_s(self, method: Item, i: int, given: int) -> bool:
         """Whether a method takes there what its impl gives the trait as an argument: the `X` of `impl From<X>`."""
@@ -2227,7 +2281,6 @@ class CallTracer:
                 known.confidence, known.metadata = confidence, meta
                 continue
             self.seen[key] = Edge(source_id=caller, target_id=target.node_id, type=EdgeType.CALLS, confidence=confidence, metadata=meta)
-            self.graph.add_edge(self.seen[key])
 
     # -- names and paths ---------------------------------------------------------------------------------------------
     def value(self, name: str, frame: Frame):
@@ -2253,10 +2306,14 @@ class CallTracer:
     def via_uses(self, name: str, frame: Frame, ns: str) -> tuple | None:
         return self._by_uses((name,), frame.uses, frame.module, ns)
 
+    @staticmethod
+    def _blocks_of(uses: list[Use]) -> Iterator[list[Use]]:
+        return (list(group) for _, group in groupby(uses, key=lambda use: use.block))
+
     def _by_uses(self, segs, uses: list[Use], module: Module, ns: str, macro: str = "") -> tuple | None:
         """What the `use`s in force in a function say of a path: those of the innermost block first, and all of them before the module's own
         names (Rust Reference, scopes of names)."""
-        blocks = (self.res.by_uses(list(group), tuple(segs), module, ns, macro) for _block, group in groupby(uses, key=lambda use: use.block))
+        blocks = (self.res.by_uses(group, tuple(segs), module, ns, macro) for group in self._blocks_of(uses))
         return next((found for found in blocks if found is not None), None)
 
     def segments(self, node, src: bytes) -> tuple[list[str], Node | None]:
@@ -2833,6 +2890,7 @@ class CallTracer:
     def _asked(self, ty: Ty) -> Asked | None:
         """What is known of the traits that a type has; None for one that no name stands for."""
         if ty.kind == "item" and ty.item is not None:
+            self.st.reads.now.add(of_a_type(ty.item.name))
             if id(ty.item) not in self.asked_of:
                 self.asked_of[id(ty.item)] = self._asked_of(ty.item)
             return self.asked_of[id(ty.item)]
@@ -2880,7 +2938,8 @@ class CallTracer:
     def _traits_in_scope(self, frame: Frame) -> set[int]:
         """The traits of the workspace whose methods can be called where a frame stands."""
         key = id(frame.module), (frame.caller, frame.passed) if frame.scope.locals else "", *map(id, frame.uses)
-        if key not in self.in_scope_of:
+
+        def work() -> set[int]:
             here = [frame.module] if frame.module.within is None else [frame.module, frame.module.real]
             found = {id(i) for held in frame.scope.locals.values() for i in held if i.kind == "trait"}
             modules, seen = [*here], set[int]()
@@ -2890,18 +2949,21 @@ class CallTracer:
                     module = modules.pop()
                     if id(module) not in seen:
                         seen.add(id(module))
+                        self.st.reads.now.add((of_a_module(module.real), TRAITS))
                         found |= {id(item) for items in module.items.values() for item in items if item.kind == "trait"}
                         uses += [use for use in module.uses if module in here or use.visible_from(frame.module)]
                     continue
                 use = uses.pop()
-                for target in use.targets or [self.res.resolve(use.module, use.path, ns="type")]:
+                for target in self.res.targets_of(use) or [self.res.resolve(use.module, use.path, ns="type")]:
                     if target is not None and target[0] == "module" and use.glob:
                         modules.append(target[1])
                     elif target is not None and target[0] == "item" and target[1].kind == "trait" and not use.glob:
                         found.add(id(target[1]))
-            self.in_scope_of[key] = found
+            return found
+
+        in_scope = self.in_scope_of.of(key, work)
         own = _trait_of(frame.item)
-        return self.in_scope_of[key] | {id(own)} if own is not None else self.in_scope_of[key]
+        return in_scope | {id(own)} if own is not None else in_scope
 
     def _visible_trait(self, trait, frame: Frame) -> bool:
         """Whether a trait's methods can be called here: by its name, by a glob, or by a `use` under any name, `_` too."""
@@ -2910,7 +2972,7 @@ class CallTracer:
             return True
         for use in self._uses_in_force(frame.module, frame.uses):
             if not use.glob:  # its path can end in another name, too: `pub use B as C` elsewhere
-                targets = use.targets or [self.res.resolve(use.module, use.path, ns="type")]
+                targets = self.res.targets_of(use) or [self.res.resolve(use.module, use.path, ns="type")]
                 if any(target and target[0] == "item" and target[1] is trait for target in targets):
                     return True
         return False
@@ -2918,16 +2980,18 @@ class CallTracer:
     def _uses_in_force(self, here: Module, within: Iterable[Use] = ()) -> Iterator[Use]:
         """The `use`s that hold in a module, ``within`` a function first, with those that a glob brings in from another module of the project
         (`use prelude::*`)."""
+        self.st.reads.now.add((of_a_module(here.real), TRAITS))
         todo, seen = [*within, *here.uses], set[int]()
         while todo:
             use = todo.pop()
-            targets = (use.targets or [self.res.resolve(use.module, use.path, ns="type")]) if use.glob else []
+            targets = (self.res.targets_of(use) or [self.res.resolve(use.module, use.path, ns="type")]) if use.glob else []
             led = [target[1] for target in targets if target is not None and target[0] == "module"]
             if not led:
                 yield use
             for module in led:
                 if id(module) not in seen:
                     seen.add(id(module))
+                    self.st.reads.now.add((of_a_module(module.real), TRAITS))
                     todo += [u for u in module.uses if u.visible_from(here)]
 
     def _in_scope(self, method: Item, frame: Frame) -> bool:
@@ -3100,10 +3164,12 @@ class CallTracer:
         """Where a type comes from that a path in a module names: its path in another crate; else no path, and the globs of other crates that can bring it,
         there where the `use`s of the project lead to, `use crate::prelude::Sock` into that prelude. A `use` that names it comes before any glob."""
         key = path, id(here), *map(id, within)
-        if key not in self.came_from:
+
+        def work() -> list[_Home]:
             with self.res.aside():
-                self.came_from[key] = self._follow_uses(path, here, within, frozenset(), is_named=False)
-        return self.came_from[key]
+                return self._follow_uses(path, here, within, frozenset(), is_named=False)
+
+        return self.came_from.of(key, work)
 
     def _follow_uses(self, path: tuple[str, ...], here: Module, within: Iterable[Use], met: frozenset, *, is_named: bool) -> list[_Home]:
         if (path, id(here)) in met:
@@ -3199,14 +3265,37 @@ class CallTracer:
             behind = found._replace(likely=True) if found is not None else None
         return behind or by_a_bound
 
-    def _methods_named(self, ty: Ty, it, name: str, frame: Frame | None, *, by_path: bool = False) -> tuple[list[_Offer], list[_Offer]]:
+    def _traits_with_method(self, item: Item, name: str) -> Iterator[Item]:
+        traits = item.traits
+        if not traits:
+            return
+        self.st.reads.now.add((METHODS, name))  # a trait that does not have this method can gain it
+        key = id(item)
+        if key not in self.trait_methods_of:
+            by_name: dict[str, list[tuple[int, Item]]] = defaultdict(list)
+            inherited = []
+            with self.st.reads.apart():  # building the index is not a lookup by the caller
+                for order, trait in enumerate(traits):
+                    if trait.supertraits:
+                        inherited.append((order, trait))
+                    else:
+                        for member in trait.members:
+                            by_name[member].append((order, trait))
+            self.trait_methods_of[key] = by_name, inherited
+        by_name, inherited = self.trait_methods_of[key]
+        direct = by_name.get(name, [])
+        # A supertrait path can change under cfg. Keep resolving it alongside the direct methods in the original order.
+        for _, trait in sorted([*direct, *inherited], key=itemgetter(0)) if inherited else direct:
+            yield trait
+
+    def _methods_named(self, ty: Ty, it: Item, name: str, frame: Frame | None, *, by_path: bool = False) -> tuple[list[_Offer], list[_Offer]]:
         """The methods of this name that a type has: its own, from the impls whose arguments fit, and those of its traits, in an impl or as
         the trait writes them. Where there are several, those of traits in scope alone. ``by_path``: `Boxed::mark` is none that is for `&Boxed`."""
         written = [m for m in it.members.get(name, ()) if m.kind in _CALLABLE]
         own = [m for m in written if m.trait is None]
         offers = [_Offer(m, borrows(m.self_text)) for m in written if m.trait is not None]
         in_an_impl = {(id(m.impl_trait), borrows(m.self_text)) for m in written if m.impl_trait is not None}
-        for trait in it.traits:
+        for trait in self._traits_with_method(it, name):
             member = self.trait_member(trait, name)
             if member is None:
                 continue
@@ -4709,8 +4798,30 @@ def _transcribe_dollar(body: bytes, i: int, stack: list[bool]) -> tuple[bytes, i
 
 
 def trace_calls(plugin, graph, st, ctx) -> dict[str, int]:
-    tracer = CallTracer(plugin, graph, st, ctx)
-    tracer.run()
+    # These groups affect the order of calls alone. An unchanged peer still keeps its imports.
+    st.update.include_callers({})
+    # Discovering a new caller or a macro that uses a conditional type can bring in an
+    # earlier caller. Finish the group in file order before publishing any of its edges.
+    while True:
+        tracer = CallTracer(plugin, graph, st, ctx)
+        try:
+            tracer.run()
+        finally:
+            # The lookup helpers reference this tracer. Publication uses only the facts already found.
+            tracer.asked_of.clear()
+            del tracer.blankets, tracer.own_methods
+        if not st.update.include_callers(tracer.reads_of) and not any(
+            kind == CHOICE for path in tracer.late for kind, _ in tracer.reads_of[path]
+        ):
+            break
+    tracer.publish()
+    if st.update is not None:
+        st.update.take_over(graph)
+        for name, call in st.update.unplaced():
+            tracer.unplaced[name].add(call)
+        st.update.keep(graph, tracer.unplaced, {*tracer.body_types, *tracer.body_constants}, tracer.macro_places, st.fn_macros, tracer.reads_of, st)
+        if st.update.as_before:
+            ctx.log(f"Rust calls: {len(st.files) - len(st.update.as_before)} of {len(st.files)} files read, the links of the others taken over")
     for caller, targets in tracer.refs.items():  # pipeline/dead_code.py counts each as a caller (decision 0060)
         node = graph.get_node(caller)
         if node is not None:

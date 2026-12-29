@@ -11,7 +11,7 @@ import pytest
 
 from code_intel.constants import EdgeType
 from code_intel.graph import KnowledgeGraph
-from code_intel.tests.differential import Repo, build, stored_db_diff
+from code_intel.tests.differential import Repo, build, load, stored_db_diff
 from code_intel.tests.graph_fixture import build_graph, write_repo
 
 pytest.importorskip("tree_sitter_rust")
@@ -157,6 +157,56 @@ def test_an_update_equals_a_whole_build(tmp_path: Path) -> None:
         fresh = tmp_path / f"fresh{step}" / "graph.db"
         build(repo.path, fresh, incremental=False)
         assert not stored_db_diff(db, fresh), step
+
+
+def test_an_update_finds_new_macro_names_through_reexports(tmp_path: Path) -> None:
+    repo = Repo(tmp_path / "repo")
+    files = {
+        **FILES,
+        "one/src/lib.rs": ONE + "pub use macros::Look as Alias;\n",
+        "app/src/lib.rs": FILES["app/src/lib.rs"] + "pub mod later;\n",
+        "app/src/later.rs": "use one::Alias;\n#[derive(Alias)]\npub struct Local;\n#[derive(macros::Look)]\npub struct Direct;\n",
+    }
+    for path, text in files.items():
+        repo.write(path, text)
+    repo.commit("the workspace does not yet export Look")
+    updated, fresh = tmp_path / "updated/graph.db", tmp_path / "fresh/graph.db"
+    build(repo.path, updated, incremental=False)
+    assert "app/src/later.rs" not in _users(load(updated))
+
+    repo.write("macros/src/lib.rs", MACROS.replace("derive(Show", "derive(Look"))
+    repo.commit("rename the derive without editing any user")
+    output = build(repo.path, updated, incremental=True)
+    assert "files read, the links of the others taken over" in output
+    assert set(_users(load(updated))["app/src/later.rs"]) == {("Local", "derive_show", 2), ("Direct", "derive_show", 4)}
+    build(repo.path, fresh, incremental=False)
+    assert not stored_db_diff(updated, fresh)
+
+
+def test_an_update_retraces_a_derive_whose_function_gains_a_cfg_twin(tmp_path: Path) -> None:
+    repo = Repo(tmp_path / "repo")
+    macros = MACROS.replace("#[proc_macro_derive(Show", "#[cfg(not(test))]\n#[proc_macro_derive(Show")
+    files = {
+        **FILES,
+        "macros/src/lib.rs": macros,
+        "app/src/lib.rs": "pub mod model;\n",
+        "app/src/model.rs": "#[derive(two::Show)]\npub struct Model;\n",
+    }
+    for path, text in files.items():
+        repo.write(path, text)
+    repo.commit("one function implements the derive")
+    updated, fresh = tmp_path / "updated/graph.db", tmp_path / "fresh/graph.db"
+    build(repo.path, updated, incremental=False)
+    assert _users(load(updated))["app/src/model.rs"] == [("Model", "derive_show", 1)]
+
+    repo.write("macros/src/lib.rs", macros + "\n#[cfg(test)]\nfn derive_show() {}\n")
+    repo.commit("add a function of the same name under a different cfg")
+    output = build(repo.path, updated, incremental=True)
+    assert "files read, the links of the others taken over" in output
+    before = load(updated)
+    assert set(_users(before)["app/src/model.rs"]) == {("Model", "derive_show", 1), ("Model", "derive_show#2", 1)}
+    build(repo.path, fresh, incremental=False)
+    assert not stored_db_diff(updated, fresh)
 
 
 @pytest.mark.skipif(shutil.which("cargo") is None, reason="needs cargo")

@@ -72,14 +72,14 @@ def without(source: bytes, blanks: Iterable[Blank]) -> bytes:
 
 
 class Unfolder:
-    def __init__(self, parse: Parse, trees: Mapping[str, Tree]) -> None:
+    def __init__(self, parse: Parse, definitions: Mapping[str, Iterable[tuple]]) -> None:
+        """``definitions``: by file, what `definitions_in` gives."""
         self.parse = parse
         self.own: dict[str, list[tuple[str, _Definition]]] = defaultdict(list)  # the macros of the project, by name, with the file of each
         self._path = ""
-        for path, tree in trees.items():
-            for container in _containers(tree.root_node):
-                for definition in (c for c in container.named_children if c.type == "macro_definition"):
-                    self.own[_text(definition.child_by_field_name("name"))].append((path, _definition(definition)))
+        for path, each in definitions.items():
+            for name, drops, gates in each:
+                self.own[name].append((path, _Definition(drops, gates)))
 
     def unfold(self, path: str, source: bytes, tree: Tree) -> tuple[bytes, Tree, list[Blank], list[InCall]]:
         """The text and tree of a file with the items of its macro calls in sight, what was taken out, and which items a macro gets."""
@@ -146,6 +146,12 @@ class Unfolder:
                     return None
             return last if holds else b""
         return None
+
+
+def definitions_in(root: Node) -> list[tuple[str, bool, tuple[str, ...]]]:
+    """Of each macro that a file writes outside of functions: its name, and what it does with the items that it gets (`_Definition`)."""
+    written = [each for container in _containers(root) for each in container.named_children if each.type == "macro_definition"]
+    return [(_text(macro.child_by_field_name("name")), does.drops, does.gates) for macro in written for does in (_definition(macro),)]
 
 
 def _containers(root: Node) -> Iterator[Node]:

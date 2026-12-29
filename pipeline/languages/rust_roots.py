@@ -36,6 +36,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -52,12 +53,9 @@ if TYPE_CHECKING:
 
 _ENTRY = {"bin": "binary", "example": "example", "build": "build script", "test": "test", "bench": "bench"}
 _FOREIGN_ATTR = re.compile(r"(?:unsafe\s*\(\s*)?(no_mangle|export_name)\b")  # attribute text without `#[`
-_ATTR_START = re.compile(rb"#!?\s*\[")
 _WORD = re.compile(r"[A-Za-z_]\w*")
 _TYPE_PATH = re.compile(r"(?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*")
 _TYPE_KINDS = ("struct", "union", "enum", "trait", "alias")
-# `name = path`, `name = "path"`: the value of an attribute argument that may name a function
-_ATTR_PATH = re.compile(rb'=\s*"?(' + _TYPE_PATH.pattern.encode() + rb')"?')
 
 
 def _attribute_names(st: _RepoState) -> dict[str, dict[tuple[str | None, str], str]]:
@@ -65,11 +63,10 @@ def _attribute_names(st: _RepoState) -> dict[str, dict[tuple[str | None, str], s
     out: dict[str, dict[tuple[str | None, str], str]] = {}
     for path in sorted(st.files):
         rf = st.files[path]
-        src = _read(rf.abs_path) if rf.module is not None else None
-        if rf.module is None or src is None:
+        if rf.module is None:
             continue
         names = out.setdefault(rf.module.crate.root, {})
-        for key, line in _named_paths(src):
+        for key, line in st.heads[path].paths:
             names.setdefault(key, f"{rf.rel}:{line}")
     return out
 
@@ -79,35 +76,6 @@ def _read(path: Path) -> bytes | None:
         return read_source(path)
     except OSError:
         return None
-
-
-def _named_paths(src: bytes):
-    """((qualifier or None, name), line) for each `name = path` / `name = "path"` argument of each attribute."""
-    for m in _ATTR_START.finditer(src):
-        body = src[m.end() : _attribute_end(src, m.end() - 1)]
-        if b"=" not in body:
-            continue
-        line = src.count(b"\n", 0, m.start()) + 1
-        for pm in _ATTR_PATH.finditer(body):
-            segs = [x.strip() for x in pm.group(1).decode(errors="replace").split("::")]
-            if segs[-1] not in ("true", "false"):
-                yield (segs[-2] if len(segs) > 1 else None, segs[-1]), line
-
-
-def _attribute_end(src: bytes, open_bracket: int) -> int:
-    """The offset of the `]` that closes the attribute's `[` (string contents are not scanned for brackets)."""
-    depth, j = 0, open_bracket
-    while j < len(src):
-        c = src[j : j + 1]
-        if c == b'"':
-            k = src.find(b'"', j + 1)
-            j = k if k > 0 else len(src)
-        else:
-            depth += {b"[": 1, b"]": -1}.get(c, 0)
-            if depth == 0 and c == b"]":
-                return j
-        j += 1
-    return j
 
 
 def _modules(st: _RepoState) -> list[Module]:
@@ -126,7 +94,8 @@ class _PublicReach:
     """What a library crate exposes, at rustc's "reachable" level (see `public_reach`)."""
 
     def __init__(self, st: _RepoState, graph) -> None:
-        self.st, self.graph = st, graph
+        assert st.resolver is not None
+        self.st, self.graph, self.targets_of = st, graph, st.resolver.targets_of
         self.modules = _modules(st)
         self.types = self._lib_types()
         self.reach = {id(m) for m in self.modules if m.crate.kind == "lib" and m.parent is None}
@@ -153,7 +122,7 @@ class _PublicReach:
         added = False
         for m in self.modules:
             for use in m.uses if id(m) in self.reach else ():
-                for target in use.targets if use.public else ():
+                for target in self.targets_of(use) if use.public else ():
                     added |= self._reach_target(target)
         return added
 
@@ -213,7 +182,7 @@ class _PublicReach:
             module = owner
         # Each cfg branch may bind the same local name to a different type. Keep all resolved imports.
         for use in module.uses:
-            for target in use.targets if use.name == name else ():
+            for target in self.targets_of(use) if use.name == name else ():
                 if target[0] == "item" and target[1].kind in _TYPE_KINDS:
                     yield target[1]
 
@@ -350,8 +319,9 @@ def mark_roots(graph, st: _RepoState, root: Path) -> Counter:
     """Write ``dead_code_root`` on the Rust functions and methods that are roots, and let functions and methods into
     dead code. Returns counts by reason category."""
     macros = AttributeMacros(st, graph, root)
+    reach = partial(_public_reach, st, graph)
     roots = _Roots(
-        exposed=_public_reach(st, graph),
+        exposed=reach() if st.update is None else st.update.public_reach(graph, st, reach),
         attr_names=_attribute_names(st),
         implemented={e.target_id for e in graph.get_edges(edge_type=EdgeType.IMPLEMENTS)},
         trait_impl={method_id: "::".join(trait_path) for method_id, _m, _s, _p, trait_path in st.impl_links if trait_path},
