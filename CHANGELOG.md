@@ -514,6 +514,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- JavaScript and TypeScript callers, impact, trace, and test selection follow CommonJS exports to their implementations, including classes, object methods, and re-exports.
 - JavaScript callers and impact find functions installed on object and prototype members, including CommonJS exports.
 - C and C++ builds spend less time checking macro names in projects with many headers.
 - Building a C or C++ project with many macros in its headers no longer rebuilds a search pattern for every macro body.
