@@ -12,8 +12,10 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
+from code_intel.graph_diff import load_graph
 from code_intel.tests.graph_fixture import write_repo
 from code_intel.tests.hermetic_git import GIT_SETTINGS
+from pipeline.languages import cfamily_roots
 
 FILES = {
     "Makefile": "all:\n\tcc -o server app/*.c\n",
@@ -151,8 +153,6 @@ def built(tmp_path_factory):
 @pytest.fixture(scope="module")
 def nodes(built) -> dict[str, dict]:
     """The C symbols' metadata, by `path:symbol` (a macro's symbol ends in `!`)."""
-    from code_intel.graph_diff import load_graph
-
     out: dict[str, dict] = {}
     for n in load_graph(built[1].parent).iter_nodes():
         if (n.metadata or {}).get("language") == "c":
@@ -274,3 +274,96 @@ def test_what_other_files_offer_under_a_name_is_not_judged_for_each_user(tmp_pat
         return sum("define" in node for node in judged)
 
     assert judgements(users=1) == judgements(users=6) > 0
+
+
+def test_macro_syntax_shared_but_static_targets_local(tmp_path, monkeypatch) -> None:
+    header = """
+#define JOIN(a,b) a##b()
+#define OUTER(x) (JOIN(old_,x), "x", SELF())
+#define SELF() SELF()
+"""
+    source = """
+#include "use.h"
+static void old_a(void) {}
+static void old_b(void) {}
+static void new_a(void) {}
+static void new_b(void) {}
+static void x(void) {}
+void run_FILE(void) { OUTER(a); OUTER(b); }
+"""
+    files = {f"{name}.c": source.replace("FILE", name) for name in ("left", "right")}
+    repo = write_repo(tmp_path / "repo", files | {"use.h": header, "Makefile": "all:\n\tcc -shared *.c\n"})
+    db = tmp_path / "out" / "graph.db"
+    reads: list[str] = []
+    original = cfamily_roots._definition
+
+    def count(macro):
+        reads.append(macro.id)
+        return original(macro)
+
+    monkeypatch.setattr(cfamily_roots, "_definition", count)
+    ids = []
+    for i, prefix in enumerate(("old_", "new_", "old_")):
+        (repo / "use.h").write_text(header.replace("old_", prefix))
+        subprocess.run(["git", "add", "use.h"], cwd=repo, check=True)
+        _commit(repo)
+        reads.clear()
+        args = ["build", "--repo", str(repo), "--db", str(db)]
+        result = CliRunner().invoke(cli, args + (["--incremental"] if i else []))
+        assert result.exit_code == 0, result.output
+        graph = load_graph(db.parent)
+        nodes = list(graph.iter_nodes())
+        ids.append(next(n.id for n in nodes if n.name == "OUTER"))
+        for path in files:
+            local = {n.name: n for n in nodes if n.file_path == path}
+            user = local[f"run_{path[:-2]}"]
+            assert user.metadata is not None
+            assert set(user.metadata["dead_code_refs"]) == {local[prefix + letter].id for letter in "ab"}
+        assert len(reads) == len(set(reads)) == 3
+    assert len(set(ids)) == 1
+
+
+def test_only_known_body_names_are_sorted_and_plain_uses_are_local(tmp_path, monkeypatch) -> None:
+    from pipeline import syntax_search
+
+    source = """
+static void local(void) {}
+static void handler(void) {}
+void (*keep)(void) = handler;
+void run_FILE(int unknown) { local(); if (unknown) local(); }
+"""
+    files = {f"{name}.c": source.replace("FILE", name) for name in ("left", "right")}
+    repo = write_repo(tmp_path / "repo", files | {"Makefile": "all:\n\tcc -shared *.c\n"})
+    _commit(repo)
+    db = tmp_path / "out" / "graph.db"
+    ordered: list[bytes] = []
+    calls: list[str] = []
+    walk = cfamily_roots.Collector._identifiers
+    resolve = cfamily_roots._Uses.at
+
+    def count(self, f, ident, parent=None):
+        if f.source[ident.start_byte : ident.end_byte] == b"local" and parent is None:
+            calls.append(f.path)
+        return resolve(self, f, ident, parent)
+
+    def trace(self, f):
+        def start(node):
+            ordered.append(f.source[node.start_byte : node.end_byte])
+            return node.start_byte
+
+        with monkeypatch.context() as patch:
+            patch.setattr(syntax_search, "_START", start)
+            walk(self, f)
+
+    monkeypatch.setattr(cfamily_roots.Collector, "_identifiers", trace)
+    monkeypatch.setattr(cfamily_roots._Uses, "at", count)
+    result = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)])
+    assert result.exit_code == 0, result.output
+    nodes = list(load_graph(db.parent).iter_nodes())
+    for path in files:
+        local = {n.name: n for n in nodes if n.file_path == path}
+        user = local[f"run_{path[:-2]}"]
+        assert user.metadata and user.metadata["dead_code_refs"] == [local["local"].id]
+        handler = local["handler"].metadata
+        assert handler and handler["dead_code_root"].startswith("alive_reference:")
+    assert (sorted(calls), ordered) == (sorted(files), [b"local"] * 4)
