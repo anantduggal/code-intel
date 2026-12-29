@@ -2216,6 +2216,7 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- Review and update tests reuse the same starting project across cases. Each test edits its own copy. Repeated checks that caught the same mistakes have been removed.
 - Builds and updates do less work when checking for unused code, especially in projects with large settings files
   or file patterns that cover many folders.
 - After an edit to a NestJS service, incremental builds can reuse the routes and framework entry points of unchanged files.
