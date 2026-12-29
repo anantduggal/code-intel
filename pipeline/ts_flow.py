@@ -386,6 +386,7 @@ class Flow:
         del self.marks
         self.path, self.spots, self.later, self.called = set(), [], {}, {}
         self.writes, self.watched = {}, set()
+        self.takes_right = self.condition = self.cannot_throw = None  # these can lead back to this flow
 
     def _follow(self) -> None:
         later = sorted(self.later.values(), key=lambda f: f.node.start_byte)

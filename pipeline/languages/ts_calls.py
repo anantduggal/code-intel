@@ -472,9 +472,9 @@ class TsCallTracer:
         self._targets: dict[tuple[str, str, str | None], Module | None] = {}
         self._exported: dict[tuple[str, str, bool, bool], tuple | None] = {}
         self._types: dict[tuple, Any] = {}  # what worked_out found
-        self._copied_parts: dict[tuple[str, Node], tuple[dict[str, list[tuple[int, Node]]], list[tuple[int, Node]]]] = {}
-        self._plain_copy_keys: dict[Node, tuple[str, ...] | None] = {}
-        self._part_ends: dict[tuple[ClassInfo, int], list[tuple[_Without, list[Any], bool]]] = {}  # see `_ends_of_part`
+        self._copied_parts: dict[tuple[str, Extent], tuple[dict[str, list[tuple[int, Node]]], list[tuple[int, Node]]]] = {}
+        self._plain_copy_keys: dict[tuple[str, Extent], tuple[str, ...] | None] = {}
+        self._part_ends: dict[tuple[ClassInfo, Extent], list[tuple[_Without, list[Any], bool]]] = {}  # see `_ends_of_part`
         self._arguments: dict[tuple[Any, ...], Any] = {}  # what `_as_argument` made of a type and of what stands for the names in it
         self._texts: dict[tuple[Any, ...], tuple[dict[str, bool], list[tuple[_Type, bool]]]] = {}  # see `_names_of`
         self._arguments_now: dict[tuple[Any, ...], Any] = {}  # the same by place, while the arguments of one type are being read
@@ -495,7 +495,7 @@ class TsCallTracer:
         self._checks: dict[str, dict[tuple[str, ...], list[Check]]] = {}
         self._marks: dict[str, Marks] = {}
         self._blocks: dict[str, dict[int, tuple[dict[str, Any], dict[str, int]]]] = defaultdict(dict)  # block -> see `_Walker.block_scope`
-        self._flows: dict[str, dict[tuple[int, str], Flow]] = defaultdict(dict)
+        self._flows: dict[str, dict[tuple[Extent, str], Flow]] = defaultdict(dict)
         self._bound: dict[str, dict[tuple[str, int, int], dict[str, int | None]]] = defaultdict(dict)
         self._annotated: dict[tuple[str, int, int, str], Any] = {}  # place of a written type -> the type
         self._added: dict[tuple, list[Any]] = {}  # (path, scope, name of a list) -> the types of what is put into it
@@ -1744,7 +1744,7 @@ class TsCallTracer:
         """Whether a source definitely writes a copied key, and the value it may write."""
         if source is None:
             return None, None
-        return self.worked_out(("copied_cjs_member", module.path, source.id, name), lambda: self._copied_commonjs_property(module, source, name)) or (None, None)
+        return self.worked_out(("copied_cjs_member", module.path, extent(source), name), lambda: self._copied_commonjs_property(module, source, name)) or (None, None)
 
     def _copied_commonjs_property(self, module: Module, source: Node, name: str) -> tuple[bool | None, Any]:
         if (object_ := self.requests.object_of(module, source)) is not None:
@@ -1783,7 +1783,7 @@ class TsCallTracer:
             # At the recursion limit a spread that would have no key can still be unresolved.
             yield from reversed(literal.named_children)
             return
-        key = origin.path, literal
+        key = origin.path, extent(literal)
         if key not in self._copied_parts:
             named: dict[str, list[tuple[int, Node]]] = defaultdict(list)
             opaque = []
@@ -1810,20 +1810,21 @@ class TsCallTracer:
         if source is None:
             return None
         if source.type == "object":
-            literal = source
+            at, literal = origin, source
         elif source.type == "identifier" and (name := _text(source)) in origin.variables and name not in origin.imports:
             object_ = self.requests.object_of(origin, source)
             if object_ is None:
                 return None
-            _, literal = object_
+            at, literal = object_
         else:
             return None
-        if literal not in self._plain_copy_keys:
+        key = at.path, extent(literal)
+        if key not in self._plain_copy_keys:
             names = tuple(dict.fromkeys(
                 self._object_property(part)[0] for part in literal.named_children if part.type != "comment"
             ))
-            self._plain_copy_keys[literal] = names if all(names) else None
-        return self._plain_copy_keys[literal]
+            self._plain_copy_keys[key] = names if all(names) else None
+        return self._plain_copy_keys[key]
 
     def exported_member_value(self, type_: Any, name: str, *, consumer: Module, explicit_only: bool = False) -> Any:
         """A property that the module explicitly put on its exported value."""
@@ -3190,13 +3191,13 @@ class TsCallTracer:
 
     def _ends_of_part(self, c: ClassInfo, part: Any) -> list[tuple[_Without, list[Any], bool]]:
         """Each type that a part can turn out to be, what leaves members of it out, and whether it is only one end of a condition."""
-        if (c, part.id) not in self._part_ends:
+        if (key := (c, extent(part))) not in self._part_ends:
             stands = c.stands_in(part) if c.stands else {}
             ends = self._ends_apart((c.module, part, _known(c.module, stands) if stands else None))
-            self._part_ends[c, part.id] = [
+            self._part_ends[key] = [
                 (without, _options(self._ty_of([end])), is_open) for without, end, is_open in ends if not _is_no_value(end[1])
             ]
-        return self._part_ends[c, part.id]
+        return self._part_ends[key]
 
     def _ends_apart(self, ty: _Type) -> list[tuple[_Without, _Type, bool]]:
         """The ends of a type, each with what leaves members out on the way to it: ``Omit`` and ``Pick`` with their names, and with whether it is only one
@@ -3586,7 +3587,7 @@ class TsCallTracer:
         return flow if flow is not None and flow.values > 1 else None
 
     def variable(self, m: Module, name: str, scope: Any) -> Flow:
-        flows, key = self._flows[m.path], (scope.id, name)
+        flows, key = self._flows[m.path], (extent(scope), name)
         if key not in flows:
             flow = flows[key] = Flow(self.marks(m), scope, name, lambda node: self.bound_in(m, node))
             if bindings := m.mutable_functions.get(name):
@@ -3679,7 +3680,7 @@ class TsCallTracer:
         lists = [option for option in _options(ty) if option[0] == "elem"]
         if not lists:
             return ty
-        key = (m.path, home.id if home is not None else None, name)
+        key = (m.path, extent(home) if home is not None else None, name)
         if key not in self._added:
             self._added[key] = []  # ``queue.push(queue.shift())`` adds nothing new
             self._added[key] = self._added_to(m, home, name)
@@ -3896,7 +3897,7 @@ class TsCallTracer:
         function = self._decl_node(m, name)
         if function is None or m.source.find(b"constructor", function.start_byte, function.end_byte) < 0:
             return None
-        return self.worked_out(("constructor_argument", m.path, function.id), lambda: self._constructor_argument(m, function))
+        return self.worked_out(("constructor_argument", m.path, extent(function)), lambda: self._constructor_argument(m, function))
 
     def _constructor_argument(self, m: Module, function: Node) -> int | None:
         if "generator" in function.type or any(child.type == "async" for child in function.children):
@@ -4097,7 +4098,7 @@ class TsCallTracer:
             for e in (*w.edges, *w.fields.edges(), *set_anew(self, ((n.id, self.class_of(n.id)) for n in w.own_classes()))):
                 self.graph.add_edge(e)
             added += len(w.edges)
-            self._through(m)
+            self._through(w)
         added += self._link_module_values()
         added += self._link_assigned_parameters(files is not None)
         self._link_constructors(constructors)
@@ -4110,8 +4111,7 @@ class TsCallTracer:
         asking = self.asked_again = self.requests.asking_again(files)
         for path in sorted(asking):
             if (m := self.module(path)) is not None:
-                self._walk(m)
-                self._through(m)
+                self._through(self._walk(m))
         asked = {path: [[*question, answer] for question, answer in sorted(those.items())] for path, those in self._asked.items()}
         bases = {path: sorted(map(list, given)) for path, given in self.bases_given.items()}
         notes = {**self.requests.notes(), LOADS: self.loads.found, GIVEN: self.given.found, ASKED_OF_SETTINGS: asked, BASES_GIVEN: bases}
@@ -4221,14 +4221,16 @@ class TsCallTracer:
         self.sends = sends
         return walker
 
-    def _through(self, m: Module) -> None:
+    def _through(self, walker: _Walker) -> None:
         """A file is walked: what was found out inside it goes, for that of all files together is most of what this step holds. Another file seldom
         asks for it again; what one asks for is found out again, and stays. Only what a variable was found to hold stays from the start: that is
         little, and one who asks for it stands deeper in the calls than its own file did, where it could not be found out again."""
+        path = walker.m.path
         for held in (self._checks, self._marks, self._bound, self._blocks):
-            held.pop(m.path, None)
-        if found := {key: flow for key, flow in self._flows.pop(m.path, {}).items() if flow.done}:
-            self._flows[m.path] = found
+            held.pop(path, None)
+        if found := {key: flow for key, flow in self._flows.pop(path, {}).items() if flow.done}:
+            self._flows[path] = found
+        walker.rest()
 
     def let_go(self) -> None:
         """The step is over: the files, their classes and what was found out about them name one another, so each parsed file would stay until
@@ -4252,8 +4254,8 @@ class TsCallTracer:
         the graph already."""
         m = self.module(path)
         if m is not None:
-            self.given.exported(self._walk(m))
-            self._through(m)
+            self.given.exported(w := self._walk(m))
+            self._through(w)
 
     def _built(self, key: tuple[str, str]) -> list[_Use]:
         """What the value of a module-level name is made with. The graph keeps that for symbols only, so a file that an
@@ -4262,8 +4264,7 @@ class TsCallTracer:
         if m is not None:
             reads, given, used = self.reads, self.given, self.used
             self.reads, self.given, self.used = defaultdict(list), Given(self), []
-            self._walk(m)
-            self._through(m)
+            self._through(self._walk(m))
             self.reads, self.given, self.used = reads, given, used
         return self.built.get(key, [])
 
@@ -5404,7 +5405,7 @@ class _Walker:
         symbols = tracer.symbols_of(m)
         self.lines, self.kinds, self.functions_at = symbols.lines, symbols.kinds, symbols.functions_at
         self.outside = m.component or f"{m.path}:{Path(m.path).name}:File"  # whose code that is which stands in no other symbol
-        self.receiver: tuple[Any, Any] | None = None  # see `type_of_receiver`
+        self.receiver: tuple[Extent, Any] | None = None  # see `type_of_receiver`
         self.steps: dict[int, Any] = {}  # node of a step of ``a.b().c()`` -> its type, with the names that the scopes have now; see `forget`
         self.fields = FieldUses(self)
         self.places: dict[int, dict[int, int]] = {}  # the arguments of a call -> each of them, by its place, up to the first spread one
@@ -5541,6 +5542,13 @@ class _Walker:
             if child.type not in ("ERROR", "import_statement"):
                 self.walk(child, 0)
         self.steps = {}  # some stay for what the file gives to functions, see `ts_given`
+
+    def rest(self) -> None:
+        """The walk is over. The walker stays for the calls that it has noted, see `Given` and `Sends`: what it is asked about them it finds out again,
+        by the types that the walk has told each function (``pending``) and has found for the last call (``receiver``)."""
+        self.edges, self.possible, self.steps, self.apart, self.places, self.accepted, self._bound = [], [], {}, {}, {}, {}, {}
+        self.given, self.this_round, self.last_round, self.entered_scopes, self.classes_at = {}, {}, {}, {}, {}
+        self.fields.found = {}
 
     def store_of(self, name: Any) -> tuple | None:
         """Svelte: ``$items`` is what the store ``items`` holds."""
@@ -7461,8 +7469,10 @@ class _Walker:
 
     def type_of_receiver(self, obj: Any) -> Any:
         """The type of ``a`` in ``a.name``. The questions that one place asks one after the other all begin with it."""
-        if self.receiver is None or self.receiver[0] != obj:
-            self.receiver = (obj, self.infer(obj))
+        if obj is None:
+            return None
+        if self.receiver is None or self.receiver[0] != extent(obj):
+            self.receiver = extent(obj), self.infer(obj)
         return self.receiver[1]
 
     def _resolved(self, fn: Any, *, required: tuple | None = _UNASKED) -> tuple[str | None, str]:
@@ -7816,7 +7826,7 @@ class _Walker:
                     taken = member
                     obj, prop = taken
             ot = self.infer(obj)
-            self.receiver = (obj, ot)
+            self.receiver = (extent(obj), ot) if obj is not None else None
             if called == fn:
                 self.hand_in(ot, prop, _arguments(node))
         required = self.required_export(taken[0], ot, prop) if taken is not None else None
@@ -7834,7 +7844,7 @@ class _Walker:
                 called = fn
                 obj, prop = taken
                 ot = self.infer(obj)
-                self.receiver = (obj, ot)
+                self.receiver = (extent(obj), ot) if obj is not None else None
                 self.hand_in(ot, prop, _arguments(node))
                 self.names, self.typed_names = [], []
                 required = self.required_export(obj, ot, prop)

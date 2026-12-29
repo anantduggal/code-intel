@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Generic, NamedTuple, Protocol, TypeVar
 from pipeline.languages.http_clients import GLOBALS, PACKAGES
 from pipeline.languages.ts_builtins import ARRAY_READS, GIVE_WHAT_IT_HOLDS, ONLY_READ
 from pipeline.ts_recover import called
-from pipeline.ts_scopes import CLASSES, FUNCTIONS, NO_CALLS
+from pipeline.ts_scopes import CLASSES, FUNCTIONS, NO_CALLS, Extent, extent
 from pipeline.ts_texts import member
 
 if TYPE_CHECKING:
@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 At = TypeVar("At")  # where an expression stands: a module of the tracer, or the path of a file
 Path = tuple[str, ...]  # the way to a key: ``("headers", "Accept")``
 _ANY = "*"  # no key is written so: it stands for each one
+_FILE: Extent = ("program", 0, 0)  # stands for the file among the functions and blocks that declare a name
 _MEMBERS = {"member_expression": "property", "subscript_expression": "index"}
 _TARGETS = ("array_pattern", "pair_pattern", "rest_pattern", "update_expression")
 _ASSIGNMENTS = ("assignment_expression", "augmented_assignment_expression", "for_in_statement", "assignment_pattern")
@@ -269,7 +270,7 @@ class Changes(Generic[At]):
         self._uncertain: dict[tuple[str, int], tuple[_Ways, _Ways]] = {}  # (file, place of a variable or an exported literal) -> its
         # keys that are uncertain, and those of them that are written
         self._put: dict[tuple[str, int], dict[str, list[tuple[int, At, _Change]]]] = {}  # the same -> writes by their first key
-        self._named: dict[tuple[str, str], dict[int, list[Node]]] = {}  # (file, name) -> its places, by what declares it
+        self._named: dict[tuple[str, str], dict[Extent, list[Node]]] = {}  # (file, name) -> its places, by what declares it
 
     def may_differ(self, at: At, literal: Node, name: str) -> bool:
         """Whether a key of an object literal, or what holds the literal, may be another one when it is read."""
@@ -357,7 +358,8 @@ class Changes(Generic[At]):
         named: list[tuple[Path, Node]] = []
         if variable is not None:
             scope = self.names.scope_of(at, variable)
-            named += [((), node) for node in self._places(at, _text(variable))[scope.id if scope is not None else 0] if node != variable]
+            home = extent(scope) if scope is not None else _FILE
+            named += [((), node) for node in self._places(at, _text(variable))[home] if node != variable]
         whole = _unwrap(literal)
         values: dict[Path, Node] = {}
         others: set[Path] = set()  # the ways where something else than one function is put
@@ -398,7 +400,7 @@ class Changes(Generic[At]):
                 yield at, _Change((*before, *way), written, value)
         for there, name, inside in self.names.importers(at, whole) if whole is not None else ():
             held = {(*inside, *way): value for way, value in values.items()}
-            for node in self._places(there, name)[0]:
+            for node in self._places(there, name)[_FILE]:
                 if node.parent is not None and node == node.parent.child_by_field_name("name"):  # ``const paths = require("./paths")``
                     continue
                 for way, written, value in self._what_happens(there, node, (), held):
@@ -418,15 +420,15 @@ class Changes(Generic[At]):
             return held[1] if is_here or held[1].type == "arrow_function" else None
         return value if value.type in FUNCTIONS else None
 
-    def _places(self, at: At, name: str) -> dict[int, list[Node]]:
-        """The places of a file where a name stands for a value, by the function or block that declares it; 0 for the file. Neither
+    def _places(self, at: At, name: str) -> dict[Extent, list[Node]]:
+        """The places of a file where a name stands for a value, by the function or block that declares it, or `_FILE`. Neither
         the name of a parameter in a type is such a place nor one in an import, nor the tag ``<form>``: a small letter makes it one of the
         platform (https://react.dev/reference/react-dom/components#all-html-components)."""
         path, root = self.names.place(at)
         if (path, name) in self._named:
             return self._named[path, name]
         self._named[path, name] = places = defaultdict(list)
-        text, known = name.encode(), dict[int, int | None]()
+        text, known = name.encode(), dict[int, Extent | None]()
         for found in re.finditer(re.escape(text), root.text or b""):
             node = root.descendant_for_byte_range(root.start_byte + found.start(), root.start_byte + found.end())
             if node is None or node.text != text or node.type not in ("identifier", "shorthand_property_identifier"):
@@ -439,7 +441,7 @@ class Changes(Generic[At]):
                 if around.type in NO_CALLS or around.type.endswith("_signature"):
                     known[around.id] = None
                 elif around.type == "program" or name in self.names.bound_in(at, around):
-                    known[around.id] = around.id if around.type != "program" else 0
+                    known[around.id] = extent(around) if around.type != "program" else _FILE
                 else:
                     passed.append(around.id)
                     around = around.parent

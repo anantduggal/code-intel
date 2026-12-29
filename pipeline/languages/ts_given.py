@@ -25,7 +25,7 @@ from pipeline.languages.ts_loads import HERE, PATHS, SCHEME
 from pipeline.test_paths import is_test_path
 from pipeline.ts_modules import is_node_module
 from pipeline.ts_parser import unwrap_expression
-from pipeline.ts_scopes import FUNCTIONS, parameters
+from pipeline.ts_scopes import FUNCTIONS, Extent, extent, node_at, parameters
 
 if TYPE_CHECKING:
     from tree_sitter import Node as SyntaxNode
@@ -81,7 +81,7 @@ class Given:
         self.tr: TsCallTracer = weakref.proxy(tracer)  # its owner, see Requests
         self.found: dict[str, _Notes] = {}  # file -> what GIVEN says of it
         self.walked: set[str] = set()  # the files of which that is known; the tracer walks others too, for the value of a name
-        self._calls: dict[str, list[tuple[_Walker, SyntaxNode]]] = defaultdict(list)  # function of the project -> its calls
+        self._calls: dict[str, list[tuple[_Walker, Extent]]] = defaultdict(list)  # function of the project -> its calls
         self._known: dict[str, set[str]] = {}  # file -> its names that hold something from a package
         self._tests: dict[str, bool] = {}
 
@@ -104,7 +104,7 @@ class Given:
     def inside(self, walker: _Walker, call: SyntaxNode, target: str) -> None:
         """A call of one of the project's functions. Which of them give a parameter on is known at the end (:meth:`finish`)."""
         if not self._is_test(walker):
-            self._calls[target].append((walker, call))
+            self._calls[target].append((walker, extent(call)))
 
     def exported(self, walker: _Walker) -> None:
         """What a file exports as its default, or as ``module.exports``: a tool's settings, where no other file imports it."""
@@ -153,8 +153,8 @@ class Given:
             if function not in asked:
                 todo += between.get(function, ())
             asked.add(function)
-            for walker, call in self._calls.pop(function, ()):
-                todo += self._note_call(walker, call, function)
+            for walker, place in self._calls.pop(function, ()):
+                todo += self._note_call(walker, node_at(walker.m.tree.root_node, place), function)
 
     def _callers_without_a_note(self, files: Set[str], held: Mapping[str, _Notes], asked: Set[str]) -> list[str]:
         """The files that this update left as they are with a call of one of these functions and no note of it."""
