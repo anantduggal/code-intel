@@ -1611,6 +1611,7 @@ def _add_member_assignments(
 ) -> set[SyntaxNode]:
     if not assignments and not calls:
         return set()
+    assignments = sorted(assignments, key=lambda node: (node.start_byte, -node.end_byte))
     block_bindings: set[tuple[SyntaxNode | None, str]] = set()
     hoisted: dict[tuple[SyntaxNode | None, str], SyntaxNode | None] = {}
     for node in definitions:
