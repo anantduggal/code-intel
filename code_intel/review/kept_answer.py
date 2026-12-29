@@ -20,7 +20,17 @@ from code_intel.freshness.revisions import LinkedState, make_state_dir
 from code_intel.review import backend
 from code_intel.review.llm import diff_text
 from code_intel.review.scratch import ScratchDir
-from code_intel.review.snapshot import KEPT_GRAPHS, WORKTREE, git, read_listed, review_cache, working_files
+from code_intel.review.snapshot import (
+    KEPT_GRAPHS,
+    WORKTREE,
+    git,
+    lent_locks,
+    links_of,
+    read_listed,
+    review_cache,
+    tracked_at,
+    working_files,
+)
 from code_intel.review.too_large import SCOPE_EXCLUSION, most_lines
 from code_intel.review.whole import patch_attributes, patches, unread_notices
 from pipeline.repo_files import RepoReads
@@ -115,6 +125,12 @@ def key(
                 _add_file(work.update, name, hashlib.sha256(data).digest())
                 modes.append((name, mode))
         tree = (report.base_sha, report.head_sha, modes)
+        # git says nothing of these, and they decide which version of another crate a side has
+        lent = [(sha, lent_locks(repo, set(tracked_at(repo, sha)))) for sha in (report.base_sha, report.head_sha)]
+        locks = [
+            ([(name, hashlib.sha256(data).hexdigest()) for name, data in found.items()], links_of(repo, sha) if found else [])
+            for sha, found in lent
+        ]
         seen = observed(text, work.hexdigest() if report.head_sha == WORKTREE else "")
         git_config = git(repo, "config", "--null", "--list", binary=True)
         assert isinstance(git_config, bytes)
@@ -124,6 +140,7 @@ def key(
         inputs = (
             str(repo),
             tree,
+            locks,
             seen,
             attributes,
             most_lines(repo),

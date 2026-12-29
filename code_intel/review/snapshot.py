@@ -28,7 +28,7 @@ import tarfile
 import tempfile
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence, Set
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, NamedTuple, Self
@@ -45,6 +45,7 @@ from code_intel.review.sources import read_blob as read_blob
 from code_intel.review.sources import read_file as read_file
 from pipeline import checker
 from pipeline.build_memory import Loading, build_collection_interval
+from pipeline.languages.rust_cargo import LENT_LOCKS, LINKS
 from pipeline.parse_cache import release_build_trees, with_parse_session
 from pipeline.repo_files import RepoReads, noted, noting_reads
 from pipeline.scan import hidden_among, leads_out
@@ -183,6 +184,52 @@ def _held(repo: Path, sha: str) -> dict[str, str]:
         if mode.startswith("100"):
             files[path] = content
     return files
+
+
+def lent_locks(repo: Path, names: Collection[str], read: dict[str, bytes | None] | None = None) -> dict[str, bytes]:
+    """The Cargo.lock beside each Cargo.toml of a side, whose files are *names*, that has none there, as it lies in the user's folder: many
+    libraries let git ignore theirs, and it alone says which version of another crate a build has. Whether it fits what this side asks for the builder finds
+    out (``rust_cargo.LENT_LOCKS``). *read*: those that are read already. The sides of a review are lent the same: cargo can write one meanwhile, and the
+    second side starts from the graph of the first."""
+    read = read if read is not None else {}
+    beside = (name.removesuffix("Cargo.toml") + "Cargo.lock" for name in names if name == "Cargo.toml" or name.endswith("/Cargo.toml"))
+    for name in (lent := [name for name in sorted(beside) if name not in names]):
+        if name not in read:
+            is_one = (repo / name).is_file() and not (repo / name).is_symlink()  # git can hold a link, which leads to a file as it is now
+            read[name] = read_file(repo, name) if is_one else None
+    found = {name: data for name in lent if (data := read[name]) is not None}
+    return {name: data for name, data in found.items() if not any(each.startswith(f"{name}/") for each in names)}  # a folder of the side
+
+
+@contextlib.contextmanager
+def _lent(root: Path, locks: Mapping[str, bytes], links: Collection[str]) -> Iterator[None]:
+    """Whoever builds a graph of *root* inside takes the text of these files from here, whatever lies there by now: they are no part of the side.
+    *links*: see :func:`links_of`."""
+    lent, lie_elsewhere = LENT_LOCKS.set({root / name: data.decode(errors="replace") for name, data in locks.items()}), LINKS.set([root / name for name in links])
+    try:
+        yield
+    finally:
+        LINKS.reset(lie_elsewhere)
+        LENT_LOCKS.reset(lent)
+
+
+def links_of(repo: Path, sha: str) -> list[str]:
+    """What a side has that is no file of its own: a link, and a commit of another repository, as in a submodule."""
+    if sha == WORKTREE:
+        named = _rows(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+        return [name for name in named if (repo / name).is_symlink() or (repo / name).is_dir()]
+    rows = (row.partition("\t") for row in _rows(repo, "ls-tree", "-r", "-z", sha))
+    return [path for said, _, path in rows if not said.startswith("100")]
+
+
+def _of_locks(version: str, locks: Mapping[str, bytes]) -> str:
+    """What graphs are kept under, which git's trees do not say: the code that made them, and the locks that a side was lent."""
+    if not locks:
+        return version
+    said = hashlib.sha256(version.encode())
+    for name, data in locks.items():
+        said.update(name.encode(errors="surrogateescape") + b"\0" + hashlib.sha256(data).digest())
+    return said.hexdigest()[: len(version)]
 
 
 def _rows(repo: Path, *args: str, check: bool = True) -> list[str]:
@@ -545,8 +592,10 @@ class SnapshotBuilder:
         self.cache_dir = cache_dir
         self._scratch = ScratchDir.create()  # removed by close(), also when SIGTERM ends the review
         self._used: set[str] = set()  # graphs in the cache
-        self._open: tuple[list[str], frozenset[str], Path] | None = None  # the open files, their hidden ones and the folder they lie in
+        # the open files, their hidden ones, the folder they lie in and the locks that this was lent
+        self._open: tuple[list[str], frozenset[str], Path, Mapping[str, bytes]] | None = None
         self._version = _code_version()
+        self._locks: dict[str, bytes | None] = {}  # read of the user's folder: `lent_locks`
 
     def close(self) -> None:
         self._scratch.remove_in_background()
@@ -561,12 +610,14 @@ class SnapshotBuilder:
         """A side of the review, from *seed* where that is the other one. *judged*: whether the graph has to say who is dead, which takes seconds in a
         large project. One that does not say it is kept with that word, and who needs it finds it out once and keeps that."""
         if ref == WORKTREE:
-            files, hidden, root = self._open or self._open_files()
+            files, hidden, root, locks = self._open or self._open_files()
             # what differs is asked last: what somebody saves meanwhile differs, too
             kept = root if self._open else None
-            starts = _starts(self._start(seed, WORKTREE, judged, kept), self.repo, WORKTREE, self.cache_dir, self._version, root, files,
-                             _notes_for(self.repo, self.cache_dir), _refusing(self.log), kept=kept, ready=ready)
-            graph, asked = _derive(self.repo, WORKTREE, root, files, starts, self.log, judged)
+            links = links_of(self.repo, WORKTREE) if locks else []
+            starts = _starts(self._start(seed, WORKTREE, judged, kept), self.repo, WORKTREE, self.cache_dir, _of_locks(self._version, locks), root, files,
+                             _notes_for(self.repo, self.cache_dir), _refusing(self.log), kept=kept, ready=ready, lent=locks, links=links)
+            with _lent(root, locks, links):
+                graph, asked = _derive(self.repo, WORKTREE, root, files, starts, self.log, judged)
             if self._open:  # the copy has of each file what is to be read, also of those that the user hides
                 return Snapshot(ref, WORKTREE, root, graph, files, asked=asked, kept=True, judged=judged)
             copied = self.repo if root != self.repo else None
@@ -574,7 +625,8 @@ class SnapshotBuilder:
         sha = resolve_ref(self.repo, ref)
         root = self._scratch.path / sha
         side = commit_side(
-            self.repo, sha, root, self.cache_dir, self._version, self.log, self._start(seed, sha, judged), judged, self._loading, ready=ready
+            self.repo, sha, root, self.cache_dir, self._version, self.log, self._start(seed, sha, judged), judged, self._loading, ready=ready,
+            on_disk=self._locks,
         )
         self._end_old_graphs(side)
         return self._snapshot(ref, sha, side)
@@ -583,10 +635,14 @@ class SnapshotBuilder:
         """Take the open files as they are now: what is edited from here on is no part of the graph, whenever that is built."""
         self._open = self._open_files(copy=True)
 
-    def _open_files(self, copy: bool = False) -> tuple[list[str], frozenset[str], Path]:
+    def _open_files(self, copy: bool = False) -> tuple[list[str], frozenset[str], Path, Mapping[str, bytes]]:
         files, hidden = sorted(set(tracked_worktree(self.repo))), hidden_files(self.repo)
+        locks = lent_locks(self.repo, set(files), self._locks)
+        if not hidden and not copy:
+            return files, hidden, self.repo, locks
         # the parsers read the folder, so what the user hides from git takes a copy too
-        return files, hidden, lay_out(self.repo, self._scratch.path / "working-files", as_links=True) if hidden or copy else self.repo
+        root = lay_out(self.repo, self._scratch.path / "working-files", as_links=True)
+        return files, hidden, root, locks
 
     def _start(self, seed: Snapshot | None, sha: str, judged: bool, kept: Path | None = None) -> _Seed | None:
         """The graph of another side, for that of *sha* to start from; none of open files, which change. *judged*: whether that one has to say
@@ -681,14 +737,18 @@ def _refusing(log: Callable[[str], None]) -> Callable[[str], None]:
 
 def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, version: str,
                 log: Callable[[str], None] = _quiet, seed: _Seed | None = None, judged: bool = True,
-                loading: Loading = contextlib.nullcontext, *, ready: Path | None = None) -> Side:
+                loading: Loading = contextlib.nullcontext, *, ready: Path | None = None,
+                on_disk: dict[str, bytes | None] | None = None) -> Side:
     """One commit of *repo*: its files, its graph (read from *cache_dir*, or built from its files, which are extracted into *root*
     then) and the seconds that took. A module function, so a worker process can run it for one side of a review. *judged*: see
-    :meth:`SnapshotBuilder.at`."""
+    :meth:`SnapshotBuilder.at`. *on_disk*: see :func:`lent_locks`."""
     t = time.perf_counter()
+    held = _held(repo, sha)
+    locks = lent_locks(repo, held, on_disk)
+    version = _of_locks(version, locks)
     path = cache_dir / f"{tree_id(repo, sha)}-{version}.pickle" if cache_dir is not None else None
     notes, refuse = _notes_for(repo, cache_dir), _refusing(log)
-    kept, held = _load(path, repo, notes, refuse, loading) if path is not None else None, _held(repo, sha)
+    kept = _load(path, repo, notes, refuse, loading) if path is not None else None
     if kept is not None:
         try:
             changed = RepoReads.from_json(kept.asked).changed_folders(None, external_only=True)
@@ -724,7 +784,7 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
             converted,
             kept.judged,
         )
-    written: dict[str, str] = {}
+    links, written = links_of(repo, sha) if locks else [], dict[str, str]()
     if not root.exists():
         root.mkdir(parents=True)
         written = extract(repo, sha, root)
@@ -733,10 +793,11 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
         starts: Iterable[_Seed] = [_Seed("the cache", kept.graph, RepoReads.from_json(kept.asked), frozenset(), judged=False)]
         kept_files, different = kept.files, kept.converted
     else:
-        starts = _starts(seed, repo, sha, cache_dir, version, root, files, notes, refuse, ready=ready)
+        starts = _starts(seed, repo, sha, cache_dir, version, root, files, notes, refuse, ready=ready, lent=locks, links=links)
         kept_files = files
         different = [f for f in files if written.get(f) != held[f]]
-    graph, asked = _derive(repo, sha, root, files, starts, log, judged)
+    with _lent(root, locks, links):
+        graph, asked = _derive(repo, sha, root, files, starts, log, judged)
     kept = _Kept(graph, asked.to_json(), kept_files, sorted(_languages(root, files)), different, judged)
     if path is not None and not graph.unanswered and all(written.values()):  # else the next review asks again
         _keep(kept, path, notes)
@@ -794,15 +855,22 @@ def _last_used(graph: Path) -> float:
 
 
 def _starts(seed: _Seed | None, repo: Path, sha: str, cache: Path | None, version: str, root: Path, files: list[str],
-            notes: MadeHere | None, refuse: Callable[[str], None], kept: Path | None = None, ready: Path | None = None) -> Iterator[_Seed]:
+            notes: MadeHere | None, refuse: Callable[[str], None], kept: Path | None = None, ready: Path | None = None,
+            lent: Collection[str] = (), links: Collection[str] = ()) -> Iterator[_Seed]:
     """What the graph can start from: the one that is handed over, if it is just this one, then the other side of the review, and where no
-    update leads from that, the nearest that is kept."""
-    if ready is not None and notes is not None and (handed := _handed_over(ready, root, files, notes, refuse)) is not None:
+    update leads from that, the nearest that is kept. *lent*: the locks of this side that are no part of it. A build takes such a one at its
+    word, or came before it, so its graph is not just this one. *links*: of this side (:func:`links_of`). Whether the lock fits is found out again where one is new."""
+    if ready is not None and notes is not None and not lent and (handed := _handed_over(ready, root, files, notes, refuse)) is not None:
         yield handed
     if seed is not None:
-        yield seed
-    if cache is not None and (near := _nearest(repo, sha, cache, version, root, files, notes, refuse, kept)) is not None:
-        yield near
+        yield _asking_the_lock(seed, lent, links)
+    if cache is not None and (near := _nearest(repo, sha, cache, version, root, files, notes, refuse, kept, lent)) is not None:
+        yield _asking_the_lock(near, lent, links)
+
+
+def _asking_the_lock(seed: _Seed, lent: Collection[str], links: Collection[str]) -> _Seed:
+    """One that goes is asked for by its name (``rust_own_methods``)."""
+    return seed if seed.differ.isdisjoint(links) else replace(seed, differ=seed.differ | set(lent))
 
 
 def _handed_over(ready: Path, root: Path, files: list[str], notes: MadeHere, refuse: Callable[[str], None]) -> _Seed | None:
@@ -819,9 +887,9 @@ def _handed_over(ready: Path, root: Path, files: list[str], notes: MadeHere, ref
 
 
 def _nearest(repo: Path, sha: str, cache: Path, version: str, root: Path, files: list[str], notes: MadeHere | None,
-             refuse: Callable[[str], None], kept: Path | None) -> _Seed | None:
+             refuse: Callable[[str], None], kept: Path | None, lent: Collection[str]) -> _Seed | None:
     """Of all graphs kept for this repository, of reviews and of builds, the one from which the fewest files differ, whatever commit it is
-    of: an update goes in any direction."""
+    of: an update goes in any direction. In the graph of a build the locks that are *lent* differ."""
     from code_intel.review.built import usable
 
     found: list[tuple[str, set[str], Callable[[], tuple[KnowledgeGraph, RepoReads, bool] | None]]] = []
@@ -831,7 +899,7 @@ def _nearest(repo: Path, sha: str, cache: Path, version: str, root: Path, files:
             found.append((f"tree {tree[:12]}", differing(repo, tree, sha, kept), functools.partial(_loaded, path, repo, notes, refuse)))
     if notes is not None and _has_a_limit(repo, cache):
         builds = RevisionStore(cache.parent).reuse_order() if cache.parent.is_dir() else []
-        found += usable(builds, root, files, notes, refuse)
+        found += ((name, differ.union(lent), load) for name, differ, load in usable(builds, root, files, notes, refuse))
     for name, differ, load in sorted(found, key=lambda each: len(each[1])):
         if (start := load()) is not None:
             graph, asked, judged = start

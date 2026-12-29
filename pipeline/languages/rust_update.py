@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 
 from code_intel.constants import GIVES_OUT, EdgeType, NodeKind
 from pipeline import repo_files
+from pipeline.languages.rust_cargo import LENT_LOCKS
 from pipeline.languages.rust_unplaced import UnplacedCall
 from pipeline.source import read_source
 from pipeline.what_was_read import Entry
@@ -133,7 +134,7 @@ class Kept:
     def __init__(self, ctx: RepoCtx, build_scripts: list[str]) -> None:
         from pipeline.languages.rust_records import Records, heads_of  # a cycle: it holds the classes of the plug-in
 
-        self._before = ctx.before
+        self._before, self._root = ctx.before, ctx.root
         was = ctx.before.kept.get("rust") if ctx.before is not None and ctx.changed is not None and not ctx.mount else None
         self._was: dict = was if isinstance(was, dict) and was.get("version") == VERSION else {}
         self._changed = {*ctx.changed.added, *ctx.changed.modified, *ctx.changed.removed} if ctx.changed is not None else set()
@@ -465,7 +466,9 @@ class Kept:
         asked |= {of: read for of, read in reads.items() if of in uses or (of in macros and of not in kept)}
         # Folder paths belong in the build manifest, never in the graph.
         notes = repo_files.noted()
-        notes.rust_kept = kept
+        # What a lock of the user's folder was judged by counts for each file that is as before, though none asks for it again.
+        lent = LENT_LOCKS.get() or () if self.as_before else ()
+        notes.rust_kept = {*kept, *(path.relative_to(self._root).as_posix() for path in lent)}
         if st.cargo is not None:
             notes.rust_locks = st.cargo.take_queries(asked)
         if notes.folders:
