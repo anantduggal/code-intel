@@ -46,7 +46,11 @@ def _has_url_builder(ctx: FrameworkCtx) -> bool:
             package = (record.get("module_path") or "").partition(".")[0]
             if record.get("is_relative") or package not in _PACKAGES:
                 continue
-            if _BUILDER_IMPORTS.intersection(bound_by(record).values()) and b"url_for" in (ctx.source(fp) or b""):
+            if (
+                _BUILDER_IMPORTS.intersection(bound_by(record).values())
+                and b"url_for" in (ctx.source(fp) or b"")
+                and ctx.note(fp, pynotes.flask_link_names).get("uses")
+            ):
                 return True
     return False
 

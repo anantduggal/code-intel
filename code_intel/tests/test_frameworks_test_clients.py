@@ -870,3 +870,67 @@ app.register_blueprint(b)
     assert not any(
         edge.metadata and edge.metadata.get("reference_kind") == "flask_url_for" for edge in graph.get_edges(EdgeType.REFERENCES)
     )
+
+
+def test_flask_ignores_unrelated_literal_calls_and_assignments_before_reading_scopes(tmp_path: Path) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "app.py": """from flask import Flask, url_for as link
+app = Flask(__name__)
+
+@app.get("/")
+def index():
+    return link("index")
+
+def unrelated():
+    value = str("index")
+    return value
+""",
+        },
+    )
+    file = graph.get_node("app.py:app.py:File")
+    assert file and file.metadata
+    notes = file.metadata["framework_notes"]
+    for key, note in notes.items():
+        if "flask" in key:
+            assert "unrelated" not in [row[0] for row in note.get("scopes", ())]
+    assert any(e.metadata and e.metadata.get("reference_kind") == "flask_url_for" for e in graph.get_edges(EdgeType.REFERENCES))
+
+
+def test_a_flask_reexport_is_resolved_again_when_only_the_bridge_changes(tmp_path: Path) -> None:
+    repo = Repo(tmp_path / "shop")
+    repo.write("registry.py", 'from flask import Blueprint\nbp = Blueprint("shop", __name__)\n')
+    repo.write("app.py", "from flask import Flask\nfrom registry import bp\napp = Flask(__name__)\napp.register_blueprint(bp)\n")
+    repo.write(
+        "consumer.py",
+        """from bridge import bp, indirect
+from flask import url_for as direct
+
+@bp.route("/")
+def cart():
+    return "cart"
+
+def good():
+    return direct("shop.cart")
+
+def unknown():
+    return indirect("shop.cart")
+""",
+    )
+    first = "from registry import bp\nfrom flask import url_for as indirect\n"
+    kept = tmp_path / "kept" / "graph.db"
+    for step, bridge in enumerate((first, "bp = object()\ndef indirect(name): return name\n", first)):
+        repo.write("bridge.py", bridge)
+        repo.commit(f"bridge {step}")
+        result = build(repo.path, kept, incremental=bool(step))
+        if step:
+            assert "Incremental:" in result
+        fresh = tmp_path / str(step) / "graph.db"
+        build(repo.path, fresh, incremental=False)
+        assert not stored_db_diff(kept, fresh)
+        assert {
+            edge.source_id
+            for edge in load(kept).get_edges(EdgeType.REFERENCES)
+            if edge.metadata and edge.metadata.get("reference_kind") == "flask_url_for"
+        } == ({"consumer.py:good:Function"} if step != 1 else set())
