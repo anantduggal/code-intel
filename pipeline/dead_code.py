@@ -649,6 +649,8 @@ def _name_read_demotions(
     self-recursion and reads from other dead symbols do not count. Callees of a kept
     symbol are kept too: if the caller may be alive, so may they.
     """
+    wanted = {symbol_by_id[nid].name.rsplit(".", 1)[-1] for nid in dead_candidates}
+    has_reads = bool(by_modules)
     reads: dict[str, list[tuple[str, int]]] = defaultdict(list)
     files_with_reads: set[str] = set()
     # the parser keeps at most MAX_LINES_PER_NAME lines per (file, name): a full list may hide a later read in live
@@ -661,15 +663,22 @@ def _name_read_demotions(
             files_with_reads.add(node.file_path)
             shared.update((node.file_path, line) for line in node.metadata.get("shared_lines", ()))
             for name, lines in (node.metadata["name_reads"] or {}).items():
-                reads[name].extend((node.file_path, line) for line in lines)
+                has_reads = True
+                if name in wanted or name.endswith("*"):
+                    reads[name].extend((node.file_path, line) for line in lines)
                 if len(lines) >= MAX_LINES_PER_NAME:
                     capped.add((node.file_path, name))
     for name, places in by_modules.items():
         reads[name].extend(places)
     resolved = "0 uses outside its definition (each use is resolved, not searched by its name)"
-    if not reads and not in_text:
+    if not has_reads and not in_text:
         return {}, {nid: resolved for nid in dead_candidates if symbol_by_id[nid].file_path not in files_with_reads}, set(), set()
 
+    # getattr(x, "do_" + cmd) is stored as "do_*", getattr(self, "do_" + cmd) as "self.do_*"
+    prefix_keys = sorted(k for k in reads if k.endswith("*"))
+    asked: dict[str, set[int]] = defaultdict(set)
+    for file_path, line in chain(*(reads[name] for name in (wanted & reads.keys()) | set(prefix_keys)), *in_text.values()):
+        asked[file_path].add(line)
     # A read inside dead code keeps nothing alive. The read is charged to its innermost enclosing function, method or
     # class, and that reader is dead when it is a dead candidate, or a method of a dead class: nothing can run a
     # method of a class nobody creates, even an override its base calls on `self` or a dunder. Why: a dead module's
@@ -677,8 +686,9 @@ def _name_read_demotions(
     # and so were maintainer-removed chains (click OptionGroup._create_option_list reading _share_option_mappings).
     # Module-level reads always count: `HANDLERS = {"x": handler}` is how registries are built, read dynamically.
     spans: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
+    enclosing = _FUNCTIONS | {NodeKind.METHOD, NodeKind.CLASS}
     for sid, sym in symbol_by_id.items():
-        if sym.start_line and sym.kind in _FUNCTIONS | {NodeKind.METHOD, NodeKind.CLASS}:
+        if sym.file_path in asked and sym.start_line and sym.kind in enclosing:
             spans[sym.file_path].append((sym.start_line, sym.end_line or sym.start_line, sid))
     class_of: dict[str, str] = {}
     for edge in graph.get_edges(edge_type=EdgeType.DEFINES):
@@ -686,12 +696,6 @@ def _name_read_demotions(
         if src is not None and dst is not None and src.kind == NodeKind.CLASS and dst.kind == NodeKind.METHOD:
             class_of[edge.target_id] = edge.source_id
 
-    wanted = {symbol_by_id[nid].name.rsplit(".", 1)[-1] for nid in dead_candidates}
-    # getattr(x, "do_" + cmd) is stored as "do_*", getattr(self, "do_" + cmd) as "self.do_*"
-    prefix_keys = sorted(k for k in reads if k.endswith("*"))
-    asked: dict[str, set[int]] = defaultdict(set)
-    for file_path, line in chain(*(reads[name] for name in (wanted & reads.keys()) | set(prefix_keys)), *in_text.values()):
-        asked[file_path].add(line)
     owner: dict[tuple[str, int], str | None] = {}
     for file_path, lines in asked.items():
         for line, inside in _around(spans.get(file_path, ()), lines):
@@ -2148,7 +2152,7 @@ def who_is_dead(ways: Ways) -> KnowledgeGraph:
             callers_of[target].add(tests)
             caller_confidence[(tests, target)] = 1.0
     loaded, perhaps_loaded = loaded_exports(graph)
-    sources = [node.file_path for node in graph.iter_nodes() if node.kind == NodeKind.FILE and is_module(node)]
+    sources = [node.file_path for node in files if is_module(node)]
     given, perhaps_given = handed_over(graph, [*given_paths(graph), *config_paths(roots, sources)])
     perhaps_loaded = perhaps_given | perhaps_loaded
     for loader, targets in loaded.items():
@@ -2228,8 +2232,13 @@ def who_is_dead(ways: Ways) -> KnowledgeGraph:
 
     # 6. Suspected detection
     test_node_ids = tests_of_a_file
+    # A parser can mark one symbol as a test without marking the file.
+    test_sites: dict[tuple[str, bool, bool], bool] = {}
     for node in graph.iter_nodes():
-        if _is_test_site(node):
+        key = (node.file_path, node.is_test is True, is_python(node))
+        if key not in test_sites:
+            test_sites[key] = _is_test_site(node)
+        if test_sites[key]:
             test_node_ids.add(node.id)
 
     extended = {e.target_id for e in graph.get_edges(edge_type=EdgeType.EXTENDS) if e.source_id not in test_node_ids}

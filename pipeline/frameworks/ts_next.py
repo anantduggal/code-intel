@@ -88,8 +88,9 @@ class NextPlugin(BaseFrameworkPlugin):
             return cached
         candidates: dict[str, set[str]] = {}
         for fp in _files(ctx).beginning_with(""):
-            parts = PurePosixPath(fp).parts
-            if PurePosixPath(fp).stem in _TOP_FILES:  # an app whose pages are all MDX has no source file in its folders
+            path = PurePosixPath(fp)
+            parts = path.parts
+            if path.stem in _TOP_FILES:  # an app whose pages are all MDX has no source file in its folders
                 candidates.setdefault("/".join(parts[:-2] if parts[-2:-1] == ("src",) else parts[:-1]), set())
             for i, part in enumerate(parts[:-1]):
                 if part in ("pages", "app"):
@@ -236,7 +237,9 @@ class NextPlugin(BaseFrameworkPlugin):
             if placed:
                 here = sorted(set(here).union(file for place in placed for file in copied_to[place]))
             for fp in here:
-                stem = next((s for place in (fp, *sorted(copied.get(fp, ()))) if (s := self._called_by_place(place, base, routers))), None)
+                stem = self._called_by_place(fp, base, routers)
+                if stem is None and fp in copied:
+                    stem = next((s for place in sorted(copied[fp]) if (s := self._called_by_place(place, base, routers))), None)
                 actions = fp.startswith(prefix) and self._use_server(ctx, fp)
                 if stem is None and not actions:
                     continue  # nearly every file: its exports are not read
@@ -258,7 +261,7 @@ class NextPlugin(BaseFrameworkPlugin):
         """The name of a file that Next.js calls because of where it stands; None for any other."""
         if not place.startswith(_join(base, "")) or not place.endswith(_PAGE_EXT):
             return None
-        stem = PurePosixPath(place).name.rsplit(".", 1)[0]
+        stem = place.rpartition("/")[2].rsplit(".", 1)[0]
         below = place[len(_join(base, "")) :]
         top_level = "/" not in below or (below.startswith("src/") and below.count("/") == 1)
         called = (
@@ -270,7 +273,7 @@ class NextPlugin(BaseFrameworkPlugin):
             )
             or (top_level and stem in _TOP_FILES)
         )
-        return stem if called else None
+        return stem if called and stem else None
 
     @staticmethod
     def _use_server(ctx: FrameworkCtx, fp: str) -> bool:

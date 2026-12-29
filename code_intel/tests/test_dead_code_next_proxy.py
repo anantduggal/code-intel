@@ -152,3 +152,17 @@ def test_an_update_sees_a_new_dockerfile(tmp_path: Path, dockerfile: str) -> Non
         assert done.exit_code == 0, done.output
         said.append(_unused_in(load(tmp_path / "out" / "graph.db")))
     assert said == [{"spare", "proxy", "config"}, {"spare"}]
+
+
+def test_next_uses_the_copied_page_name_when_the_original_has_no_stem(tmp_path: Path) -> None:
+    repo = Repo(tmp_path / "repo")
+    repo.write("package.json", APP["package.json"])
+    repo.write("pages/.ts", "#!/usr/bin/env node\nexport function getServerSideProps() { return { props: {} } }\n")
+    repo.write("Dockerfile", DOCKER.format("COPY pages/.ts ./pages/copied.ts"))
+    repo.commit("copy the page")
+    db = tmp_path / "out" / "graph.db"
+    done = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db)])
+    assert done.exit_code == 0, done.output
+    node = load(db).get_node("pages/.ts:getServerSideProps:Function")
+    assert node is not None
+    assert (node.metadata or {}).get("alive_reason") == "alive_framework: nextjs: getServerSideProps export of copied"

@@ -199,8 +199,7 @@ def _all_said(text: str, names: frozenset[str], file: str) -> _Said | None:
     def ends_in_a_name(value: str) -> bool:
         return repo_files.up_to_a_dot(posixpath.basename(value.rstrip("/"))) in known
 
-    all_values = list(_values(data))
-    for value, keys, top in all_values:
+    for value, keys, top in _values(data):
         if isinstance(value, list) or _SPACE.search(value):
             command = value if isinstance(value, list) else [value]
             is_command = any("/" in one or "." in one for one in command) and any(map(_COMMAND.search, command))
@@ -210,7 +209,7 @@ def _all_said(text: str, names: frozenset[str], file: str) -> _Said | None:
         ):
             values.append((value, keys, top))
     commands = [command for command in commands if any(_has_piece(one, is_name) for one in command)]
-    folders = [value for value, _, _ in all_values if isinstance(value, str) and ends_in_a_name(value)] if commands else []
+    folders = [value for value, _, _ in _values(data, folders=True) if isinstance(value, str) and ends_in_a_name(value)] if commands else []
     return _Said(values, commands, folders)
 
 
@@ -366,7 +365,10 @@ def _split(command: str) -> list[str]:
         return re.findall(r"\n|[^\s]+", command)
 
 
-def _values(data: Any) -> Iterator[tuple[str | list[str], tuple[str, ...], str]]:
+_VALUE_TYPES = (str, dict, list)
+
+
+def _values(data: Any, *, folders: bool = False) -> Iterator[tuple[str | list[str], tuple[str, ...], str]]:
     """(text, the key above it with the other one of a pair, the ``rootDir`` beside or above it) of each value. What stands in several
     places of a YAML file by an anchor is looked at once."""
     todo: list[tuple[Any, tuple[str, ...], str]] = [(data, (), "")]
@@ -380,7 +382,14 @@ def _values(data: Any) -> Iterator[tuple[str | list[str], tuple[str, ...], str]]
             if isinstance(value, dict):
                 own = value.get("rootDir")  # Jest: its paths begin there
                 top = own if isinstance(own, str) else top
-                todo += [(each, (str(key),), top) for key, each in reversed(value.items()) if not _LOOKED_AT.search(str(key))]
+                # A plain string can name a working folder, but only a command needs those.
+                todo += [
+                    (each, (str(key),), top)
+                    for key, each in reversed(value.items())
+                    if type(each) in _VALUE_TYPES
+                    and (folders or not isinstance(each, str) or "." in each or "/" in each)
+                    and not _LOOKED_AT.search(str(key))
+                ]
                 continue
             if all(isinstance(each, str) for each in value) and any(each.startswith("-") or _SPACE.search(each) for each in value):
                 # one command by its words, ``[node, -r, ./a.ts]``, or one on each line
@@ -388,4 +397,4 @@ def _values(data: Any) -> Iterator[tuple[str | list[str], tuple[str, ...], str]]
             if len(value) == 2 and all(isinstance(each, str) for each in value):  # ["@", "./src"]
                 todo += [(value[1], (*names[:1], value[0]), top), (value[0], (*names[:1], value[1]), top)]
             else:
-                todo += [(each, names[:1], top) for each in reversed(value)]
+                todo += [(each, names[:1], top) for each in reversed(value) if type(each) in _VALUE_TYPES]

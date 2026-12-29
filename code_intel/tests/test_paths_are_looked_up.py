@@ -57,7 +57,10 @@ def test_a_text_is_not_held_against_every_file(monkeypatch: pytest.MonkeyPatch) 
         return counts[1] - counts[0]
 
     assert looked_at(400, *TEXTS) == looked_at(200, *TEXTS) <= 4  # the two jobs
-    every = "**/*.job.ts"  # it begins with nothing, so any file may be meant
+    # Only the two jobs contain the required .job.ts, even without a fixed folder.
+    assert looked_at(400, "**/*.job.ts") == looked_at(200, "**/*.job.ts") == 2
+    # Before the choice only a dot is required, so the counter must see every file.
+    every = "**/*.{job,task}.ts"
     assert looked_at(400, every) == 402 and looked_at(200, every) == 202
 
 
