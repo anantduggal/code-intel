@@ -2255,6 +2255,8 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- `code-intel build` holds less memory while it traces the calls of TypeScript and JavaScript: of what the walk of a
+  file wrote down on its way, only the places of its calls and what they tell their callbacks are kept for the end.
 - When finding routes, `code-intel build` reuses the original syntax trees of TypeScript and JavaScript files it has already parsed.
 - TypeScript and JavaScript builds find definitions, public statements, fields and call sites in one search of each syntax tree.
 - **Updating the graph skips unchanged route scans for Express, Fastify, Hono and Koa.** A change to a shared prefix, import or middleware lookup refreshes the routes that depend on it.
