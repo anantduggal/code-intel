@@ -174,7 +174,11 @@ def _outside_quotes(line: str) -> str:
         if quote is None:
             exhausted.add(mark)
             continue
-        parts.extend((line[end:quote.start()], "\ufffc" * len(quote[0])))
+        # A quoted code name can be the target of an unquoted claim or a pytest selector.
+        # Keep its marks, but leave compatibility wording such as “nonBreaking” opaque.
+        inner = quote[0][1:-1]
+        name = _WORD.fullmatch(inner.removesuffix("()")) and mentions(inner) and not _COMPAT.search(inner)
+        parts.extend((line[end:quote.start()], quote[0] if name else "\ufffc" * len(quote[0])))
         end = quote.end()
     parts.append(line[end:])
     return "".join(parts)

@@ -479,3 +479,26 @@ def test_unclosed_quotations_leave_later_claims_readable():
         found.append([c.kind for c in parse(text, "pr").claims])
     assert time.process_time() - start < 1
     assert found == [["non-breaking"]] * 4
+
+
+@pytest.mark.parametrize("marks", ['""', "''", "“”", "‘’"])
+def test_quoted_name_in_an_unquoted_claim(marks):
+    left, right = marks
+    for name, target in (("parse_orders", "parse_orders"), ("f()", "f")):
+        sentence = f"This does not change {left}{name}{right}."
+        [claim] = parse(sentence, "pr").claims
+        assert (claim.kind, claim.targets, claim.sentence) == ("does-not-change", [target], sentence)
+
+
+@pytest.mark.parametrize("marks", ['""', "''", "“”", "‘’"])
+def test_quoted_name_in_a_test_command(marks):
+    left, right = marks
+    [claim] = parse(f"pytest tests/test_x.py -k {left}test_min_max{right}", "pr").claims
+    assert (claim.kind, claim.targets) == ("tests", ["tests/test_x.py", "test_min_max"])
+
+
+@pytest.mark.parametrize("marks", ['""', "''", "“”", "‘’"])
+def test_quoted_name_exception_does_not_expose_claims(marks):
+    left, right = marks
+    for text in ("no behaviour change", "non-breaking", "nonBreaking", "docs only", "This does not change parse_orders."):
+        assert not parse(f"The warning {left}{text}{right} is gone.", "pr").claims
