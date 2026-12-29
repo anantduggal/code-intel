@@ -1716,7 +1716,8 @@ class Resolver:
             if cur is None:
                 return None
             if seg == "super" and cur[0] == "module":
-                current, *mounts = cur[1:]
+                _, current, *mounts = cur
+                assert isinstance(current, Module)
                 mount = mounts[0] if mounts else None
                 if glob and mount is not None and current is mount.original:
                     cur = ("module", mount.parent, mount.outer) if mount.outer is not None else ("module", mount.parent)
@@ -1739,7 +1740,7 @@ class Resolver:
             if len(target) > 2 and found is not None and found[0] == "module":
                 if len(found) > 2:
                     return (*found[:2], found[2].under(target[2]))
-                if target[2].holds(found[1]):
+                if len(found) == 2 and target[2].holds(found[1]):
                     return (*found, target[2])
             return found
         if kind == "external":
