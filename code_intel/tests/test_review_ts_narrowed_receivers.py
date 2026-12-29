@@ -17,6 +17,120 @@ OBJECT = "export const is = { paid: (o: Order): o is Paid => 'at' in o };\n"
 
 
 @pytest.mark.parametrize(
+    ("before", "after", "paid", "body", "broken"),
+    [
+        pytest.param(ORDER, NO_TOTAL, "Paid { at: number }", "if (paid(o)) return o.total;", True, id="other-properties"),
+        pytest.param(ORDER, NO_TOTAL, "Paid { id: number; at: number }", "if (paid(o)) return o.total;", True, id="shared-property"),
+        pytest.param(
+            ORDER.replace("id: number;", "id: number; name: string;"),
+            NO_TOTAL.replace("id: number", "id: number; name: string"),
+            "Paid { id: number; at: number }",
+            "if (paid(o)) return o.total;",
+            True,
+            id="extra-property-on-input",
+        ),
+        pytest.param(ORDER, NO_TOTAL, "Paid { at: number }", "check(o); return o.total;", True, id="asserts"),
+        pytest.param(ORDER, NO_TOTAL, "Paid { at: number }", "if (!paid(o)) return 0; return o.total;", True, id="early-return"),
+        pytest.param(ORDER, NO_TOTAL, "Paid { at: number }", "return [o].filter(paid)[0].total;", True, id="filter"),
+        pytest.param(ORDER, NO_TOTAL, "Paid { at: number }", "if ('at' in o) return o.total;", True, id="in"),
+        pytest.param(ORDER, NO_TOTAL, "Paid { at: number; total: number }", "if (paid(o)) return o.total;", False, id="member-on-guard"),
+        pytest.param(ORDER, NO_TOTAL, "Paid extends Order { at: number }", "if (paid(o)) return o.total;", True, id="extends-input"),
+    ],
+)
+def test_a_guard_preserves_the_original_receivers_member(
+    tmp_path: Path, before: str, after: str, paid: str, body: str, broken: bool
+) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "types.ts": before + f"export interface {paid}\n",
+            "guards.ts": LOCAL
+            + "export function paid(o: unknown): o is Paid { return typeof o === 'object' && o !== null && 'at' in o; }\n"
+            + "export function check(o: unknown): asserts o is Paid { if (!paid(o)) throw new Error(); }\n",
+            "use.ts": "import { Order } from './types';\nimport { paid, check } from './guards';\n"
+            + f"export function get(o: Order) {{\n  {body}\n  return 0;\n}}\n",
+        },
+    )
+    git(root, "commit", "-qm", "before")
+    (root / "types.ts").write_text(after + f"export interface {paid}\n")
+    git(root, "commit", "-qam", "after")
+    result = review(root, "HEAD~1..HEAD")
+    assert result.context is not None
+    assert [line for _, path, line in result.context.ts_member_breaks if path == "use.ts"] == ([4] if broken else [])
+    assert not result.context.ts_member_leads
+
+
+@pytest.mark.parametrize(
+    ("body", "broken", "resolved"),
+    [
+        ("const good = (x: Order) => paid(x); if (good(o)) return o.total;", False, True),
+        ("function good(x: Order) { return paid(x); } if (good(o)) return o.total;", False, True),
+        ("const good = (x: Order) => paid(x); return good(o) && o.total;", False, True),
+        ("const good = (x: Order) => paid(x); if (!good(o)) return 0; return o.total;", False, True),
+        ("const good = (x: Order) => paid(x); for (const g of [good]) if (g(o)) return o.total;", False, False),
+        (
+            "function good(x: Order): x is Paid; function good(x: Order): boolean { return paid(x); } if (good(o)) return o.total;",
+            False,
+            True,
+        ),
+        ("const good = (x: Order) => x.id > 1; if (good(o)) return o.total;", True, True),
+        ("const good = async (x: Order) => paid(x); if (good(o)) return o.total;", True, True),
+        ("const good = (x: Order) => (paid(x) as boolean); if (good(o)) return o.total;", True, True),
+        ("const good = (x: Order) => <boolean>paid(x); if (good(o)) return o.total;", True, True),
+        ("const good = (x: Order) => (paid(x) satisfies boolean); if (good(o)) return o.total;", False, True),
+        ("const good = (x: Order) => paid(x)!; if (good(o)) return o.total;", False, True),
+    ],
+    ids=[
+        "arrow",
+        "function",
+        "and",
+        "early-return",
+        "loop",
+        "local-overload",
+        "numeric",
+        "async",
+        "as",
+        "angle-cast",
+        "satisfies",
+        "nonnull",
+    ],
+)
+def test_inferred_guard_follows_the_predicate_of_its_return(tmp_path: Path, body: str, broken: bool, resolved: bool) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {"types.ts": ORDER + PAID, "use.ts": LOCAL + GUARD + f"export function get(o: Order) {{\n{body}\nreturn 0;\n}}\n"},
+    )
+    git(root, "commit", "-qm", "before")
+    (root / "types.ts").write_text(NO_TOTAL + PAID)
+    git(root, "commit", "-qam", "after")
+    result = review(root, "HEAD~1..HEAD")
+    assert result.context is not None
+    assert [line for _, path, line in result.context.ts_member_breaks if path == "use.ts"] == ([4] if broken else [])
+    if resolved:
+        assert not result.context.ts_member_leads
+
+
+@pytest.mark.parametrize("call", ["paid?.(x)", "holder?.paid(x)", "(paid as (value: Order) => boolean)(x)"])
+def test_a_returned_guard_with_an_unresolved_callee_is_a_lead(tmp_path: Path, call: str) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "types.ts": ORDER + PAID,
+            "use.ts": LOCAL + GUARD + "const holder = {paid};\n"
+            f"const good = (x: Order) => {call};\n"
+            "export function get(o: Order) { if (good(o)) return o.total; return 0; }\n",
+        },
+    )
+    git(root, "commit", "-qm", "before")
+    (root / "types.ts").write_text(NO_TOTAL + PAID)
+    git(root, "commit", "-qam", "after")
+    result = review(root, "HEAD~1..HEAD")
+    assert result.context is not None
+    assert not result.context.ts_member_breaks
+    assert [line for _, path, line in result.context.ts_member_leads if path == "use.ts"] == [5]
+
+
+@pytest.mark.parametrize(
     ("before", "after", "use", "broken"),
     [
         ("id: number; total: number", "id: number", "export const make: () => Order = () => ({ id: 1, total: 2 });", False),
@@ -367,6 +481,7 @@ def test_user_defined_methods_do_not_pass_along_an_array_filter_type(tmp_path: P
         pytest.param("const kept = os.filter(paid); const widened: Order[] = kept; widened.push(plain);", [], id="other-alias"),
         pytest.param("const kept = [...os.filter(paid)];", [], id="spread"),
         pytest.param("const kept = os.filter(paid).map(() => plain);", [5], id="map-widens"),
+        pytest.param("let kept = os; kept = os.filter(paid);", [5], id="assigned-after-initializer"),
     ],
 )
 def test_array_filter_item_type_flows_through_kept_array(tmp_path: Path, kept: str, broken: list[int]) -> None:
@@ -461,3 +576,54 @@ def test_compound_conditions_do_not_discard_a_proven_receiver_member(tmp_path: P
     assert not result.context.ts_member_breaks
     if operator == "&&":
         assert not result.context.ts_member_leads
+
+
+KEEPS = "Paid { id: number; at: number; total: number }"
+LOSES = "Paid extends Order { at: number }"
+PREDICATE = "function paid(o: Order): o is Paid { return 'at' in o; }"
+
+
+@pytest.mark.parametrize(
+    ("asked", "guard", "their", "own", "broken", "unsure"),
+    [
+        pytest.param("paid(o)", PREDICATE, KEEPS, "id: number", [], [4], id="name-keeps-member"),
+        pytest.param("guards()[0](o)", PREDICATE, KEEPS, "id: number", [], [4], id="entry-keeps-member"),
+        pytest.param("guards()[0](o)", PREDICATE, LOSES, "total: number", [], [4], id="entry-loses-member"),
+        pytest.param(
+            "guards()[0](o)",
+            "function paid(o: Order): o is Paid; function paid(o: any): boolean { return 'at' in o; }",
+            KEEPS,
+            "id: number",
+            [],
+            [4],
+            id="entry-with-overloads",
+        ),
+        pytest.param(
+            "guards()[0](o)",
+            "function paid(o: Order | Paid) { return 'at' in o; }",
+            KEEPS,
+            "id: number",
+            [],
+            [4],
+            id="entry-with-an-inferred-predicate",
+        ),
+        pytest.param("others()[0](o)", PREDICATE, LOSES, "total: number", [], [4], id="nobody-knows-which"),
+    ],
+)
+def test_a_predicate_out_of_a_list_of_another_file_speaks_of_the_types_of_that_file(
+    tmp_path: Path, asked: str, guard: str, their: str, own: str, broken: list[int], unsure: list[int]
+) -> None:
+    """The file that asks has a type of the same name. A predicate that has a name there is read. Of the entry of a list nobody asks which signature
+    of a function a call takes, so what stands behind it is not sure."""
+    paid = f"export interface {their}\n"
+    guards = f"export function guards() {{ {guard} return [paid]; }}\nexport function others(given: any) {{ return [given]; }}\n"
+    use = f"import {{ Order }} from './types';\nimport {{ guards, others }} from './guards';\ninterface Paid {{ {own} }}\n"
+    use += f"export function get(o: Order) {{ for (const paid of guards()) if ({asked}) return o.total; return 0; }}\n"
+    root = write_repo(tmp_path / "repo", {"types.ts": ORDER + paid, "guards.ts": LOCAL + guards, "use.ts": use})
+    git(root, "commit", "-qm", "before")
+    (root / "types.ts").write_text(NO_TOTAL + paid, encoding="utf-8")
+    git(root, "commit", "-qam", "after")
+    result = review(root, "HEAD~1..HEAD")
+    assert result.context is not None
+    assert [line for _, path, line in result.context.ts_member_breaks if path == "use.ts"] == broken
+    assert [line for _, path, line in result.context.ts_member_leads if path == "use.ts"] == unsure

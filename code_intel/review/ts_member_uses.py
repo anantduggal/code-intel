@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     from code_intel.models import Node as GraphNode
     from code_intel.review.checks import Context, Index
     from code_intel.review.linemap import FileDiff
+    from pipeline.ts_flow import Flow, Held
 
 _TYPES = frozenset({NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.TYPE_ALIAS})
 _LINKS = frozenset({EdgeType.READS, EdgeType.WRITES, EdgeType.CALLS, EdgeType.REFERENCES})
@@ -406,9 +407,23 @@ class _MemberWalker(_Walker):
         self.observer: MemberObserver | None = None
         self.receiver_checks: ReceiverChecks | None = None
 
+    def held(self, flow: Flow, values: frozenset[Held]) -> TypeValue:
+        value = super().held(flow, values)
+        if (
+            value is not None
+            and value[0] == "elem"
+            and any(held.how == "set" for held in values)
+            and all(declaration.child_by_field_name("type") is None for declaration in flow.declarations)
+        ):
+            initial = self.first_type(flow)
+            if initial is not None and initial[0] == "elem":
+                # TypeScript keeps a non-union array's inferred type on a later assignment.
+                return initial
+        return value
+
     def returned_by_member(self, ot: TypeValue, prop: str, args: list[Node], read: _InCall | None = None) -> TypeValue:
         if ot is not None and ot[0] == "elem" and prop == "filter" and args and self.receiver_checks is not None:
-            return ("elem", self.receiver_checks.filtered(args[0], ot[1]))
+            return ("elem", self.receiver_checks.filtered(args[0], ot[1], lambda info: _public_members(self.tr, info).names))
         return super().returned_by_member(ot, prop, args, read)
 
     def observe(

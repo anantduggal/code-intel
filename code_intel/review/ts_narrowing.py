@@ -7,21 +7,24 @@ from collections.abc import Callable
 from functools import cached_property, lru_cache
 from typing import NamedTuple
 
-from tree_sitter import Language, Node, Query, QueryCursor
+from tree_sitter import Language, Node, Query
 
 from pipeline.frameworks.tsast import string_value
 from pipeline.languages.ts_calls import (
     _FUNCTIONS,
+    ClassInfo,
     Module,
     _agreed,
     _arguments,
     _options,
+    _overloads,
     _parameters,
     _plain_type,
     _taken,
     _text,
     _Walker,
 )
+from pipeline.syntax_search import captures
 from pipeline.ts_checks import Check, check_regions, path_of
 from pipeline.ts_parser import unwrap_expression
 
@@ -61,7 +64,7 @@ class ReceiverChecks:
     @cached_property
     def checks(self) -> dict[tuple[str, ...], list[Check]]:
         marks = self.tracer.marks(self.module)
-        found = QueryCursor(_conditions(self.module.tree.language)).captures(self.module.tree.root_node)
+        found = captures(_conditions(self.module.tree.language), self.module.tree.root_node)
         by_path: dict[tuple[str, ...], list[Check]] = defaultdict(list)
 
         def same_binding(left: Node, right: Node) -> bool:
@@ -116,7 +119,7 @@ class ReceiverChecks:
                     rejected = True
         return Narrowed(ty, checked or rejected)
 
-    def filtered(self, callback: Node, ty: tuple | None) -> tuple | None:
+    def filtered(self, callback: Node, ty: tuple | None, public_members: Callable[[ClassInfo], dict[str, bool]]) -> tuple | None:
         """Read the predicate overload of the built-in filter and carry its item type."""
         callback = unwrap_expression(callback)
         functions = self._function_signatures(callback)
@@ -131,6 +134,21 @@ class ReceiverChecks:
         else:
             answers = [self._filter_signature(module, fn, ty) for module, fn in functions] or [_UNKNOWN]
             item = answers[0] if all(answer == answers[0] for answer in answers) else _UNKNOWN
+            if (
+                item is not None
+                and item != ty
+                and item[0] == "class"
+                and isinstance(target := item[1], ClassInfo)
+                and all(
+                    option[0] == "class"
+                    and any(
+                        required and self.tracer.has_member(target, name) is False for name, required in public_members(option[1]).items()
+                    )
+                    for option in _options(ty)
+                )
+            ):
+                # The predicate overload requires its result to fit the input item type.
+                item = ty
         if item is None:
             return None
         return _agreed([_FilteredItem(option) if option[0] in ("class", "static") else option for option in _options(item)])
@@ -149,6 +167,12 @@ class ReceiverChecks:
             return self.tracer.ty_from_annotation(module, predicate.child_by_field_name("type")) or _UNKNOWN
 
         value = _single_result(function)
+        if not _can_infer_predicate(function):
+            return ty
+        if value is not None and value.type == "call_expression":
+            inferred = self._inferred_predicate(module, value, name)
+            if inferred is not None and inferred != _UNKNOWN:
+                return inferred
         if module is self.module and value is not None and value.type == "binary_expression":
             item = _comparison_receiver(value)
             if item is not None and path_of(item) == (name,):
@@ -161,7 +185,7 @@ class ReceiverChecks:
         return _UNKNOWN if body is None or self._may_add_item_members(module, body, name) else ty
 
     def _may_add_item_members(self, module: Module, body: Node, name: str) -> bool:
-        found = QueryCursor(_conditions(module.tree.language)).captures(body)
+        found = captures(_conditions(module.tree.language), body)
         for test in found.get("comparison", ()):
             if _text(test.child_by_field_name("operator")) in ("in", "instanceof") and path_of(_comparison_receiver(test)) == (name,):
                 return True
@@ -217,7 +241,7 @@ class ReceiverChecks:
             prop = _literal(left)
             if prop is None or prop[0] != "string":
                 return Narrowed(_UNKNOWN, True)
-            return self._filter(ty, holds, lambda option: self._has(option, prop[1]))
+            return self._filter(ty, holds, lambda option: self._has(option, prop[1]), adds_other_member=bool(member) and prop[1] != member)
         compared, literal = (left, _literal(right)) if _literal(right) is not None else (right, _literal(left))
         if literal is not None and compared is not None:
             key = _text(compared.child_by_field_name("property"))
@@ -225,11 +249,16 @@ class ReceiverChecks:
             return self._filter(ty, holds, lambda option: self._matches_literal(option, key, literal))
         return Narrowed(ty)
 
-    def _filter(self, ty: tuple | None, holds: bool, matches: Callable[[tuple], bool | None]) -> Narrowed:
+    def _filter(
+        self, ty: tuple | None, holds: bool, matches: Callable[[tuple], bool | None], *, adds_other_member: bool = False
+    ) -> Narrowed:
         choices = [(option, matches(option)) for option in _options(ty)]
         if any(result is None for _, result in choices):
             return Narrowed(_UNKNOWN, True)
         left = [option for option, result in choices if result is holds]
+        if not left and adds_other_member and holds:
+            # An unlisted property adds a constraint to the object rather than replacing its declared members.
+            return Narrowed(ty, True)
         return Narrowed(_agreed(left) if left else _UNKNOWN, True)
 
     def _has(self, option: tuple, name: str) -> bool | None:
@@ -267,11 +296,12 @@ class ReceiverChecks:
         if holds:
             if related:
                 return Narrowed(_agreed(related), True)
-            if checked and not all(option[0] == "class" and self.tracer.is_one(target[1], option[1]) for option in _options(ty)):
-                # Successive positive guards intersect. A verified member from either constituent survives.
-                if all(self._has(option, member) is True for option in _options(ty)):
+            if not all(option[0] == "class" and self.tracer.is_one(target[1], option[1]) for option in _options(ty)):
+                # Unrelated positive guards intersect. A member from either constituent survives.
+                supplied = self.tracer.has_member(target[1], member)
+                if supplied is False or all(self._has(option, member) is True for option in _options(ty)):
                     return Narrowed(ty, True)
-                if self._has(target, member) is not True:
+                if checked and supplied is None:
                     return Narrowed(_UNKNOWN, True)
             return Narrowed(target, True)
         rest = [option for option in _options(ty) if option not in related]
@@ -293,6 +323,23 @@ class ReceiverChecks:
             if definition is None:
                 return Narrowed(_UNKNOWN, True)
             annotation = definition.child_by_field_name("return_type")
+            if annotation is None and not assertion and _can_infer_predicate(definition):
+                parameter = next(
+                    (
+                        _parameter_name(formal)
+                        for formal, actual in zip(_parameters(definition), _arguments(call), strict=False)
+                        if actual == check.value
+                    ),
+                    "",
+                )
+                inferred = self._inferred_predicate(module, _single_result(definition), parameter) if parameter else None
+                if inferred == _UNKNOWN:
+                    answers.append(Narrowed(_UNKNOWN, True))
+                elif inferred is not None:
+                    answers.append(self._by_type(ty, inferred, check.holds, member, checked))
+                else:
+                    answers.append(Narrowed(ty))
+                continue
             if annotation is None or (annotation.type == "asserts_annotation") != assertion:
                 answers.append(Narrowed(ty))
                 continue
@@ -312,6 +359,40 @@ class ReceiverChecks:
             return Narrowed(ty)
         return Narrowed(answers[0].type if all(result == answers[0] for result in answers) else _UNKNOWN, True)
 
+    def _inferred_predicate(self, module: Module, value: Node | None, parameter: str) -> tuple | None:
+        """Follow a written guard returned over the same parameter in a single expression."""
+        # TypeScript carries a predicate through parentheses, non-null and satisfies, but not through casts.
+        if value is not None and value.type in ("true", "false", "as_expression", "type_assertion"):
+            return None
+        if (
+            value is not None
+            and value.type == "binary_expression"
+            and _text(value.child_by_field_name("operator")) in ("<", "<=", ">", ">=")
+        ):
+            # Ordered numeric comparisons do not establish a narrower object type.
+            left, right = value.child_by_field_name("left"), value.child_by_field_name("right")
+            for operand, limit in ((left, right), (right, left)):
+                if limit is not None and limit.type == "number" and (path := path_of(operand)) and path[0] == parameter:
+                    return None
+        if value is None or value.type != "call_expression" or _unresolved_guard_call(value):
+            return _UNKNOWN
+        args = _arguments(value)
+        if len(args) != 1 or path_of(args[0]) != (parameter,):
+            return _UNKNOWN
+        resolver = self if module is self.module else ReceiverChecks(self.tracer.walker(module))
+        answers = []
+        for origin, function in resolver._signatures(value):
+            if function is None or (annotation := function.child_by_field_name("return_type")) is None:
+                return _UNKNOWN
+            formal = next(iter(_parameters(function)), None)
+            predicate = _written_predicate(annotation)
+            if annotation.type == "asserts_annotation" or formal is None or predicate is None:
+                return _UNKNOWN
+            if _parameter_name(formal) != _text(predicate.child_by_field_name("name")):
+                return _UNKNOWN
+            answers.append(self.tracer.ty_from_annotation(origin, predicate.child_by_field_name("type")) or _UNKNOWN)
+        return _agreed(answers) if answers and all(answer == answers[0] for answer in answers) else _UNKNOWN
+
     def _signatures(self, call: Node) -> list[tuple[Module, Node | None]]:
         return self._function_signatures(self.walker.callee(call))
 
@@ -322,12 +403,17 @@ class ReceiverChecks:
         if not functions:
             functions = self.tracer.functions_of(self.walker.written_for(callee))
         if functions:
+            # A held function from another file may have a syntax node paired with the caller's module.
+            functions = [(module, fn if _belongs_to(fn, module) else None) for module, fn in functions]
+            if len(functions) == 1 and (fn := functions[0][1]) is not None and fn.type == "function_declaration":
+                module, _ = functions[0]
+                return _overloads(module, _local_overloads(fn))
             return functions
         ty = self.walker.infer_there(callee)
-        if ty and ty[0] in ("held", "function"):
+        if ty and ty[0] == "held":
             node = self.tracer.graph.get_node(ty[1])
             if node is not None and (module := self.tracer.module(node.file_path)) is not None:
-                body = ty[2] if ty[0] == "function" and len(ty) > 2 else self.tracer.installed_body(module, ty[1])
+                body = self.tracer.installed_body(module, ty[1])
                 if body is not None:
                     return [(module, body)]
         if (member := _taken(callee)) is not None:
@@ -349,6 +435,44 @@ class ReceiverChecks:
         return []
 
 
+def _parameter_name(formal: Node) -> str:
+    return _text(formal.child_by_field_name("pattern") or formal)
+
+
+def _belongs_to(node: Node | None, module: Module) -> bool:
+    while node is not None and node.parent is not None:
+        node = node.parent
+    return node == module.tree.root_node
+
+
+def _can_infer_predicate(function: Node) -> bool:
+    return "generator" not in function.type and not any(child.type in ("async", "*") for child in function.children)
+
+
+def _unresolved_guard_call(call: Node) -> bool:
+    value: Node | None = call
+    while value is not None:
+        if value.type in ("as_expression", "type_assertion") or any(child.type in ("?.", "optional_chain") for child in value.children):
+            return True
+        field = "function" if value.type == "call_expression" else "object"
+        value = _predicate_expression(value.child_by_field_name(field))
+    return False
+
+
+def _local_overloads(function: Node) -> list[Node]:
+    """An overloaded implementation has signatures in the same statement block immediately before it."""
+    name = _text(function.child_by_field_name("name"))
+    found = [function]
+    previous = function.prev_named_sibling
+    while previous is not None:
+        if previous.type != "comment":
+            if previous.type != "function_signature" or _text(previous.child_by_field_name("name")) != name:
+                break
+            found.append(previous)
+        previous = previous.prev_named_sibling
+    return found[::-1]
+
+
 def _written_predicate(annotation: Node) -> Node | None:
     while annotation.type != "type_predicate" and annotation.named_children:
         annotation = annotation.named_children[0]
@@ -360,7 +484,13 @@ def _single_result(function: Node) -> Node | None:
     if body is not None and body.type == "statement_block":
         statements = [child for child in body.named_children if child.type != "comment"]
         body = next(iter(statements[0].named_children), None) if len(statements) == 1 and statements[0].type == "return_statement" else None
-    return unwrap_expression(body)
+    return _predicate_expression(body)
+
+
+def _predicate_expression(value: Node | None) -> Node | None:
+    while value is not None and value.type in ("parenthesized_expression", "non_null_expression", "satisfies_expression"):
+        value = next((child for child in value.named_children if child.type != "comment"), None)
+    return value
 
 
 def _comparison_receiver(test: Node) -> Node | None:
