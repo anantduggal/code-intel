@@ -13,7 +13,7 @@ import pytest
 
 from code_intel.review.checks import ALL_CHECKS
 from code_intel.review.engine import review
-from code_intel.review.fix_history import RULE, _count, check_readds_fixed_code
+from code_intel.review.fix_history import RULE, check_readds_fixed_code
 from code_intel.tests import test_review_checks as base
 
 CHECKS = (*ALL_CHECKS, check_readds_fixed_code)
@@ -98,20 +98,48 @@ def test_lines_re_added_in_a_test_file_are_quiet(shop):
     assert _found(shop) == []
 
 
-def test_text_the_file_still_holds_at_the_base_is_not_a_re_add(shop):
-    _history(shop, "Fix double discount on carts (#7)")
+def test_the_same_block_can_be_restored_even_when_another_function_keeps_a_copy(shop):
+    fix = _history(shop, "Fix double discount on carts (#7)")
     _commit(shop, "shop/pricing.py", "def round_price(value):\n", "def round_price(value):\n" + BUGGY, "Copy the rate")
     _commit(shop, "shop/pricing.py", ANCHOR, BUGGY + ANCHOR, "Simplify the discount")
+    [finding] = _found(shop)
+    assert finding.facts["commit"] == fix
+
+
+def test_reusing_the_removed_block_in_another_function_is_quiet(shop):
+    _history(shop, "Fix double discount on carts (#7)")
+    _commit(shop, "shop/pricing.py", "def round_price(value):\n", "def round_price(value):\n" + BUGGY, "Copy the rate")
     assert _found(shop) == []
 
 
-def test_a_file_that_is_not_utf8_is_counted_not_crashed_on(shop):
-    path = shop.path / "shop/legacy.py"
-    path.write_bytes(b"# caf\xe9\nrate_from_percent = 10 / 100.0\n")
-    for args in (["add", "-A"], ["commit", "-q", "-m", "legacy"]):
-        subprocess.run(["git", *args], cwd=shop.path, check=True, capture_output=True)
-    assert _count(shop.path, "HEAD", "shop/legacy.py", "rate_from_percent = 10 / 100.0") == 1
-    assert _count(shop.path, "HEAD", "shop/missing.py", "anything") == 0
+def test_a_same_count_move_back_into_the_unsafe_branch_reverses_the_fix(shop):
+    path = "shop/guard.py"
+    call = "        send()\n"
+    unsafe = "    if blocked:\n        explain()\n        retry()\n"
+    safe = "    else:\n        record()\n        notify()\n"
+    old = "def deliver(blocked):\n" + unsafe + call + safe
+    fixed = "def deliver(blocked):\n" + unsafe + safe + call
+    shop.write(path, old)
+    shop.commit("Add receipt delivery")
+    fix = _commit(shop, path, old, fixed, "Fix sending before approval")
+    _commit(shop, path, fixed, old, "Send the receipt earlier")
+    [finding] = _found(shop)
+    assert finding.facts["commit"] == fix
+    assert finding.line == 5
+
+
+def test_a_removed_legacy_file_can_be_restored(shop):
+    name = "shop/legacy.py"
+    path = shop.path / name
+    old = b"# coding: latin-1\n# caf\xe9\nrate_from_percent = 10 / 100.0\n"
+    path.write_bytes(old)
+    shop.commit("Add legacy fee")
+    shop.remove(name)
+    fix = shop.commit("Fix duplicate legacy fee")
+    path.write_bytes(old)
+    shop.commit("Restore legacy fee")
+    [finding] = _found(shop)
+    assert finding.facts["commit"] == fix
 
 
 def test_a_fix_across_two_files_gives_each_file_its_own_finding(shop):
@@ -239,7 +267,7 @@ def test_an_actual_file_deletion_is_still_a_removal(shop):
     assert finding.facts["commit"] == fix and finding.path == path
 
 
-@pytest.mark.parametrize(("budget", "allowed"), [(0, []), (3, [3, 1]), (30, [10, 10, 10])])  # per call, never shared
+@pytest.mark.parametrize(("budget", "allowed"), [(0, []), (3, [3]), (30, [10])])
 def test_search_and_shared_deadlines_cover_every_git_call(tmp_path, monkeypatch, budget, allowed):
     from types import SimpleNamespace
 
@@ -252,15 +280,14 @@ def test_search_and_shared_deadlines_cover_every_git_call(tmp_path, monkeypatch,
         nonlocal now
         timeouts.append(timeout)
         now += 2
-        if "log" in args:
-            return b"abc\x1f123\x1fFix fee"
-        return b"fee" if "^:" in args[-1] else b""
+        assert "log" in args
+        return b"\x1eabc\x1f123\x1fFix fee\n\ndiff --git a/fees.py b/fees.py\n@@ -1 +0,0 @@\n-fee\n"
 
     monkeypatch.setattr(fix_history, "time", SimpleNamespace(monotonic=lambda: now))
     monkeypatch.setattr(fix_history, "git", read)
     [found] = fix_history._search(tmp_path, "base", [("fees.py", "fees.py", 1, "fee")], budget)
     assert timeouts == allowed
-    assert (found is not None) == (budget == 30)
+    assert bool(found) == bool(budget)
 
 
 def test_a_slow_clock_finds_the_same_re_added_fix(shop, monkeypatch):
