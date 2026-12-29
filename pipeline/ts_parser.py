@@ -1357,6 +1357,26 @@ class _AssignedBody(NamedTuple):
     kind: NodeKind
 
 
+def _class_namespace(node: SyntaxNode) -> str:
+    """The full namespace path of a class declared directly in a namespace body."""
+    names = []
+    parent = node.parent
+    while parent is not None:
+        # The grammar wraps a plain nested namespace in an expression statement.
+        if parent.type in ("export_statement", "expression_statement"):
+            parent = parent.parent
+        if parent is None or parent.type != "statement_block":
+            break
+        module = parent.parent
+        if module is None or module.type != "internal_module" or module.child_by_field_name("body") != parent:
+            break
+        if (name := module.child_by_field_name("name")) is None:
+            break
+        names.append("".join(_node_text(name).split()))
+        parent = module.parent
+    return ".".join(reversed(names))
+
+
 def _add_nested_symbols(
     definitions: Iterable[SyntaxNode], source: bytes, file_path: str, file_id: str, nodes: list[Node], edges: list[Edge],
     exported_at: dict[str, int], assigned: dict[SyntaxNode, list[SyntaxNode]], redeclared: set[SyntaxNode], aliases: set[SyntaxNode],
@@ -1423,12 +1443,13 @@ def _add_nested_symbols(
         member = node.parent.type == "object"
         name = _member_name(node) if member else _node_text(node.child_by_field_name("name"))
         inside, owner = around.of(node)[:2]
-        if name is None or (not member and (not inside or (node.start_point[0] + 1, name) in at)):
+        namespace = _class_namespace(node) if node.type in _CLASS_TYPES else ""
+        if name is None or (not member and not namespace and (not inside or (node.start_point[0] + 1, name) in at)):
             if name is not None and node.type == "variable_declarator" and node in assigned:
                 if (symbol := around.declared(node, name)) is not None:
                     schedule(node, symbol)
             continue
-        path, export_line = name, None
+        path, export_line = (f"{namespace}.{name}" if namespace else name), None
         if member:
             names, holder = _object_place(node.parent, late_declarations)
             path = ".".join([*names, name])
@@ -1465,6 +1486,8 @@ def _add_nested_symbols(
             symbol, methods, method_edges = _nested_function(node, function, name, qual, source, file_path, meta), [], []
         assert symbol is not None  # a definition the query finds has a name
         symbol.metadata = {**(symbol.metadata or {}), "nested_in": holder_id, **({"member": True} if member else {})}
+        if namespace:
+            symbol.metadata["written_at"] = [node.start_point.row + 1, node.start_point.column]
         if export_line is not None:
             symbol.metadata["object_export_line"] = export_line
         nodes.extend((symbol, *methods))

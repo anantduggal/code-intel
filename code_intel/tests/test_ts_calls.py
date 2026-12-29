@@ -3405,3 +3405,31 @@ def test_the_exported_constant_does_not_add_a_hop_to_its_builder(tmp_path: Path,
     assert selected.exit_code == 0, selected.output
     chosen = json.loads(selected.output)["tests"]
     assert any(row["file"] == "use.test.ts" and row["depth"] == 2 for row in chosen), chosen
+
+
+def test_namespace_class_uses_its_local_heritage_and_owns_its_method_calls(tmp_path: Path) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "order.ts": "export interface Order { id: number; sum(): number }\n",
+            "paid.ts": (
+                'import { Order } from "./order";\n'
+                "function inside() {} function outside() {}\n"
+                "export namespace Local { export interface Order { id: number } "
+                "export class Paid implements Order { id = 1; total() { inside() } } } "
+                "export class Paid { total() { outside() } }\n"
+            ),
+        },
+    )
+    assert not any(
+        edge.source_id == "paid.ts:Local.Paid:Class" and edge.target_id == "order.ts:Order:Interface"
+        for edge in graph.get_edges(edge_type=EdgeType.IMPLEMENTS)
+    )
+    calls = {
+        (edge.source_id, edge.target_id) for edge in graph.get_edges(edge_type=EdgeType.CALLS)
+        if edge.target_id in ("paid.ts:inside:Function", "paid.ts:outside:Function")
+    }
+    assert calls == {
+        ("paid.ts:Local.Paid.total:Method", "paid.ts:inside:Function"),
+        ("paid.ts:Paid.total:Method", "paid.ts:outside:Function"),
+    }

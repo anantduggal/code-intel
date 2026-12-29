@@ -1017,9 +1017,11 @@ class TsCallTracer:
 
     def _symbols_of(self, m: Module, decl: Any, name: str) -> tuple[str | None, dict[str, str]]:
         """The symbol that the graph has of a class, and those of its methods."""
+        at = decl.start_point.row + 1, decl.start_point.column
+        if (node_id := m.class_values.get(at)) is not None:
+            return node_id, m.methods.get(node_id[len(m.path) + 1 :].rsplit(":", 1)[0], {})
         if decl.type == "class":
-            node_id = _nested_id(m, decl)
-            return node_id, m.methods.get(node_id[len(m.path) + 1 :].rsplit(":", 1)[0], {}) if node_id is not None else {}
+            return None, {}
         around = decl.parent
         if around.type == "export_statement":
             around = around.parent
@@ -4432,8 +4434,9 @@ class TsCallTracer:
 
 def _nested_id(m: Module, value: Any) -> str | None:
     """The symbol of a class of that name on that line, for one inside a function. One that is written as a value is known by its place."""
-    if value.type == "class":
-        return m.class_values.get((value.start_point[0] + 1, value.start_point[1]))
+    written = m.class_values.get((value.start_point.row + 1, value.start_point.column))
+    if written is not None or value.type == "class":
+        return written
     named = _declaration(value)
     found = m.nested.get((named.start_point[0] + 1, _text(named.child_by_field_name("name"))))
     return found if found is not None and found.endswith(f":{NodeKind.CLASS}") else None
@@ -4922,8 +4925,11 @@ def _fixed_text(node: Node) -> str | None:
 def _types_declared_in(block: Any) -> frozenset[str]:
     """The names of the classes and types that stand directly in a block, or in a clause of a ``switch``."""
     clauses = [block] if block.type == "statement_block" else block.named_children
-    declared = (c for clause in clauses for c in clause.named_children if c.type in _TYPE_DECLARATIONS)
-    return frozenset(_text(c.child_by_field_name("name")) for c in declared)
+    declared = (
+        child.child_by_field_name("declaration") if child.type == "export_statement" else child
+        for clause in clauses for child in clause.named_children
+    )
+    return frozenset(_text(child.child_by_field_name("name")) for child in declared if child is not None and child.type in _TYPE_DECLARATIONS)
 
 
 def _bound_names(node: Any) -> dict[str, int | None]:
@@ -5571,6 +5577,8 @@ class _Walker:
                 if (local := self.lookup(_text(name))) is not None:
                     c = local[1] if local[0] == "static" else None
                     target = c.node_id if c is not None else None
+                elif kind == EdgeType.IMPLEMENTS and self.tr.is_shadowed(name):
+                    c, target, local = None, None, _UNKNOWN
                 else:
                     b = self.tr.bind_reference(self.m, name)
                     held = self.tr.held_by(b) if b is not None else None
@@ -6179,7 +6187,7 @@ class _Walker:
         if t in _CLASSES:
             info = None
             local = self.lookup(_text(node.child_by_field_name("name")))
-            if t == "class":  # its name is known in it alone
+            if t == "class" or (node.start_point.row + 1, node.start_point.column) in self.m.class_values:
                 info = self.tr.class_info(self.m, node)
             elif not self.scopes:
                 info = self.m.classes.get(_text(node.child_by_field_name("name")))
@@ -6276,6 +6284,10 @@ class _Walker:
             return None
         if named.parent is not None and named.parent.type == "object":
             return self.m.members.get(_member_at(named))
+        if (cls := self.cls()) is not None and cls.body is not None and cls.body == named.parent:
+            static = _is_static(named)
+            holder = cls.side("static" if static else "class").methods.get(_member_name(named))
+            return self.tr.of_that_name(holder, static=static, written=any(child.type == "set" for child in named.children)) if holder else None
         name = named.child_by_field_name("name")
         return self.functions_at.get((named.start_point[0] + 1, member_key(name))) if name is not None else None  # also ``"on-save"() {}``
 

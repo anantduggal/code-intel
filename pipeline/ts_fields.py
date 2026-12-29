@@ -51,10 +51,14 @@ def fields_of(
 ) -> list[Node]:
     """The fields of a file. *symbols*: its other symbols, of which each field gets its owner. A constant among them gets its written type
     and its value, as a field has them."""
-    owners = {(n.start_line, n.name): n for n in symbols if n.kind in _OWNERS}
     written = {
         tuple((n.metadata or {}).get("written_at", ())): n for n in symbols if n.kind == NodeKind.CLASS
-    }  # a class that is a value, by its place
+    }  # classes whose exact written place identifies their owner
+    owners = {
+        (n.start_line, n.name): n
+        for n in symbols
+        if n.kind in _OWNERS and (n.kind != NodeKind.CLASS or not (n.metadata or {}).get("written_at"))
+    }
     taken = {n.id.rsplit(":", 1)[0] for n in symbols}
     statics: dict[str, bool] = {}  # the path of each field -> whether it is one of the class
     found: list[Node] = []
@@ -70,9 +74,8 @@ def fields_of(
                 constant.metadata = {**(constant.metadata or {}), **{k: v for k, v in about.items() if v}}
             continue
         around = holder.parent
-        if around is not None and around.type == "class":
-            owner = written.get((around.start_point.row + 1, around.start_point.column))
-        else:
+        owner = written.get((around.start_point.row + 1, around.start_point.column)) if around is not None else None
+        if owner is None and (around is None or around.type != "class"):
             owner = _owner(holder, owners)
         if owner is None or (how == "validator") != (owner.kind == NodeKind.CONSTANT):
             continue
