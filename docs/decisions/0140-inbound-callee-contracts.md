@@ -1,6 +1,6 @@
 # 0140. A review shows the contracts of the functions a change newly calls
 
-**Status:** Proposed (`code_intel/review/contracts.py`, `code_intel/review/libraries.py`).
+**Status:** Accepted (`3a0e1e1` to `cdd8d81`; `code_intel/review/contracts.py`, `code_intel/review/libraries.py`).
 
 ## Context
 

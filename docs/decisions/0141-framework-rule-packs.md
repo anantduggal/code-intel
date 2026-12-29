@@ -1,8 +1,8 @@
 # 0141. A review checks added lines against the rules a framework's own documentation states
 
-**Status:** Proposed (`code_intel/review/rulepacks.py`, the `RULE_PACKS` entries of `code_intel/review/libraries.py`).
-Extends [0140](0140-inbound-callee-contracts.md): the same data module and the same consumer-only rule, for framework
-rules instead of library facts.
+**Status:** Accepted (`0929fdf` to `aa0f5a2`; `code_intel/review/rulepacks.py`, the `RULE_PACKS` entries of
+`code_intel/review/libraries.py`). Extends [0140](0140-inbound-callee-contracts.md): the same data module and the same
+consumer-only rule, for framework rules instead of library facts.
 
 ## Context
 
