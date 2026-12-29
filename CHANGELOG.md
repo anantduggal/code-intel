@@ -514,6 +514,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- TypeScript and JavaScript builds and reviews now retain calls in long `else if` chains, deeply nested blocks, long sums and method chains that could previously stop a build or leave calls out of the graph.
 - Rust caller reports no longer link a raw pointer call such as `p.is_null()` to a method on the value behind the pointer. An explicit `*p` still reaches that value.
 - Automatic description checks no longer treat quoted examples as promises. Reviews with a model check whether the author limits the whole change to documentation. A `docs:` title alone no longer triggers a warning about code changes. Reviews without a model skip this scope check.
 - **Python: after an update, every file that uses a class or a function gets the new links, not only the first one.**
