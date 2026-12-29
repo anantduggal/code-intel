@@ -33,6 +33,7 @@ from code_intel.freshness.revisions import (
     STATE_DIR,
     LinkedState,
     RevisionStore,
+    UpdateWait,
     clone_or_copy,
     graph_dir,
     is_a_copy,
@@ -146,6 +147,7 @@ def up_to_date(
     tell: Tell = _on_stderr,
     saw: Saw = lambda seen: None,
     first: bool = True,
+    _wait: UpdateWait | None = None,
 ) -> Path:
     """The database file to read for a question on ``db``, once the graph is that of the files as they are now. ``repo`` is where
     the user says that the project is, for a graph whose own project is not found.
@@ -192,7 +194,15 @@ def up_to_date(
             return resolve_graph(home)
         if home == db and not ((there or store.current() is not None) and _may_write(store.state_dir)):  # a torn one was asked for here too
             home = _private(db, root)
-        elif not store.wait() and _update(home, root, options, before if home == db else current, files, apart=apart):
+            continue
+        last = before if home == db else current  # the revision whose options we read, even if another was published since
+        # Let waiting servers use the freshness note too. Never wait for our own lock when comparing again.
+        _wait = _wait or UpdateWait()
+        with store.starting_update(_wait) if apart else contextlib.nullcontext(()) as held:
+            if held is None or store.wait() or (apart and store.input_dir() != last):
+                break
+            if not _update(home, root, options, last, files, apart=apart, pass_fds=held):
+                break
             made = store.input_dir()
             if made is not None and current is not None and MadeHere(root).newest_of([current]) is None:
                 # it was made from another graph than the one that this list is of, which may have had an edit that this one lacks
@@ -206,8 +216,8 @@ def up_to_date(
             if made is not None:
                 _note(look, store, made, root, options, repo, left)
             return resolve_graph(home)
-        else:  # another build ran, maybe just the one that is needed, or one with other options: all is looked at again
-            return up_to_date(db, repo, apart=apart, tell=tell, saw=saw, first=first)
+    # Another build may have used different options, or another edit may have arrived while we waited.
+    return up_to_date(db, repo, apart=apart, tell=tell, saw=saw, first=first, _wait=_wait)
 
 
 def _nothing_moved(db: Path, repo: str | Path | None, tell: Tell, saw: Saw) -> bool:
@@ -574,7 +584,9 @@ def bring_in(db: Path, repo: Path, tell: Callable[[str], object]) -> None:
             raise UpdateFailed(said.getvalue().strip() or str(exc)) from exc
 
 
-def _update(home: Path, root: Path, options: BuildOptions, last: Path | None, files: Scanner, *, apart: bool) -> bool:
+def _update(
+    home: Path, root: Path, options: BuildOptions, last: Path | None, files: Scanner, *, apart: bool, pass_fds: tuple[int, ...] = ()
+) -> bool:
     """``code-intel build --incremental``, as a user would run it, and why. What it prints is not the answer: a build of the
     whole graph shows its steps on stderr, an update after a change of the code only what went wrong. ``last``: the folder of
     the graph that is there. ``files``: as the question has just seen them, so that the build need not look again. False, and nothing is
@@ -599,7 +611,9 @@ def _update(home: Path, root: Path, options: BuildOptions, last: Path | None, fi
     if apart:
         command = [sys.executable, "-P", "-c", "from code_intel.cli import cli; cli()", "build", *arguments]
         there = {**os.environ, **NO_NET}
-        done = subprocess.run(command, stdin=subprocess.DEVNULL, env=there, capture_output=True, text=True, errors="replace", check=False)
+        done = subprocess.run(
+            command, stdin=subprocess.DEVNULL, env=there, capture_output=True, text=True, errors="replace", check=False, pass_fds=pass_fds
+        )
         if done.returncode == OVERTAKEN:
             return False
         if done.returncode:
