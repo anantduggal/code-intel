@@ -173,14 +173,14 @@ class Uses:
 
     def _used(self, n: SyntaxNode, member: Name, user: str) -> None:
         reads = EdgeType.READS if member[1] else EdgeType.REFERENCES
-        written, how = self._written(n)
+        written, how = self.written(n)
         if written is None:
             return self._say(user, member, reads, n, _word(n))
         if how != "=":  # `+=`, `++` and `&` take the value as well
             self._say(user, member, reads, n, _word(n))
         self._say(user, member, EdgeType.WRITES, n, _word(n), value=written, sure=how != "&")
 
-    def _written(self, n: SyntaxNode) -> tuple[SyntaxNode | None, str]:
+    def written(self, n: SyntaxNode) -> tuple[SyntaxNode | None, str]:
         """What is put into a member at this place, and how; None where it is only read. What is put into an entry of it, or into
         a struct without a name inside it, is put into the member."""
         at, up = n, n.parent

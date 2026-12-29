@@ -10,13 +10,14 @@ interface of another module is left out, unless it is the standard library's: it
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass, replace
 from itertools import product
 from typing import TYPE_CHECKING, ClassVar
 
 from code_intel.constants import EdgeType
 from pipeline.languages.engine import text
-from pipeline.languages.go_parse import instantiated
+from pipeline.languages.go_parse import Asking, instantiated, settled
 from pipeline.languages.go_types import (
     ERROR,
     TYPE_PARAMETER,
@@ -26,6 +27,7 @@ from pipeline.languages.go_types import (
     InterfaceOf,
     ListOf,
     ParamOf,
+    Signature,
     StructOf,
     TypeRef,
     in_each_build,
@@ -35,7 +37,16 @@ from pipeline.languages.go_types import (
 if TYPE_CHECKING:
     from tree_sitter import Node
 
-    from pipeline.languages.go import _CallWalker
+    from pipeline.languages.go import Local, _CallWalker
+
+
+@dataclass(frozen=True)
+class FactoryValue:
+    """Possible local factory bodies and the bindings that still justify them."""
+
+    factories: tuple[int, ...]
+    bindings: tuple[Local, ...] = ()
+    asserted: tuple[TypeRef | InterfaceOf, ...] = ()
 
 
 class Handover:
@@ -43,16 +54,29 @@ class Handover:
 
     def __init__(self, walker: _CallWalker) -> None:
         self.w, self.p = walker, walker.p
-        self._results: list[tuple[GoType | None, ...]] = []  # of the functions being walked, innermost last
+        self._results: list[tuple[Node, tuple[GoType | None, ...]]] = []  # innermost function last
+        self._return_paths: dict[int, ReturnPaths] = {}
+        self._factories: dict[str, int] = {}
+        self._receivers: dict[int, list[TypeRef]] = {}
+        self._factory_calls: list[tuple[FactoryValue, str, Node, Node]] = []
         self._done: set[tuple[str, str, int]] = set()  # (user, method, the byte where the place begins)
 
     def visit(self, n, user: str) -> None:
         look = self.PLACES.get(n.type)
         if look is not None:
             look(self, n, user)
+        if self.w.scopes.has_factory and n.type in ("identifier", "selector_expression", "index_expression"):
+            self._invalidate_written(n)
 
-    def enter(self, function: GoType | None) -> None:
-        self._results.append(function.results if isinstance(function, FuncOf) else ())
+    def index_factories(self, root: Node) -> None:
+        self._factories = {
+            text(name, self.w.src): decl.start_byte
+            for decl in root.named_children
+            if decl.type == "function_declaration" and (name := decl.child_by_field_name("name")) is not None
+        }
+
+    def enter(self, function: GoType | None, declaration: Node) -> None:
+        self._results.append((declaration, function.results if isinstance(function, FuncOf) else ()))
 
     def leave(self) -> None:
         self._results.pop()
@@ -120,8 +144,156 @@ class Handover:
                 self.give(given, t, user, exprs[0])
 
     def _return(self, n, user: str) -> None:
-        if self._results:
-            self._values(_items(n.named_children[0]) if n.named_children else [], self._results[-1], user)
+        if not self._results:
+            return
+        factory, wanted = self._results[-1]
+        values = _items(n.named_children[0]) if n.named_children else []
+        self._values(values, wanted, user)
+        if len(values) == len(wanted) == 1 and self._asks(wanted[0]):
+            value = _unparenthesized(values[0])
+            # Ordinary inference erases pointer syntax. Only a proven pointer
+            # value may use the full method set during an interface assertion.
+            if value is not None and value.type == "unary_expression" and value.children[0].type == "&":
+                made = _unparenthesized(value.child_by_field_name("operand"))
+                if made is not None and made.type == "composite_literal":
+                    receiver = self.w.infer(made)
+                    if isinstance(receiver, TypeRef) and self.p.is_type(receiver) and not self.p.is_interface(receiver):
+                        site = factory.start_byte
+                        paths = self._return_paths.get(site)
+                        if paths is None:
+                            paths = self._return_paths[site] = ReturnPaths(factory, self.w.src)
+                        if paths.can_reach(n):
+                            self._receivers.setdefault(site, []).append(receiver)
+
+    @property
+    def frame(self) -> int | None:
+        return self._results[-1][0].start_byte if self._results else None
+
+    def _invalidate_written(self, node: Node) -> None:
+        base = node
+        while base is not None and base.type in ("selector_expression", "index_expression"):
+            base = _unparenthesized(base.child_by_field_name("operand"))
+        if base is None or base.type != "identifier":
+            return
+        binding = self.w.scopes.get(text(base, self.w.src))
+        if binding is not None and (binding.factory_value is not None or binding.factory_fields):
+            written, _how = self.w.uses.written(node)
+            if written is not None:
+                binding.changed = True
+            elif binding.factory_fields:
+                parent = base.parent
+                if parent is None or parent.type != "selector_expression":
+                    binding.changed = True
+                elif node.type == "selector_expression" and node.child_by_field_name("operand") == base:
+                    name = text(node.child_by_field_name("field"), self.w.src)
+                    if not any(place.is_field for place in self.p.select(binding.type, name, self.w.gf)):
+                        binding.changed = True  # A method value may keep a pointer to the row.
+
+    def range_factories(self, node: Node, item: GoType | None) -> dict[str, tuple[int, ...]] | None:
+        """Resolve function-literal values in the fields of an inline struct table."""
+        table = node.child_by_field_name("right")
+        if table is None or table.type != "composite_literal":
+            return None
+        shape = self.p.underlying(item, self.w.gf)
+        if not isinstance(shape, StructOf):
+            return None
+        fields = {name for name, t in shape.fields if isinstance(self.p.underlying(t), FuncOf)}
+        if not fields:
+            return None
+        found: dict[str, list[int]] = {}
+        for entry in _items(table.child_by_field_name("body")):
+            row = _inner(entry.child_by_field_name("value") if entry.type == "keyed_element" else entry)
+            if row is None:
+                continue
+            body = row.child_by_field_name("body") if row.type == "composite_literal" else row
+            for name, _wanted, value in _struct_items(shape, _items(body), self.w.src):
+                literal = _inner(value)
+                if name in fields and literal is not None and literal.type == "func_literal":
+                    found.setdefault(name, []).append(literal.start_byte)
+        return {name: tuple(values) for name, values in found.items()} or None
+
+    def freeze_factory_value(self, node: Node) -> FactoryValue | None:
+        """Read bindings in this activation now. A captured binding can change before the closure runs."""
+        value = self._factory_value(node)
+        if value is None or any(binding.changed for binding in value.bindings):
+            return None
+        return replace(value, bindings=tuple(binding for binding in value.bindings if binding.factory_frame != self.frame))
+
+    def _factory_value(self, node: Node | None) -> FactoryValue | None:
+        expression = _unparenthesized(node)
+        conditions: list[TypeRef | InterfaceOf] = []
+        while expression is not None and expression.type == "type_assertion_expression":
+            iface = self.p.unaliased(self.w.type_of(expression.child_by_field_name("type")))
+            if not isinstance(iface, (TypeRef, InterfaceOf)) or not self._asks(iface):
+                return None
+            conditions.append(iface)
+            expression = _unparenthesized(expression.child_by_field_name("operand"))
+        if expression is None:
+            return None
+        if expression.type == "identifier":
+            binding = self.w.scopes.get(text(expression, self.w.src))
+            if binding is not None and not binding.changed and (value := binding.factory_value) is not None:
+                return replace(value, bindings=(*value.bindings, binding), asserted=(*value.asserted, *conditions))
+        if expression.type != "call_expression":
+            return None
+        function = _unparenthesized(expression.child_by_field_name("function"))
+        if function is None:
+            return None
+        asserted = tuple(conditions)
+        if function.type == "identifier":
+            name = text(function, self.w.src)
+            factory = self._factories.get(name)
+            if factory is not None and self.w.scopes.get(name) is None and self.w.gf.home(name) == self.w.pkg.import_path:
+                return FactoryValue((factory,), asserted=asserted)
+        if function.type == "func_literal":
+            return FactoryValue((function.start_byte,), asserted=asserted)
+        if function.type == "selector_expression":
+            operand = _unparenthesized(function.child_by_field_name("operand"))
+            field = function.child_by_field_name("field")
+            if operand is not None and operand.type == "identifier" and field is not None:
+                binding = self.w.scopes.get(text(operand, self.w.src))
+                if binding is not None and not binding.changed and binding.factory_fields:
+                    if factories := binding.factory_fields.get(text(field, self.w.src)):
+                        return FactoryValue(factories, (binding,), asserted)
+        return None
+
+    def factory_call(self, operand: Node, caller: str, member: Node, call: Node) -> None:
+        # Factory bodies may occur later in the file, and a captured binding
+        # may be assigned later than the appearance of the closure's call.
+        if (value := self.freeze_factory_value(operand)) is not None and value.asserted:
+            self._factory_calls.append((value, caller, member, call))
+
+    def link_factory_calls(self) -> None:
+        for value, caller, member, call in self._factory_calls:
+            if any(binding.changed for binding in value.bindings):
+                continue
+            name = text(member, self.w.src)
+            asks = self._asserted_methods(value.asserted)
+            if asks is None or name not in asks:
+                continue
+            candidates = dict.fromkeys(receiver for site in value.factories for receiver in self._receivers.get(site, ()))
+            there = tuple(place for iface in value.asserted for place in self.p._there(iface))
+            if self.w.gf.condition:
+                there += ((0, (self.w.gf.condition,)),)
+            for receiver in candidates:
+                if any(
+                    self.p.package_of_hidden(iface, method) not in ("", receiver.pkg)
+                    for iface in value.asserted
+                    for method in asks
+                    if not method[0].isupper()
+                ):
+                    continue
+                if methods := self.p._in_one_build(receiver, asks, (*self.p._there(receiver), *there)):
+                    for target in methods[name]:
+                        self.w._link(caller, target, "receiver_method", 0.5, call, member)
+
+    def _asserted_methods(self, interfaces: tuple[TypeRef | InterfaceOf, ...]) -> dict[str, Signature] | None:
+        asked: dict[str, Signature] = {}
+        for iface in interfaces:
+            for method, signature in self.p.method_set(iface).items():
+                if asked.setdefault(method, signature) != signature:
+                    return None
+        return asked
 
     def _assignment(self, n, user: str) -> None:
         self._values(_items(n.child_by_field_name("right")), [self.w.infer(e) for e in _items(n.child_by_field_name("left"))], user)
@@ -206,24 +378,23 @@ class Handover:
         """What a composite literal's braces hold; a nested one may leave its type out."""
         self.w.built(t, body, user)
         shape = self.p.underlying(t)
-        fields = shape.fields if isinstance(shape, StructOf) else ()
         elements = _items(body)
-        if isinstance(shape, StructOf) and positional_elements(elements):
-            self.w.positional_struct(t, body, user)
-        if not fields and not isinstance(shape, ListOf):
-            return
-        for i, element in enumerate(elements):
-            key, value = element.child_by_field_name("key"), element.child_by_field_name("value")
-            if key is not None and isinstance(shape, ListOf):
-                self._element(shape.key, key, user)
-            if fields:
-                wanted = dict(fields).get(text(key, self.w.src)) if key is not None else fields[i][1] if i < len(fields) else None
-            else:
-                wanted = shape.elem if isinstance(shape, ListOf) else None
-            self._element(wanted, value if key is not None else element, user)
+        if isinstance(shape, StructOf):
+            if positional_elements(elements):
+                self.w.positional_struct(t, body, user)
+            if shape.fields:
+                for _name, wanted, value in _struct_items(shape, elements, self.w.src):
+                    self._element(wanted, value, user)
+        elif isinstance(shape, ListOf):
+            for element in elements:
+                key = element.child_by_field_name("key")
+                if key is not None:
+                    self._element(shape.key, key, user)
+                value = element.child_by_field_name("value") if key is not None else element
+                self._element(shape.elem, value, user)
 
     def _element(self, wanted: GoType | None, element, user: str) -> None:
-        inner = element.named_children[0] if element is not None and element.named_children else None
+        inner = _inner(element)
         if inner is not None and inner.type == "literal_value":
             self._elements(wanted, inner, user)
         elif inner is not None:
@@ -235,6 +406,8 @@ class Handover:
             _items(n.child_by_field_name("arguments")),
             n.child_by_field_name("type_arguments"),
         )
+        if fn is not None and fn.type == "selector_expression":
+            self._invalidate_written(fn)
         if fn is None or not (args or written):
             return
         converted = self.w.conversion(fn)
@@ -308,6 +481,125 @@ class Handover:
         "expression_case": _case,
         "generic_type": _instance,
     }
+
+
+_SEQUENCES = frozenset({"block", "statement_list", "expression_case", "type_case", "communication_case", "default_case"})
+_JUMPS = frozenset({"return_statement", "break_statement", "continue_statement", "goto_statement", "fallthrough_statement"})
+_FUNCTIONS = frozenset({"function_declaration", "method_declaration", "func_literal"})
+
+
+class ReturnPaths:
+    """Exclude returns that a preceding terminating statement makes unreachable."""
+
+    def __init__(self, function: Node, source: bytes) -> None:
+        self.function = function
+        self.source = source
+        self._targets: set[str] | None = None
+        self._ends: dict[Node, bool] = {}
+        self._reached: dict[Node, bool] = {}
+        self._blocked: dict[Node, bool] = {}
+
+    def _jump_targets(self) -> set[str]:
+        targets: set[str] = set()
+        pending = list(self.function.named_children)
+        while pending:
+            node = pending.pop()
+            if node.type == "goto_statement":
+                targets.add(self._label(node))
+            elif node.type not in _FUNCTIONS:
+                pending.extend(node.named_children)
+        return targets
+
+    def _label(self, node: Node) -> str:
+        label = node.child_by_field_name("label")
+        if label is None and node.named_children:
+            label = node.named_children[0]
+        return text(label, self.source)
+
+    def _entry(self, node: Node) -> bool:
+        if node.type != "labeled_statement":
+            return False
+        if self._targets is None:
+            self._targets = self._jump_targets()
+        return self._label(node) in self._targets
+
+    def can_reach(self, statement: Node) -> bool:
+        node = statement
+        path: list[Node] = []
+        reached = True
+        while node not in self._reached:
+            path.append(node)
+            parent = node.parent
+            if parent is None or parent == self.function or self._entry(parent):
+                break
+            if parent.type in _SEQUENCES:
+                if node not in self._blocked:
+                    self._scan(parent)
+                if self._blocked[node]:
+                    reached = False
+                    break
+            node = parent
+        else:
+            reached = self._reached[node]
+        for place in path:
+            self._reached[place] = reached
+        return reached
+
+    def _scan(self, sequence: Node) -> None:
+        """A jump into a label bypasses earlier exits, but not an exit in the label itself."""
+        blocked = False
+        for child in sequence.named_children:
+            self._blocked[child] = blocked
+            if not blocked or self._entry(child):
+                blocked = settled(self._ends_at(child))
+
+    def _ends_at(self, node: Node) -> Asking[bool]:
+        if node in self._ends:
+            return self._ends[node]
+        if node.type in _JUMPS:
+            result = True
+        elif node.type in _SEQUENCES:
+            result = False
+            for statement in node.named_children:
+                if not result or self._entry(statement):
+                    result = yield self._ends_at(statement)
+        elif node.type == "labeled_statement" and len(node.named_children) > 1:
+            result = yield self._ends_at(node.named_children[-1])
+        elif node.type == "if_statement":
+            consequence = node.child_by_field_name("consequence")
+            alternative = node.child_by_field_name("alternative")
+            result = (
+                consequence is not None
+                and alternative is not None
+                and (yield self._ends_at(consequence))
+                and (yield self._ends_at(alternative))
+            )
+        else:
+            result = False
+        self._ends[node] = result
+        return result
+
+
+def _struct_items(shape: StructOf, elements: Iterable[Node], source: bytes) -> Iterator[tuple[str, GoType | None, Node | None]]:
+    fields = dict(shape.fields)
+    for index, element in enumerate(elements):
+        key = element.child_by_field_name("key")
+        if key is not None:
+            name = text(key, source)
+            yield name, fields.get(name), element.child_by_field_name("value")
+        elif index < len(shape.fields):
+            name, wanted = shape.fields[index]
+            yield name, wanted, element
+
+
+def _inner(node: Node | None) -> Node | None:
+    return node.named_children[0] if node is not None and node.named_children else None
+
+
+def _unparenthesized(node: Node | None) -> Node | None:
+    while node is not None and node.type == "parenthesized_expression" and node.named_children:
+        node = node.named_children[0]
+    return node
 
 
 def _items(n) -> list:

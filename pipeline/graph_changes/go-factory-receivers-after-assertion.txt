@@ -1,0 +1,1 @@
+Go assertion calls link to possible concrete receivers from reachable local factory returns, including the four Chi writer-table Flush methods.

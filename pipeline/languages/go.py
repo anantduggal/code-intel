@@ -62,7 +62,7 @@ from pipeline.languages.go_build import (
     together,
 )
 from pipeline.languages.go_fields import MEMBER_TIER, Members, Uses, fields_of, value_of
-from pipeline.languages.go_handover import Handover
+from pipeline.languages.go_handover import FactoryValue, Handover
 from pipeline.languages.go_kept import Item, as_text, digest_of, key_of, of_text
 from pipeline.languages.go_modules import OtherModules, is_unlisted, module_path, oldest_go
 from pipeline.languages.go_of_a_library import NOTES, Notes, OfALibrary, can_hold_a_function, with_what_can_run
@@ -148,6 +148,10 @@ class Local:
     is_type: bool = False
     type_id: str | None = None  # the node of a type declared in a function
     given: tuple[GoType, ...] = ()  # to a variable whose type is not known: the types of the values assigned so far
+    factory_value: FactoryValue | None = None
+    factory_fields: dict[str, tuple[int, ...]] | None = None
+    changed: bool = False
+    factory_frame: int | None = None
 
     def give(self, t: GoType | None) -> None:
         """A value is assigned. It is of the variable's type or fits its interface (Go spec, "Assignability"), so where the
@@ -2232,6 +2236,7 @@ class _Scopes:
 
     def __init__(self) -> None:
         self._blocks: list[dict[str, Local]] = [{}]
+        self.has_factory = False
         self.at = object()  # another one after each change: what was read with the names before may mean something else
 
     def open(self) -> None:
@@ -2242,9 +2247,17 @@ class _Scopes:
         self._blocks.pop()
         self.at = object()
 
-    def declare(self, name: str, t: GoType | None = None, *, is_type: bool = False, type_id: str | None = None) -> None:
+    def declare(
+        self, name: str, t: GoType | None = None, *, is_type: bool = False, type_id: str | None = None,
+        factory_value: FactoryValue | None = None, factory_fields: dict[str, tuple[int, ...]] | None = None,
+        factory_frame: int | None = None,
+    ) -> None:
         if name != "_":
-            self._blocks[-1][name] = Local(t, is_type, type_id)
+            if factory_value is not None or factory_fields:
+                self.has_factory = True
+            self._blocks[-1][name] = Local(
+                t, is_type, type_id, factory_value=factory_value, factory_fields=factory_fields, factory_frame=factory_frame,
+            )
             self.at = object()
 
     def in_block(self, name: str) -> Local | None:
@@ -2283,6 +2296,7 @@ class _CallWalker:
         self.handover, self.uses, self.of_a_library = Handover(self), Uses(self), OfALibrary(self)
 
     def run(self, root) -> None:
+        self.handover.index_factories(root)
         for child in root.children:
             self.scopes = _Scopes()
             if child.type == "function_declaration":
@@ -2330,6 +2344,7 @@ class _CallWalker:
                     link.metadata[BUILT] = [line for line, _ in sorted(self.builds[key])]
                 if len(links) == 1 and link.confidence == 1.0 and (literals := self.positional_literals.get(key)):
                     link.metadata[GO_POSITIONAL_LITERALS] = [[*at, literals[at][1]] for at in sorted(literals)]
+        self.handover.link_factory_calls()
         self.uses.give()
 
     def _node_at(self, decl) -> str | None:
@@ -2381,7 +2396,7 @@ class _CallWalker:
         if receiver is not None:
             self.scopes.declare(*receiver)
         if body is not None:
-            self.handover.enter(written)
+            self.handover.enter(written, decl)
             self._walk(body.named_children, caller)
             self.handover.leave()
 
@@ -2588,7 +2603,7 @@ class _CallWalker:
         elif t == "func_literal":  # its calls count for the caller
             result = n.child_by_field_name("result")
             self._use_types([n.child_by_field_name("parameters"), result], caller, "body")
-            self.handover.enter(self.type_of(n))
+            self.handover.enter(self.type_of(n), n)
             self.scopes.open()
             self._bind_params(n)
             body = n.child_by_field_name("body")
@@ -2653,11 +2668,20 @@ class _CallWalker:
 
     def _bind_short(self, n) -> None:
         names = self._names(n.child_by_field_name("left"))
-        for name, t in zip(names, self._value_types(names, n.child_by_field_name("right")), strict=False):
+        right = n.child_by_field_name("right")
+        exprs = right.named_children if right is not None else []
+        types = self._value_types(names, right)
+        origins = [
+            self.handover.freeze_factory_value(expr) if self.p.is_interface(t) else None
+            for expr, t in zip(exprs, types, strict=False)
+        ]
+        for i, (name, t) in enumerate(zip(names, types, strict=False)):
             here = self.scopes.in_block(name)
             if here is None:
-                self.scopes.declare(name, t)
+                origin = origins[i] if i < len(origins) else None
+                self.scopes.declare(name, t, factory_value=origin, factory_frame=self.handover.frame if origin else None)
             else:  # := assigns to a name its own block already declares
+                here.changed = True
                 here.give(t)
 
     def _bind_assigned(self, n) -> None:
@@ -2690,8 +2714,11 @@ class _CallWalker:
 
     def _bind_range(self, n) -> None:
         if any(c.type == ":=" for c in n.children):
-            for name, t in zip(self._names(n.child_by_field_name("left")), (*self.ranged(n), None, None), strict=False):
-                self.scopes.declare(name, t)
+            ranged = self.ranged(n)
+            names = self._names(n.child_by_field_name("left"))
+            for i, (name, t) in enumerate(zip(names, (*ranged, None, None), strict=False)):
+                fields = self.handover.range_factories(n, t) if i == 1 and name != "_" else None
+                self.scopes.declare(name, t, factory_fields=fields, factory_frame=self.handover.frame if fields else None)
 
     def ranged(self, n) -> tuple[GoType | None, ...]:
         """The types of what a range clause gives each time around."""
@@ -3018,6 +3045,8 @@ class _CallWalker:
             if recv is None:
                 self.stats["unresolved"] += 1
                 return
+            if self.p.is_interface(recv):
+                self.handover.factory_call(operand, caller, fld, n)
             return self._method_links(caller, recv, fld, n, EdgeType.CALLS, **through)
         self.stats["unresolved"] += 1
 
