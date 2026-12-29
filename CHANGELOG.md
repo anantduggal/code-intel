@@ -514,6 +514,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Python calls through an import beside a script in a hidden directory now link to that module. For example, `callers` can trace a GitHub workflow helper back to a script in `.github/scripts`.
 - **`code-intel pr` no longer says a call will break when a property returns a function.** It also recognizes when a decorator in the project keeps a property readable after a change.
 - A stored graph with a file that was cut off, written over or removed is mended by the first question after it, and by
   `code-intel build --incremental`. Until now questions failed, or missed callers without a word, and the build said that the graph is
