@@ -17,6 +17,60 @@ OBJECT = "export const is = { paid: (o: Order): o is Paid => 'at' in o };\n"
 
 
 @pytest.mark.parametrize(
+    ("before", "after", "use", "broken"),
+    [
+        ("id: number; total: number", "id: number", "export const make: () => Order = () => ({ id: 1, total: 2 });", False),
+        ("id: number; total: number", "id: number", "export const make: () => Order = () => { return { id: 1, total: 2 }; };", False),
+        (
+            "id: number; total: number",
+            "id: number",
+            "export const x: { make(): Order } = { make() { return { id: 1, total: 2 }; } };",
+            False,
+        ),
+        (
+            "id: number; total: number",
+            "id: number",
+            "declare function run(x: Order | (() => Order)): void; export const go = () => run(() => ({ id: 1, total: 2 }));",
+            False,
+        ),
+        (
+            "id: number; total: number",
+            "id: number; amount: number",
+            "export const make: () => Order = () => ({ id: 1, total: 2 });",
+            True,
+        ),
+        ("total?: number; kept?: string", "kept?: string", "export const make: () => Order = () => ({ total: 1 });", True),
+        ("total?: number; kept?: string", "kept?: string", 'export const make: () => Order = () => ({ total: 1, kept: "" });', False),
+        (
+            "total?: number; kept?: string",
+            "kept?: string",
+            "export const make: (also: Partial<Order>) => Order = (also) => ({ ...also, total: 1 });",
+            False,
+        ),
+        ("id: number; total: number", "id: number", "export const make = (): Order => ({ id: 1, total: 2 });", True),
+        ("id: number; total: number", "id: number", "export const made: Order = { id: 1, total: 2 };", True),
+    ],
+)
+def test_removed_member_on_a_returned_object_literal(tmp_path: Path, before: str, after: str, use: str, broken: bool) -> None:
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "types.ts": f"export interface Order {{ {before} }}\n",
+            "use.ts": 'import type { Order } from "./types";\n'
+            "function isText(o: unknown): o is string { return typeof o === 'string'; }\n"
+            "export function size(o: unknown) { return isText(o) ? o.length : 0; }\n"
+            f"{use}\n",
+        },
+    )
+    git(root, "commit", "-qm", "before")
+    (root / "types.ts").write_text(f"export interface Order {{ {after} }}\n", encoding="utf-8")
+    git(root, "commit", "-qam", "after")
+    result = review(root, "HEAD~1..HEAD")
+    assert result.context is not None
+    assert [line for _, path, line in result.context.ts_member_breaks if path == "use.ts"] == ([4] if broken else [])
+
+
+@pytest.mark.parametrize(
     ("body", "before", "head", "other_files", "broken"),
     [
         pytest.param(
