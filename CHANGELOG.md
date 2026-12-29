@@ -2237,6 +2237,9 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- `code-intel build` no longer looks through all functions of a block again each time it asks what one of them gives
+  back. A TypeScript or JavaScript file with very many functions in one block takes less work where the code uses what
+  they give back, in a variable or by a call on it.
 - Go builds can reuse standard library declarations parsed by earlier builds on the same machine.
 - `code-intel build` skips redundant lookups when tracing calls in JavaScript and TypeScript files that use `require`.
 - **Reviews do less work when checking TypeScript and JavaScript changes for broken callers.** The comparison still reads both
