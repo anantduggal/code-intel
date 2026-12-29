@@ -514,6 +514,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Graph builds do less work on JavaScript files that initialize many CommonJS exports in one assignment chain or combine many objects with spread.
 - Repeated JavaScript graph builds keep the same calls and references when an object is exported under multiple names.
 - JavaScript and TypeScript callers, impact, trace, and test selection follow CommonJS exports to their implementations, including classes, object methods, and re-exports.
 - JavaScript callers and impact find functions installed on object and prototype members, including CommonJS exports.
