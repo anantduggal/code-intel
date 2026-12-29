@@ -66,16 +66,17 @@ def reaching(
     *,
     narrow_at: Node | None = None,
     at_module: bool = False,
+    statement_index: dict[Node, list[Node]] | None = None,
 ) -> list[Reach] | None:
     """Every way that ``name`` can have come by the value it has at ``place``; None where the place runs at another time (a lambda).
     ``tested``: the classes that a condition asks the name for. One that asks for none is not kept: a way through a hundred of ``if y:`` would
     carry them all, and be another way at each. With ``narrow_at``, the successful check is recorded as a binding when the
     walk reaches it. A path with an intervening binding ends at that assignment instead."""
-    back = _Back(name, tested, narrow_at)
+    back = _Back(name, tested, narrow_at, statement_index)
     child, around = place, place.parent
     while around is not None and (around.type not in _SCOPES or (around.type != "class_definition" and child != _body(around))):
         if at_module and around.type == "module":
-            if not back._run([node for node in around.named_children if node.end_byte <= child.start_byte]):
+            if not back._run(back._preceding(around, child)):
                 back.add(None)
             return [*back.found.values()]
         if back.before(around, child):
@@ -115,8 +116,11 @@ def _statements(block: Node | None) -> list[Node]:
 class _Back:
     """A walk against the order in which the code runs."""
 
-    def __init__(self, name: bytes, tested: Callable[[Node], Iterable[str]], narrow_at: Node | None) -> None:
+    def __init__(
+        self, name: bytes, tested: Callable[[Node], Iterable[str]], narrow_at: Node | None, statement_index: dict[Node, list[Node]] | None
+    ) -> None:
         self.name, self.tested, self.narrow_at = name, tested, narrow_at
+        self.statement_index = statement_index
         self.head = name.split(b".", 1)[0]
         self.found: dict[tuple[int, str, tuple[str, ...]], Reach] = {}
         self.false: tuple[str, ...] = ()  # the classes of the conditions that were found false on the way
@@ -143,6 +147,26 @@ class _Back:
                 self.add(node)
             todo.extend(node.named_children)
 
+    def _preceding(self, scope: Node, child: Node) -> list[Node]:
+        index = self.statement_index
+        if index is None or self.narrow_at is not None:
+            statements = scope.named_children
+        else:
+            if scope not in index:
+                # The walker ignores definition bodies. A decorator with a
+                # named expression can bind a name when its definition runs.
+                index[scope] = [
+                    node
+                    for node in scope.named_children
+                    if node.type not in _SCOPES
+                    and (
+                        node.type != "decorated_definition"
+                        or any(part.type == "decorator" and b":=" in (part.text or b"") for part in node.named_children)
+                    )
+                ]
+            statements = index[scope]
+        return [node for node in statements if node.end_byte <= child.start_byte]
+
     def before(self, around: Node, child: Node) -> bool:
         """What ran in ``around`` before its part ``child``. Whether nothing from before ``around`` reaches it."""
         if around == self.narrow_at:
@@ -152,7 +176,7 @@ class _Back:
             self.add(around)
             return True
         if around.type == "block":
-            return self._run([c for c in around.named_children if c.end_byte <= child.start_byte])
+            return self._run(self._preceding(around, child))
         if around.type in _LOOPS:
             if around.type == "for_statement" and child == around.child_by_field_name("body") and self.binds(around):
                 self.add(around)

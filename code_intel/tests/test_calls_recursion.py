@@ -5,8 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from tree_sitter import Node as SyntaxNode
 
 from code_intel.tests.graph_fixture import build_python_graph, call_edge, call_pairs
+from pipeline import py_reaching
+from pipeline._call_tracing import resolver_returns
+from pipeline._call_tracing.resolver import _ClassResolver
 
 TREE = "shop/tree.py"
 FILES = "shop/files.py"
@@ -139,6 +143,57 @@ def test_nested_global_uses_the_module_binding_and_nonlocal_can_recurse(tmp_path
         assert edge is not None and edge.confidence == 1.0
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_recursive_decorator_does_not_rescan_previous_definitions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: bool) -> None:
+    definition_scans = older_decorators = 0
+    reading_definition = reading_reaching = False
+    each_def, definitions = _ClassResolver._each_def_of, _ClassResolver._defs
+    reaching, over = resolver_returns.reaching, py_reaching._Back._over
+
+    class CountedDefinitions(dict[int, SyntaxNode]):
+        def values(self):
+            nonlocal definition_scans
+            definition_scans += 1
+            return super().values()
+
+    def count_definitions(resolver, made, **options):
+        nonlocal reading_definition
+        reading_definition = made.name == "same"
+        try:
+            return each_def(resolver, made, **options)
+        finally:
+            reading_definition = False
+
+    def counted(resolver, path):
+        found = definitions(resolver, path)
+        return CountedDefinitions(found) if reading_definition else found
+
+    def count_reaching(*args, **kwargs):
+        nonlocal reading_reaching
+        reading_reaching = True
+        try:
+            return reaching(*args, **kwargs)
+        finally:
+            reading_reaching = False
+
+    def count_older(walk, statement):
+        nonlocal older_decorators
+        if reading_reaching and statement.type == "decorated_definition":
+            older_decorators += 1
+        return over(walk, statement)
+
+    monkeypatch.setattr(_ClassResolver, "_each_def_of", count_definitions)
+    monkeypatch.setattr(_ClassResolver, "_defs", counted)
+    monkeypatch.setattr(resolver_returns, "reaching", count_reaching)
+    monkeypatch.setattr(py_reaching._Back, "_over", count_older)
+    indent = "    " if nested else ""
+    source = "def same(fn): return fn\n" + ("def outer():\n" if nested else "")
+    source += "".join(f"{indent}@same\n{indent}def walk{n}(n): return walk{n}(n - 1) if n else 0\n" for n in range(40))
+    graph = build_python_graph(tmp_path, {TREE: source}, dead_code=False)
+    assert sum(src == dst for src, dst in call_pairs(graph)) == 40
+    assert (definition_scans, older_decorators) == (1, 0)
+
+
 def test_module_rebinding_is_not_certain_recursion(tmp_path: Path) -> None:
     graph = build_python_graph(
         tmp_path,
@@ -232,6 +287,30 @@ def test_nested_self_call_uses_the_decorator_in_the_defining_scope(tmp_path: Pat
     )
     caller = f"{TREE}:outer.walk:Function"
     assert call_edge(graph, caller, caller) is None
+
+
+def test_a_decorator_assignment_still_reaches_a_later_decorator(tmp_path: Path) -> None:
+    source = (
+        "def same(fn): return fn\n"
+        "def replacement(n): return 42\n"
+        "def swap(fn): return replacement\n"
+        "chosen = same\n"
+        "@same\n"
+        "def scan(n): return scan(n - 1) if n else 0\n"
+        "@(chosen := swap)\n"
+        "def marker(): pass\n"
+        "@chosen\n"
+        "def walk(n): return walk(n - 1) if n else 0\n"
+    )
+    namespace = {}
+    exec(compile(source, "fixture.py", "exec"), namespace)
+    assert namespace["scan"](3) == 0
+    assert namespace["walk"](3) == 42
+    graph = build_python_graph(tmp_path, {TREE: source}, dead_code=False)
+    scan = f"{TREE}:scan:Function"
+    walk = f"{TREE}:walk:Function"
+    assert call_edge(graph, scan, scan) is not None
+    assert call_edge(graph, walk, walk) is None
 
 
 def test_builtin_property_is_not_a_bare_callable_but_a_shadow_can_be(tmp_path: Path) -> None:

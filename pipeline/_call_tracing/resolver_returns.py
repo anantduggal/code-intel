@@ -552,14 +552,18 @@ def _decorator_binding(self: _ClassResolver, fn: Node, for_call: bool) -> tuple[
         return self._read_decorators(fn, around, scope, for_call=for_call, late_module=enclosing is not None)
 
 
-def _decorator_names(expr: SyntaxNode, calls: int, depth: int = 0) -> set[_DecoratorArm | None]:
+def _decorator_names(
+    expr: SyntaxNode, calls: int, statement_index: dict[SyntaxNode, list[SyntaxNode]], depth: int = 0
+) -> set[_DecoratorArm | None]:
     """The decorator arms that can reach this expression, with their factory calls and written argument hints."""
     if depth > 4:
         return {None}
     if expr.type in ("conditional_expression", "boolean_operator", "named_expression"):
-        return {arm for value, _ in _value_alternatives(expr, include_none=True) for arm in _decorator_names(value, calls, depth + 1)} or {
-            None
-        }
+        return {
+            arm
+            for value, _ in _value_alternatives(expr, include_none=True)
+            for arm in _decorator_names(value, calls, statement_index, depth + 1)
+        } or {None}
     called = expr.type == "call"
     target = expr.child_by_field_name("function") if called else expr
     if target is None or target.type not in ("identifier", "attribute"):
@@ -571,14 +575,14 @@ def _decorator_names(expr: SyntaxNode, calls: int, depth: int = 0) -> set[_Decor
     calls += int(called)
     if target.type != "identifier":
         return {(name, calls, layer)}
-    paths = reaching(target, name.encode(), at_module=True) or ()
+    paths = reaching(target, name.encode(), at_module=True, statement_index=statement_index) or ()
     assignments = [way.binding for way in paths if way.binding is not None]
     if not assignments:
         return {(name, calls, layer)}
     found: set[_DecoratorArm | None] = {None} if len(assignments) < len(paths) else set()
     for binding in assignments:
         value = _unparenthesized(_given_to(binding, name))
-        found.update(_decorator_names(value, calls, depth + 1) if value is not None else {None})
+        found.update(_decorator_names(value, calls, statement_index, depth + 1) if value is not None else {None})
     return found
 
 
@@ -596,7 +600,7 @@ def _read_decorators(
         if expr is None:
             continue
         effects = set()
-        for candidate in _decorator_names(expr, 0):
+        for candidate in _decorator_names(expr, 0, self._decorator_statement_index):
             if candidate is None:
                 effects.add((not for_call, None))
                 continue
@@ -654,7 +658,7 @@ def _late_module_decorator(self: _ClassResolver, name: str, calls: int, path: st
             continue
 
         value = _unparenthesized(_given_to(binding, head))
-        candidates = _decorator_names(value, calls) if value is not None else {None}
+        candidates = _decorator_names(value, calls, self._decorator_statement_index) if value is not None else {None}
         for candidate in candidates:
             if candidate is None:
                 effects.add((False, None))
@@ -720,7 +724,7 @@ def _decorator_effect(
     self._note(made.file_path)
     said = functools.partial(self.outside_name, made.file_path)
     bound = made.kind == NodeKind.METHOD and "@staticmethod" not in (made.decorators or ())
-    written = self._each_def_of(made)
+    written = self._each_def_of(made, index=for_call)
     if written and all(hands_on(func, said, called=calls == 1, bound=bound) for func in written):
         return True, None
     return False, None
@@ -748,13 +752,23 @@ def _method_of_what_is_held(self: _ClassResolver, path: str, holder: str, name: 
     return self._method(cls, name) if cls is not None else None
 
 
-def _each_def_of(self: _ClassResolver, made: Node) -> list[SyntaxNode]:
+def _each_def_of(self: _ClassResolver, made: Node, *, index: bool = False) -> list[SyntaxNode]:
     """The ``def`` statements that can be this one, in the branches of an ``if`` or a ``try``; no overload, which nobody calls."""
     defs = self._defs(made.file_path)
     own = defs.get(made.start_line or 0)
     if own is None or own.type != "function_definition":
         return []
     name, around = name_text(own.child_by_field_name("name")), _scope_around(own)
+    if index:
+        if made.file_path not in self._recursive_decorator_defs:
+            groups: dict[tuple[int, str], list[SyntaxNode]] = {}
+            for each in defs.values():
+                if each.type == "function_definition":
+                    key = _scope_around(each), name_text(each.child_by_field_name("name"))
+                    groups.setdefault(key, []).append(each)
+            self._recursive_decorator_defs[made.file_path] = groups
+        group = self._recursive_decorator_defs[made.file_path].get((around, name), ())
+        return [each for each in group if not self._is_an_overload(each, made.file_path)]
     return [
         each
         for each in defs.values()
