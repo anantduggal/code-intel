@@ -492,7 +492,7 @@ def flask_link_names(file: PyFile) -> dict[str, list]:
             made = pyast.as_call(call.arg(2, "view_func"))
             if endpoint is None and made is not None and (made.func or "").endswith(".as_view"):
                 endpoint = _written_name(made.arg(0, "name")) or ""
-            around = pyast.innermost(functions, node)
+            around = pyast.innermost(file.functions, node)
             rules.append([_line(node), endpoint, around.local if around else ""])
         elif endpoint := _written_name(call.arg(0, "endpoint")):
             owner = pyast.innermost(functions, node)
@@ -503,8 +503,14 @@ def flask_link_names(file: PyFile) -> dict[str, list]:
     reads = file.reads
     if has_objects:
         assigned: Counter[tuple[str, str]] = Counter()
+        # A nested assignment is visible in each enclosing body. Count its syntax node once,
+        # in the same scope that register_blueprint and its callers use.
+        seen: set[int] = set()
         for name, value in file.assignments:
-            around = pyast.innermost(functions, value)
+            if value.id in seen:
+                continue
+            seen.add(value.id)
+            around = pyast.innermost(file.functions, value)
             local = around.local if around else ""
             assigned[local, name] += 1
             if value.type != "call":
@@ -524,7 +530,7 @@ def flask_link_names(file: PyFile) -> dict[str, list]:
     rules.extend([line, more.get("name"), local.rpartition(".")[0]] for _, _, local, line, more in decorations)
     named = [[recv, local, line] for recv, _, local, line, _ in decorations]
     mounts = _mounts(file, "register_blueprint", "blueprint", "url_prefix", registration_name=True)
-    scope_functions = file.functions if mounts or use_sites else functions
+    scope_functions = file.functions if objects or mounts or use_sites or rules else functions
     scopes_by_id = {function.node.id: function.local for function in scope_functions}
     lambda_bindings: dict[int, frozenset[str]] = {}
     uses = []
@@ -551,7 +557,7 @@ def flask_link_names(file: PyFile) -> dict[str, list]:
                 else []
             )
             scopes.append([function.local, sorted(bindings), sorted(imported), imports])
-    ranges = [[f.local, f.node.start_point.row + 1, f.node.end_point.row + 1] for f in functions] if objects else []
+    ranges = [[f.local, f.node.start_point.row + 1, f.node.end_point.row + 1] for f in scope_functions] if objects else []
     return _without_empty(
         objects=objects, uses=uses, rules=rules, mounts=mounts, scopes=scopes, bound=sorted(bound), named=named, ranges=ranges
     )

@@ -934,3 +934,122 @@ def unknown():
             for edge in load(kept).get_edges(EdgeType.REFERENCES)
             if edge.metadata and edge.metadata.get("reference_kind") == "flask_url_for"
         } == ({"consumer.py:good:Function"} if step != 1 else set())
+
+
+@pytest.mark.parametrize(
+    ("registration", "expected"),
+    [
+        ("app.register_blueprint(views.bp)", {"item"}),
+        ("views.install(app)", {"item"}),
+        ("app = object()\napp.register_blueprint(views.bp)", set()),
+    ],
+)
+def test_an_inner_flask_factory_owns_its_app(tmp_path: Path, registration: str, expected: set[str]) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "views.py": """from flask import Blueprint, url_for
+bp = Blueprint("shop", __name__)
+
+@bp.get("/")
+def item():
+    return "item"
+
+def home():
+    def link():
+        return url_for("shop.item")
+    return link()
+
+def install(app):
+    app.register_blueprint(bp)
+""",
+            "factory.py": f"""from flask import Flask
+import views
+
+def outer():
+    def create():
+        app = Flask(__name__)
+{indent(registration, "        ")}
+        return app
+    return create()
+""",
+        },
+    )
+    assert {
+        (edge.source_id, edge.target_id)
+        for edge in graph.get_edges(EdgeType.REFERENCES)
+        if edge.metadata and edge.metadata.get("reference_kind") == "flask_url_for"
+    } == {("views.py:home:Function", f"views.py:{name}:Function") for name in expected}
+
+
+def test_sibling_flask_factories_do_not_share_their_local_app(tmp_path: Path) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "shop.py": """from flask import Blueprint, Flask, url_for
+a = Blueprint("first", __name__)
+b = Blueprint("second", __name__)
+
+@a.get("/")
+def first():
+    return url_for("first.first"), url_for("second.second")
+
+@b.get("/")
+def second():
+    return url_for("second.second"), url_for("first.first")
+
+def outer():
+    def create_a():
+        app = Flask(__name__)
+        app.register_blueprint(a)
+        return app
+    def create_b():
+        app = Flask(__name__)
+        app.register_blueprint(b)
+        return app
+    return create_a(), create_b()
+""",
+        },
+    )
+    assert {
+        (edge.source_id, edge.target_id)
+        for edge in graph.get_edges(EdgeType.REFERENCES)
+        if edge.metadata and edge.metadata.get("reference_kind") == "flask_url_for"
+    } == {(f"shop.py:{name}:Function", f"shop.py:{name}:Function") for name in ("first", "second")}
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2])
+def test_a_nested_app_rule_uses_the_same_owner_as_a_blueprint(tmp_path: Path, depth: int) -> None:
+    factory = """def create():
+    app = Flask(__name__)
+    app.register_blueprint(bp)
+    app.add_url_rule("/page", endpoint="page", view_func=page)
+    return app
+"""
+    for wrapper, inner in (("middle", "create"), ("outer", "middle"))[:depth]:
+        factory = f"def {wrapper}():\n{indent(factory, '    ')}    return {inner}()\n"
+    graph = build_graph(
+        tmp_path,
+        {
+            "app.py": """from flask import Blueprint, Flask, url_for
+bp = Blueprint("shop", __name__)
+
+@bp.get("/bp")
+def item():
+    return "item"
+
+def page():
+    return "page"
+
+def home():
+    return url_for("shop.item"), url_for("page")
+
+"""
+            + factory,
+        },
+    )
+    assert {
+        edge.target_id
+        for edge in graph.get_edges(EdgeType.REFERENCES, source_id="app.py:home:Function")
+        if edge.metadata and edge.metadata.get("reference_kind") == "flask_url_for"
+    } == {"app.py:item:Function", "app.py:page:Function"}
