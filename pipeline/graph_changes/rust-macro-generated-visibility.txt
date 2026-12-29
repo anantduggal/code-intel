@@ -1,0 +1,1 @@
+Rust glob resolution includes the declared visibility of functions produced by macro templates.

@@ -1187,15 +1187,57 @@ def _transcribe_signature(definition, right, bindings: dict[str, str], attribute
     return src + b"{}"
 
 
+_FunctionRule = tuple[list[str], list[tuple[int, str | int | None]]]
+
+
+def _template_functions(right, parts: list[str]) -> list[tuple[int, str | int | None]]:
+    """Each directly written function name and its visibility: a literal, a `vis` argument, or unknown."""
+    arguments = {found[1]: (index, found[2]) for index, part in enumerate(parts)
+                 if (found := re.fullmatch(r"(\$\w+)\s*:\s*(\w+)", part)) is not None}
+    tokens = [token for token in right.children[1:-1] if not token.is_extra]
+    functions = []
+    for index, token in enumerate(tokens[:-1]):
+        name = arguments.get(tokens[index + 1].text.decode()) if token.type == "fn" else None
+        if name is not None and name[1] == "ident":
+            functions.append((name[0], _template_visibility(tokens, index, arguments)))
+    return functions
+
+
+def _template_visibility(tokens: list, index: int, arguments: dict[str, tuple[int, str]]) -> str | int | None:
+    """Read the part before `fn`, through attributes and modifiers, up to the preceding item or statement."""
+    end = index
+    unknown = False
+    while index:
+        index -= 1
+        token = tokens[index]
+        kind, words = token.type, token.text
+        if kind == "pub":
+            next_token = tokens[index + 1] if index + 1 < end else None
+            restriction = next_token.text.decode() if next_token is not None and next_token.type == "token_tree" and next_token.text.startswith(b"(") else ""
+            return "pub" + restriction
+        if kind == "metavariable":
+            argument = arguments.get(words.decode())
+            if argument is not None and argument[1] == "vis":
+                return argument[0]
+            if argument is not None and argument[1] == "block":
+                break
+            unknown = True
+        elif kind == "token_repetition":
+            unknown = unknown or re.match(rb"\$\(\s*#\s*\[", words) is None
+        elif words not in (b"async", b"const", b"unsafe", b"extern", b"#") and kind != "string_literal":
+            if kind != "token_tree" or not words.startswith((b"[", b"(")):
+                break
+    return None if unknown else ""
+
+
 def _fn_template(mdef, source: bytes, generators: frozenset[str] = frozenset()
-                 ) -> tuple[list[tuple[list[str], int | None]], bool, str | None] | None:
-    """For a macro some rule of which expands to ``fn $x``: every rule as (matcher arguments, index of its first
-    ``$v:ident`` argument), whether it generates a #[test], and for a table macro the token after the name.
+                 ) -> tuple[list[_FunctionRule], bool, str | None] | None:
+    """For a macro that expands to ``fn $x``: its rules, whether it generates a #[test], and a table separator.
 
     A rule that forwards to another rule of the same macro (``(not, $name:ident, ..) => { m!($name, .., false) }``)
     names the function by its first ident argument too. A table rule ``($($name:ident: $v:expr,)*) => { $( fn
     $name() {..} )* }`` makes one function per row: fd 10.2 writes 105 of its 452 definitions that way."""
-    rules: list[tuple[list[str], int | None]] = []
+    rules: list[_FunctionRule] = []
     generates, test, table = False, False, None
     for rule in mdef.named_children:
         if rule.type != "macro_rule":
@@ -1215,7 +1257,8 @@ def _fn_template(mdef, source: bytes, generators: frozenset[str] = frozenset()
         idx = next((i for i, part in enumerate(parts) if re.match(r"\$\w+\s*:\s*ident\b", part)), None)
         if idx is None and forwards and parts and re.match(r"\$\(", parts[0]):  # `($($tt:tt)*) => { m!(x, $($tt)*) }`
             idx = 0
-        rules.append((parts, idx))
+        direct = _template_functions(right, parts)
+        rules.append((parts, direct or ([(idx, None)] if idx is not None else [])))
     return (rules, test, table) if generates else None
 
 
@@ -1239,19 +1282,18 @@ def _table_names(body: str, sep: str) -> list[tuple[str, int]]:
     return out
 
 
-def _pick_rule(rules: list[tuple[list[str], int | None]], args: list[str]) -> int | None:
-    """Index of the name argument under the first rule whose arity and literal tokens match the invocation."""
+def _pick_rule(rules: list[_FunctionRule], args: list[str]) -> list[tuple[int, str | int | None]]:
+    """Names and visibilities of the first function rule whose arguments match the invocation."""
     def literal_ok(parts: list[str]) -> bool:
         return all("$" in part or re.sub(r"\s+", "", part) == re.sub(r"\s+", "", arg) for part, arg in zip(parts, args))
 
-    for parts, idx in rules:  # exact arity
-        if idx is not None and idx < len(args) and len(parts) == len(args) and literal_ok(parts):
-            return idx
-    for parts, idx in rules:  # a trailing fragment or repetition can take commas the split sees (closure params)
-        if idx is not None and idx < len(args) and parts and "$" in parts[-1] and len(args) > len(parts) \
-                and literal_ok(parts):
-            return idx
-    return None
+    for parts, names in rules:  # exact arity
+        if names and len(parts) == len(args) and literal_ok(parts):
+            return names
+    for parts, names in rules:  # a trailing fragment or repetition can take commas the split sees (closure params)
+        if names and parts and "$" in parts[-1] and len(args) > len(parts) and literal_ok(parts):
+            return names
+    return []
 
 
 _TYPE_KINDS = frozenset({"struct", "union", "enum", "trait", "alias"})
@@ -1360,6 +1402,37 @@ def _gates_of(target: tuple) -> tuple[str, ...]:
     return target[1].gates if target[0] != "external" else ()
 
 
+def _maybe_glob(target: tuple, by: Item | Module | Use) -> bool:
+    """A generated target of a glob whose visibility is not established by its declaration."""
+    return isinstance(by, Use) and by.glob and target[0] == "item" and target[1].maybe_pub and target[1].scope is not None
+
+
+def _glob_gates(target: tuple, by: Item | Module | Use) -> frozenset[str]:
+    home = _home(target)
+    return frozenset((*by.gates, *_gates_of(target), *(home.cfg if home is not None else ()), *(home.gates if home is not None else ())))
+
+
+def _prefer_visible_globs(found: list[tuple[tuple, Item | Module | Use]]) -> list[tuple[tuple, Item | Module | Use]]:
+    """A certain, different glob target in the same build displaces an uncertain one."""
+    certain: dict[frozenset[str], list[tuple]] = defaultdict(list)
+    for target, by in found:
+        if isinstance(by, Use) and by.glob and not _maybe_glob(target, by):
+            known = certain[_glob_gates(target, by)]
+            if not known or (len(known) == 1 and not _same(known[0], target)):
+                known.append(target)
+    if not certain:
+        return found
+    always = certain.get(frozenset(), [])
+    selected = []
+    for target, by in found:
+        if _maybe_glob(target, by):
+            together = certain.get(_glob_gates(target, by), [])
+            if any(not _same(other, target) for other in (*always, *together)):
+                continue
+        selected.append((target, by))
+    return selected
+
+
 def _around_both(asker: Module, module: Module) -> Module:
     """Who asks behind a glob of ``module``. A glob brings in what can be seen from where it stands, and its asker has to see it, too (Rust
     Reference, use declarations): what both see is what the nearest module around both sees. In another crate that is what is public."""
@@ -1379,6 +1452,19 @@ def _shared_home(module: Module | None) -> Module | None:
 
 def _in_a_shared_file(module: Module | None) -> bool:
     return _shared_home(module) is not None
+
+
+def _written_visibility(value: str) -> tuple[str, ...] | None:
+    """The scope tokens of known visibility text transcribed from a macro rule."""
+    if value.strip() == "pub":
+        return None
+    if found := re.fullmatch(r"\s*pub\s*\(\s*(?:in\s+)?([\w\s:]+)\s*\)\s*", value):
+        return tuple(segment.strip() for segment in found[1].split("::"))
+    return ()
+
+
+def _home(found: tuple) -> Module | None:
+    return found[1].module if found[0] == "item" else found[1].parent if found[0] == "module" else None
 
 
 class _UsesOf(NamedTuple):
@@ -1889,12 +1975,15 @@ class Resolver:
             if not any(self.fits((crate.package, gates), (crate.package, use.gates)) for gates in declared):
                 before, cfgs = len(found), self.cfgs
                 yield use
-                if len(found) > before and self.cfgs == cfgs and not use.gates and not _gates_of(found[-1][0]):
+                if (len(found) > before and self.cfgs == cfgs and not use.gates
+                        and not _gates_of(found[-1][0]) and not _maybe_glob(*found[-1])):
                     return
 
     def _of_globs(self, name: _Name, crate: Crate, found: list[tuple[tuple, Item | Module | Use]]) -> tuple | None:
         """What a name's declarations and the globs that bring it in say it is. Two that hold together give the same thing, or rustc refuses the
         name."""
+        if len(found) > 1 and any(_maybe_glob(*entry) for entry in found):
+            found = _prefer_visible_globs(found)
         if any(by.gates for _target, by in found):
             self.cfgs += 1
             if len(found) > 1:
@@ -2345,14 +2434,13 @@ class _Emitter:
             return
         mname = self.t(mac).rsplit("::", 1)[-1]
         generated = self._generated_signature(inv, module)
-        params, is_async, meta = None, None, {"macro_generated": mname}
+        params, is_async, flags = None, None, {}
         if generated:
             reader, signature, mname = generated
             name = reader.t(signature.child_by_field_name("name"))
-            is_async, meta = reader._fn_flags(signature)
+            is_async, flags = reader._fn_flags(signature)
             params = reader._params(signature)
-            vis = reader._vis(signature)
-            meta.update(macro_generated=mname, visibility=vis, exported=vis == "pub")
+            names = [(name, reader._vis(signature))]
             test = _any(_TEST_ATTRS.match, reader._leading(signature)[0])
         else:
             templates = self.st.fn_macros.get(mname) or []
@@ -2362,25 +2450,31 @@ class _Emitter:
                 return
             _root, rules, test, table = pick
             args = _args(self.t(tt)[1:-1])
-            index = _pick_rule(rules, args)
-            if index is None:
+            picked = _pick_rule(rules, args)
+            if not picked:
                 if table is not None:
                     self._table_fns(decl, tt, table, module, mname, prefix=prefix, parent_id=parent_id, is_test=is_test or test)
                 return
-            name = args[index]
-        if not re.fullmatch(r"[A-Za-z_]\w*", name):
-            return
-        item = Item(name, "fn", "", module)
-        node = self._add(kind=NodeKind.FUNCTION, symbol=f"{prefix}{name}", name=name,
-                         qual=self._q(module, prefix, f"{name}"), decl=decl, parent_id=parent_id,
-                         is_test=is_test or test, meta=meta, item=item, params=params, is_async=is_async)
-        if generated:  # what the macro writes is read: its `pub` is known
-            reader._signature(signature, item, {})
-            written = reader._written_scope(signature)
-            item.scope = _scope_from(module.path, written) if written is not None else None
-            item.scope_path, item.maybe_pub = written or (), False
-        module.items[name].append(item)
-        self._body(node.id, inv)
+            names = [(args[index], args[vis] if isinstance(vis, int) else vis) for index, vis in picked]
+        for index, (name, visibility) in enumerate(names):
+            if not re.fullmatch(r"[A-Za-z_]\w*", name):
+                continue
+            meta = {**flags, "macro_generated": mname}
+            if visibility is not None:
+                meta.update(visibility=visibility, exported=visibility == "pub")
+            item = Item(name, "fn", "", module)
+            node = self._add(kind=NodeKind.FUNCTION, symbol=f"{prefix}{name}", name=name,
+                             qual=self._q(module, prefix, f"{name}"), decl=decl, parent_id=parent_id,
+                             is_test=is_test or test, meta=meta, item=item, params=params, is_async=is_async)
+            if generated:
+                reader._signature(signature, item, {})
+            if visibility is not None:
+                scope = reader._written_scope(signature) if generated else _written_visibility(visibility)
+                item.scope = _scope_from(module.path, scope) if scope is not None else None
+                item.scope_path, item.maybe_pub = scope or (), False
+            module.items[name].append(item)
+            if index == 0:
+                self._body(node.id, inv)
 
     def _table_fns(self, decl, tt, sep: str, module: Module, mname: str, *, prefix: str, parent_id: str,
                    is_test: bool) -> None:
