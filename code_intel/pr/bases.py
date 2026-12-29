@@ -13,9 +13,9 @@ from functools import cached_property
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
 
-from code_intel.advanced.graphview import as_view
+from code_intel.advanced.graphview import StoreView, as_view
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import LINKS, among
+from code_intel.db import among
 from code_intel.mcp.tools.impact import _batch_query_callers
 from code_intel.models import Node
 from code_intel.review.heads import DECORATORS, _declaration, bases_of
@@ -195,8 +195,7 @@ class Bases:
 
     def _bases_of(self, type_: str) -> dict[str, int]:
         """The bases of a type that the graph has, in their order, each with its place in the declaration."""
-        rows = self.adapter.query(f"SELECT b.id, r.metadata FROM {LINKS} WHERE a.id = :id AND r.type = 'EXTENDS'", {"id": type_})
-        return dict(sorted(((base, json.loads(more or "{}").get("nth_base", 0)) for base, more in rows), key=lambda one: one[1]))
+        return StoreView(self.adapter).base_positions(type_)
 
     def _said_by(self, type_: str) -> list[str]:
         """The bases that stand in the declaration of a type, in their order."""

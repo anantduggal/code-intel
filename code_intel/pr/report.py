@@ -28,13 +28,13 @@ from __future__ import annotations
 
 import json
 import time
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Any
 
-from code_intel.advanced.graphview import MemoryView
+from code_intel.advanced.graphview import MemoryView, as_view
 from code_intel.advanced.resolve import NodeInfo, node_infos
-from code_intel.advanced.tests_for import Leads, SelectedTest, Selector, commands_for_files, imports_of, is_test_file
+from code_intel.advanced.tests_for import Leads, ReadText, SelectedTest, Selector, commands_for_files, imports_of, is_test_file
 from code_intel.cli_graph.queries import (
     TIER_KEYS,
     _slim,
@@ -49,8 +49,9 @@ from code_intel.pr.diff import (
     line_in_diff,
     read_diff,
 )
-from code_intel.review.snapshot import tracked_at
-from code_intel.review.sources import WORKTREE, read_text
+from code_intel.pr.python_tests import PythonCollection
+from code_intel.review.snapshot import tracked_at, working_files
+from code_intel.review.sources import WORKTREE, read_listed, read_text
 from pipeline.languages import all_extensions
 from pipeline.languages.of_file import suffix
 
@@ -128,6 +129,20 @@ def _selection_graph(adapter: Any) -> Any:
     return MemoryView(adapter.read()) if isinstance(adapter, GraphStore) else adapter
 
 
+def _test_source(repo: Path, head: str) -> ReadText:
+    if head != WORKTREE:
+        return cache(partial(read_text, repo, head))
+
+    files = working_files(repo)
+
+    @cache
+    def text(path: str) -> str | None:
+        data = read_listed(repo, path, files)
+        return data.decode("utf-8", errors="replace") if data is not None else None
+
+    return text
+
+
 def build_report(
     adapter: Any,
     repo: str,
@@ -143,12 +158,17 @@ def build_report(
     read_by = sorted({user for f in change.fields for user in f.get("used_by", ())} - {c["id"] for c in changed})
     infos = node_infos(adapter, [*(c["id"] for c in changed), *read_by])
     # One selection for the tests to run and every hub: each source file and test fact is read once, not per hub.
-    selector = Selector(_selection_graph(adapter), roots={"": Path(repo)})  # graph paths are relative to the repo
+    view = as_view(_selection_graph(adapter))
+    source = _test_source(Path(repo), change.head)
+    collection = PythonCollection(view, source)
+    selector = Selector(view, read_text=source, python_cases=collection.collected)
     # Tests, though, may read a docstring: click prints it as help.
     tests, hits = tests_to_run(selector, [infos[c["id"]] for c in changed] + [infos[user] for user in read_by], diffs)
     # A test without a name of its own (``test("base", () => ...)``) is its file to the graph.
     reading = [ref["file_path"] for f in change.fields if not f["class"] for ref in (*(f["read_at"] or ()), *(f["set_at"] or ()))]
-    tests = list(dict.fromkeys([*tests, *(path for path in reading if is_test_file(path))]))
+    read_tests = (path for path in reading if (collection.discovers(path) if path.endswith(".py") else is_test_file(path)))
+    tests = list(dict.fromkeys([*tests, *read_tests]))
+    tests = [path for path in tests if not path.endswith(".py") or collection.may_collect(path)]
     dead, hubs = _dead_and_hubs(adapter, changed, infos, selector)
     files = _files(diffs)
     return {

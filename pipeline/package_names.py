@@ -162,20 +162,11 @@ class ProjectFolders:
         return frozenset(found - {""})
 
     def _pytest_setting(self, at: Path, tools: dict[str, Any], cfg: configparser.ConfigParser, name: str) -> list[str] | None:
-        """What a setting of pytest holds, from the first file that has settings for pytest: it reads no other. None: no file has any."""
-        for file in ("pytest.toml", ".pytest.toml"):
-            if repo_files.is_file(self._repo, at / file):
-                return _strs(table(toml(repo_files.read_small(self._repo, at / file)), "pytest").get(name))
-        for file in ("pytest.ini", ".pytest.ini"):
-            if repo_files.is_file(self._repo, at / file):
-                return _words(_ini(repo_files.read_small(self._repo, at / file)).get("pytest", name, fallback=""))
-        if "pytest" in tools:
-            native = table(tools, "pytest")
-            given = table(native, "ini_options").get(name, native.get(name))
-            return _strs(given) or _words(_str(given))
-        tox = _ini(repo_files.read_small(self._repo, at / "tox.ini"))
-        parser, section = (tox, "pytest") if tox.has_section("pytest") else (cfg, "tool:pytest")
-        return _words(parser.get(section, name, fallback="")) if parser.has_section(section) else None
+        def read(file: str) -> str | None:
+            path = at / file
+            return repo_files.read_small(self._repo, path) if repo_files.is_file(self._repo, path) else None
+
+        return _pytest_setting(read, tools, cfg, name)
 
     def tests_of(self, path: str) -> TestNames | None:
         """What pytest collects from a file by the project's own ``python_files``, inside its ``testpaths`` where it has any; None: it does
@@ -238,6 +229,9 @@ def _found_by(pattern: tuple[str, ...], path: tuple[str, ...]) -> set[int]:
     return {len(path) - n for n in ends}
 
 
+_PYTEST_FILES = ("test_*.py", "*_test.py")
+
+
 class TestNames(NamedTuple):
     """The names by which pytest knows a test in a file: ``python_functions`` and ``python_classes``."""
 
@@ -245,6 +239,11 @@ class TestNames(NamedTuple):
     functions: tuple[str, ...]
     classes: tuple[str, ...]
     whole_file: bool  # with one test in it, all of the file is test code
+    files: tuple[str, ...] = _PYTEST_FILES
+
+    def file(self, path: str) -> bool:
+        """Whether discovery can select this file by its name."""
+        return PurePosixPath(path).name != "conftest.py" and any(_matches(path, pattern) for pattern in self.files)
 
     def function(self, name: str) -> bool:
         return _is_named(name, self.functions)
@@ -252,6 +251,40 @@ class TestNames(NamedTuple):
     def class_(self, name: str, bases: Iterable[str]) -> bool:
         """A ``TestCase``, unittest's or one that a framework made of it, is a test whatever its name."""
         return _is_named(name, self.classes) or any(base.endswith("TestCase") for base in bases)
+
+
+def _pytest_setting(
+    read: Callable[[str], str | None],
+    tools: dict[str, Any],
+    cfg: configparser.ConfigParser,
+    name: str,
+) -> list[str] | None:
+    """Read one option from the first pytest configuration at this location."""
+    for file in ("pytest.toml", ".pytest.toml"):
+        if (text := read(file)) is not None:
+            return _strs(table(toml(text), "pytest").get(name)) or []
+    for file in ("pytest.ini", ".pytest.ini"):
+        if (text := read(file)) is not None:
+            return _words(_ini(text).get("pytest", name, fallback=""))
+    if "pytest" in tools:
+        native = table(tools, "pytest")
+        given = table(native, "ini_options").get(name, native.get(name))
+        return _strs(given) or _words(_str(given)) or []
+    tox = _ini(read("tox.ini") or "")
+    parser, section = (tox, "pytest") if tox.has_section("pytest") else (cfg, "tool:pytest")
+    return _words(parser.get(section, name, fallback="")) if parser.has_section(section) else None
+
+
+def pytest_names(read: Callable[[str], str | None]) -> TestNames | None:
+    """Names pytest collects, using the configuration files beside this source reader."""
+    tools = table(toml(read("pyproject.toml") or ""), "tool")
+    cfg = _ini(read("setup.cfg") or "")
+    functions = _pytest_setting(read, tools, cfg, "python_functions")
+    if functions is None:
+        return None
+    classes = _pytest_setting(read, tools, cfg, "python_classes")
+    files = _pytest_setting(read, tools, cfg, "python_files")
+    return TestNames(tuple(functions or ("test",)), tuple(classes or ("Test",)), False, tuple(files or _PYTEST_FILES))
 
 
 _TEST_SETTINGS = ("python_files", "testpaths", "python_functions", "python_classes")
