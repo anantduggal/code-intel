@@ -6,19 +6,25 @@ the version and with the features that the package gets (rust_crate_source.py)."
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
+import time
 import tomllib
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import lru_cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
+from urllib.parse import quote, unquote
 
-from pipeline import repo_files
+from pipeline import file_state, repo_files
+from pipeline.cargo_home import CheckedCrate, cargo_home, checks
 from pipeline.languages.rust_cfg import features_of, holds, needed_features
 from pipeline.languages.rust_crate_source import CrateSource, SourceFile, files_of
 from pipeline.languages.rust_heads import STD, Impl, Method, head_of
+from pipeline.what_was_read import Answers, Reads
 
 if TYPE_CHECKING:
     from pipeline.languages.rust_calls import Ty
@@ -139,13 +145,14 @@ class _Pin(NamedTuple):
 class OwnMethods:
     """What the types of other crates have themselves, for the packages of one repository. ``meets`` is asked for the traits of the other types."""
 
-    def __init__(self, root: Path, meets: Meets, environ: Mapping[str, str] = os.environ) -> None:
-        self._root, self._others_meet, self._environ = root, meets, environ
+    def __init__(self, root: Path, meets: Meets, reads: Reads, environ: Mapping[str, str] = os.environ) -> None:
+        self._root, self._others_meet, self._reads = root, meets, reads
+        self._home = cargo_home(environ)
         repo_files.look_for("Cargo.lock", "rust-toolchain", "rust-toolchain.toml")
-        self._sources: dict[tuple[Path, str, str, str, _Asks], tuple[CrateSource, dict, str] | None] = {}
+        self._sources: Answers[tuple[Path, str, str, str, _Asks], tuple[CrateSource, dict, str] | None] = Answers(reads)
         self._locks: dict[Path, _Lock] = {}
         self._manifests: dict[Path, dict] = {}
-        self._files: dict[Path, list[SourceFile]] = {}
+        self._files: dict[tuple[Path, str | None], tuple[str, list[SourceFile], str]] = {}
         self._pins: dict[str, _Pin] = {}
 
     def of(
@@ -290,15 +297,24 @@ class OwnMethods:
         locked = lock.version_for(asking, package)
         if locked is None:
             return None
-        at = lock.place, package, *locked, asks
-        if at not in self._sources:
-            folder = _folder(package, *locked, lock.place, self._environ)
-            manifest = _toml(_read(folder / "Cargo.toml")) if folder is not None else {}
+
+        def read() -> tuple[CrateSource, dict, str] | None:
+            folder = _vendor(lock.place, package, locked[0], self._reads)
+            name = None
+            if folder is None:
+                name = _lookup(package, *locked)
+                folder = _installed(name, self._home, CheckedCrate())
+                if folder is None:
+                    repo_files.note_crate(name, "missing", self._reads)
+                    return None
+            text, files, state = self._files_of(folder, name)
+            if name is not None:
+                repo_files.note_crate(name, state, self._reads)
+            manifest = _toml(text)
             known = _known_of_the_build(manifest, asks, lock.gets.get((package, locked[0]), []))
-            self._sources[at] = (
-                (CrateSource(self._files_of(folder), partial(holds, known)), manifest, locked[0]) if folder is not None else None
-            )
-        return self._sources[at]
+            return CrateSource(files, partial(holds, known)), manifest, locked[0]
+
+        return self._sources.of((lock.place, package, *locked, asks), read)
 
     def _impls(
         self,
@@ -337,10 +353,22 @@ class OwnMethods:
         asks = _asked_for(more, manifest, [], asks.names)
         return self._impls(lock, (package, version), more, asks, lead.path[1:], name, args, steps + 1, by_alias)
 
-    def _files_of(self, folder: Path) -> list[SourceFile]:
-        if folder not in self._files:  # one reading, whatever features each package asks for
-            self._files[folder] = files_of(folder)
-        return self._files[folder]
+    def _files_of(self, folder: Path, name: str | None) -> tuple[str, list[SourceFile], str]:
+        # All feature sets must reuse the state observed with these files. Cargo may finish installing during the read.
+        key = folder, name
+        if key not in self._files:
+            manifest = folder / "Cargo.toml"
+            text = _read(manifest)
+            before = _marked(folder, name, self._home, text, CheckedCrate()) if name is not None else ""
+            files = files_of(folder)
+            state = ""
+            if name is not None:
+                if before and before == _marked(folder, name, self._home, _read(manifest), CheckedCrate()):
+                    state = before
+                else:
+                    state = _state(text, files)
+            self._files[key] = text, files, state
+        return self._files[key]
 
     def _manifest(self, folder: Path) -> dict:
         if folder not in self._manifests:
@@ -484,34 +512,145 @@ class _Dependency(NamedTuple):
     asks: _Asks
 
 
-def cargo_home(environ: Mapping[str, str]) -> Path | None:
-    """CARGO_HOME, else `~/.cargo` (The Cargo Book, Cargo Home)."""
-    if home := environ.get("CARGO_HOME"):
-        return Path(home) if Path(home).is_absolute() else None
-    try:
-        return Path.home() / ".cargo"
-    except RuntimeError:  # nobody's home
-        return None
-
-
-def _folder(package: str, version: str, where: str, place: Path, environ: Mapping[str, str]) -> Path | None:
-    """The folder with the source of a package: `cargo vendor`'s beside Cargo.lock, else in cargo's home."""
+def _vendor(place: Path, package: str, version: str, reads: Reads) -> Path | None:
     found = [place / "vendor" / f"{package}-{version}", place / "vendor" / package]
-    home = cargo_home(environ)
-    if home is not None and where.startswith("git+"):
+    return next((path for path in found if repo_files.look_in(path, fixed=True, caller=reads) and _is_of(path, package, version)), None)
+
+
+def _lookup(package: str, version: str, where: str) -> str:
+    """The installed source Cargo.lock asks for, without the home directory or the remote URL."""
+    parts = [package, version]
+    if where.startswith("git+"):
         of = re.sub(r"\.git$", "", re.split(r"[?#]", where)[0]).rsplit("/", 1)[-1]
-        commit = where.rsplit("#", 1)[-1][:7]
+        revision = where.rsplit("#", 1)[-1]
+        parts += [of, revision if re.fullmatch("[0-9a-f]{40}", revision) else revision[:7]]
+    return repo_files.CARGO + "/".join(quote(part, safe="") for part in parts)
+
+
+def _installed(name: str, home: Path | None, checked: CheckedCrate, previous: str = "") -> Path | None:
+    if home is None:
+        return None
+    package, version, *git = map(unquote, name.removeprefix(repo_files.CARGO).split("/"))
+    if git:
+        of, commit = git
         checkouts = home / "git" / "checkouts"
-        repo_files.look_in(checkouts, fixed=False)  # so that an update sees one come
-        inside = [checkout / commit for checkout in sorted(checkouts.glob(f"{of}-*"))]
-        found += [path.parent for folder in inside if repo_files.look_in(folder, fixed=True) for path in sorted(folder.rglob("Cargo.toml"))]
-    elif home is not None:
+        checked.folders.add(checkouts)
+        found: list[Path] = []
+        for checkout in sorted(checkouts.glob(f"{of}-*")):
+            folder = checkout / commit[:7]
+            checked.files.add(folder / ".cargo-ok")
+            checked.files.add(folder / ".git/HEAD")
+            for path in sorted(folder.rglob("*")):
+                if path.name == "Cargo.toml":
+                    found.append(path.parent)
+                elif path.is_dir():
+                    checked.folders.add(path)
+    else:
         registries = home / "registry" / "src"
-        repo_files.look_in(registries, fixed=False)
-        found += [registry / f"{package}-{version}" for registry in sorted(registries.glob("*"))]
-    return next((path for path in found if repo_files.look_in(path, fixed=True) and _is_of(path, package, version)), None)
+        checked.folders.add(registries)
+        found = [registry / f"{package}-{version}" for registry in sorted(registries.glob("*"))]
+    for path in found:
+        checked.files.add(path / "Cargo.toml")
+        if path.is_dir() and _is_of(path, package, version, previous):
+            return path
+    return None
 
 
-def _is_of(folder: Path, package: str, version: str) -> bool:
-    written = _toml(_read(folder / "Cargo.toml")).get("package")
+def _stamps(paths: set[Path]) -> str:
+    cutoff = time.time_ns() - file_state.CLOCK_TICK_NS
+    stamps = [file_state.stamp(path) for path in sorted(paths)]
+    # Even recent stamps can differ during one read. Never reuse them as proof of an unchanged installation.
+    recent = any(stamp is None or max(stamp[2:]) > cutoff for stamp in stamps)
+    return ("recent-" if recent else "") + hashlib.sha256(repr(stamps).encode()).hexdigest()
+
+
+def _marked(folder: Path, name: str, home: Path | None, text: str, checked: CheckedCrate) -> str:
+    """Cargo marks completed, immutable installations. A checkout's marker belongs to the pinned commit."""
+    if home is None:
+        return ""
+    relative = folder.relative_to(home)
+    if relative.parts[:2] == ("git", "checkouts"):
+        checkout = home.joinpath(*relative.parts[:4])
+        marker, head = checkout / ".cargo-ok", checkout / ".git/HEAD"
+        revision = name.rsplit("/", 1)[-1]
+        if len(revision) != 40 or not marker.is_file() or _read(head).strip() != revision:
+            return ""
+        checked.files.add(head)
+    else:
+        marker = folder / ".cargo-ok"
+        try:
+            record = json.loads(_read(marker))
+        except ValueError:
+            return ""
+        if not isinstance(record, dict) or type(record.get("v")) is not int or record["v"] != 1:
+            return ""
+    checked.files.update((marker, folder / "Cargo.toml"))
+    return ":".join((hashlib.sha256(text.encode()).hexdigest(), quote(relative.as_posix()), _stamps(checked.files)))
+
+
+def _state(text: str, files: list[SourceFile]) -> str:
+    """Cargo can have created the directory and manifest without having finished unpacking the source."""
+    held = hashlib.sha256()
+    for file in files:
+        held.update(repr(file.module).encode(errors="surrogatepass"))
+        held.update(hashlib.sha256(file.whole.encode()).digest())
+    return hashlib.sha256(text.encode()).hexdigest() + held.hexdigest()
+
+
+def check_crate(name: str, previous: str) -> CheckedCrate:
+    home = cargo_home(os.environ)
+    cache, key = checks.get(), (home, name, previous)
+    if cache is not None and key in cache:
+        return cache[key]
+    checked = _check(name, previous, home)
+    if cache is not None:
+        cache[key] = checked
+    return checked
+
+
+def _check(name: str, previous: str, home: Path | None) -> CheckedCrate:
+    checked = CheckedCrate()
+    if home is None:
+        return checked
+    # A marked checkout can hold a workspace. Remember which package won instead of walking its tree again.
+    _, _, where = previous.partition(":")
+    if where:
+        place, _, stamps = where.partition(":")
+        relative = Path(unquote(place))
+        if relative.is_absolute() or ".." in relative.parts:
+            return checked
+        folder = home / relative
+        git = relative.parts[:2] == ("git", "checkouts")
+        root = home.joinpath(*relative.parts[:4]) if git else folder
+        checked.files.update((folder / "Cargo.toml", root / ".cargo-ok"))
+        if git:
+            checked.files.add(root / ".git/HEAD")
+        if stamps and not stamps.startswith("recent-") and stamps == _stamps(checked.files):
+            checked.state = previous
+        else:
+            text = _read(folder / "Cargo.toml")
+            now = _marked(folder, name, home, text, checked)
+            if now and now.rpartition(":")[0] == previous.rpartition(":")[0]:
+                checked.state = previous
+            else:
+                checked.state = "changed"
+        return checked
+    folder = _installed(name, home, checked, previous)
+    if folder is not None:
+        text = _read(folder / "Cargo.toml")
+        checked.state = _marked(folder, name, home, text, checked)
+        if not checked.state:
+            checked.state = _state(text, files_of(folder))
+            source = folder / "src"
+            checked.folders.update((folder, source))
+            checked.folders.update(path for path in source.rglob("*") if path.is_dir())
+    return checked
+
+
+def _is_of(folder: Path, package: str, version: str, previous: str = "") -> bool:
+    text = _read(folder / "Cargo.toml")
+    # The selected manifest already answered this exact package and version question.
+    if previous and previous.startswith(hashlib.sha256(text.encode()).hexdigest()):
+        return True
+    written = _toml(text).get("package")
     return isinstance(written, dict) and written.get("name") == package and written.get("version") in (version, {"workspace": True})

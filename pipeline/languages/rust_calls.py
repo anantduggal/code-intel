@@ -690,7 +690,7 @@ class CallTracer:
         self.blankets = Blankets(st, self._trait_named, self.trait_member)
         self.in_scope_of: Answers[tuple, set[int]] = Answers(st.reads)  # a module, a function with items of its own, the `use`s in force -> the traits in scope
         self.written: Answers[tuple, tuple[Ty | None, dict[_Name, set[int]]]] = Answers(st.reads)
-        self.own_methods = OwnMethods(ctx.root, self._has_the_trait)
+        self.own_methods = OwnMethods(ctx.root, self._has_the_trait, st.reads)
         self.came_from: Answers[tuple, list[_Home]] = Answers(st.reads)  # a path and where it stands -> `_where_from`
         self.all_deps = {name: package for crate in st.crates for name, package in crate.deps.items()}
         self.asked_of: dict[int, Asked] = {}  # a type of the workspace -> what is known of its traits

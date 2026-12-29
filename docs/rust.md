@@ -166,6 +166,10 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that use i
   its source says it, in the version that `Cargo.lock` names for this package and with the features that the package asks for: from `vendor/` or from
   cargo's folder on this machine (`CARGO_HOME`). It is read and never run. Where it is not there, or a macro or a derive can have written more, the
   call is a possible one (0.6), with `metadata.receiver = "unread"`.
+  When an update reuses a call from an unchanged file, it keeps track of the installed folders that call depends on.
+  An update or a review checks the source selected in the current Cargo home. Switching between two homes that
+  supply the same crate keeps the graph. Removing it or finishing a partial installation can change the link even with no source edit.
+  A version that Cargo has marked complete is treated as immutable. Manual edits inside its cache are outside this check.
 - **Several impls of one generic trait** (`impl From<u32> for T`, `impl From<String> for T`): the impl whose trait
   argument matches the argument's type.
 - **A call to an item with cfg twins** links every twin that can be built with the call, marked `metadata.cfg_twin` where there are several. A `cfg` on

@@ -26,6 +26,7 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
 from code_intel.constants import GIVES_OUT, EdgeType, NodeKind
+from pipeline import repo_files
 from pipeline.languages.rust_unplaced import UnplacedCall
 from pipeline.source import read_source
 from pipeline.what_was_read import Entry
@@ -462,6 +463,15 @@ class Kept:
         kept = {*self.as_before, *(macro for macro in macros if not self.is_anew(macro))}
         asked = {of: {tuple(self._was["entries"][at]) for at in read} for of, read in self._was.get("reads", {}).items() if of in kept}
         asked |= {of: read for of, read in reads.items() if of in uses or (of in macros and of not in kept)}
+        # Folder paths belong in the build manifest, never in the graph.
+        notes = repo_files.noted()
+        notes.rust_kept = kept
+        if notes.folders:
+            folders = {(repo_files.FOLDER_READ, path) for language, path in notes.folders if language == "rust"}
+            for caller, seen in asked.items():
+                if found := seen & folders:
+                    notes.rust_folders[caller] = sorted(path for _, path in found)
+                    seen -= found
         entries = sorted(set[Entry]().union(*asked.values()))
         number = {entry: at for at, entry in enumerate(entries)}
         graph.kept["rust"] = {

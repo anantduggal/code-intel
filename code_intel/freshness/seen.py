@@ -33,6 +33,7 @@ from typing import Any
 
 import code_intel
 from pipeline import GRAPH_FORMAT, file_state
+from pipeline.cargo_home import cargo_home
 from pipeline.file_state import CLOCK_TICK_NS, FOLDER, MISSING, UNREAD, FileState, as_read
 
 NOTE = "seen.json"
@@ -123,7 +124,7 @@ def as_noted(graph: Path, repo: str | Path | None = None, *, names_alone: bool =
     is, which counts for a graph whose own project is not found. ``names_alone``: only what decides which files there are is looked at."""
     try:
         note = _note(graph)
-        if note["of"] != _of(graph) or not (names_alone or note["given"] in (None, _given(repo))):
+        if note["of"] != _of(graph, note["cargo"]) or not (names_alone or note["given"] in (None, _given(repo))):
             return None
         files = {} if names_alone else note["files"]
         if all(_as_noted(path, found) for part in (note["disk"], files) for path, found in part.items()):
@@ -188,7 +189,7 @@ class Look:
     def _with_the_note_of(self, graph: Path) -> Look | None:
         try:
             note = _note(graph)
-            if note["of"] != _of(graph) or note["around"] != self._around():
+            if note["of"] != _of(graph, note["cargo"]) or note["around"] != self._around():
                 return None
             return replace(self, disk=note["disk"], indexes=set(note["indexes"]), ignored=set(note["ignored"])).again()
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -242,6 +243,8 @@ class Look:
         others: Iterable[str] = (),
         counts: Callable[[str], bool] = lambda path: False,
         directory: Callable[[], Mapping[str, tuple[list[str], list[str]]]] = dict,
+        *,
+        cargo: bool = False,
     ) -> None:
         """Write beside the ``graph``, which is up to date, what makes it so: this look, if it still holds, and the files that the
         graph was made of, if they are as it ``read`` them, with the ``folders`` that no list of git's has. ``given``: see
@@ -281,7 +284,8 @@ class Look:
             made = {str(file): _identity(str(file)) for file in own if file.is_file()}
             with tempfile.NamedTemporaryFile("w", dir=graph, prefix=NOTE, delete=False) as f:
                 note = {
-                    "of": _of(graph),
+                    "of": _of(graph, cargo),
+                    "cargo": cargo,
                     "given": _given(given),
                     "disk": disk,
                     "files": {**files, **made},
@@ -299,13 +303,15 @@ def _installed() -> list[str]:
     return [path for path in sys.path if path.endswith(("site-packages", "dist-packages"))]
 
 
-def _of(graph: Path) -> str:
+def _of(graph: Path, cargo: bool) -> str:
     """The very graph, and who asks. Only a digest of the environment is kept: a setting of git can hold a password."""
     environment = sorted(
         (name, value)
         for name, value in os.environ.items()
         if name in _PLACES or (name.startswith("GIT_") and not name.startswith(_OF_PEOPLE))
     )
+    if cargo:
+        environment.append(("CARGO_HOME", str(cargo_home(os.environ))))
     who = (str(graph.absolute()), code_intel.__version__, GRAPH_FORMAT, sys.prefix, environment)
     return hashlib.sha256(repr(who).encode(errors="surrogateescape")).hexdigest()
 

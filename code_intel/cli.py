@@ -66,6 +66,7 @@ from code_intel.repo_top import CODE_OR_FOLDER, how_to_build, repository_of
 from pipeline import checker
 from pipeline.api_client_mapper import match_api_calls
 from pipeline.build_memory import build_collection_interval
+from pipeline.cargo_home import checking_crates
 from pipeline.community import detect_communities
 from pipeline.coupling import BuildHistory, detect_coupling
 from pipeline.dead_code import detect_dead_code
@@ -255,6 +256,7 @@ def _ts_source(
 @click.option("--for-a-question", is_flag=True, default=False, hidden=True, help="Only what a question waits for")
 @click.option("--in-place-of", default=None, hidden=True, help="The revision that the question looked at, if any: no other one is replaced")
 @profile_build  # times the whole publication: lock, stage, build, publish
+@checking_crates()
 def build(
     repo: str,
     db: str,
