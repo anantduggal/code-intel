@@ -18,7 +18,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from pipeline.languages.cfamily import CPlugin, CppPlugin, is_test_path, source_language
-from pipeline.languages.cfamily_macros import _strip_calls, macro_rewriter
+from pipeline.languages.cfamily_macros import _Rewriter, _strip_calls, macro_rewriter
 from pipeline.languages.cfamily_text import better_namespace, namespace_at, text_guard, text_namespaces
 
 FILES = {
@@ -477,8 +477,7 @@ def test_an_attribute_only_macro_call_is_blanked(graph) -> None:
     assert _node(graph, "src/api.hpp:shop::Store::close:Method")
 
 
-def test_a_header_with_many_macros_builds_its_patterns_once() -> None:
-    counts = []
+def test_a_header_with_many_macros_needs_no_pattern_of_their_names() -> None:
     for size, trace_count in ((200, 40), (400, 40), (200, 80)):
         traces = b"".join(b"#define TRACE_%d(x)\n" % i for i in range(trace_count))
         registers = b"".join(b"#define REG_%d 0x%08x\n" % (i, i) for i in range(size))
@@ -486,20 +485,59 @@ def test_a_header_with_many_macros_builds_its_patterns_once() -> None:
         header = registers + traces + b"#define LOG(x) TRACE_%d(x)\n#define LIB_API extern LOG(on)\n" % (trace_count - 1)
         with patch.object(re, "compile", wraps=re.compile) as compile_pattern:
             rewrite = macro_rewriter([header])
-        counts.append(compile_pattern.call_count)
-        assert rewrite(b"LIB_API int f(void) { TRACE_1(x) return REG_1; }") == b"extern  int f(void) {            return REG_1; }"
-    assert counts == [2, 2, 2]  # one pattern each for annotations and specifiers
+            assert rewrite(b"LIB_API int f(void) { TRACE_1(x) return REG_1; }") == b"extern  int f(void) {            return REG_1; }"
+        compile_pattern.assert_not_called()
+
+
+class _Annotations(set[bytes]):
+    lookups = 0
+
+    def __contains__(self, name: object) -> bool:
+        self.lookups += 1
+        return super().__contains__(name)
+
+
+@pytest.mark.parametrize("size", [500, 1000, 2000])
+@pytest.mark.parametrize("dense", [False, True], ids=["sparse", "dense"])
+def test_each_word_is_looked_up_once_even_when_every_macro_is_used(size: int, dense: bool) -> None:
+    class Specifiers(dict[bytes, bytes]):
+        """A dict whose get method can be watched."""
+
+    # A shared first letter would let the old pattern rule out all names at once.
+    guards = [b"%c_GUARD_%05d" % (65 + i % 26, i) for i in range(size)]
+    calls = [b"%c_CHECK_%05d" % (90 - i % 26, i) for i in range(size)]
+    specs = Specifiers((name, b" " * len(name)) for name in guards)
+    annotations = _Annotations(calls)
+    used = size if dense else 1
+    rest = b"other_guard_0 other_check_0(x) int f(int x);\n" * (size - used)
+    src = b"".join(guards[i] + b" " + calls[i] + b"(x) int f(int x);\n" for i in range(used)) + rest
+    rewrite = _Rewriter({}, set(), specs, annotations)
+    with patch.object(specs, "get", wraps=specs.get) as lookup:
+        assert rewrite(src) == (b" " * 31 + b"int f(int x);\n") * used + rest
+    # Two calls per line. A blanked call removes two words before the specifier pass.
+    assert (annotations.lookups, lookup.call_count) == (2 * size, 7 * size - 2 * used)
+
+
+def test_raw_strings_are_skipped_before_looking_up_macros() -> None:
+    for prefix in (b"", b"u8", b"u", b"U", b"L"):
+        header = b"#define SPEC\n#define ANN(x)\n"
+        if prefix:
+            header += b"#define %s\n" % prefix
+        rewrite = macro_rewriter([header])
+        literal = prefix + b'R"tag(" SPEC " ANN(1) ")tag"'
+        assert rewrite(literal + b" SPEC ANN(1)") == literal + b" " * 12
+        call = b"ANN(" + literal + b")"
+        assert rewrite(call) == b" " * len(call)
+
+
+def test_a_macro_ending_in_r_can_precede_an_ordinary_string() -> None:
+    rewrite = macro_rewriter([b"#define TAGR\n#define u8TAGR\n#define u8R\n#define SPEC\n"])
+    assert rewrite(b'TAGR"(a)" u8TAGR"(" SPEC ")"') == b'    "(a)"       "("      ")"'
+    assert rewrite(b'u8R"(a)"') == b'   "(a)"'
 
 
 def test_ordinary_calls_do_not_need_a_python_lookup_per_name() -> None:
-    class Names(set[bytes]):
-        lookups = 0
-
-        def __contains__(self, name: object) -> bool:
-            self.lookups += 1
-            return super().__contains__(name)
-
-    names = Names({b"ATTR", b"TRACE"})
+    names = _Annotations({b"ATTR", b"TRACE"})
     body = b"ordinary(x) " * 1000
     assert _strip_calls(body, names) == body
     assert names.lookups == 0
