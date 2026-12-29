@@ -1,3 +1,4 @@
-### Workflow
+Changed
 
-- Refresh the owner pull request test weights from recent green runs and make the snapshot reproducible from named GitHub Actions attempts.
+- The ten parts of the tests on our own pull requests are divided by how long each test file takes now, and a script makes
+  that list again from named runs at GitHub.
