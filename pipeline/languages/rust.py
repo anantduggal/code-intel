@@ -1317,12 +1317,27 @@ class _Mount(NamedTuple):
     original: Module
     parent: Module
     name: str
+    outer: _Mount | None = None
 
     def holds(self, module: Module) -> bool:
-        return module.crate is self.original.crate and module.path[:len(self.original.path)] == self.original.path
+        current: Module | None = module.real
+        while current is not None and current is not self.original:
+            current = current.parent
+        return current is not None
+
+    @property
+    def crate(self) -> Crate:
+        return self.parent.crate if self.outer is None else self.outer.crate
 
     def path_of(self, module: Module) -> tuple[str, ...]:
-        return (*self.parent.path, self.name, *module.path[len(self.original.path):])
+        parent_path = self.parent.path if self.outer is None else self.outer.path_of(self.parent)
+        return (*parent_path, self.name, *module.path[len(self.original.path):])
+
+    def under(self, outer: _Mount) -> _Mount:
+        """Interpret this binding inside an already mounted containing file, including nested re-exports."""
+        if self.outer is not None:
+            return self._replace(outer=self.outer.under(outer))
+        return self._replace(outer=outer) if outer.holds(self.parent) else self
 
 
 def _scope_from(module_path: tuple[str, ...], restriction: tuple[str, ...]) -> tuple[str, ...]:
@@ -1704,7 +1719,7 @@ class Resolver:
                 current, *mounts = cur[1:]
                 mount = mounts[0] if mounts else None
                 if glob and mount is not None and current is mount.original:
-                    cur = ("module", mount.parent)
+                    cur = ("module", mount.parent, mount.outer) if mount.outer is not None else ("module", mount.parent)
                 else:
                     cur = ("module", current.parent or current, *mounts)
                 continue
@@ -1721,8 +1736,11 @@ class Resolver:
         kind = target[0]
         if kind == "module":
             found = yield target[1], seg, requester, macro, ns
-            if len(target) > 2 and found is not None and found[0] == "module" and len(found) == 2 and target[2].holds(found[1]):
-                return (*found, target[2])
+            if len(target) > 2 and found is not None and found[0] == "module":
+                if len(found) > 2:
+                    return (*found[:2], found[2].under(target[2]))
+                if target[2].holds(found[1]):
+                    return (*found, target[2])
             return found
         if kind == "external":
             return ("external", (*target[1], seg))
@@ -1943,7 +1961,7 @@ class Resolver:
         """Check privacy at the selected placement of a shared module, using the original crate when no other binding was traversed."""
         if mount is not None and mount.holds(module):
             bound = _scope_from(mount.path_of(module), written)
-            return requester.crate is mount.parent.crate and requester.path[:len(bound)] == bound
+            return requester.crate is mount.crate and requester.path[:len(bound)] == bound
         if module.lets_see(scope, requester):
             return True
         shared = _shared_home(module)

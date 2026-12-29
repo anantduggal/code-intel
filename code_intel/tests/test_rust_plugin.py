@@ -2019,6 +2019,26 @@ def test_local_globs_in_every_crate_see_shared_modules(tmp_path: Path) -> None:
     }
 
 
+NESTED_SHARED_GLOBS = {
+    "Cargo.toml": '[package]\nname = "nested-shared"\nversion = "0.1.0"\nedition = "2021"\n',
+    "src/lib.rs": """
+        #[path = "atom.rs"] mod atom;
+        mod shared;
+        pub fn read() -> i32 { use shared::inner::*; visible() }
+    """,
+    "src/main.rs": "mod shared;\nfn main() { use shared::inner::*; assert_eq!(visible(), 3); }\n",
+    "src/shared.rs": '#[path = "atom.rs"] pub(crate) mod inner;\n',
+    "src/atom.rs": "pub(crate) fn visible() -> i32 { 3 }\n",
+}
+
+
+def test_local_globs_compose_nested_shared_module_bindings(tmp_path: Path) -> None:
+    graph = build_graph(tmp_path, NESTED_SHARED_GLOBS)
+    assert {src for src, dst in _calls(graph) if dst == "src/atom.rs:visible:Function"} == {
+        "src/lib.rs:read:Function", "src/main.rs:main:Function",
+    }
+
+
 def test_glob_lookup_keeps_public_extern_crate_aliases(tmp_path: Path) -> None:
     pytest.importorskip("tree_sitter_rust")
     from code_intel.graph_diff import load_graph
