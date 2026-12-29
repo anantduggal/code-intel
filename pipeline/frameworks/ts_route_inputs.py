@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import weakref
 from collections.abc import Mapping
 
 from code_intel.models import Node
@@ -38,7 +39,7 @@ class Reader(FrameworkCtx):
         super().__init__(ctx.graph, ctx.roots, ctx.config, ctx.file_cache)
         self.outer = ctx
         self.read: set[Query] = {("source", path)}
-        self._ts_index = _Index(self)
+        self._ts_index = _Index(weakref.proxy(self))  # the reader owns this index for one file
 
     def tree(self, graph_path: str, language: str = "python"):
         self.read.add(("source", graph_path))
