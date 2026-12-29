@@ -1,0 +1,1 @@
+Resolve imports from scripts in hidden folders to their indexed siblings and rebuild graphs that stored them as external.

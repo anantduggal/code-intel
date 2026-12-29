@@ -1226,7 +1226,9 @@ def _resolve_import(
 
     # Determine if this is an internal or external import
     root_pkg = resolved_module.split(".")[0] if resolved_module else ""
-    is_internal = root_pkg in modules.roots
+    # An indexed script sibling can live under a dot-prefixed directory such as .github.
+    # Its repository module key then starts with a dot, even though the import is absolute.
+    is_internal = resolved_module in file_index or root_pkg in modules.roots
 
     if not is_internal:
         # External: create/reuse ExternalModule node
