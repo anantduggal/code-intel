@@ -74,6 +74,9 @@ class CrateSource:
         self._defined: dict[Path_, list[_Type]] = {}
         self._called: dict[str, dict[str, tuple[bool, set[Path_]]]] = {}
         self._modules: dict[Path_, bool] = {}
+        # where a name in a module leads, and the types that the module gives under it, so many `pub use` behind the first one: many ways lead there
+        self._led: dict[tuple[Path_, str, int], Path_ | None] = {}
+        self._given: dict[tuple[Path_, str, int], list[_Type] | None] = {}
         self._own_names: dict[str, bool] = {}
         self._all_shown: dict[_Type, bool] = {}
         self._built: dict[Path_, bool | None] = {(): True}
@@ -330,14 +333,17 @@ class CrateSource:
             if self._is_module((*base, name)):
                 base = (*base, name)
                 continue
-            led = next(
-                (
-                    found
-                    for of, _named in self._uses(base, name)
-                    if steps < _MOST_STEPS and (found := self._follow(base, of, steps)) is not None
-                ),
-                None,
-            )
+            at = base, name, steps
+            if at not in self._led:
+                self._led[at] = next(
+                    (
+                        found
+                        for of, _named in self._uses(base, name)
+                        if steps < _MOST_STEPS and (found := self._follow(base, of, steps)) is not None
+                    ),
+                    None,
+                )
+            led = self._led[at]
             if led is None:
                 return None
             base = led
@@ -372,6 +378,12 @@ class CrateSource:
 
     def _exported(self, module: Path_, name: str, steps: int = 0) -> list[_Type] | None:
         """The types that a module gives under a name: its own, and through each `pub use`; None where one of these leads out of the crate."""
+        at = module, name, steps
+        if at not in self._given:
+            self._given[at] = self._read_exported(module, name, steps)
+        return self._given[at]
+
+    def _read_exported(self, module: Path_, name: str, steps: int) -> list[_Type] | None:
         found = [of for file in self._of_module(module) if name in file.whole for of in self._written(file, name) if of.module == module]
         if found or steps > _MOST_STEPS:
             return found
