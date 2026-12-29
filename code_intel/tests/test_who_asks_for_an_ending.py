@@ -43,6 +43,7 @@ WHY = {
     "code_intel/advanced/tests_for.py:run_commands": COLLECTED,
     "code_intel/advanced/tests_for.py:commands_for_files": COLLECTED,
     "code_intel/advanced/tests_for.py:runner_id": COLLECTED,
+    "code_intel/pr/property_values.py:_imported": BY_NAME,
     "code_intel/pr/report.py:_edited_tests": COLLECTED,
     "code_intel/contextpack/plan.py:_plan_commands": COLLECTED,
     "code_intel/review/describe.py:_full_name": COLLECTED,
