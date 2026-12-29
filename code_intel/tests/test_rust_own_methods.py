@@ -7,16 +7,20 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 
+import pipeline
 from code_intel.constants import MAY_RUN, EdgeType
-from code_intel.tests.differential import Repo, run_replay
+from code_intel.freshness.ask import up_to_date
+from code_intel.freshness.revisions import graph_dir
+from code_intel.tests.differential import Repo, build, load, run_replay, stored_db_diff
 from code_intel.tests.graph_fixture import build_graph
+from pipeline.fingerprint import BuildManifest
 from pipeline.languages import rust_heads, rust_own_methods
-from pipeline.languages.rust_crate_source import CrateSource, files_of
+from pipeline.languages.rust_crate_source import CrateSource, SourceFile, files_of
 
 pytest.importorskip("tree_sitter_rust")
 
@@ -713,6 +717,200 @@ def test_the_version_is_the_one_of_the_package_that_asks(tmp_path: Path, monkeyp
         files = _of_another("it has it")
         files["Cargo.lock"] += older + asks.format(version)
         assert _ours(tmp_path / version, files) == sure
+
+
+@pytest.mark.parametrize("change", ["removed", "another home", "upgrade"])
+def test_an_update_keeps_the_folders_of_calls_it_keeps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    """An unrelated edit leaves a call alone. The next edit must see that its crate is no longer installed."""
+    monkeypatch.setenv("CARGO_HOME", str(tmp_path / "home"))
+    installed = tmp_path / "home/registry/src/index.crates.io-1949cf8c6b5b557f/wire-1.2.0"
+    _put(installed)
+    repo, db = Repo(tmp_path / "shop"), tmp_path / "updated/graph.db"
+    files = _of_another("it has it")
+    for path, text in files.items():
+        repo.write(path, text)
+    other = "src/bin/other.rs"
+    repo.write(other, files["src/main.rs"])  # two files asking about the same installed source
+    repo.commit("a call and a second binary")
+    with monkeypatch.context() as old:
+        if change == "upgrade":
+            old.setattr(pipeline, "GRAPH_FORMAT", pipeline.GRAPH_FORMAT - 1)
+        build(repo.path, db, incremental=False)
+
+    def calls(path: Path) -> list[float]:
+        return [e.confidence for e in load(path).get_edges(edge_type=EdgeType.CALLS) if e.target_id.endswith("bind:Method")]
+
+    def edit(file: str, text: str, *, upgrade: bool = False) -> None:
+        repo.write(file, text)
+        output = build(repo.path, db, incremental=True)
+        if upgrade:
+            assert "different format" in output
+        else:
+            assert "falling back" not in output
+
+    edit(other, files["src/main.rs"].replace("wire::Sock::bind(1);", ""), upgrade=change == "upgrade")
+    manifest = BuildManifest.load(graph_dir(db))
+    assert manifest is not None and str(installed) in manifest.looked_for.folders_on_disk(repo.path)
+    assert calls(db) == []
+    if change != "another home":
+        installed.rename(tmp_path / "gone")
+    else:
+        monkeypatch.setenv("CARGO_HOME", str(tmp_path / "empty"))
+    if change != "another home":
+        edit(other, files["src/main.rs"].replace("wire::Sock::bind(1);", "let _n = 3;"))
+    else:
+        assert "falling back" not in build(repo.path, db, incremental=True)
+    fresh = tmp_path / "fresh/graph.db"
+    build(repo.path, fresh, incremental=False)
+    assert calls(fresh) == [MAY_RUN]
+    assert calls(db) == calls(fresh)
+    assert stored_db_diff(db, fresh) == ""
+
+    # When the last user goes away, a later install is no reason to rebuild.
+    edit("src/main.rs", files["src/main.rs"].replace("wire::Sock::bind(1);", ""))
+    manifest = BuildManifest.load(graph_dir(db))
+    assert manifest is not None
+    assert not any(language == "rust" for language, folder in manifest.looked_for.folders)
+
+
+def test_the_editor_and_review_use_the_crate_in_their_cargo_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shell, editor = tmp_path / "shell", tmp_path / "editor"
+    relative = "registry/src/index.crates.io-1949cf8c6b5b557f/wire-1.2.0"
+    installed = editor / ".cargo" / relative
+    monkeypatch.setenv("HOME", str(editor))
+    monkeypatch.setenv("CARGO_HOME", str(shell))
+    _put(shell / relative)
+    _put(installed)
+    repo, db = Repo(tmp_path / "shop"), tmp_path / "updated/graph.db"
+    for path, text in _of_another("it has it").items():
+        repo.write(path, text)
+    repo.commit("a locked dependency")
+    build(repo.path, db, incremental=False)
+    original = graph_dir(db)
+    manifest = BuildManifest.load(original)
+    assert manifest is not None
+
+    # Warm the editor's note in each home. The second editor must now watch its own installation.
+    def ask_twice() -> None:
+        messages: list[str] = []
+        up_to_date(db, repo.path, tell=messages.append)
+        hits: list[object] = []
+        up_to_date(db, repo.path, tell=messages.append, saw=hits.append)
+        assert hits and not messages
+
+    ask_twice()
+    monkeypatch.setenv("CARGO_HOME", str(tmp_path / "empty"))
+    messages: list[str] = []
+    up_to_date(db, repo.path, tell=messages.append)
+    assert messages
+    monkeypatch.delenv("CARGO_HOME")
+    ask_twice()
+    build(repo.path, db, incremental=True)
+    assert graph_dir(db) == original
+    assert str(installed) in manifest.looked_for.folders_on_disk(repo.path)
+    assert not manifest.looked_for.changed_folders(None, external_only=True)
+
+    # The directory and manifest alone are not proof that Cargo has finished unpacking the source.
+    source, aside = installed / "src/net.rs", tmp_path / "aside"
+    source.rename(aside)
+    messages.clear()
+    up_to_date(db, repo.path, tell=messages.append)
+    assert messages
+    assert manifest.looked_for.changed_folders(None, external_only=True)
+    build(repo.path, db, incremental=True)
+    partial = BuildManifest.load(graph_dir(db))
+    assert partial is not None
+    assert [e.confidence for e in load(db).get_edges(edge_type=EdgeType.CALLS) if e.target_id.endswith("bind:Method")] == [MAY_RUN]
+    aside.rename(source)
+    assert partial.looked_for.changed_folders(None, external_only=True)
+    build(repo.path, db, incremental=True)
+    fresh = tmp_path / "fresh/graph.db"
+    build(repo.path, fresh, incremental=False)
+    assert stored_db_diff(db, fresh) == ""
+
+
+def test_cargo_finishes_installing_during_the_first_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "cargo"
+    monkeypatch.setenv("CARGO_HOME", str(home))
+    installed = home / "registry/src/index.crates.io-1949cf8c6b5b557f/wire-1.2.0"
+    _put(installed)
+    source, aside = installed / "src/net.rs", tmp_path / "aside"
+    source.rename(aside)
+    repo, db = Repo(tmp_path / "shop"), tmp_path / "updated/graph.db"
+    for path, text in _of_another("it has it").items():
+        repo.write(path, text)
+    repo.commit("an install in progress")
+
+    # Cargo finishes unpacking between the first source read and publication of this graph.
+    def finish(folder: Path) -> list[SourceFile]:
+        files = files_of(folder)
+        if folder == installed and aside.exists():
+            aside.rename(source)
+            (installed / ".cargo-ok").write_text('{"v":1}')
+        return files
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rust_own_methods, "files_of", finish)
+        build(repo.path, db, incremental=False)
+    partial = BuildManifest.load(graph_dir(db))
+    assert partial is not None
+    assert [e.confidence for e in load(db).get_edges(edge_type=EdgeType.CALLS) if e.target_id.endswith("bind:Method")] == [MAY_RUN]
+    assert source.is_file()
+    assert partial.looked_for.changed_folders(None, external_only=True)
+    build(repo.path, db, incremental=True)
+    fresh = tmp_path / "fresh/graph.db"
+    build(repo.path, fresh, incremental=False)
+    assert stored_db_diff(db, fresh) == ""
+
+
+@pytest.mark.parametrize("git", [False, True])
+def test_a_completed_crate_is_checked_without_listing_or_reading_its_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git: bool
+) -> None:
+    home = tmp_path / "cargo"
+    monkeypatch.setenv("CARGO_HOME", str(home))
+    files = _of_another("it has it")
+    if git:
+        revision = "0123456789abcdef0123456789abcdef01234567"
+        place = home / "git/checkouts/wires-aa11bb22cc33dd44/0123456"
+        (place / ".git").mkdir(parents=True)
+        (place / ".git/HEAD").write_text(revision)
+        files["Cargo.lock"] = LOCKED.format(f"git+https://example.org/of/wires.git?branch=main#{revision}")
+        _put(place / "crates/wire")
+    else:
+        place = home / "registry/src/index.crates.io-1949cf8c6b5b557f/wire-1.2.0"
+        _put(place)
+    (place / ".cargo-ok").write_text("" if git else '{"v":1}')
+    repo, db = Repo(tmp_path / "shop"), tmp_path / "updated/graph.db"
+    for path, text in files.items():
+        repo.write(path, text)
+    repo.commit("the source is installed")
+    build(repo.path, db, incremental=False)
+    manifest = BuildManifest.load(graph_dir(db))
+    assert manifest is not None
+
+    with monkeypatch.context() as patch:
+        listing = Path.rglob
+
+        def checked(folder: Path, pattern: str) -> Iterator[Path]:
+            assert not folder.is_relative_to(place)
+            return listing(folder, pattern)
+
+        patch.setattr(Path, "rglob", checked)
+        assert not manifest.looked_for.changed_folders(None, external_only=True)
+        up_to_date(db, repo.path)
+        build(repo.path, db, incremental=True)
+    place.rename(tmp_path / "removed")
+    messages: list[str] = []
+    up_to_date(db, repo.path, tell=messages.append)
+    assert messages and manifest.looked_for.changed_folders(None, external_only=True)
+    build(repo.path, db, incremental=True)
+    fresh = tmp_path / "fresh/graph.db"
+    build(repo.path, fresh, incremental=False)
+    assert stored_db_diff(db, fresh) == ""
+    messages.clear()
+    up_to_date(db, repo.path, tell=messages.append)
+    assert not messages
 
 
 def _of_another(name: str) -> dict[str, str]:

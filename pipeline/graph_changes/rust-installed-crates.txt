@@ -1,0 +1,2 @@
+Rebuild once so that every retained Rust call has the checks of the installed crates it used.
+Older graphs cannot tell which of those checks an unrelated edit must keep.

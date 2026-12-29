@@ -45,6 +45,7 @@ from code_intel.freshness.seen import NOTE, Look, Seen, as_noted, is_untouched, 
 from code_intel.git_settings import NO_NET, with_variables
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
 from code_intel.repo_top import CONFIG_FILENAME, as_outside_a_hook
+from pipeline.cargo_home import checking_crates
 from pipeline.file_state import FOLDER, MISSING, UNREAD, FileState, as_read, is_unparsed, stamp
 
 if TYPE_CHECKING:
@@ -136,6 +137,7 @@ def _on_stderr(text: str) -> None:
     click.echo(text, err=True)
 
 
+@checking_crates()
 def up_to_date(
     db: str | Path,
     repo: str | Path | None = None,
@@ -283,7 +285,20 @@ def _note(
             as_it_is = {file for path, why in left.items() if why and (file := place(path, mounted)) in read and is_unparsed(read[file])}
             read, edited = {**read, **same}, {place(path, mounted) for path in left} - same.keys() - as_it_is
             others = not_read(manifest, mounted, scanner)
-            look.note(graph, read, manifest.looked_for.folders_on_disk(root), given, went_by, left, edited, others, is_program, directory)
+            notes = manifest.looked_for
+            look.note(
+                graph,
+                read,
+                notes.folders_on_disk(root, others),
+                given,
+                went_by,
+                left,
+                edited,
+                others,
+                is_program,
+                directory,
+                cargo=notes.uses_cargo(),
+            )
 
 
 def _is_behind_a_link(files: Iterable[str], mounted: Mapping[str, Path], scanner: Scanner) -> bool:

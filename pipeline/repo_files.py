@@ -34,6 +34,7 @@ from typing import Any, Concatenate, Literal, ParamSpec, TypeVar
 from pipeline.file_state import MIXED, UNREAD, FileState, file_state
 from pipeline.scan import Scanner, files_named, leads_out, tracked_files
 from pipeline.source import is_left, left_beside, read_source, was_there
+from pipeline.what_was_read import Reads
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -105,6 +106,9 @@ class RepoReads:
     # (language, folder) -> the state of a folder that no scan lists and that the language has looked into, see `look_in`. One in the
     # repository goes by its path there: a review unpacks each side elsewhere, and a project can be moved.
     folders: dict[tuple[str, str], str] = field(default_factory=dict)
+    # Folders by the Rust file or macro that asked, and whose calls this update took over.
+    rust_folders: dict[str, list[str]] = field(default_factory=dict)
+    rust_kept: set[str] = field(default_factory=set)
     root: Path | None = None  # of the repository that is built; None where there are several
     unparsed: set[Path] = field(default_factory=set)  # the Python files that have a syntax error
     as_before: dict[str, FileState] = field(default_factory=dict)  # by graph path, those read as an earlier build read them
@@ -140,6 +144,8 @@ class RepoReads:
         """The names by kind, a language's under ``languages/`` and its id, and under ``folders`` those by their state. The answers for
         Python projects have a key each: a project's own is ``python_folders/`` and its path."""
         answers = {f"{_FOLDERS}{project}": {"in": sorted(folders)} for project, folders in self.python_folders.items()}
+        if self.rust_folders:
+            answers["rust_folders"] = self.rust_folders
         if self.python_names is not None:
             answers[_NAMES] = {"in": sorted(self.python_names)}
         languages = {f"{_LANGUAGES}{language}": notes.to_json() for language, notes in self.languages.items()}
@@ -185,6 +191,7 @@ class RepoReads:
             projects,
             languages,
             folders=folders,
+            rust_folders={key: list(paths) for key, paths in stored.get("rust_folders", {}).items()},
             python_tests=tests,
             routes=routes,
             answers=answers,
@@ -193,23 +200,54 @@ class RepoReads:
     def notes(self) -> RepoReads:
         """What was looked for, without what the running build knows of the files: to keep beside a graph in memory."""
         kept = RepoReads(self.links, self.whole_graph, self.ts_imports, self.python, self.python_names, self.python_folders, self.languages)
-        return replace(kept, folders=self.folders, python_tests=self.python_tests, routes=self.routes)
+        return replace(
+            kept,
+            folders=self.folders,
+            rust_folders=self.rust_folders,
+            python_tests=self.python_tests,
+            routes=self.routes,
+        )
 
     def changed_folders(self, root: Path | None, *, external_only: bool = False) -> list[tuple[str, str]]:
         """Those of ``folders`` that are not in the state noted. ``root``: where the repository is now.
-        A reader of a pinned snapshot can check only the external folders, whose paths were recorded as absolute.
+        A pinned snapshot checks only external folders. Cargo selects these under the reading process's home.
         """
-        return [
-            (language, folder)
-            for (language, folder), state in self.folders.items()
-            if (not external_only or Path(folder).is_absolute()) and _folder_state(_on_disk(root, folder), fixed=state == _THERE) != state
-        ]
+        changed: list[tuple[str, str]] = []
+        for (language, folder), state in self.folders.items():
+            if language == "rust" and folder.startswith(CARGO):
+                from pipeline.languages.rust_own_methods import check_crate  # the plugins import repo_files
 
-    def folders_on_disk(self, root: Path | None) -> set[str]:
-        return {str(_on_disk(root, folder)) for _language, folder in self.folders}
+                current = check_crate(folder, state).state
+            elif external_only and not Path(folder).is_absolute():
+                continue
+            else:
+                current = _folder_state(_on_disk(root, folder), fixed=state == _THERE)
+            if current != state:
+                changed.append((language, folder))
+        return changed
+
+    def uses_cargo(self) -> bool:
+        return any(language == "rust" and folder.startswith(CARGO) for language, folder in self.folders)
+
+    def folders_on_disk(self, root: Path | None, files: list[str] | None = None) -> set[str]:
+        paths: set[str] = set()
+        for (language, folder), state in self.folders.items():
+            if language == "rust" and folder.startswith(CARGO):
+                from pipeline.languages.rust_own_methods import check_crate  # the plugins import repo_files
+
+                checked = check_crate(folder, state)
+                paths.update(map(str, checked.folders))
+                if files is not None:
+                    files.extend(map(str, checked.files))
+            else:
+                paths.add(str(_on_disk(root, folder)))
+        return paths
 
     def merge(self, other: RepoReads) -> RepoReads:
         """These notes, and what ``other`` looked for."""
+        # Rust can keep calls without looking up their installed crates again.
+        retained = {key: paths for key, paths in other.rust_folders.items() if key in self.rust_kept}
+        watched = {("rust", path) for paths in retained.values() for path in paths}
         return replace(
             self,
             links=self.links.merge(other.links),
@@ -224,8 +262,9 @@ class RepoReads:
                 for language in self.languages.keys() | other.languages.keys()
             },
             states={**other.states, **self.states},
-            # a language whose phases ran has looked again into every folder that it needs
-            folders={each: state for each, state in other.folders.items() if each[0] not in self.languages} | self.folders,
+            folders={each: state for each, state in other.folders.items() if each[0] not in self.languages or each in watched}
+            | self.folders,
+            rust_folders=retained | self.rust_folders if "rust" in self.languages else other.rust_folders,
             python_tests={**other.python_tests, **self.python_tests},
             # a stage that ran has asked again all that it needs
             answers={file: other.answers.get(file, {}) | self.answers.get(file, {}) for file in other.answers.keys() | self.answers.keys()},
@@ -606,12 +645,24 @@ def look_for_module(path: str) -> None:
 _THERE, _MISSING = "there", "missing"
 
 
-def look_in(folder: Path, *, fixed: bool) -> bool:
+FOLDER_READ = "folder read"
+CARGO = "cargo://"  # a lookup, distinct from any normalized filesystem path
+
+
+def note_crate(name: str, state: str, caller: Reads) -> None:
+    if _build.get() is not None:
+        noted().folders["rust", name] = state
+        caller.now.add((FOLDER_READ, name))
+
+
+def look_in(folder: Path, *, fixed: bool, caller: Reads | None = None) -> bool:
     """Whether a folder that no scan lists is there. ``fixed``: its name says what is in it, as a version does; of any other
     the content of its files is noted, and which folders it has."""
     reads = noted()
     inside = reads.root is not None and folder.is_relative_to(reads.root)
     each = _language.get() or "", folder.relative_to(reads.root).as_posix() if inside and reads.root is not None else str(folder)
+    if caller is not None and _build.get() is not None:
+        caller.now.add((FOLDER_READ, each[1]))
     if each not in reads.folders:
         reads.folders[each] = _folder_state(folder, fixed=fixed)
     return reads.folders[each] != _MISSING
