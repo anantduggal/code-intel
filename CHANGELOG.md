@@ -2285,6 +2285,7 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- The TypeScript test that checks whether builds release syntax trees now runs safely after asyncio tests on Python 3.12.3 and detects trees retained in untracked cache dictionaries.
 - A regression test now checks that editing a route in one of two identical Express files leaves the other file’s handler unchanged.
 - C++ graph builds and updates now scan each file once for namespace boundaries.
 - Servers answering questions about the same edit share one graph update. Each waiting server checks the files again before answering.
