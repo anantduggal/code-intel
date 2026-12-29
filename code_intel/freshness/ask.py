@@ -33,6 +33,7 @@ from code_intel.freshness.revisions import (
     STATE_DIR,
     LinkedState,
     RevisionStore,
+    UpdateWait,
     clone_or_copy,
     graph_dir,
     is_a_copy,
@@ -146,6 +147,7 @@ def up_to_date(
     tell: Tell = _on_stderr,
     saw: Saw = lambda seen: None,
     first: bool = True,
+    _wait: UpdateWait | None = None,
 ) -> Path:
     """The database file to read for a question on ``db``, once the graph is that of the files as they are now. ``repo`` is where
     the user says that the project is, for a graph whose own project is not found.
@@ -195,7 +197,8 @@ def up_to_date(
             continue
         last = before if home == db else current  # the revision whose options we read, even if another was published since
         # Let waiting servers use the freshness note too. Never wait for our own lock when comparing again.
-        with store.starting_update() if apart else contextlib.nullcontext(()) as held:
+        _wait = _wait or UpdateWait()
+        with store.starting_update(_wait) if apart else contextlib.nullcontext(()) as held:
             if held is None or store.wait() or (apart and store.input_dir() != last):
                 break
             if not _update(home, root, options, last, files, apart=apart, pass_fds=held):
@@ -214,7 +217,7 @@ def up_to_date(
                 _note(look, store, made, root, options, repo, left)
             return resolve_graph(home)
     # Another build may have used different options, or another edit may have arrived while we waited.
-    return up_to_date(db, repo, apart=apart, tell=tell, saw=saw, first=first)
+    return up_to_date(db, repo, apart=apart, tell=tell, saw=saw, first=first, _wait=_wait)
 
 
 def _nothing_moved(db: Path, repo: str | Path | None, tell: Tell, saw: Saw) -> bool:

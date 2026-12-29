@@ -17,6 +17,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -33,7 +34,7 @@ from code_intel.cli import cli
 from code_intel.db import UnreadableDatabase
 from code_intel.explorer import app
 from code_intel.explorer.app import create_mcp_server, create_serve_app
-from code_intel.freshness import ask, made_here
+from code_intel.freshness import ask, made_here, revisions
 from code_intel.freshness.ask import ASKS, up_to_date
 from code_intel.freshness.revisions import DEFAULT_KEEP, Revision, RevisionStore, graph_dir, resolve_graph
 from code_intel.freshness.seen import NOTE
@@ -614,6 +615,25 @@ def test_servers_share_one_update_for_the_same_edit(repo: Repo, monkeypatch: pyt
     assert answers == [resolve_graph(_db(repo))] * 2
     assert "quote" in {node.name for node in load(answers[0]).iter_nodes()}
     assert len(starts) == 1
+
+
+def test_a_stopped_server_without_a_writer_cannot_hold_up_the_next_edit(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    build(repo.path, _db(repo), incremental=False)
+    _saved(repo)
+    clock = 0.0
+
+    def last_sleep(seconds: float) -> None:
+        nonlocal clock
+        assert clock == 0  # the comparison after waiting must not start the wait all over again
+        _new_caller(repo)
+        clock += seconds
+
+    monkeypatch.setattr(revisions, "time", SimpleNamespace(monotonic=lambda: clock, sleep=last_sleep))
+    store = RevisionStore(_db(repo).parent)
+    with store.starting_update(revisions.UpdateWait()) as held:
+        assert held
+        answer = up_to_date(_db(repo), apart=True, _wait=revisions.UpdateWait(0.001))
+    assert {"gift", "quote"} <= {node.name for node in load(answer).iter_nodes()}
 
 
 def test_a_build_that_runs_is_waited_for(repo: Repo) -> None:

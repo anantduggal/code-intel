@@ -40,6 +40,7 @@ import re
 import shutil
 import stat
 import sys
+import time
 import uuid
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -236,6 +237,14 @@ class Revision:
     published_at: str
 
 
+@dataclass
+class UpdateWait:
+    """One allowance across all comparisons for a question. Waiting for build.lock already happens without sharing."""
+
+    # About three times the longest launch plus publication tail measured under load (1.70 s).
+    remaining: float = 5.0
+
+
 class RevisionStore:
     """Revisions of one state directory (:func:`state_of`)."""
 
@@ -385,26 +394,39 @@ class RevisionStore:
         return removed
 
     @contextlib.contextmanager
-    def starting_update(self) -> Iterator[tuple[int, ...] | None]:
+    def starting_update(self, wait: UpdateWait) -> Iterator[tuple[int, ...] | None]:
         """Serialize server launches before the child can take build.lock. None means we waited and must compare again.
         Pass the directory to the child and only close it here. If the server dies the child still holds it until exit.
         Where directories cannot be locked, the build lock and revision check still protect publication.
         """
+        if wait.remaining <= 0:
+            yield ()
+            return
         try:
             directory = os.open(self.state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         except OSError:
             yield ()
             return
         try:
-            try:
-                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                fcntl.flock(directory, fcntl.LOCK_EX)
-                yield None
-            except OSError:
-                yield ()
-            else:
-                yield (directory,)
+            waited = False
+            while wait.remaining > 0:
+                try:
+                    fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    waited = True
+                    began = time.monotonic()
+                    if not self.wait():
+                        # A stopped server or child can hold the directory even when no writer is running.
+                        time.sleep(min(0.02, wait.remaining))
+                        wait.remaining -= time.monotonic() - began
+                except OSError:
+                    yield None if waited else ()
+                    return
+                else:
+                    yield None if waited else (directory,)
+                    return
+            # Recompare after the last sleep. The next attempt uses the ordinary writer protocol.
+            yield None
         finally:
             os.close(directory)
 
