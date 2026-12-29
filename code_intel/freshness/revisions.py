@@ -384,6 +384,30 @@ class RevisionStore:
                 continue
         return removed
 
+    @contextlib.contextmanager
+    def starting_update(self) -> Iterator[tuple[int, ...] | None]:
+        """Serialize server launches before the child can take build.lock. None means we waited and must compare again.
+        Pass the directory to the child and only close it here. If the server dies the child still holds it until exit.
+        Where directories cannot be locked, the build lock and revision check still protect publication.
+        """
+        try:
+            directory = os.open(self.state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            yield ()
+            return
+        try:
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                fcntl.flock(directory, fcntl.LOCK_EX)
+                yield None
+            except OSError:
+                yield ()
+            else:
+                yield (directory,)
+        finally:
+            os.close(directory)
+
     def wait(self) -> bool:
         """Wait until no build runs here. Whether one did."""
         try:

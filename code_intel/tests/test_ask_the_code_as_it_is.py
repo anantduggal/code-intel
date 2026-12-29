@@ -585,6 +585,37 @@ def test_the_graph_keeps_the_options_of_its_build(repo: Repo) -> None:
     assert not any(name.startswith("cart.go:") for name in load_search(_db(repo)).text_reprs)
 
 
+def test_servers_share_one_update_for_the_same_edit(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    build(repo.path, _db(repo), incremental=False)
+    _saved(repo)
+    together = threading.Barrier(2, timeout=30)
+    look, run = ask._look, subprocess.run
+    starts: list[int] = []
+    answers: list[Path] = []
+
+    def compare(*args, **kwargs):
+        found = look(*args, **kwargs)
+        if not starts:
+            together.wait()
+        return found
+
+    def count(command, *args, **kwargs):
+        if "--for-a-question" in command:
+            starts.append(1)
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(ask, "_look", compare)
+    monkeypatch.setattr(subprocess, "run", count)
+    servers = [threading.Thread(target=lambda: answers.append(up_to_date(_db(repo), apart=True))) for _ in range(2)]
+    for server in servers:
+        server.start()
+    for server in servers:
+        server.join(60)
+    assert answers == [resolve_graph(_db(repo))] * 2
+    assert "quote" in {node.name for node in load(answers[0]).iter_nodes()}
+    assert len(starts) == 1
+
+
 def test_a_build_that_runs_is_waited_for(repo: Repo) -> None:
     build(repo.path, _db(repo), incremental=False)
     _saved(repo)
