@@ -514,6 +514,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Automatic description checks no longer treat quoted examples as promises. Reviews with a model check whether the author limits the whole change to documentation. A `docs:` title alone no longer triggers a warning about code changes. Reviews without a model skip this scope check.
 - **Python: after an update, every file that uses a class or a function gets the new links, not only the first one.**
   Give a base class a constructor that stores a value, or replace a shared `T = TypeVar("T")` by a class, in a file
   that the callers do not import themselves. Before, `code-intel callers` and `impact` could leave out some of these
