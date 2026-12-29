@@ -6050,7 +6050,12 @@ class _Walker:
         holder = self.symbol_of(node)
         if holder is not None:
             in_a_symbol = self.holders or self.m.component or any(self.tr.constant((self.m.path, name)) for name in self.building)
-            by_its_name = node.type in ("function_declaration", "generator_function_declaration") or node.parent.type == "variable_declarator"
+            declaration = node.parent
+            by_its_name = node.type in ("function_declaration", "generator_function_declaration") or (
+                declaration.type == "variable_declarator"
+                and (declaration.start_point.row + 1, declaration.start_point.column)
+                not in self.m.mutable_functions.get(_text(declaration.child_by_field_name("name")), {})
+            )
             installed = self.installed(node) is not None and not by_its_name  # ``exports.save = save`` names it at the export
             if (holder in self.m.installations and not by_its_name) or (in_a_symbol and (self.handed(node) is not None or installed)):
                 self.hand_on(node, holder, installed=installed)

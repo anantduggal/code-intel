@@ -1081,3 +1081,24 @@ def test_exporting_a_named_function_does_not_reference_its_declaration(tmp_path,
         if edge.target_id == "lib.js:H:Function" and edge.source_id.startswith("lib.js:")
         for line, _, _ in sure_places(edge.confidence, places_of(edge.metadata))
     } == {4}
+
+
+def test_a_reassigned_function_keeps_the_reference_to_its_first_body(tmp_path):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"mutable-function-reference"}',
+            "lib.js": """function use(flag) {
+    let cleanup = () => {};
+    if (flag) cleanup = () => 1;
+    cleanup();
+}
+module.exports = { use };""",
+        },
+    )
+    references = graph.get_edges(edge_type=EdgeType.REFERENCES, source_id="lib.js:use:Function")
+    assert {
+        (edge.target_id, line, confidence)
+        for edge in references
+        for line, _, confidence in sure_places(edge.confidence, places_of(edge.metadata))
+    } >= {("lib.js:use.cleanup#1:Function", 2, 1.0)}
