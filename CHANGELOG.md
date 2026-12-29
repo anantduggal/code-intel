@@ -2226,6 +2226,8 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Reviews do less work when checking TypeScript and JavaScript changes for broken callers.** The comparison still reads both
+  versions of each changed file. It skips two file summaries that only other checks need.
 - The ten parts of the tests on our own pull requests are divided by how long each test file takes now, and a script makes
   that list again from named runs at GitHub.
 - Tests check that six independent builds of the same project produce the same graph, including calls and their metadata.
