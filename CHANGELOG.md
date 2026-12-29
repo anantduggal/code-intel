@@ -514,6 +514,13 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: after an update, every file that uses a class or a function gets the new links, not only the first one.**
+  Give a base class a constructor that stores a value, or replace a shared `T = TypeVar("T")` by a class, in a file
+  that the callers do not import themselves. Before, `code-intel callers` and `impact` could leave out some of these
+  callers until their own files were edited or the graph was built anew. A whole build could lose links, too: what
+  `def find(kind: T) -> T` gives back was read with the imports of the function that called it first, so one caller
+  that imports another `T` itself could take the links from all of them. The first build after this change builds the
+  whole graph once.
 - Rust callers and impact now find more calls on values returned by generic functions and methods. For example, after
   `let Some(item) = input.downcast::<dyn Child>() else { return };`, a call to `item.title()` can reach the trait that declares it.
 - **Rust: a trait of your project for a type of `web-sys` no longer slows the build down.** That crate has a module for each of its 1,700 types, and its list of
