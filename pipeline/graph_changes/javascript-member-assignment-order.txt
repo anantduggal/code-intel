@@ -1,0 +1,1 @@
+JavaScript member assignments for objects shared under multiple names select the body in source order.

@@ -4,14 +4,72 @@ import json
 
 import pytest
 from click.testing import CliRunner
+from tree_sitter import QueryCursor
 
 from code_intel.commands import cli
 from code_intel.constants import EdgeType
 from code_intel.graph import KnowledgeGraph, places_of, sure_places
-from code_intel.graph_diff import load_graph
+from code_intel.graph_diff import diff_graphs, load_graph
 from code_intel.tests.differential import Repo, build, stored_db_diff
 from code_intel.tests.graph_fixture import build_graph
 from pipeline.ts_parser import MEMBER_BODY
+
+
+@pytest.mark.parametrize(
+    ("writes", "use"),
+    (
+        (
+            "exports.a = exports.b = { f() { first(); } };\nexports.c = exports.d = { g() { second(); } };",
+            "lib.a.f(); lib.b.f(); lib.c.g(); lib.d.g();",
+        ),
+        (
+            "const x = {}, y = {};\nx.a = x.b = { f() { first(); } };\ny.c = y.d = { g() { second(); } };\nmodule.exports = { x, y };",
+            "lib.x.a.f(); lib.x.b.f(); lib.y.c.g(); lib.y.d.g();",
+        ),
+        (
+            "function A() {} function B() {} function C() {} function D() {}\n"
+            "A.prototype = B.prototype = { f() { first(); } };\n"
+            "C.prototype = D.prototype = { g() { second(); } };\n"
+            "module.exports = { A, B, C, D };",
+            "new lib.A().f(); new lib.B().f(); new lib.C().g(); new lib.D().g();",
+        ),
+        (
+            "const extra = {}; extra.maker = class { static make() { second(); } };\n"
+            "module.exports = module.exports.default = { f() { first(); } };",
+            "lib.f(); lib.default.f();",
+        ),
+    ),
+    ids=("exports", "local-objects", "prototypes", "class-beside-chain"),
+)
+def test_two_chained_objects_keep_the_same_graph_when_query_order_reverses(tmp_path, monkeypatch, writes, use):
+    files = {
+        "package.json": '{"name":"commonjs-assignment-order"}',
+        "lib.js": f"function first() {{}}\nfunction second() {{}}\n{writes}\n",
+        "use.js": f"const lib = require('./lib');\nfunction use() {{ {use} }}\n",
+    }
+    capture = QueryCursor.captures
+
+    def build_with_assignment_order(root, *, reverse):
+        saw_member_assignments = False
+
+        def captures_in_order(cursor, node):
+            nonlocal saw_member_assignments
+            groups = capture(cursor, node)
+            for name, assignments in groups.items():
+                if name.rsplit(".", 1)[-1] == "member_assignment" and len(assignments) > 1:
+                    saw_member_assignments = True
+                    assignments.sort(key=lambda assignment: assignment.start_byte, reverse=reverse)
+            return groups
+
+        monkeypatch.setattr(QueryCursor, "captures", captures_in_order)
+        graph = build_graph(root, files)
+        assert saw_member_assignments
+        return graph
+
+    forward = build_with_assignment_order(tmp_path / "forward", reverse=False)
+    backward = build_with_assignment_order(tmp_path / "backward", reverse=True)
+    diff = diff_graphs(forward, backward, all_columns=True)
+    assert diff.identical, diff.to_dict()
 
 
 def _body(graph: KnowledgeGraph, target: str) -> str:
