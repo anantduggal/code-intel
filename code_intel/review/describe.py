@@ -672,10 +672,7 @@ _DOC_SUFFIXES = (".md", ".rst", ".txt", ".adoc")
 
 def test_scope_words(text: str) -> list[str]:
     """Possible scope statements for the reader. Only the reader can tell what 'only' qualifies."""
-    first = text.strip().partition("\n")[0].strip()
-    title = _TITLE_TYPE.match(first)
-    words = [first] if title and title.group("type").lower() in ("test", "tests") else []
-    return words + [s for s in sentences(text) if _TESTS_ONLY.search(s) and s not in words and s in text]
+    return [s for s in sentences(text) if _TESTS_ONLY.search(s) and s in text]
 
 
 def changed_outside_tests(ctx: Context) -> list[str]:

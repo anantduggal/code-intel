@@ -1175,12 +1175,17 @@ def test_tests_only_scope_needs_the_readers_quote_and_changed_line(changed_shop,
         ask, seen = _model(json.dumps({"issues": [], "leads": [answer] if answer else []}))
         result = _run(changed_shop, monkeypatch, capsys, ask, "--says", str(words), "--source=pr.md", *options)
         assert not any(f["rule"] == "description-contradiction" for f in result["examined"]["findings"])
-        assert ("Does the author" in seen["prompts"][0]) == (not options)
+        assert ("Does the author" in seen["prompts"][0]) == (not options and text != "test: cover empty carts")
         return result
 
     yes = read(claim, row)
     [issue] = yes["issues"]
     assert claim in issue["what"] and issue["line"] == 12 and issue["path"] == "shop/cart.py"
+    duplicate = BUG | {"path": "shop/cart.py", "line": 12, "what": "The author claims only tests but empty carts now raise."}
+    ask, _ = _model(json.dumps({"issues": [], "leads": [row]}), [(gt.FOUND, duplicate)])
+    both = _run(changed_shop, monkeypatch, capsys, ask, "--says", str(words), "--source=pr.md")
+    [merged] = both["issues"]
+    assert merged["also"]
     no = read(purpose, row | {"quote": purpose, "holds": False, "why": "Only limits the purpose of the export."})
     assert not no["issues"] and [lead["holds"] for lead in no["leads"]] == [False]
     for bad in (
@@ -1195,8 +1200,9 @@ def test_tests_only_scope_needs_the_readers_quote_and_changed_line(changed_shop,
     ):
         result = read(claim, bad)
         assert not result["issues"] and not result["leads"] and not result["unanswered"]
-    assert not read("test: cover empty carts", {}, "--rules-off=description-contradiction")["issues"]
-    assert not read("test: cover empty carts", {})["issues"]
+    assert not read(claim, row, "--rules-off=description-contradiction")["issues"]
+    title = "test: cover empty carts"
+    assert not read(title, row | {"quote": title, "why": "Test title alone."})["issues"]
 
 
 def test_tests_only_scope_checks_the_side_and_skips_comments_and_tests(committed_repo, monkeypatch, capsys, tmp_path):
@@ -1228,3 +1234,15 @@ def test_tests_only_scope_checks_the_side_and_skips_comments_and_tests(committed
     repo.git("add", "test_price.py")
     repo.git("commit", "-qm", "tests")
     assert "Does the author" not in read(row)[1]
+
+
+def test_tests_only_scope_deletion_prompt(committed_repo, monkeypatch, capsys, tmp_path):
+    repo = committed_repo("delete", ("before", {"price.py": "price = 2\nfee = 1\n"}), ("after", {"price.py": "price = 2\n"}))
+    words = tmp_path / "pr.md"
+    words.write_text("Only tests.")
+    row = {"n": 1, "quote": "Only tests.", "why": "The patch removes a fee.", "at": "price.py:b2", "code": "fee = 1", "holds": True}
+    ask, seen = _model(json.dumps({"issues": [], "leads": [row]}))
+    result = _run(repo, monkeypatch, capsys, ask, "--says", str(words), "--source=pr.md")
+    lead = seen["prompts"][0].split("## LEADS")[-1]
+    assert "price.py:b2" in lead and '"quote"' in lead and '"issue":' not in lead
+    assert result["issues"][0]["side"] == "LEFT"

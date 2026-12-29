@@ -74,7 +74,7 @@ from code_intel.review.price import Use
 from code_intel.review.scratch import scratch_folder, stop_is_heard, stop_waits
 from code_intel.review.snapshot import WORKTREE
 from code_intel.review.sources import close_process_readers
-from code_intel.review.start import MOST_LEADS, Lead, altered, front, tried
+from code_intel.review.start import MOST_LEADS, PLACES, Lead, altered, front, tried
 from code_intel.review.too_large import Read, _says_the_same, is_too_large, most_lines, read_of, reader_weights
 from code_intel.review.ways.links import Around, one_line
 from code_intel.review.whole import patch_attributes, patches, room, split, unread_notices
@@ -188,6 +188,10 @@ class Run:
     complete: bool = False
 
 
+class _Scope(Lead):
+    """The author’s words need a different answer from a claim about the graph."""
+
+
 def _question(ctx: Context | None, text: str, leads: Sequence[Lead], missing: Collection[str]) -> tuple[str, int, int]:
     """The question with all that an agent who can look gets besides the pull request; how many tokens it has, and how many the reader may read with it. *missing*: the
     files of the change that do not stand in it whole."""
@@ -198,6 +202,20 @@ def _question(ctx: Context | None, text: str, leads: Sequence[Lead], missing: Co
     # read, and there is one answer
     reads = size + int(left_after(size) * (1 - FOR_WRITING))
     away = [path for path in missing if not (is_test_path(path) or is_docs(path))]
+    scope = leads[-1] if leads and isinstance(leads[-1], _Scope) else None
+    graph = leads[:-1] if scope else leads
+    questions = LEADS.format(rows=_listed(ctx, graph)) if graph else ""
+    answers = LEADS_FORM if graph else ""
+    if scope:
+        if not graph:
+            questions = "\n## LEADS\n"
+        questions += f"{len(leads)}. {scope.what}\n"
+        answers += (
+            f' For the description lead, include this row in "leads" for either verdict, without a separate issue or found call: '
+            f'{{"n": {len(leads)}, "holds": <true only for a contradiction, otherwise false>, '
+            '"quote": "<complete sentence verbatim from the description>", "why": "<what the restriction applies to and how the code bears on it>", '
+            '"at": "<file:line for added or file:bLINE for removed>", "code": "<exact changed non-test operation>"}.'
+        )
     asked = text + LOOK.format(
         most=graph_tools.MOST_AT_ONCE,
         place_lines=graph_tools.MAX_PLACE_LINES,
@@ -213,8 +231,8 @@ def _question(ctx: Context | None, text: str, leads: Sequence[Lead], missing: Co
         if away
         else "",
         ruled_out=MOST_RULED_OUT,
-        leads=LEADS.format(rows=_listed(ctx, leads)) if leads else "",
-        answers=LEADS_FORM if leads else "",
+        leads=questions,
+        answers=answers,
     )
     asked = on_one_line(ctx, asked)
     return f"{asked}\n", estimate_tokens(asked), reads
@@ -489,13 +507,11 @@ def _asked(
         paths = changed_outside_tests(ctx)
         if paths:
             places = [(p, min(ctx.added_by_file.get(p) or ctx.removed_by_file[p])) for p in paths]
+            where = ", ".join(f"{p}:{'' if ctx.added_by_file.get(p) else 'b'}{line}" for p, line in places[:PLACES])
             leads.append(
-                Lead(
+                _Scope(
                     "Does the author say this entire patch changes only tests? Check the description in context. "
-                    "A purpose, a denial or a test title alone does not say so. For this lead only, answer in leads instead of found. "
-                    "Include quote (the exact complete sentence or title), why (what it restricts), and for either answer give at "
-                    "and code for a changed non-test operation (file:line for added, file:bLINE for removed). "
-                    "Set holds true only if that operation contradicts the stated scope.",
+                    "A purpose, a denial or a test title alone does not say so. Check the changes outside tests at " + where,
                     places,
                 )
             )
@@ -536,6 +552,7 @@ def _scope_answer(second: Flows, rows: object, ctx: Context, lead: Lead, n: int,
             "symbol": "",
             "what": quote,
             "holds": holds,
+            # The graph formatter resolves at and places in the head. Base citations live on the issue and the sided lead.
             "at": "" if old else at,
             "why": why,
             "issue": at if holds else "",
@@ -543,17 +560,20 @@ def _scope_answer(second: Flows, rows: object, ctx: Context, lead: Lead, n: int,
         }
     )
     if holds:
-        second.issues.append(
-            Issue(
-                "minor",
-                path,
-                line,
-                f"The description says “{quote}” but changes code outside tests. {why}",
-                [Cite("diff", code, path, line, side=side)],
-                "Describe the code change.",
-                side=side,
-                severity="low",
-            )
+        second.issues = _once(
+            second.issues,
+            [
+                Issue(
+                    "minor",
+                    path,
+                    line,
+                    f"The description says “{quote}” but changes code outside tests. {why}",
+                    [Cite("diff", code, path, line, side=side)],
+                    "Describe the code change.",
+                    side=side,
+                    severity="low",
+                )
+            ],
         )
 
 
