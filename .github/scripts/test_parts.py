@@ -2,9 +2,11 @@
 
     divide N               before the tests: gives each test file to one of N parts, by the seconds that it took in a run whose commit is on
                            main by now. All parts get their files from this one place, so two of them never divide by different seconds.
+    owner-part N PART      chooses one part from the timing snapshot checked out with the owner PR.
     report XML OUT FILE..  after the tests of one part: what it was given, what ran, and how long each file took.
     gather N DIR OUT       after all parts, by the last attempt of each: red when a part is missing, or when a file of the repository was
                            given to none of them or to two.
+    gather-owner N DIR OUT also checks each report against the checked-out timing snapshot and its own ordered part.
 
 Plain Python: nothing is installed for it. The seconds only decide how even the parts are; without them a file counts by its size.
 """
@@ -20,6 +22,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping
+from hashlib import sha256
 from http.client import HTTPException
 from pathlib import Path
 from typing import Any
@@ -27,6 +30,7 @@ from typing import Any
 API = "https://api.github.com"
 SECONDS = "test-seconds"  # the artifact that a whole run leaves for the next ones
 TESTS = Path("code_intel/tests")
+OWNER_TIMINGS = Path(".github/scripts/owner-test-centiseconds.json")
 WORKERS = 4  # of one machine: a public repository's runner has four cores, and pytest starts one worker for each
 
 Get = Callable[[str], bytes]
@@ -55,6 +59,27 @@ def divide(weight: Mapping[str, float], parts: int) -> list[list[str]]:
         given[least].append(file)
         load[least] += weight[file]
     return given
+
+
+def _owner_assignment(root: Path, parts: int) -> tuple[list[list[str]], str]:
+    """Each job sees the same snapshot in its checkout, including when only one part runs again."""
+    snapshot = (root / OWNER_TIMINGS).read_bytes()
+    centiseconds: dict[str, int] = json.loads(snapshot)
+    if not isinstance(centiseconds, dict) or any(type(value) is not int or value <= 0 for value in centiseconds.values()):
+        raise ValueError(f"{OWNER_TIMINGS} must map file paths to positive integer centiseconds")
+    weight = weights(files_of(root), centiseconds, lambda f: (root / f).stat().st_size)
+    return divide(weight, parts), sha256(snapshot).hexdigest()
+
+
+def _owner_part(parts: int, part: int) -> None:
+    if not 1 <= part <= parts:
+        raise ValueError(f"part {part} is outside 1–{parts}")
+    given, snapshot = _owner_assignment(Path(), parts)
+    if not given[part - 1]:
+        raise ValueError(f"part {part} has no test files")
+    with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+        print("TEST_FILES=" + " ".join(given[part - 1]), file=env)
+        print(f"TEST_PLAN={snapshot}", file=env)
 
 
 def seconds_of_main(get: Get, repo: str) -> tuple[dict[str, float], str]:
@@ -137,17 +162,28 @@ def _divide(parts: int) -> None:
 
 def _report(xml: str, out: str, given: list[str]) -> None:
     files, tests = read_report(Path(xml))
-    Path(out).write_text(json.dumps({"given": given, "files": files, "tests": tests}), encoding="utf-8")
+    report: dict[str, str | list[str] | dict[str, float]] = {"given": given, "files": files, "tests": tests}
+    if plan := os.environ.get("TEST_PLAN"):
+        report["plan"] = plan
+    Path(out).write_text(json.dumps(report), encoding="utf-8")
     print(f"{len(given)} files given, {len(files)} with tests, {len(tests)} tests, {sum(files.values()):.0f} s added up")
 
 
-def _gather(parts: int, folder: str, out: str) -> int:
+def _gather(parts: int, folder: str, out: str, *, owner: bool = False) -> int:
     last: dict[str, tuple[int, Path]] = {}
     for path in Path(folder).rglob("part-*.json"):  # part-PYTHON-PART-ATTEMPT
         part, attempt = path.stem.split("-")[-2:]
         last[part] = max(last.get(part, (0, path)), (int(attempt), path))
     reports = {part: json.loads(path.read_text(encoding="utf-8")) for part, (_, path) in sorted(last.items())}
     said = problems(files_of(Path()), reports, parts)
+    if owner:
+        given, snapshot = _owner_assignment(Path(), parts)
+        expected = {str(n): files for n, files in enumerate(given, 1)}
+        said += [
+            f"part {part} used a different timing snapshot or assignment"
+            for part, report in reports.items()
+            if report.get("plan") != snapshot or report["given"] != expected.get(part)
+        ]
     slowest = sorted(((s, name) for r in reports.values() for name, s in r["tests"].items()), reverse=True)
     print(
         f"{sum(len(r['given']) for r in reports.values())} files, {len(slowest)} tests in {len(reports)} parts. The 60 slowest, fixtures included:"
@@ -165,10 +201,14 @@ def main(argv: list[str]) -> int:
     match argv:
         case ["divide", parts]:
             _divide(int(parts))
+        case ["owner-part", parts, part]:
+            _owner_part(int(parts), int(part))
         case ["report", xml, out, *given]:
             _report(xml, out, given)
         case ["gather", parts, folder, out]:
             return _gather(int(parts), folder, out)
+        case ["gather-owner", parts, folder, out]:
+            return _gather(int(parts), folder, out, owner=True)
         case _:
             raise SystemExit(__doc__)
     return 0

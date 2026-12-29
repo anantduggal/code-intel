@@ -118,6 +118,67 @@ def test_of_two_attempts_each_part_counts_by_its_last(repo: Path, capsys) -> Non
     assert _gather(repo, capsys) == (0, [])
 
 
+def test_a_partial_owner_rerun_uses_one_snapshot_even_when_timing_data_has_changed(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    snapshot = repo / ".github" / "scripts" / "owner-test-centiseconds.json"
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text(json.dumps({file: int(seconds) for file, seconds in TOOK.items()}))
+    exported = repo / "env"
+    monkeypatch.setenv("GITHUB_ENV", str(exported))
+
+    def plan(part: int) -> tuple[str, list[str]]:
+        exported.write_text("")
+        assert parts.main(["owner-part", "5", str(part)]) == 0
+        env = dict(line.split("=", 1) for line in exported.read_text().splitlines())
+        return env["TEST_PLAN"], env["TEST_FILES"].split()
+
+    def report(part: int, attempt: int) -> None:
+        digest, files = plan(part)
+        monkeypatch.setenv("TEST_PLAN", digest)
+        _run(repo, {part: files}, attempt=attempt)
+
+    def gather() -> tuple[int, str]:
+        capsys.readouterr()
+        code = parts.main(["gather-owner", "5", str(repo), str(repo / "seconds.json")])
+        return code, capsys.readouterr().out
+
+    for part in range(1, 6):
+        report(part, 1)
+    expected = snapshot.read_text()
+    report(1, 2)
+    assert gather()[0] == 0
+
+    snapshot.write_text("{}")  # simulate one runner seeing only sizes while the pinned runs used timings
+    report(1, 3)
+    snapshot.write_text(expected)
+    red, output = gather()
+    assert red == 1 and "part 1 used a different timing snapshot or assignment" in output
+    assert "was given to no part" in output and "was given to 2 parts" in output
+    report(1, 4)
+    assert gather()[0] == 0
+
+
+def test_owner_proof_rejects_swapped_reports_even_when_every_file_would_be_counted(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    snapshot = repo / ".github" / "scripts" / "owner-test-centiseconds.json"
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text(json.dumps({file: int(seconds) for file, seconds in TOOK.items()}))
+    exported = repo / "env"
+    monkeypatch.setenv("GITHUB_ENV", str(exported))
+    assert parts.main(["owner-part", "5", "1"]) == 0
+    env = dict(line.split("=", 1) for line in exported.read_text().splitlines())
+    monkeypatch.setenv("TEST_PLAN", env["TEST_PLAN"])
+    given = parts.divide(TOOK, 5)
+    given[0], given[1] = given[1], given[0]
+    _run(repo, dict(enumerate(given, 1)))
+    assert _gather(repo, capsys) == (0, [])
+    assert parts.main(["gather-owner", "5", str(repo), str(repo / "seconds.json")]) == 1
+    text = capsys.readouterr().out
+    assert all(f"part {part} used a different timing snapshot or assignment" in text for part in (1, 2))
+
+
 def test_the_files_are_those_that_pytest_finds(repo: Path) -> None:
     (repo / "code_intel/tests/cart_test.py").write_text("")  # its second pattern, ``*_test.py``
     (repo / "code_intel/tests/cart_fixture.py").write_text("")
