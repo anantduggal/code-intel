@@ -106,11 +106,11 @@ class RepoReads:
     # (language, folder) -> the state of a folder that no scan lists and that the language has looked into, see `look_in`. One in the
     # repository goes by its path there: a review unpacks each side elsewhere, and a project can be moved.
     folders: dict[tuple[str, str], str] = field(default_factory=dict)
-    # Folders by the Rust file or macro that asked, and whose calls this update took over.
+    # Folders by the Rust file or macro that asked, or by the Cargo.lock that a review took from the user's folder and judged by them.
     rust_folders: dict[str, list[str]] = field(default_factory=dict)
     # None until a Rust pass can account for every retained lock lookup, including misses.
     rust_locks: dict[str, list[str]] | None = None
-    rust_kept: set[str] = field(default_factory=set)
+    rust_kept: set[str] = field(default_factory=set)  # those of both whose answers this update took over
     root: Path | None = None  # of the repository that is built; None where there are several
     unparsed: set[Path] = field(default_factory=set)  # the Python files that have a syntax error
     as_before: dict[str, FileState] = field(default_factory=dict)  # by graph path, those read as an earlier build read them
@@ -210,6 +210,7 @@ class RepoReads:
             folders=self.folders,
             rust_folders=self.rust_folders,
             rust_locks=self.rust_locks,
+            rust_kept=self.rust_kept,
             python_tests=self.python_tests,
             routes=self.routes,
         )

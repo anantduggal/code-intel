@@ -62,7 +62,7 @@ as they are and are not part of the review.
 Ranges: `A...B` (from the merge base, what a pull request shows), `A..B`, or `A` (the working tree against A,
 untracked files included). Files of the project that git
 ignores are not read, and of a file whose changes you hide from git (`git update-index --skip-worktree` or `--assume-unchanged`) a review
-reads what git holds. Output: `--format text|markdown|json`
+reads what git holds. The `Cargo.lock` of a Rust project is the exception: where git has none, the one in your folder is read, and counts if it fits the `Cargo.toml` files under review ([docs/rust.md](rust.md)). Output: `--format text|markdown|json`
 (`json` is the `code-intel.review/2` report), `--fail-on high|medium|low|blocker|major|minor|error|warning|never`, `--min-severity`,
 `--max-findings`, `--out`.
 Typed in a folder of the repository, it reviews the whole change, as at the top.

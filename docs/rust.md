@@ -175,6 +175,12 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that use i
   An update or a review checks the source selected in the current Cargo home. Switching between two homes that
   supply the same crate keeps the graph. Removing it or finishing a partial installation can change the link even with no source edit.
   A version that Cargo has marked complete is treated as immutable. Manual edits inside its cache are outside this check.
+  A review of code that has no `Cargo.lock` in git reads the one in your folder. It can be of another branch, so it counts only where it has all
+  that the `Cargo.toml` files under review ask for:
+  each member of the workspace and each package that one needs by a `path`, in the version that it has now, a version of each dependency, and each
+  crate that a feature needs. Where it lacks one, or is in a format that `cargo` does not read, it says nothing until `cargo` has written it again.
+  Nor does one that has a crate from elsewhere than crates.io, such as a fork by `git`, or beside a `[patch]` of one of its crates, or where cargo has no source
+  here of a crate that a package names and each build needs. It answers only for the packages that are surely built with it. One that is a link counts for nothing.
 - **Several impls of one generic trait** (`impl From<u32> for T`, `impl From<String> for T`): the impl whose trait
   argument matches the argument's type.
 - **A call to an item with cfg twins** links every twin that can be built with the call, marked `metadata.cfg_twin` where there are several. A `cfg` on
