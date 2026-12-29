@@ -514,6 +514,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Diff reviews skip JavaScript and TypeScript data files in test folders.** A file such as `tests/data/orders.ts` that only exports data built from literals and local constants no longer gets a test command. Named tests stay in the list. Helpers with functions also stay because a test runner can call those functions.
 - Flask callers list a view's registered name in URL-building code under references.
 - TypeScript and JavaScript builds and reviews now retain calls in long `else if` chains, deeply nested blocks, long sums and method chains that could previously stop a build or leave calls out of the graph.
 - Rust caller reports no longer link a raw pointer call such as `p.is_null()` to a method on the value behind the pointer. An explicit `*p` still reaches that value.
