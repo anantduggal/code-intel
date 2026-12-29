@@ -2279,20 +2279,28 @@ WHOLE: dict[str, tuple[dict[str, str], str, tuple[str, str], str, str, str, bool
             path,
             edit,
             user,
-            "may_not_fit" if is_other else "uses_it",
-            "something that it declares changed" if is_other else "",
-            is_other,
+            tier,
+            why,
+            tier != "uses_it",
         )
-        for name, path, edit, user, is_other in (
-            ("rust, a struct over more lines", "src/price.rs", ("{ pub a: i32 }", "{\n    pub a: i32,\n}"), "pay", False),
-            ("rust, and with a field more", "src/price.rs", ("{ pub a: i32 }", "{\n    pub a: i32,\n    pub b: i32,\n}"), "pay", True),
-            ("ts, an enum over more lines", "lib.ts", ("{ A, B }", "{\n  A,\n  B,\n}"), "use", False),
+        for name, path, edit, user, tier, why in (
+            ("rust, a struct over more lines", "src/price.rs", ("{ pub a: i32 }", "{\n    pub a: i32,\n}"), "pay", "uses_it", ""),
+            (
+                "rust, and with a field more",
+                "src/price.rs",
+                ("{ pub a: i32 }", "{\n    pub a: i32,\n    pub b: i32,\n}"),
+                "pay",
+                "will_break",
+                "leaves out the new field `b`",
+            ),
+            ("ts, an enum over more lines", "lib.ts", ("{ A, B }", "{\n  A,\n  B,\n}"), "use", "uses_it", ""),
             (
                 "ts, an interface over more lines",
                 "lib.ts",
                 ("{ a: number; b: number }", "{\n  a: number,\n  b: number,\n}"),
                 "Holds",
-                False,
+                "uses_it",
+                "",
             ),
         )
     },
