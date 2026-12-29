@@ -2279,6 +2279,7 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- Servers answering questions about the same edit share one graph update. Each waiting server checks the files again before answering.
 - Incremental builds reuse Java syntax and resolve imports and calls against the updated project.
 - Updating an unrelated package in `Cargo.lock` can now leave Rust calls in place. The update checks which versions,
   sources and dependencies the Rust reader used, including lookups that found nothing.
