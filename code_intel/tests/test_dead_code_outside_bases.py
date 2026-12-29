@@ -4,12 +4,13 @@ component, Node those of a stream, the browser those of a custom element, and no
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from code_intel.graph import KnowledgeGraph
-from code_intel.tests.differential import run_replay
+from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_graph
 
 PACKAGE = '{"name": "shop", "private": true, "dependencies": {"react": "18", "ws": "8"}}'
@@ -213,3 +214,41 @@ def test_one_that_no_outside_base_can_call_stays_dead(tmp_path: Path, name: str)
     files = {"src/panel.ts": INSIDE[name] + "\n", "src/main.ts": "import { Panel } from './panel';\nnew Panel();\n"}
     said = _verdicts(tmp_path, files)
     assert [status for method, (status, _) in said.items() if method.endswith("onIt")] == ["dead"], said
+
+
+def test_of_two_outside_bases_every_build_names_the_same_one(tmp_path: Path) -> None:
+    """Eight classes of one form: what hangs on the hash of their names is not the same for all of them. An edit takes a base away, the next brings it back."""
+    some = range(8)
+    both = "from one import {one}\nfrom two import {two}\n\n\n" + "\n\n".join(
+        f"class Both{i}(One{i}, Two{i}):\n    def onIt(self):\n        return 1\n" for i in some
+    )
+    python = both.format(one=", ".join(f"One{i}" for i in some), two=", ".join(f"Two{i}" for i in some))
+    names = [", ".join(f"{side}{i}" for i in some) for side in ("One", "Two")]
+    script = f"import type {{ {names[0]} }} from './one';\nimport type {{ {names[1]} }} from './two';\n"
+    script += "".join(f"export class Both{i} implements One{i}, Two{i} {{ onIt() {{ return 1; }} }}\n" for i in some)
+    files = {
+        "package.json": PACKAGE,
+        "one.py": "from flask import Flask\n" + "".join(f"\n\nclass One{i}(Flask):\n    pass\n" for i in some),
+        "two.py": "from celery import Celery\n" + "".join(f"\n\nclass Two{i}(Celery):\n    pass\n" for i in some),
+        "both.py": python,
+        "src/one.ts": "import type { Plugin } from 'ws';\n" + "".join(f"export interface One{i} extends Plugin {{}}\n" for i in some),
+        "src/two.ts": "import type { Other } from 'react';\n" + "".join(f"export interface Two{i} extends Other {{}}\n" for i in some),
+        "src/both.ts": script,
+        **{f"rest{i}.py": f"def rest{i}():\n    return {i}\n" for i in some},
+    }
+    fewer = {"both.py": python.replace("(One0, Two0)", "(Two0)"), "src/both.ts": script.replace("implements One0, Two0", "implements Two0")}
+
+    def writing(new: dict[str, str]) -> Callable[[Repo], None]:
+        def write(repo: Repo) -> None:
+            for path, text in new.items():
+                repo.write(path, text)
+
+        return write
+
+    def named(graph: KnowledgeGraph) -> dict[str, str]:
+        return {n.id: (n.metadata or {})["alive_reason"] for n in graph.iter_nodes() if n.name.endswith("onIt")}
+
+    done = run_replay(tmp_path, [("fewer", writing(fewer)), ("back", writing(files))], initial_files=files)
+    assert [step.name for step in done if not step.incremental_path_taken or named(step.incremental) != named(step.full)] == []
+    by_language = {ending: {why for at, why in named(done[-1].incremental).items() if f"both.{ending}:" in at} for ending in ("py", "ts")}
+    assert {ending: len(reasons) for ending, reasons in by_language.items()} == {"py": 1, "ts": 1}, by_language
