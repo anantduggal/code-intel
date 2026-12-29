@@ -26,7 +26,7 @@ _NS_TOKENS = re.compile(
     rb'|"(?:[^"\\\n]|\\.)*"'  # string
     rb"|(?<![\w'])'(?:[^'\\\n]|\\.){1,8}'"  # character (a digit separator `1'000` follows a word character)
     rb"|^[ \t]*\#(?:[^\n\\]|\\.)*"  # preprocessor line, continuations included
-    rb"|(?:\binline\s+)?\bnamespace\b(?:\s+([\w:]+))?\s*\{"  # namespace opening
+    rb"|\b(?:inline\s+)?namespace\b(?:\s+([\w:]+))?\s*\{"  # namespace opening
     rb"|[{}]",
     re.MULTILINE | re.DOTALL,
 )
@@ -55,6 +55,8 @@ def text_namespaces(src: bytes) -> Namespaces:
 
     Tree-sitter's error recovery can end a namespace early when a macro hides syntax (fmt's `FMT_TRY {} FMT_CATCH(...)
     {}` inside a function): the definitions after it are still found, and this scan gives them their namespace back."""
+    if b"namespace" not in src:
+        return []
     out: Namespaces = []
     stack: list[tuple[int, tuple[str, ...] | None]] = []  # every open brace; a namespace's carries its segments
     for m in _code_tokens(src):

@@ -26,6 +26,7 @@ from typing import Any
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.models import Edge, Node
 from pipeline.languages.cfamily_text import (
+    Namespaces,
     better_namespace,
     blank,
     cplusplus_test,
@@ -118,6 +119,7 @@ class ParsedFile:
     guard_name: str = ""  # its macro
     guard_line: int = -1  # the 0-based line of the guard's own #define
     prefix: str = ""  # of the names in its nodes' ids: "C." in a Go file, whose own functions may have the same names (cgo.py)
+    ns_spans: Namespaces | None = field(default=None, init=False, repr=False, compare=False)
 
 
 @dataclass
@@ -154,7 +156,7 @@ class Emitter:
         self.ids = DefinitionIds(f.path)
         self._taken_back = taken_back(f.source)
         self.cpp = f.language == "cpp"
-        self.ns_spans = text_namespaces(f.source) if self.cpp else []
+        self.ns_spans, f.ns_spans = f.ns_spans, None
 
     def t(self, node) -> str:
         """The text of a tree node, in the parsed source."""
@@ -723,7 +725,9 @@ def _squash(s: str) -> str:
 
 def collect_classes(f: ParsedFile, classes: ClassIndex) -> None:
     """Qualified names of every C++ record with a body, before any symbol is emitted (see `Emitter._owner_of`)."""
-    _ClassScan(f.source, classes).visit(f.tree.root_node, ())
+    scan = _ClassScan(f.source, classes)
+    f.ns_spans = scan.spans
+    scan.visit(f.tree.root_node, ())
 
 
 _CLASS_SCAN_INTO = frozenset(
