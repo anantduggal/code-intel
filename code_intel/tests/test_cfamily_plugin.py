@@ -18,6 +18,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from pipeline.languages.cfamily import CPlugin, CppPlugin, is_test_path, source_language
+from pipeline.languages.cfamily_emit import ClassIndex, Emitter, ParsedFile, Scope, collect_classes
 from pipeline.languages.cfamily_macros import _Rewriter, _strip_calls, macro_rewriter
 from pipeline.languages.cfamily_text import better_namespace, namespace_at, text_guard, text_namespaces
 
@@ -719,3 +720,64 @@ def test_grammar_missing_build_skips_c_and_cpp(tmp_path: Path, monkeypatch: pyte
     g = load_graph(db.parent)
     assert not any((n.metadata or {}).get("language") in ("c", "cpp") for n in g.iter_nodes())
     assert "tools/report.py:report:Function" in g.node_ids()  # the rest of the repository is built
+
+
+def test_namespace_scan_once_per_rewritten_cpp_file(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_cpp")
+    pytest.importorskip("tree_sitter_c")
+    repo = _repo(tmp_path)
+    with (
+        patch("pipeline.languages.cfamily_emit.text_namespaces", wraps=text_namespaces) as scan,
+        patch("pipeline.languages.cfamily.Emitter", wraps=Emitter) as emit,
+    ):
+        result = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(tmp_path / "out" / "graph.db")])
+    assert result.exit_code == 0, result.output
+    files = [call.args[2] for call in emit.call_args_list]
+    assert any(f.language == "c" for f in files)
+    cpp = [f for f in files if f.language == "cpp"]
+    assert all(f.ns_spans is None for f in cpp)
+    assert any(f.source != f.original for f in cpp)
+    assert any(not text_namespaces(f.source) for f in cpp)
+    assert [call.args[0] for call in scan.call_args_list] == [f.source for f in cpp]
+
+
+def test_no_namespace_means_no_token_walk() -> None:
+    with patch("pipeline.languages.cfamily_text._code_tokens", side_effect=AssertionError):
+        assert text_namespaces(b"class Empty {};") == []
+
+
+def test_namespace_recovery_ignores_fake_openings_and_keeps_anonymous_braces() -> None:
+    src = rb"""
+namespace outer {
+    const char *s = "namespace fake {";
+    auto raw = R"tag(" } namespace raw { { ")tag";
+    /* namespace hidden { */
+    namespace {
+        namespace detail {
+            void f() { FMT_TRY { work(); } FMT_CATCH(...) {} }
+            class After {};
+        }
+    }
+    int still_outer;
+}
+int outside;
+"""
+    spans = text_namespaces(src)
+    assert [names for _, _, names in spans] == [("detail",), (), ("outer",)]
+    assert namespace_at(spans, src.index(b"class After")) == ("outer", "detail")
+    assert namespace_at(spans, src.index(b"int still_outer")) == ("outer",)
+    assert namespace_at(spans, src.index(b"int outside")) == ()
+
+
+def test_class_and_emitter_restore_a_namespace_after_fmt_try() -> None:
+    pytest.importorskip("tree_sitter_cpp")
+    src = b"namespace fmt { void f() { FMT_TRY { work(); } FMT_CATCH(...) {} } class After {}; }"
+    tree = CppPlugin()._grammar.parse(src)
+    file = ParsedFile("a.cc", "a.cc", "cpp", src, tree, "a.cc:File", False)
+    classes = ClassIndex()
+    collect_classes(file, classes)
+    assert classes.classes == {"fmt::After"}
+    after = tree.root_node.descendant_for_byte_range(src.index(b"After"), src.index(b"After") + 5)
+    emitter = Emitter(None, None, file, classes)
+    assert emitter._in_text_namespace(after, Scope()).namespace == ("fmt",)
+    assert file.ns_spans is None
