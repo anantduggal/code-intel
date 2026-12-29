@@ -36,7 +36,7 @@ from code_intel.review.backend import CODEX_REVIEW_OFF, MOST_OF_AN_ANSWER, NoRun
 from code_intel.review.certain import certain
 from code_intel.review.checks import Context, is_test_path
 from code_intel.review.children import Children
-from code_intel.review.describe import parse
+from code_intel.review.describe import changed_outside_tests, code_line, parse, test_scope_words
 from code_intel.review.engine import examined
 from code_intel.review.flows import (
     AGAIN,
@@ -66,7 +66,7 @@ from code_intel.review.flows import (
     read_answer,
 )
 from code_intel.review.graph_tools import Clock, GraphTools
-from code_intel.review.issues import Issue, as_one
+from code_intel.review.issues import Cite, Issue, as_one
 from code_intel.review.latency import DaemonWorkers, beside, wait_heard
 from code_intel.review.llm import AT_ONCE, _answer_object, in_parts, unread_in
 from code_intel.review.model import Report
@@ -74,7 +74,7 @@ from code_intel.review.price import Use
 from code_intel.review.scratch import scratch_folder, stop_is_heard, stop_waits
 from code_intel.review.snapshot import WORKTREE
 from code_intel.review.sources import close_process_readers
-from code_intel.review.start import MOST_LEADS, Lead, altered, front, tried
+from code_intel.review.start import MOST_LEADS, PLACES, Lead, altered, front, tried
 from code_intel.review.too_large import Read, _says_the_same, is_too_large, most_lines, read_of, reader_weights
 from code_intel.review.ways.links import Around, one_line
 from code_intel.review.whole import patch_attributes, patches, room, split, unread_notices
@@ -188,6 +188,10 @@ class Run:
     complete: bool = False
 
 
+class _Scope(Lead):
+    """The author’s words need a different answer from a claim about the graph."""
+
+
 def _question(ctx: Context | None, text: str, leads: Sequence[Lead], missing: Collection[str]) -> tuple[str, int, int]:
     """The question with all that an agent who can look gets besides the pull request; how many tokens it has, and how many the reader may read with it. *missing*: the
     files of the change that do not stand in it whole."""
@@ -198,6 +202,21 @@ def _question(ctx: Context | None, text: str, leads: Sequence[Lead], missing: Co
     # read, and there is one answer
     reads = size + int(left_after(size) * (1 - FOR_WRITING))
     away = [path for path in missing if not (is_test_path(path) or is_docs(path))]
+    scope = leads[-1] if leads and isinstance(leads[-1], _Scope) else None
+    graph = leads[:-1] if scope else leads
+    questions = LEADS.format(rows=_listed(ctx, graph)) if graph else ""
+    answers = LEADS_FORM if graph else ""
+    if scope:
+        if not graph:
+            questions = "\n## LEADS\n"
+        questions += f"{len(leads)}. {scope.what}\n"
+        answers += (
+            f' For the description lead, include this row in "leads" for either verdict, without a separate issue or found call: '
+            f'{{"n": {len(leads)}, "quote": "<complete sentence verbatim from the description>", '
+            '"why": "<name every item the author says changed, explain what only covers, then compare with the cited operation>", '
+            '"at": "<file:line for added or file:bLINE for removed>", "code": "<exact changed non-test operation>", '
+            '"holds": <true only if the author limits the entire patch to tests and the cited operation contradicts that limit, otherwise false>}.'
+        )
     asked = text + LOOK.format(
         most=graph_tools.MOST_AT_ONCE,
         place_lines=graph_tools.MAX_PLACE_LINES,
@@ -213,8 +232,8 @@ def _question(ctx: Context | None, text: str, leads: Sequence[Lead], missing: Co
         if away
         else "",
         ruled_out=MOST_RULED_OUT,
-        leads=LEADS.format(rows=_listed(ctx, leads)) if leads else "",
-        answers=LEADS_FORM if leads else "",
+        leads=questions,
+        answers=answers,
     )
     asked = on_one_line(ctx, asked)
     return f"{asked}\n", estimate_tokens(asked), reads
@@ -404,7 +423,7 @@ def review(
         runs = [future.result() for future in running]
         done = [one for one in runs if isinstance(one, Run)]
         if runs and not done:
-            rows = _checked(None, leads, None, sure)
+            rows = _checked(None, leads[: len(sure)], None, sure)
             notes = [*read.scope_notes(), *_apart([], rows, ctx, change)]
             raise Unread(
                 [one for one in runs if isinstance(one, Exception)], rows, notes, _spent(runs), checks_say(0), unread=read.scope_unread()
@@ -484,7 +503,81 @@ def _asked(
             unfiltered = read_of(change, after, most, ctx, links, weights=weights).text
         readers = alone.reader_count(repo, report, unfiltered, says, model, after) or None
     asked = alone.questions(repo, report, read.text, says, model, filtered=bool(excluded), tools=tools, readers=readers)
-    return read, sure, [_lead(issue) for issue in sure], asked, links
+    leads = [_lead(issue) for issue in sure]
+    if ctx is not None and "description-contradiction" not in rules_off and test_scope_words(says):
+        paths = changed_outside_tests(ctx)
+        if paths:
+            places = [(p, min(ctx.added_by_file.get(p) or ctx.removed_by_file[p])) for p in paths]
+            where = ", ".join(f"{p}:{'' if ctx.added_by_file.get(p) else 'b'}{line}" for p, line in places[:PLACES])
+            leads.append(
+                _Scope(
+                    "Does the author say this entire patch changes only tests? Read the whole list governed by ‘only’. "
+                    "If it includes anything besides tests, answer false even if the code differs from the description in another way. "
+                    "Several kinds of tests still count as tests. A reason for changing them is not another edit. "
+                    "A purpose, a denial or a test title alone does not say so. Check the changes outside tests at " + where,
+                    places,
+                )
+            )
+    return read, sure, leads, asked, links
+
+
+def _scope_answer(second: Flows, rows: object, ctx: Context, lead: Lead, n: int, says: str) -> None:
+    """A description question is not a graph assertion. Neither verdict counts without both sources."""
+    if not isinstance(rows, list):
+        return
+    answers = [r for r in rows if isinstance(r, dict) and type(r.get("n")) is int and r["n"] == n]
+    if len(answers) != 1:
+        return
+    row = answers[0]
+    holds, quote, why = row.get("holds"), row.get("quote"), row.get("why")
+    if not isinstance(holds, bool) or quote not in test_scope_words(says) or not isinstance(why, str) or not why.strip():
+        return
+    at, code = row.get("at"), row.get("code")
+    if not isinstance(at, str) or not isinstance(code, str) or not code_line(code):
+        return
+    path, _, number = at.rpartition(":")
+    old = number.startswith("b")
+    number = number.removeprefix("b")
+    if not number.isascii() or not number.isdigit() or len(number) > 9 or path not in {p for p, _ in lead.places}:
+        return
+    line = int(number)
+    changed = ctx.removed_by_file if old else ctx.added_by_file
+    if line not in changed.get(path, ()) or (ctx.base if old else ctx.head).line(path, line).strip() != code.strip():
+        return
+    side = "LEFT" if old else ""
+    second.leads.append(
+        {
+            "n": n,
+            "by": "program",
+            "path": path,
+            "line": line,
+            "side": side,
+            "symbol": "",
+            "what": quote,
+            "holds": holds,
+            # The graph formatter resolves at and places in the head. Base citations live on the issue and the sided lead.
+            "at": "" if old else at,
+            "why": why,
+            "issue": at if holds else "",
+            "places": [] if old else [{"at": at, "holds": holds}],
+        }
+    )
+    if holds:
+        second.issues = _once(
+            second.issues,
+            [
+                Issue(
+                    "minor",
+                    path,
+                    line,
+                    f"The description says “{quote}” but changes code outside tests. {why}",
+                    [Cite("diff", code, path, line, side=side)],
+                    "Describe the code change.",
+                    side=side,
+                    severity="low",
+                )
+            ],
+        )
 
 
 def _found(
@@ -517,7 +610,10 @@ def _found(
         if isinstance(one, Run) and one.left and not one.is_ended
     )
     second.open = [second.left] if second.left else []
-    second.leads = [row | {"by": "program"} for row in _checked(said.get("leads"), leads, report.context, sure)]
+    rows = said.get("leads")
+    second.leads = [row | {"by": "program"} for row in _checked(rows, leads[: len(sure)], report.context, sure)]
+    if len(leads) > len(sure) and report.context is not None:
+        _scope_answer(second, rows, report.context, leads[-1], len(leads), says)
     second.looked = len({place[0] for one in done for place in _opened(report, one.calls)}) if report.context is not None else 0
     found = _joined(read, asked.whole, second, sure, report, open_, problems, notes)
     if report.context is not None:
