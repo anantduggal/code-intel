@@ -1,0 +1,1 @@
+Function-local Rust glob imports exclude names that the requesting module cannot see.

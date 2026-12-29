@@ -1849,8 +1849,8 @@ class Resolver:
         return self._run(self._by_uses(uses, segs, requester, macro=macro, ns=ns))
 
     def _by_uses(self, uses: list[Use], segs: tuple[str, ...], requester: Module, *, macro: str, ns: str) -> _Steps:
-        """What the `use`s of one block in a function say of a path: the ones that name its first segment, then the globs. A type or module
-        that ``requester`` may not see is not brought in by a glob, and what a glob of another crate brings in is not known."""
+        """What the `use`s of one block in a function say of a path: the ones that name its first segment, then the globs.
+        A glob brings in only names visible to ``requester``. What a glob of another crate brings in is not known."""
         uses = self._built(uses, requester.crate)
         name = (id(uses[0]), segs[0]) if uses else (0, "")
         named = [use for use in uses if not use.glob and use.name == segs[0]]
@@ -1871,7 +1871,7 @@ class Resolver:
                     every.append((("variant", within[1], segs[0]), use))
                 continue
             found = yield within[1], segs[0], requester, macro, ns if len(segs) == 1 else "type"
-            if ns == "type" and found is not None and not self._may_see(within[1], found, segs[0], requester):
+            if found is not None and not self._may_see(within[1], found, segs[0], requester):
                 continue
             for i, segment in enumerate(segs[1:], 2):
                 found = (yield from self._member(found, segment, requester, macro=macro, ns=ns if i == len(segs) else "type")) if found is not None else None

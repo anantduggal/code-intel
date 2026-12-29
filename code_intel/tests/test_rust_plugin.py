@@ -17,6 +17,7 @@ from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import GraphStore
 from code_intel.dispatch import only_possible
+from code_intel.graph_diff import load_graph
 from code_intel.mcp.tools.impact import _batch_query_callers
 from code_intel.models import Edge
 from code_intel.tests.graph_fixture import build_graph
@@ -1873,6 +1874,84 @@ def test_glob_visibility_depends_on_the_requesting_module(tmp_path: Path, restri
         ("group.sibling.within", "hidden.select"),
         ("client.beyond", "exposed.select"),
     }
+
+
+LOCAL_GLOB_VISIBILITY = """
+    mod hidden {
+        fn select() -> u32 { 1 }
+        const COUNT: u32 = 3;
+        pub mod child {
+            pub fn from_parent() -> u32 {
+                use super::*;
+                select()
+            }
+        }
+    }
+    mod visible {
+        pub fn select() -> u32 { 2 }
+        pub const COUNT: u32 = 4;
+    }
+    fn private_first() -> u32 {
+        use crate::hidden::*;
+        use crate::visible::*;
+        select()
+    }
+    fn public_first() -> u32 {
+        use crate::visible::*;
+        use crate::hidden::*;
+        select()
+    }
+    fn read_constant() -> u32 {
+        use crate::hidden::*;
+        use crate::visible::*;
+        COUNT
+    }
+    mod fallback {
+        use crate::visible::*;
+        pub fn with_local() -> u32 {
+            use crate::hidden::*;
+            select()
+        }
+    }
+    mod module_globs {
+        use crate::hidden::*;
+        use crate::visible::*;
+        pub fn at_module() -> u32 { select() }
+    }
+    fn main() {
+        assert_eq!(private_first(), 2);
+        assert_eq!(public_first(), 2);
+        assert_eq!(read_constant(), 4);
+        assert_eq!(fallback::with_local(), 2);
+        assert_eq!(hidden::child::from_parent(), 1);
+        assert_eq!(module_globs::at_module(), 2);
+    }
+"""
+
+
+def test_local_globs_use_only_items_visible_to_the_caller(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_rust")
+    repo = _repo(tmp_path, {
+        "Cargo.toml": '[package]\nname = "paths"\nversion = "0.1.0"\nedition = "2021"\n',
+        "src/main.rs": LOCAL_GLOB_VISIBILITY,
+    })
+    db = tmp_path / "out" / "graph.db"
+    result = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)])
+    assert result.exit_code == 0, result.output
+    graph = load_graph(db.parent)
+    calls = {(src.split(":")[1], dst.split(":")[1]) for src, dst in _calls(graph) if dst.endswith(".select:Function")}
+    assert calls == {
+        ("private_first", "visible.select"),
+        ("public_first", "visible.select"),
+        ("fallback.with_local", "visible.select"),
+        ("hidden.child.from_parent", "hidden.select"),
+        ("module_globs.at_module", "visible.select"),
+    }
+    reads = {
+        edge.target_id
+        for edge in graph.get_edges(edge_type=EdgeType.REFERENCES, source_id="src/main.rs:read_constant:Function")
+    }
+    assert reads == {"src/main.rs:visible.COUNT:Constant"}
 
 
 def test_glob_lookup_keeps_public_extern_crate_aliases(tmp_path: Path) -> None:
