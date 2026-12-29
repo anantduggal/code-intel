@@ -95,8 +95,16 @@ class GraphView(Protocol):
         """(class, base) for the EXTENDS edges out of ``ids``."""
         ...
 
+    def base_positions(self, class_id: str) -> dict[str, int]:
+        """Direct bases, with the position of each in the class declaration."""
+        ...
+
     def importers(self, ids: Iterable[str]) -> list[tuple[str, str, str]]:
         """(imported, importer, importer's file path) for the IMPORTS edges into ``ids``."""
+        ...
+
+    def imported_symbols(self, file_id: str) -> list[tuple[str, str]]:
+        """(local name, symbol id) for resolved module-level imports of functions or classes."""
         ...
 
     def reverse_edges(self, ids: Iterable[str], types: tuple[str, ...], kinds: dict[str, str]) -> list[tuple[str, str, EdgeInfo]]:
@@ -219,6 +227,14 @@ class StoreView:
         )
         return [(c, b) for c, b in rows]
 
+    def base_positions(self, class_id: str) -> dict[str, int]:
+        """See :meth:`GraphView.base_positions`."""
+        rows = self.adapter.query(
+            f"SELECT b.id, r.metadata FROM {LINKS} WHERE a.id = :id AND r.type = 'EXTENDS'",
+            {"id": class_id},
+        )
+        return dict(sorted(((base, json.loads(raw or "{}").get("nth_base", 0)) for base, raw in rows), key=lambda pair: pair[1]))
+
     def importers(self, ids: Iterable[str]) -> list[tuple[str, str, str]]:
         """See :meth:`GraphView.importers`."""
         ids = list(ids)
@@ -229,6 +245,13 @@ class StoreView:
             {"ids": ids},
         )
         return [(t, f, fp or "") for t, f, fp in rows]
+
+    def imported_symbols(self, file_id: str) -> list[tuple[str, str]]:
+        rows = self.adapter.query(
+            f"SELECT b.id, b.name, r.metadata FROM {LINKS} WHERE a.id = :file AND r.type = 'IMPORTS' AND b.kind IN ('Function', 'Class')",
+            {"file": file_id},
+        )
+        return [(meta.get("alias") or name, target) for target, name, raw in rows if not (meta := json.loads(raw or "{}")).get("deferred")]
 
     def reverse_edges(self, ids: Iterable[str], types: tuple[str, ...], kinds: dict[str, str]) -> list[tuple[str, str, EdgeInfo]]:
         """See :meth:`GraphView.reverse_edges`."""
@@ -376,6 +399,15 @@ class MemoryView:
         """See :meth:`GraphView.bases`."""
         return [(c, e.target_id) for c in dict.fromkeys(ids) for e in self._out.get(c, ()) if _value(e.type) == "EXTENDS"]
 
+    def base_positions(self, class_id: str) -> dict[str, int]:
+        """See :meth:`GraphView.base_positions`."""
+        declared = (
+            (edge.target_id, (edge.metadata or {}).get("nth_base", 0))
+            for edge in self._out.get(class_id, ())
+            if _value(edge.type) == "EXTENDS"
+        )
+        return dict(sorted(declared, key=lambda pair: pair[1]))
+
     def importers(self, ids: Iterable[str]) -> list[tuple[str, str, str]]:
         """See :meth:`GraphView.importers`."""
         return [
@@ -383,6 +415,13 @@ class MemoryView:
             for t in dict.fromkeys(ids)
             for e in self._into.get(t, ())
             if _value(e.type) == "IMPORTS"
+        ]
+
+    def imported_symbols(self, file_id: str) -> list[tuple[str, str]]:
+        return [
+            (edge.metadata.get("alias") or self._nodes[edge.target_id].name, edge.target_id)
+            for edge in self._out.get(file_id, ())
+            if _value(edge.type) == "IMPORTS" and self._kind(edge.target_id) in ("Function", "Class") and not edge.metadata.get("deferred")
         ]
 
     def reverse_edges(self, ids: Iterable[str], types: tuple[str, ...], kinds: dict[str, str]) -> list[tuple[str, str, EdgeInfo]]:

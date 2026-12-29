@@ -1004,10 +1004,23 @@ class Selector:
     graph, and answers as :func:`select_tests` does. Keep one per graph snapshot: kept text is not read again.
     """
 
-    def __init__(self, graph: GraphView | GraphStore, *, roots: dict[str, Path] | None = None, read_text: ReadText | None = None) -> None:
+    def __init__(
+        self,
+        graph: GraphView | GraphStore,
+        *,
+        roots: dict[str, Path] | None = None,
+        read_text: ReadText | None = None,
+        python_cases: Callable[[NodeInfo], list[NodeInfo]] | None = None,
+    ) -> None:
         self.view = as_view(graph)
         self.source = Source(roots, read_text)
         self._mentions = _Mentions(self.view, self.source)
+        self._python_cases = python_cases
+
+    def _cases(self, node: NodeInfo, fixtures: Collection[str]) -> list[NodeInfo]:
+        if self._python_cases is not None and node.file_path.endswith(".py"):
+            return self._python_cases(node)
+        return [node] if is_test_case(node, self._rust, fixtures) else []
 
     def select(self, targets: list[NodeInfo], *, max_depth: int = DEFAULT_MAX_DEPTH) -> list[SelectedTest]:
         """Ranked tests for ``targets``, as :func:`select_tests` gives them: the tests the reverse walk reaches and
@@ -1084,8 +1097,8 @@ class Selector:
         for t in targets:
             for member in _members(self.view, t):
                 seeds.setdefault(member, t.id)
-            if is_test_case(t, self._rust, self._named_like_tests):
-                hits.offer(SelectedTest(t, 1.0, "is the test", 0, t.qualified, target=t.id))
+            for case in self._cases(t, self._named_like_tests):
+                hits.offer(SelectedTest(case, 1.0, "is the test", 0, t.qualified, target=t.id))
         return seeds
 
     def _graph_hits(
@@ -1102,8 +1115,9 @@ class Selector:
             if info is None:
                 continue
             score = conf * _HOP_DECAY ** max(0, depth - 1)
-            if is_test_case(info, self._rust, fixed):
-                hits.offer(SelectedTest(info, score, _reached_by(info, via), depth, names[starts[nid]], may, target=starts[nid]))
+            if cases := self._cases(info, fixed):
+                for case in cases:
+                    hits.offer(SelectedTest(case, score, _reached_by(info, via), depth, names[starts[nid]], may, target=starts[nid]))
             elif (nid in fixed or _may_be_fixture(info, decos.get(nid))) and (nid not in fixtures or score > fixtures[nid][1]):
                 fixtures[nid] = (info, score, depth, may)
         for test, fixture, score, depth, may in _fixture_users(self.view, fixtures, self._side_params):
