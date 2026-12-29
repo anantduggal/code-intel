@@ -124,6 +124,32 @@ def test_a_long_commonjs_assignment_only_resolves_scope_at_the_start(tmp_path, m
     assert not lookup_sites
 
 
+def test_own_commonjs_reads_skip_assignment_pattern_targets(tmp_path, monkeypatch):
+    reads = set()
+    original = TsCallTracer._own_commonjs_read
+
+    def record(tracer, module, receiver, name, place, *, through_receiver):
+        if module.path.endswith("lib.js") and name == "f":
+            reads.add(place.start_point.row + 1)
+        return original(tracer, module, receiver, name, place, through_receiver=through_receiver)
+
+    monkeypatch.setattr(TsCallTracer, "_own_commonjs_read", record)
+    graph = build_graph(
+        tmp_path,
+        {
+            "lib.js": "function f() {}\nexports.f = f;\n({ a: exports.f } = { a: f });\n"
+            "exports.f ||= f;\nexports.f.extra = 1;\nexports.f();\n",
+        },
+    )
+
+    assert {4, 5, 6} <= reads
+    assert reads.isdisjoint({2, 3})
+    assert any(
+        _body(graph, edge.target_id) == "lib.js:f:Function" and any(line == 6 for line, *_ in places_of(edge.metadata))
+        for edge in graph.get_edges(edge_type=EdgeType.CALLS)
+    )
+
+
 def test_own_commonjs_reads_follow_the_object_reaching_each_place(tmp_path):
     repo = Repo(tmp_path / "repo")
     repo.write("package.json", '{"name":"own-commonjs-exports"}')
@@ -1034,23 +1060,39 @@ def test_a_quoted_outer_destructuring_key_preserves_the_getter(tmp_path):
 
 
 @pytest.mark.parametrize("write", ["K ||= Other;", "K ??= Other;", "if (!K) K = Other;", "K = K || Other;"])
-def test_a_proven_commonjs_class_skips_an_unreachable_guarded_replacement(tmp_path, write):
+@pytest.mark.parametrize(
+    "export",
+    [
+        pytest.param("module.exports = { K };", id="literal"),
+        pytest.param("const api = {}; api.K = K; module.exports = api;", id="named"),
+        pytest.param("const api = {}; api['K'] = K; module.exports = api;", id="quoted"),
+        pytest.param("const api = module.exports = {}; api.K = K;", id="shared"),
+    ],
+)
+def test_a_proven_commonjs_class_skips_an_unreachable_guarded_replacement(tmp_path, write, export):
     graph = build_graph(
         tmp_path,
         {
             "package.json": '{"name":"class-options"}',
             "lib.js": "let K = class { go() {} static inspect() {} };\n"
-            f"class Other {{ go() {{}} static inspect() {{}} }}\n{write}\nmodule.exports = {{ K }};",
-            "use.js": "const lib = require('./lib');\nfunction use() { new lib.K().go(); lib.K.inspect(); }",
+            f"class Other {{ go() {{}} static inspect() {{}} }}\n{write}\n{export}",
+            "use.js": """const lib = require('./lib');
+const { K } = require('./lib');
+const Saved = lib.K;
+function use() { new lib.K().go(); lib.K.inspect(); }
+function viaDestructuring() { new K().go(); K.inspect(); }
+function viaSavedName() { new Saved().go(); Saved.inspect(); }
+""",
         },
     )
-    calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id="use.js:use:Function")
-    certainty = {edge.target_id: edge.confidence for edge in calls}
-    assert certainty == {
+    expected = {
         "lib.js:K:Class": 1.0,
         "lib.js:K.go:Method": 0.8,
         "lib.js:K.inspect:Method": 1.0,
     }
+    for function in ("use", "viaDestructuring", "viaSavedName"):
+        calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id=f"use.js:{function}:Function")
+        assert {edge.target_id: edge.confidence for edge in calls} == expected, function
 
 
 def test_editing_a_constructor_guard_keeps_fresh_and_incremental_calls_equal(tmp_path):

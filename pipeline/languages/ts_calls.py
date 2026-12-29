@@ -1473,6 +1473,8 @@ class TsCallTracer:
             (name == "exports" and len(keys) == 1) or (name == "module" and len(keys) == 2 and keys[0] == "exports")
         ) or not keys[-1]:
             return None
+        if _uses(place) == (True,):
+            return None
         flow = self.commonjs_exports(module).flow
         if flow is None or name in flow.shadowed or self.scope_of(module, root) is not None:
             return None
@@ -1601,16 +1603,26 @@ class TsCallTracer:
                 if (
                     all(option in (_UNKNOWN, nominal) for option in _options(inferred))
                     and not self._class_binding_changed(declared, include_direct=False)
-                    and self._wraps_exported_binding(module, given, read)
                 ):
-                    return nominal
+                    flow = self.flow(module, read, module.tree.root_node)
+                    reaching = flow.at(given) if flow is not None else None
+                    if inferred == nominal and reaching and len(reaching) == 1:
+                        (held,) = reaching
+                        declaration = (declared.whose or declared).declaration
+                        if (
+                            declaration is not None
+                            and held.how == "declared"
+                            and held.node is not None
+                            and _unwrap(held.node.child_by_field_name("value")) == declaration
+                        ):
+                            return nominal
+                    if reaching and self._wraps_exported_binding(reaching, read):
+                        return nominal
         return self._commonjs_object_value(inferred)
 
-    def _wraps_exported_binding(self, module: Module, read: Node, name: str) -> bool:
+    def _wraps_exported_binding(self, reaching: frozenset[Held], name: str) -> bool:
         """A wrapper that receives the declared class can retain its identity."""
-        flow = self.flow(module, name, module.tree.root_node)
-        reaching = flow.at(read) if flow is not None else None
-        written = [_unwrap(held.node) for held in reaching or () if held.how == "set"]
+        written = [_unwrap(held.node) for held in reaching if held.how == "set"]
         if not written:
             return False
         for expression in written:
