@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import gc
 import json
+import sys
 import weakref
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -1077,6 +1079,18 @@ export function use() { build(wrap()).hooks.read(); }
             one = one.parent
         return one.text in texts
 
+    def holders() -> Iterator[object]:
+        # On CPython 3.12.3 inspecting _asyncio twice after awaiting a Future can
+        # loop over its free list. Its Python namespace is tracked separately.
+        native = sys.modules.get("_asyncio")
+        for held in gc.get_objects():
+            if held is native:
+                continue
+            yield held
+            if type(held) is dict:
+                # A module cache of just strings and Nodes can itself be untracked.
+                yield from (value for value in held.values() if type(value) is dict and not gc.is_tracked(value))
+
     monkeypatch.setattr(TsCallTracer, "run", watched)
     gc.collect()
     gc.disable()
@@ -1086,7 +1100,8 @@ export function use() { build(wrap()).hooks.read(); }
             _build(repo, tmp_path / "graph.db", *how)
             assert cached_walkers[0]
             assert [tracer() for tracer in tracers] == [None] * number
-            assert [held for held in gc.get_objects() if any(map(of_these_files, gc.get_referents(held)))] == []
+            retained = Counter(type(held).__name__ for held in holders() if any(map(of_these_files, gc.get_referents(held))))
+            assert not retained
             repo.write("web/animal.ts", ANIMALS["web/animal.ts"] + f"export const more{number} = new Animal()\n")
             repo.commit("more")
     finally:
