@@ -2249,6 +2249,7 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- TypeScript and JavaScript updates reuse constructor lookups when the class and the files it depends on are unchanged.
 - Express, Fastify, Hono and Koa route discovery shares one syntax search and reuses decoded calls within each file scan.
 - `code-intel build` no longer looks through all functions of a block again each time it asks what one of them gives
   back. A TypeScript or JavaScript file with very many functions in one block takes less work where the code uses what
