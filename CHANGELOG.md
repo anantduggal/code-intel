@@ -514,6 +514,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Rust callers and impact now find more calls on values returned by generic functions and methods. For example, after
+  `let Some(item) = input.downcast::<dyn Child>() else { return };`, a call to `item.title()` can reach the trait that declares it.
 - **Rust: a trait of your project for a type of `web-sys` no longer slows the build down.** That crate has a module for each of its 1,700 types, and its list of
   `pub use` was read again for each of them, each time you named another type. It is read once now.
 - JavaScript graphs follow calls through a file's own CommonJS exports and add targets proved by calls on another receiver while retaining the export's existing targets for callers outside the project.
