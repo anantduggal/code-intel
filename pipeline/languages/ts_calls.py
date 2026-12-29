@@ -214,7 +214,6 @@ _CALLED = _FUNCTIONS | _METHOD_SIGNATURES | {"call_signature", "function_signatu
 _TYPE_DECLARATIONS = _CLASSES | {"interface_declaration", "type_alias_declaration", "enum_declaration"}
 _LITERAL_TYPES = {"string": "string", "template_string": "string", "number": "number", "true": "boolean", "false": "boolean"}
 _SAME_OR_AWAITED = ("satisfies_expression", "non_null_expression", "parenthesized_expression", "await_expression")
-_MAX_DEPTH = 400
 _MAX_CHAIN = 12
 _COPIES = builtin.SAME_MEMBERS - {"NonNullable"}  # they make a type anew
 _MAX_KEPT = 50_000  # answers about a place in the code that are kept while a graph is made
@@ -5722,7 +5721,7 @@ class _Walker:
                 self.link_bases(body.parent, None, self.m.decls.get(name))
         for child in self.m.tree.root_node.children:
             if child.type not in ("ERROR", "import_statement"):
-                self.walk(child, 0)
+                self.walk(child)
         self.steps = {}  # some stay for what the file gives to functions, see `ts_given`
 
     def rest(self) -> None:
@@ -6145,14 +6144,24 @@ class _Walker:
             scope.update(dict.fromkeys(names, _UNKNOWN))
         return scope
 
-    def walk(self, node: Any, depth: int) -> None:
-        if depth > _MAX_DEPTH or node.type == "ERROR":
+    def walk(self, node: Node) -> None:
+        """Resume each parent after its child, so bindings and their cleanup stay in source order."""
+        pending = [self.visit_scoped(node)]
+        while pending:
+            child = next(pending[-1], None)
+            if child is None:
+                pending.pop()
+            else:
+                pending.append(self.visit_scoped(child))
+
+    def visit_scoped(self, node: Node) -> Iterator[Node]:
+        if node.type == "ERROR":
             return
         if node.type in _BLOCKS:
             known = len(self.steps)
             self.scopes.append(self.entered(node))
             try:
-                self.visit(node, depth)
+                yield from self.visit(node)
             finally:
                 self.scopes.pop()
                 self.forget(known)
@@ -6163,11 +6172,11 @@ class _Walker:
             side = cls.side("static" if _is_static(node) else "class")
             member = side.methods.get(member_key(name))
         if member is None:
-            self.visit(node, depth)
+            yield from self.visit(node)
             return
         self.holders.append(member)
         try:
-            self.visit(node, depth)
+            yield from self.visit(node)
         finally:
             self.holders.pop()
 
@@ -6366,7 +6375,7 @@ class _Walker:
             return True
         return (taken := _taken(around)) is None or taken[0] != whole or _uses(around) == (True,) or self._resolved(around)[0] is None
 
-    def visit(self, node: Any, depth: int) -> None:
+    def visit(self, node: Node) -> Iterator[Node]:
         t = node.type
         if t == "expression_statement" and self.m.code is not None and node.start_byte in self.m.code.shown:
             self.shows(node, node.named_children[0])
@@ -6395,14 +6404,14 @@ class _Walker:
                 self.scopes.append(own)
             for c in node.named_children:
                 if (c.named_child_count or c.type in _READS) and c.type not in _NO_CALLS:
-                    self.walk(c, depth + 1)
+                    yield c
             if own:
                 self.scopes.pop()
             self.classes.pop()
             self.forget(known)
             return
         if t in _FUNCTIONS:
-            self.function(node, depth)
+            yield from self.function(node)
             return
         if t == "variable_declarator":
             value = node.child_by_field_name("value")
@@ -6410,11 +6419,11 @@ class _Walker:
             if value is not None:
                 if not self.scopes and not self.classes and _unwrap(value).type not in _FUNCTIONS:
                     _pattern_names(name, self.building)
-                self.walk(value, depth + 1)
+                yield value
                 if not self.scopes:
                     self.building = set()
             if name is not None and name.type.endswith("_pattern"):
-                self.walk(name, depth + 1)  # its default values may call
+                yield name  # its default values may call
             local = self.lookup(_text(name)) if name is not None else None
             if local is not None and local[0] == "function":
                 return
@@ -6424,15 +6433,15 @@ class _Walker:
         if t == "for_in_statement":
             right = node.child_by_field_name("right")
             if right is not None:
-                self.walk(right, depth + 1)
+                yield right
             for name, ty in self.loop_bindings(node).items():
                 self.bind(name, ty)
             left = node.child_by_field_name("left")
             if left is not None and (node.child_by_field_name("kind") is None or left.type.endswith("_pattern")):
-                self.walk(left, depth + 1)  # what is given a value, or default values, which may call
+                yield left  # what is given a value, or default values, which may call
             body = node.child_by_field_name("body")
             if body is not None:
-                self.walk(body, depth + 1)
+                yield body
             return
         if t in ("member_expression", "subscript_expression"):
             self.used_member(node)
@@ -6451,7 +6460,7 @@ class _Walker:
         for c in node.named_children:
             # Of the leaves (no named children), only a name can matter.
             if (c.named_child_count or c.type in _READS) and c.type not in _NO_CALLS:
-                self.walk(c, depth + 1)
+                yield c
 
     def handed(self, function: Any) -> str | None:
         """The symbol of a function that a call gets with a text, ``app.get("/x", (c) => ...)``."""
@@ -6481,26 +6490,27 @@ class _Walker:
         name = named.child_by_field_name("name")
         return self.functions_at.get((named.start_point[0] + 1, member_key(name))) if name is not None else None  # also ``"on-save"() {}``
 
-    def computed_name(self, node: Any, depth: int) -> None:
+    def computed_name(self, node: Node) -> Iterator[Node]:
         """``[key(1)]() {}``: the name of a method is worked out when its class or object is made, so what it calls belongs to that."""
         name = node.child_by_field_name("name")
         if name is None or name.type != "computed_property_name":
             return
-        made = self.cls() if node.parent.type == "class_body" else None
+        made = self.cls() if node.parent is not None and node.parent.type == "class_body" else None
         holders = [made.node_id] if made is not None and made.node_id is not None else []
         self.holders += holders
-        self.walk(name, depth + 1)
+        yield name
         if holders:
             self.holders.pop()
 
-    def function(self, node: Any, depth: int) -> None:
-        self.computed_name(node, depth)
+    def function(self, node: Node) -> Iterator[Node]:
+        yield from self.computed_name(node)
         holder = self.symbol_of(node)
         if holder is not None:
             in_a_symbol = self.holders or self.m.component or any(self.tr.constant((self.m.path, name)) for name in self.building)
             declaration = node.parent
             by_its_name = node.type in ("function_declaration", "generator_function_declaration") or (
-                declaration.type == "variable_declarator"
+                declaration is not None
+                and declaration.type == "variable_declarator"
                 and (declaration.start_point.row + 1, declaration.start_point.column)
                 not in self.m.mutable_functions.get(_text(declaration.child_by_field_name("name")), {})
             )
@@ -6509,7 +6519,7 @@ class _Walker:
                 self.hand_on(node, holder, installed=installed)
             self.holders.append(holder)
         try:
-            self._function(node, depth)
+            yield from self._function(node)
         finally:
             if holder is not None:
                 self.holders.pop()
@@ -6735,7 +6745,7 @@ class _Walker:
         how, inner = self.tr.holds(m, ann)
         return self.matched(parameter, m, inner, ty[1]) if how and ty[0] == how else None
 
-    def _function(self, node: Any, depth: int) -> None:
+    def _function(self, node: Node) -> Iterator[Node]:
         body, known = node.child_by_field_name("body"), len(self.steps)
         self.scopes += [self.own_name(node), self.parameter_scope(node)]
         self.functions += 1
@@ -6743,9 +6753,9 @@ class _Walker:
             for p in _parameters(node):  # default values may call
                 for c in p.named_children:
                     if c.type != "type_annotation":
-                        self.walk(c, depth + 1)
+                        yield c
             if body is not None:
-                self.walk(body, depth + 1)
+                yield body
         finally:
             self.functions -= 1
             del self.scopes[-2:]

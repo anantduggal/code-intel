@@ -170,26 +170,18 @@ def _scan_for_jsx_return(node: Any) -> bool:
 
     Stops at function boundary types to avoid counting nested function JSX.
     """
-    for child in node.children:
-        # Do NOT recurse into nested function boundaries
+    pending = list(node.named_children)
+    while pending:
+        child = pending.pop()
         if child.type in _FUNC_BOUNDARY_TYPES:
             continue
-
         if child.type == "return_statement":
-            # Check direct children for JSX
-            for ret_child in child.children:
-                if ret_child.type in _JSX_TYPES:
+            for value in child.named_children:
+                if value.type in _JSX_TYPES:
                     return True
-                # Check inside parenthesized expression in return
-                if ret_child.type == "parenthesized_expression":
-                    for paren_child in ret_child.children:
-                        if paren_child.type in _JSX_TYPES:
-                            return True
-
-        # Recurse into non-function blocks (if/else, try/catch, etc.)
-        if _scan_for_jsx_return(child):
-            return True
-
+                if value.type == "parenthesized_expression" and any(c.type in _JSX_TYPES for c in value.named_children):
+                    return True
+        pending.extend(child.named_children)
     return False
 
 

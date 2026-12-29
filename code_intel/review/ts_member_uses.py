@@ -557,13 +557,13 @@ class _MemberWalker(_Walker):
                 self.inspect(key, key, name, lambda: [self.of_pattern(pattern)])
         super().taken_apart(pattern)
 
-    def visit(self, node: Node, depth: int) -> None:
+    def visit(self, node: Node) -> Iterator[Node]:
         if node.type == "object":
             for part in node.named_children:
                 key = part.child_by_field_name("key") if part.type == "pair" else part
                 if key is not None and key.type in ("property_identifier", "string", "shorthand_property_identifier"):
                     self.inspect(key, key, member_key(key), lambda: self.said_of(node), contextual=True, literal=node)
-        super().visit(node, depth)
+        yield from super().visit(node)
 
 
 def _source_files(snapshot: Snapshot) -> SnapshotFiles | None:

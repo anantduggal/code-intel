@@ -1,0 +1,1 @@
+Rebuild to include calls and receiver bindings lost in deeply nested TypeScript and JavaScript functions.

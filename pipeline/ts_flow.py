@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Container, Iterable, Iterator
+from collections.abc import Callable, Container, Generator, Iterable, Iterator
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -271,6 +271,9 @@ class _Immediate:
     returns: State = None
 
 
+_Walk = Generator[tuple[Node | None, State], State, State]
+
+
 class Flow:
     """Follow a variable through a scope. Callers tracking a property can supply its write sites and values."""
 
@@ -400,6 +403,8 @@ class Flow:
         state = self._start()
         if self.scope.type == "for_in_statement":
             state = self._loop(self.scope, state, True)
+        elif self.scope.type in _WALKS:
+            state = self._finish(_WALKS[self.scope.type](self, self.scope, state))
         else:
             state = _STEPS.get(self.scope.type, Flow._parts)(self, self.scope, state)
         self._leave(state)
@@ -454,6 +459,9 @@ class Flow:
         return state | self.written_later
 
     def _parts(self, node: Node, state: State) -> State:
+        return self._finish(self._children(node, state))
+
+    def _children(self, node: Node, state: State) -> _Walk:
         """The parts of a node one after the other. Of those that do not name the variable, only what they have in common counts."""
         row = self.marks.row(node)
         at, count = 0, len(row.parts)
@@ -463,7 +471,7 @@ class Flow:
             if here > at:
                 state = self._pass_over(row, at, here, state)
             if here < count:
-                state = self._run(row.parts[here], state)
+                state = yield row.parts[here], state
             at = here + 1
         return state
 
@@ -491,6 +499,24 @@ class Flow:
                 self._go_to(label, how == "continue", state)
 
     def _run(self, node: Node | None, state: State) -> State:
+        return self._finish(self._step(node, state))
+
+    def _finish(self, step: _Walk) -> State:
+        """A child gets the state before it runs and sends the state after it back to the parent."""
+        pending = [step]
+        after: State = None
+        while pending:
+            try:
+                child, before = pending[-1].send(after)
+            except StopIteration as done:
+                pending.pop()
+                after = done.value
+            else:
+                pending.append(self._step(child, before))
+                after = None
+        return after
+
+    def _step(self, node: Node | None, state: State) -> _Walk:
         if state is None or node is None or node.type in NO_CALLS:
             return state
         if self.watched and node.id in self.watched:
@@ -511,42 +537,52 @@ class Flow:
         write = self.writes.get(node) if self.writes else None
         if write is not None and t != "for_in_statement":
             if t in ("augmented_assignment_expression", "update_expression"):
-                return self._changed(node, state)
+                return (yield from self._changed(node, state))
             held, possible = write
-            after = _join(*self._chain(node, state)) if t in _CHAINED else self._parts(node, state)
+            after = yield from (self._chain(node, state) if t in _CHAINED else self._children(node, state))
             if after is None:
                 return None
             written = self._put(held)
             return _join(after, written) if possible else written
+        if t in _WALKS:
+            return (yield from _WALKS[t](self, node, state))
         run = _STEPS.get(t)
         if run is not None:
             return run(self, node, state)
         if t in _CHAINED:
-            return _join(*self._chain(node, state))
-        state = self._parts(node, state)
+            return (yield from self._chain(node, state))
+        state = yield from self._children(node, state)
         return self._call(node, state, 2 if t in _WAITS else 1) if t in _CALLS else state
 
-    def _chain(self, node: Node, state: State) -> tuple[State, State]:
-        """``a.b(c)``: what it holds after all of it, and what it holds where a ``?.`` ends it early: then nothing behind that runs."""
-        head = node.child_by_field_name("function") or node.child_by_field_name("object") or node.named_children[0]
-        if head.type in _CHAINED and head not in self.writes:
+    def _chain(self, node: Node, state: State) -> _Walk:
+        """Evaluate the receiver first. Paths stopped by ?. rejoin only after the last call."""
+        links = []
+        while True:
+            head = node.child_by_field_name("function") or node.child_by_field_name("object") or node.named_children[0]
+            links.append((node, head))
+            if head.type not in _CHAINED or head in self.writes:
+                break
             if state is not None and head.id in self.watched:
                 self.reads.setdefault(head.start_byte, set()).update(state)
-            state, ended = self._chain(head, state)
-        else:
-            state, ended = self._run(head, state), None
-        if any(c.type in ("?.", "optional_chain") for c in node.children):  # the grammar's names for one sign
-            ended = _join(ended, state)
-        for c in node.named_children:
-            state = self._run(c, state) if c != head and c.type != "optional_chain" else state
-        function = _bare(head) if self.track_properties and node.type == "call_expression" else None
-        if function is not None and function.id in self.path and _called_immediately(function):
-            active = _Immediate(len(self.finals))
-            self.immediate.append(active)
-            state = self._run(function.child_by_field_name("body"), state)
-            self.immediate.pop()
-            state = _join(state, active.returns)
-        return self._call(node, state, 1) if node.type == "call_expression" else state, ended
+            node = head
+        state = yield head, state
+        ended: State = None
+        for node, head in reversed(links):
+            if any(c.type in ("?.", "optional_chain") for c in node.children):  # the grammar's names for one sign
+                ended = _join(ended, state)
+            for c in node.named_children:
+                if c != head and c.type != "optional_chain":
+                    state = yield c, state
+            function = _bare(head) if self.track_properties and node.type == "call_expression" else None
+            if function is not None and function.id in self.path and _called_immediately(function):
+                active = _Immediate(len(self.finals))
+                self.immediate.append(active)
+                state = yield function.child_by_field_name("body"), state
+                self.immediate.pop()
+                state = _join(state, active.returns)
+            if node.type == "call_expression":
+                state = self._call(node, state, 1)
+        return _join(state, ended)
 
     def _default(self, node: Node, state: State) -> State:
         """``{ a = b }`` and ``[a = b]``: b is found only where a is missing."""
@@ -569,7 +605,7 @@ class Flow:
             return state if node.parent is not None and node.parent.type == "variable_declaration" else self._put(_NOTHING)
         return self._put(Held("declared", node))
 
-    def _assignment(self, node: Node, state: State) -> State:
+    def _assignment(self, node: Node, state: State) -> _Walk:
         left, right = _bare(node.child_by_field_name("left")), node.child_by_field_name("right")
         if left is not None and left.type == "identifier":
             guarded = _bare(right) if self.callable_guards else None
@@ -581,17 +617,19 @@ class Flow:
                     and self._is_guarded_name(first)
                     and any(self._is_known_callable(prior) for prior in state)
                 ):
-                    return self._guarded_write(guarded.child_by_field_name("right"), self._run(first, state), operator)
-            state = self._run(right, state)
+                    state = yield first, state
+                    return (yield from self._guarded_write(guarded.child_by_field_name("right"), state, operator))
+            state = yield right, state
             return self._put(Held("set", right)) if state is not None and self._binds(left) else state
-        state = self._run(right, self._run(left, state))
+        state = yield left, state
+        state = yield right, state
         return self._put(Held("taken", node)) if state is not None and self._binds(left) else state
 
-    def _changed(self, node: Node, state: State) -> State:
+    def _changed(self, node: Node, state: State) -> _Walk:
         """``x += 1``, ``x++`` and ``x ??= value``."""
         left = _bare(node.child_by_field_name("left") or node.child_by_field_name("argument"))
         right = node.child_by_field_name("right")
-        state = self._run(left, state)
+        state = yield left, state
         operator = _text(node.child_by_field_name("operator"))
         if state is not None and (custom := self.writes.get(node)) is not None:
             held, possible = custom
@@ -600,12 +638,12 @@ class Flow:
             apply = frozenset(prior for prior in state if decisions.get(prior) is not False) or None
             if operator not in ("&&=", "||=", "??="):
                 kept, apply = None, state
-            after = self._run(right, apply)
+            after = yield right, apply
             written = self._put(held) if after is not None else None
             return _join(_join(kept, written), after) if possible else _join(kept, written)
         if self.callable_guards and state and operator in ("&&=", "||=", "??=") and self._is_guarded_name(left):
-            return self._guarded_write(right, state, operator[:-1])
-        after = self._run(right, state)
+            return (yield from self._guarded_write(right, state, operator[:-1]))
+        after = yield right, state
         may_stop = operator in ("&&=", "||=", "??=")
         if after is not None and left is not None and left.type == "identifier" and self._binds(left):
             after = self._put(Held("set", right) if may_stop else _CHANGED)
@@ -622,7 +660,7 @@ class Flow:
         value = _bare(value)
         return held.how in ("declared", "set") and value is not None and value.type in (*FUNCTIONS, "class")
 
-    def _guarded_write(self, right: Node | None, state: State, operator: str) -> State:
+    def _guarded_write(self, right: Node | None, state: State, operator: str) -> _Walk:
         if state is None:
             return None
         proven = frozenset(prior for prior in state if self._is_known_callable(prior))
@@ -630,18 +668,18 @@ class Flow:
             keep, apply = state - proven, state
         else:
             keep, apply = state, state - proven
-        after = self._run(right, apply or None)
+        after = yield right, apply or None
         return _join(keep or None, self._put(Held("set", right)) if after is not None else None)
 
-    def _binary(self, node: Node, state: State) -> State:
-        state = self._run(node.child_by_field_name("left"), state)
-        after = self._run(node.child_by_field_name("right"), state)
+    def _binary(self, node: Node, state: State) -> _Walk:
+        state = yield node.child_by_field_name("left"), state
+        after = yield node.child_by_field_name("right"), state
         return _join(state, after) if _text(node.child_by_field_name("operator")) in ("&&", "||", "??") else after
 
-    def _either(self, node: Node, state: State) -> State:
+    def _either(self, node: Node, state: State) -> _Walk:
         """``if`` and ``a ? b : c``."""
         condition = node.child_by_field_name("condition")
-        state = self._run(condition, state)
+        state = yield condition, state
         known = self.condition(condition) if state is not None and condition is not None and self.condition is not None else None
         if self.callable_guards and known is None and state:
             test = _bare(condition)
@@ -650,12 +688,11 @@ class Flow:
             if self._is_guarded_name(name):
                 unknown = frozenset(prior for prior in state if not self._is_known_callable(prior))
                 yes_state, no_state = (unknown or None, state) if negated else (state, unknown or None)
-                return _join(
-                    self._run(node.child_by_field_name("consequence"), yes_state),
-                    self._run(node.child_by_field_name("alternative"), no_state),
-                )
-        yes = self._run(node.child_by_field_name("consequence"), state) if known is not False else None
-        no = self._run(node.child_by_field_name("alternative"), state) if known is not True else None
+                yes = yield node.child_by_field_name("consequence"), yes_state
+                no = yield node.child_by_field_name("alternative"), no_state
+                return _join(yes, no)
+        yes = (yield node.child_by_field_name("consequence"), state) if known is not False else None
+        no = (yield node.child_by_field_name("alternative"), state) if known is not True else None
         return _join(yes, no)
 
     def _loop(self, node: Node, state: State, is_scope: bool = False) -> State:
@@ -806,16 +843,19 @@ class Flow:
         return self._run(final, after)
 
 
+_WALKS: dict[str, Callable[[Flow, Node, State], _Walk]] = {
+    "binary_expression": Flow._binary,
+    "if_statement": Flow._either,
+    "ternary_expression": Flow._either,
+    "assignment_expression": Flow._assignment,
+    "augmented_assignment_expression": Flow._changed,
+    "update_expression": Flow._changed,
+}
+
 _STEPS: dict[str, Callable[[Flow, Node, State], State]] = {
     "assignment_pattern": Flow._default,
     "object_assignment_pattern": Flow._default,
     "variable_declarator": Flow._declarator,
-    "assignment_expression": Flow._assignment,
-    "augmented_assignment_expression": Flow._changed,
-    "update_expression": Flow._changed,
-    "binary_expression": Flow._binary,
-    "if_statement": Flow._either,
-    "ternary_expression": Flow._either,
     "do_statement": Flow._loop,
     "for_in_statement": Flow._loop,
     "for_statement": Flow._loop,
