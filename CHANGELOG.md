@@ -514,6 +514,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- `code-intel build` traces Go calls through local factories and interface assertions, including factories selected from struct tables.
 - A function that another TypeScript or JavaScript file gives out in a list, and that a loop over the list calls
   (`for..of`, `forEach`, `map`), is linked to the class that it names there, also where the caller's file has a class of
   the same name.
