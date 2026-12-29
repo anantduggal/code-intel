@@ -20,7 +20,8 @@ from code_intel import db as storage
 from code_intel.constants import EdgeType
 from code_intel.db import GraphStore
 from code_intel.tests.differential import Repo, build, load, stored_db_diff
-from pipeline.languages import rust_calls, rust_records, rust_roots, rust_update
+from pipeline import repo_files
+from pipeline.languages import rust_calls, rust_cargo, rust_records, rust_roots, rust_update
 from pipeline.languages.rust import Crate, Item, Module
 from pipeline.languages.rust_records import Records, _Elsewhere, _Reader, _Writer, heads_of
 
@@ -91,6 +92,11 @@ EDITS: dict[str, tuple[str, str, str, int]] = {
     "a field of another type": ("src/cart.rs", "pub total: u32", "pub total: u64", ALL),
     "a public function in a module of the file": ("src/cart.rs", "    #[test]\n", "    pub fn told() {}\n    #[test]\n", 1),
     "a gate on a module of the file": ("src/cart.rs", "#[cfg(test)]\n", "#[cfg(unix)]\n", 1),
+    "an alias": ("Cargo.toml", 'edition = "2021"', '[dependencies]\ncart = { package = "till" }', ALL),
+    "a Rust pin": ("Cargo.toml", 'edition = "2021"', 'rust-version = "1.70"', ALL),
+    "a different target": ("Cargo.toml", 'edition = "2021"', '[lib]\nname = "store"', ALL),
+    "a broken manifest": ("Cargo.toml", "[package]", "[package", ALL),
+    "a local version": ("Cargo.toml", "0.1.0", "0.2.0", 0),
     "a feature": ("Cargo.toml", 'edition = "2021"\n', 'edition = "2021"\n[features]\npay = []\n', ALL),
 }
 
@@ -214,15 +220,75 @@ def test_an_edit(tmp_path: Path, read: list[str], name: str) -> None:
     assert texts[0] != texts[1]
     for step, text in enumerate((texts[1], texts[0])):  # and back: what was kept of an update is as good as what a build keeps
         repo.write(path, text)
-        repo.commit("an edit")
-        read.clear()
-        _update(repo, db)
-        seen = list(read)
-        fresh = tmp_path / f"fresh{step}/graph.db"
-        build(repo.path, fresh, incremental=False)
-        assert stored_db_diff(db, fresh) == ""
-        assert _kept(db) == _kept(fresh)
-        assert len(seen) == count, seen
+        _check_edit(repo, db, read, count, step)
+
+
+def _check_edit(repo: Repo, db: Path, read: list[str], count: int, step: int) -> None:
+    repo.commit("an edit")
+    read.clear()
+    _update(repo, db)
+    seen = list(read)
+    fresh = db.parent.parent / f"fresh{step}/graph.db"
+    build(repo.path, fresh, incremental=False)
+    assert stored_db_diff(db, fresh) == ""
+    assert _kept(db) == _kept(fresh)
+    assert len(seen) == count, seen
+
+
+def test_another_answer_of_the_manifest_is_checked_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give the reader a new use for a field that used to make no difference, without changing the update."""
+    original = rust_cargo._project
+
+    def versioned(text: str) -> tuple[dict, str | None]:
+        data, pin = original(text)
+        if 'version = "0.2.0"' in text:
+            data["package"]["name"] = "store"
+        return data, pin
+
+    monkeypatch.setattr(rust_cargo, "_project", versioned)
+    repo, db = _shop(tmp_path), tmp_path / "updated/graph.db"
+    build(repo.path, db, incremental=False)
+    repo.write("Cargo.toml", PROJECT["Cargo.toml"].replace("0.1.0", "0.2.0"))
+    build(repo.path, fresh := tmp_path / "fresh/graph.db", incremental=False)
+    assert stored_db_diff(db, fresh)
+    _update(repo, db)
+    assert stored_db_diff(db, fresh) == ""
+
+
+def test_cargo_beside_an_edit(tmp_path: Path, read: list[str]) -> None:
+    repo, db = _shop(tmp_path), tmp_path / "updated/graph.db"
+    lock = '[[package]]\nname = "shop"\nversion = "0.1.0"\n'
+    repo.write("Cargo.lock", lock)
+    repo.commit("locked")
+    build(repo.path, db, incremental=False)
+    path, old, new, _ = EDITS["a call in a function"]
+    steps = [
+        ({"Cargo.toml": PROJECT["Cargo.toml"].replace("0.1.0", "0.2.0"), "Cargo.lock": lock.replace("0.1.0", "0.2.0")}, 0),
+        ({path: PROJECT[path].replace(old, new)}, 1),
+        ({"Cargo.toml": PROJECT["Cargo.toml"] + 'homepage = "https://example.org"\n', path: PROJECT[path]}, 1),
+        ({"Cargo.lock": lock}, 0),
+        (
+            {
+                "Cargo.toml": PROJECT["Cargo.toml"] + '[workspace]\nmembers = ["other"]\n',
+                "other/Cargo.toml": '[package]\nname = "other"\n',
+                "other/src/lib.rs": "pub fn added() {}",
+            },
+            ALL + 1,
+        ),
+    ]
+    for step, (edits, count) in enumerate(steps):
+        for file, text in edits.items():
+            repo.write(file, text)
+        _check_edit(repo, db, read, count, step)
+
+
+def test_no_cargo_answer_from_an_older_build(tmp_path: Path, read: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, db = _shop(tmp_path), tmp_path / "updated/graph.db"
+    with monkeypatch.context() as patcher:
+        patcher.setattr(repo_files.Settings, "ask_for_update", lambda self, question, context: question(self._text))
+        build(repo.path, db, incremental=False)
+    repo.write("Cargo.toml", PROJECT["Cargo.toml"] + "# no proof\n")
+    _check_edit(repo, db, read, ALL, 0)
 
 
 #: Macros beside functions of one file: what is written in place of what, and how many files are read. `src/uses.rs` uses `filled!` of that file.

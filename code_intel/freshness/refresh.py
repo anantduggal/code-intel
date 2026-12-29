@@ -585,6 +585,14 @@ def done_whole(
         for p in plugins
         if p.id in looked_in or any(asked(each, notes.languages.get(p.id, LookedFor())) is not None for each in (changed, beside))
     }
+    if "rust" in told and "rust" not in looked_in:
+        from pipeline.languages.rust_cargo import same_cargo  # only a Rust settings edit needs this reader
+
+        rust = notes.languages["rust"]
+        edits = [path for change in (changed, beside) for path in change.modified if rust.reads(path)]
+        moved = any(rust.asks_whether_exists(path) for change in (changed, beside) for path in change.added + change.removed)
+        if edits and not moved and same_cargo(repo_path, notes, edits):
+            told.remove("rust")
     hit = told | {p.id for p in plugins if any(is_of(p, path) for path in paths)}
     c_or_settings = not hit.isdisjoint(cgo.LANGUAGES - {"go"}) or "go" in told
     bound = cgo.LANGUAGES if not hit.isdisjoint(cgo.LANGUAGES) and cgo.binds(graph, repo_path, paths, c_or_settings) else frozenset[str]()

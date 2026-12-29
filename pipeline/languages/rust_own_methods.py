@@ -21,6 +21,7 @@ from urllib.parse import quote, unquote
 
 from pipeline import file_state, repo_files
 from pipeline.cargo_home import CheckedCrate, cargo_home, checks
+from pipeline.languages.rust_cargo import DEP_TABLES, Cargo, Lock
 from pipeline.languages.rust_cfg import features_of, holds, needed_features
 from pipeline.languages.rust_crate_source import CrateSource, SourceFile, files_of
 from pipeline.languages.rust_heads import STD, Impl, Method, head_of
@@ -145,13 +146,10 @@ class _Pin(NamedTuple):
 class OwnMethods:
     """What the types of other crates have themselves, for the packages of one repository. ``meets`` is asked for the traits of the other types."""
 
-    def __init__(self, root: Path, meets: Meets, reads: Reads, environ: Mapping[str, str] = os.environ) -> None:
-        self._root, self._others_meet, self._reads = root, meets, reads
-        self._home = cargo_home(environ)
+    def __init__(self, cargo: Cargo, meets: Meets, reads: Reads) -> None:
+        self._cargo, self._root, self._others_meet, self._reads = cargo, cargo.root, meets, reads
         repo_files.look_for("Cargo.lock", "rust-toolchain", "rust-toolchain.toml")
         self._sources: Answers[tuple[Path, str, str, str, _Asks], tuple[CrateSource, dict, str] | None] = Answers(reads)
-        self._locks: dict[Path, _Lock] = {}
-        self._manifests: dict[Path, dict] = {}
         self._files: dict[tuple[Path, str | None], tuple[str, list[SourceFile], str]] = {}
         self._pins: dict[str, _Pin] = {}
 
@@ -248,9 +246,8 @@ class OwnMethods:
                         channel = re.search(r'channel\s*=\s*"([^"]*)"', text)
                         written = channel[1] if channel is not None else text.strip()
                         exact = _version(written) if re.match(r"\d+\.\d+", written) else None
-                if least is None and (text := self._text(place / "Cargo.toml")):
-                    written_there = re.search(r'^\s*rust-version\s*=\s*"([^"]*)"', text, re.MULTILINE)
-                    least = _version(written_there[1]) if written_there is not None else None
+                if least is None and (written_there := self._cargo.manifest(place)[1]) is not None:
+                    least = _version(written_there)
             self._pins[folder] = _Pin(exact, least)
         return self._pins[folder]
 
@@ -284,15 +281,14 @@ class OwnMethods:
         asks = _asked_for(package, manifest, [self._manifest(place) for place in self._upward(folder)], {"default", *needs})
         return _Dependency(lock, (str(asking.get("name")) if isinstance(asking, dict) else "", ""), package, asks)
 
-    def _lock_of(self, folder: str) -> _Lock | None:
+    def _lock_of(self, folder: str) -> Lock | None:
         """The Cargo.lock beside the Cargo.toml of the workspace, the first one above that says it is one, else beside the package's own."""
         places = self._upward(folder)
         place = next((each for each in places if "workspace" in self._manifest(each)), places[0])
-        if place not in self._locks:
-            self._locks[place] = _Lock(self._text(place / "Cargo.lock"), place)
-        return self._locks[place] if self._locks[place].packages else None
+        lock = self._cargo.lock(place)
+        return lock if lock.packages else None
 
-    def _source(self, lock: _Lock, asking: tuple[str, str], package: str, asks: _Asks) -> tuple[CrateSource, dict, str] | None:
+    def _source(self, lock: Lock, asking: tuple[str, str], package: str, asks: _Asks) -> tuple[CrateSource, dict, str] | None:
         """The source of a dependency, its Cargo.toml and its version, if cargo has it here."""
         locked = lock.version_for(asking, package)
         if locked is None:
@@ -303,7 +299,7 @@ class OwnMethods:
             name = None
             if folder is None:
                 name = _lookup(package, *locked)
-                folder = _installed(name, self._home, CheckedCrate())
+                folder = _installed(name, self._cargo.home, CheckedCrate())
                 if folder is None:
                     repo_files.note_crate(name, "missing", self._reads)
                     return None
@@ -318,7 +314,7 @@ class OwnMethods:
 
     def _impls(
         self,
-        lock: _Lock,
+        lock: Lock,
         asking: tuple[str, str],
         package: str,
         asks: _Asks,
@@ -359,11 +355,11 @@ class OwnMethods:
         if key not in self._files:
             manifest = folder / "Cargo.toml"
             text = _read(manifest)
-            before = _marked(folder, name, self._home, text, CheckedCrate()) if name is not None else ""
+            before = _marked(folder, name, self._cargo.home, text, CheckedCrate()) if name is not None else ""
             files = files_of(folder)
             state = ""
             if name is not None:
-                if before and before == _marked(folder, name, self._home, _read(manifest), CheckedCrate()):
+                if before and before == _marked(folder, name, self._cargo.home, _read(manifest), CheckedCrate()):
                     state = before
                 else:
                     state = _state(text, files)
@@ -371,9 +367,7 @@ class OwnMethods:
         return self._files[key]
 
     def _manifest(self, folder: Path) -> dict:
-        if folder not in self._manifests:
-            self._manifests[folder] = _toml(self._text(folder / "Cargo.toml"))
-        return self._manifests[folder]
+        return self._cargo.manifest(folder)[0]
 
 
 class _Asks(NamedTuple):
@@ -413,7 +407,7 @@ def _dependencies(manifest: dict, shared: Mapping[str, object]) -> Iterator[tupl
     """Each dependency that a Cargo.toml writes: its name there, its package, and the tables that say more of it, that of the workspace too."""
     targets = manifest.get("target")
     for table in (manifest, *(targets.values() if isinstance(targets, dict) else ())):
-        for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
+        for kind in DEP_TABLES:
             written = table.get(kind) if isinstance(table, dict) else None
             for name, asked in written.items() if isinstance(written, dict) else ():
                 both = (asked, shared.get(name)) if isinstance(asked, dict) and asked.get("workspace") else (asked,)
@@ -476,37 +470,8 @@ def _known_of_the_build(manifest: dict, asks: _Asks, gets: list[str]) -> dict[tu
     }
 
 
-class _Lock:
-    """A Cargo.lock: each package with its versions, where they come from, and what each gets of the others."""
-
-    def __init__(self, text: str, place: Path) -> None:
-        self.place = place
-        self.packages: dict[str, list[tuple[str, str]]] = defaultdict(list)
-        self.gets: dict[tuple[str, str], list[str]] = {}  # a package and its version, "" for one of the repository
-        written = _toml(text).get("package")
-        for package in written if isinstance(written, list) else []:
-            name, version = str(package.get("name")), str(package.get("version"))
-            if package.get("source"):
-                self.packages[name].append((version, str(package["source"])))
-            self.gets[name, version if package.get("source") else ""] = [str(line) for line in package.get("dependencies", ())]
-
-    def versions_here(self, package: str) -> set[tuple[str, str] | None]:
-        """Those that the packages of the repository get of a dependency."""
-        asking = [each for each, lines in self.gets.items() if not each[1] and any(line.split(" ")[0] == package for line in lines)]
-        return {self.version_for(each, package) for each in asking}
-
-    def version_for(self, asking: tuple[str, str], package: str) -> tuple[str, str] | None:
-        """The version and the source of a dependency; None where the lock names several for the one that asks."""
-        versions = self.packages.get(package, [])
-        lines = [line.split(" ") for line in self.gets.get(asking, ()) if line.split(" ")[0] == package]
-        if len(lines) == 1:  # `rand`, `rand 0.8.5`, `rand 0.8.5 (registry+https://..)`: as much as tells them apart
-            _name, *more = lines[0]
-            versions = [one for one in versions if one[: len(more)] == tuple(word.strip("()") for word in more)]
-        return versions[0] if len(versions) == 1 else None
-
-
 class _Dependency(NamedTuple):
-    lock: _Lock
+    lock: Lock
     asking: tuple[str, str]  # who gets it: a package and its version, "" for one of the repository
     package: str
     asks: _Asks

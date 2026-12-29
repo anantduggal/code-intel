@@ -76,6 +76,9 @@ a type are listed at the first one.
 - **Crates come from `Cargo.toml`.** That covers workspace members, the lib, bins (`src/main.rs`, `src/bin/*`,
   `[[bin]]`), tests, examples, benches and build scripts. Dependencies are read by package name, with
   `package = "..."` renames and `workspace = true`.
+  When only the local package version or a comment changes, an update can reuse the Rust graph.
+  It compares the settings used by the Rust reader, including locked dependencies, the Rust version
+  pin and the selected Cargo home. Rust source edits in the same update still run as usual.
 - **Modules follow `mod` declarations as rustc does:** `x.rs`, `x/mod.rs`, non-mod-rs directories, `#[path]` and
   inline `mod x { }`. Directories are not used. A file that no `mod` reaches still gets a module derived from its
   path, and is marked `orphan`.
