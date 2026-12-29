@@ -115,6 +115,7 @@ class Verdict(NamedTuple):
     tier: str
     why: str = ""
     is_open: bool = False  # it may be a break, and nobody can tell: a check does not pass it
+    rule: str = ""  # the same cause as the graph check, where it can check this verdict too
 
 
 USES_IT = Verdict(_TIER_USES_IT)
@@ -229,7 +230,18 @@ class Judge:
 
     def breaks_at(self, seed: str, row: Mapping[str, Any]) -> dict[int, str]:
         """The lines of a user that break, each asked as if it were its only one, and why."""
-        every, out = self._at, {line: why for (line, _column), why in self.added_parts_break_at(seed, row).items()}
+        out = {line: why for (line, _column), why in self.added_parts_break_at(seed, row).items()}
+        for (line, _column, _rule), said in self.breaking_occurrences(seed, row).items():
+            out.setdefault(line, said.why)
+        return out
+
+    def breaking_occurrences(self, seed: str, row: Mapping[str, Any]) -> dict[tuple[int, int | None, str], Verdict]:
+        """Each occurrence of a broken use, by source line, character column and cause."""
+        every = self._at
+        out: dict[tuple[int, int | None, str], Verdict] = {
+            (line, column, "added-type-part"): Verdict(_TIER_WILL_BREAK, why, rule="added-type-part")
+            for (line, column), why in self.added_parts_break_at(seed, row).items()
+        }
         try:
             for target, sure in row.get("uses", {}).items():
                 if target != seed and (other := self.touched.get(target)) is not None and other.differs is not None:
@@ -239,7 +251,7 @@ class Judge:
                         self._at = {(row["id"], target, via): [place]}
                         said = self.of(seed, {**row, "via": via, "uses": {target: sure}})
                         if said.tier == _TIER_WILL_BREAK and place[0] is not None:
-                            out.setdefault(place[0], said.why)
+                            out.setdefault((place[0], place[1], said.rule), said)
         finally:
             self._at = every
         return out
@@ -720,7 +732,7 @@ class Judge:
                 continue
             is_new = self._is_new(path, call.first, call.last)
             said, why = fits(old, new, call, types, is_new=is_new, runs_anyway=runs_anyway, voids=self._voids)
-            found.append(Verdict(_SAID[said], why))
+            found.append(Verdict(_SAID[said], why, rule="broken-call" if said == "refused" else ""))
         return found
 
     def _calls(self, one: TouchedSymbol, path: str, places: Iterable[Place]) -> list[Given | None]:
@@ -769,7 +781,7 @@ class Judge:
         now = (
             f": it is `{change.written[1]}` now" if change.written[1] else ", as its parameters changed"
         )  # of an interface's nothing is written
-        return Verdict(_TIER_WILL_BREAK, f"Go refuses this call{now}") if is_refused else USES_IT
+        return Verdict(_TIER_WILL_BREAK, f"Go refuses this call{now}", rule="broken-call") if is_refused else USES_IT
 
     @cached_property
     def _go(self) -> Context:
@@ -897,7 +909,7 @@ class Judge:
                     if shared
                     else (f"{', and '.join(on_object)} when taken from an object, and {', and '.join(on_class)} when taken from the class")
                 )
-                return Verdict(_TIER_WILL_BREAK, why)
+                return Verdict(_TIER_WILL_BREAK, why, rule="broken-call")
             answers = [_bound_call(one, old, new, site, is_new, way) for way in ways]
             if any(answer != USES_IT for answer in answers):
                 return Verdict(_TIER_MAY_NOT_FIT, "its parameters changed, and this name may hold a method from the class or an object")
@@ -1088,7 +1100,7 @@ def _bound_call(one: TouchedSymbol, old: Signature | None, new: Signature, site:
     was = _seen(old, one.before, by_class) if old is not None and one.before is not None else None
     now = _seen(new, one.node, by_class)
     if problems := bind(now, site):
-        return Verdict(_TIER_WILL_BREAK, "; ".join(problems))
+        return Verdict(_TIER_WILL_BREAK, "; ".join(problems), rule="broken-call")
     if site.star or site.dstar:
         return Verdict(_TIER_MAY_NOT_FIT, "its parameters changed, and what this call spreads is not known")
     if was is None or is_new:

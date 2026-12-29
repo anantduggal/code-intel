@@ -129,7 +129,8 @@ def dependents(adapter: Any, change: Change, depth: int) -> Dependents:
     built = _through_constructors(adapter, change.constructors, per_seed) if change.constructors is not None else []
     for row, seed in (*overriding, *lacking):
         tier = _classify_tier(row["path_confidence"], row["path_confidence"])
-        tier, why, is_open = change.judge.of(seed, row) if tier == _TIER_USES_IT and change.judge is not None else (tier, "", False)
+        said = change.judge.of(seed, row) if tier == _TIER_USES_IT and change.judge is not None else Verdict(tier)
+        tier, why, is_open = said.tier, said.why, said.is_open
         _add_direct(merged, row, {seed}, tier, why)
         merged[row["id"]]["unread"] = merged[row["id"]].get("unread", False) or is_open
         _add_best(per_seed[seed], row, tier)
@@ -144,7 +145,7 @@ def dependents(adapter: Any, change: Change, depth: int) -> Dependents:
         merged[row["id"]]["unread"] = merged[row["id"]].get("unread", False) or said.is_open
         _add_best(per_seed[seed], row, said.tier)
     for user in change.removed.users.values():
-        row = {k: v for k, v in user.items() if k != "uses"}
+        row = {k: v for k, v in user.items() if k not in ("uses", "removed_at")}
         for gone, sure in sorted(user["uses"].items()):
             base = change.from_base.get(gone)
             why = "it is gone" if base is None else "another of its bases answers now"
@@ -154,7 +155,7 @@ def dependents(adapter: Any, change: Change, depth: int) -> Dependents:
             if tier == _TIER_USES_IT:
                 tier = _TIER_WILL_BREAK
             elif change.judge is not None and (said := change.judge.of_another(change.removed.nodes[gone], row)) is not None:
-                tier, why, is_open = said  # another definition answers now
+                tier, why, is_open = said.tier, said.why, said.is_open  # another definition answers now
             _add_direct(merged, row, {gone}, tier, why)
             merged[row["id"]]["unread"] = merged[row["id"]].get("unread", False) or is_open
     for entry in merged.values():

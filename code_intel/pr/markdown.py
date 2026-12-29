@@ -90,6 +90,9 @@ def render_markdown(
 
 
 def _render(r: dict[str, Any], links: _Links, top: list[str], footer: str, limit: int, details: bool) -> str:
+    from code_intel.pr.comment_evidence import joined_evidence
+
+    r = joined_evidence(r, limit)
     lines = list(top)
     if r.get("notes"):
         lines += [*(f"> {note}" for note in r["notes"]), ""]
@@ -147,7 +150,7 @@ def _checks(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
 
 def _removed(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
     # a removed definition the checks already report (with exact lines) is not listed twice
-    removed = [x for x in r.get("removed", []) if x["referenced_by"] and not x.get("covered_by_checks")]
+    removed = [x for x in r.get("removed", []) if x["referenced_by"]]
     if not removed:
         return []
     rows = [
@@ -186,14 +189,15 @@ def _still_named_in(refs: list[dict[str, Any]], links: _Links) -> str:
 
 def _outside_callers(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
     oc = r["outside_callers"]
-    if not oc:
+    hidden = r.get("comment_outside_hidden", len(oc) - limit)
+    if not oc and not hidden:
         return []
     why = any(x["why"] for x in oc[:limit])
     rows = [
         [
             f"`{_label(x)}`",
             links.loc(x["file_path"], x["start_line"]),
-            format_places(x.get("called_at", [])),
+            x.get("comment_places") or format_places(x.get("called_at", [])),
             f"{TIER_ICON[x['tier']]} {TIER_LABEL[x['tier']] if x['tier'] != 'uses_it' else 'may behave differently'}",
             *([x["why"]] if why else []),
             ", ".join(f"`{n}`" for n in x["reaches"][:3]),
@@ -202,7 +206,7 @@ def _outside_callers(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
         for x in oc[:limit]
     ]
     intro = ["#### Callers outside the diff", "", "Code that depends on what changed but that this pull request does not touch:", ""]
-    return _list(intro, ["caller", "where", "at", "tier", *(["why"] if why else []), "depends on", "via"], rows, len(oc) - limit)
+    return _list(intro, ["caller", "where", "at", "tier", *(["why"] if why else []), "depends on", "via"], rows, hidden)
 
 
 def _changed_fields(r: dict[str, Any], links: _Links, limit: int) -> list[str]:

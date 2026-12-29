@@ -58,6 +58,7 @@ def removed_impact(
         found = uses.get(n.id, [])
         unclear = {(n.name, u.path, u.line): u for u in found if u.verdict is Verdict.UNCLEAR}
         entry = {
+            "id": n.id,
             "name": qual_of(n.id) if n.id in lost.base_of else n.name,
             "file_path": n.file_path,
             "old_line": n.start_line,
@@ -117,6 +118,8 @@ def _users(adapter: Any, uses: dict[str, list[Use]]) -> dict[str, dict[str, Any]
         row["path_confidence"] = max(row["path_confidence"], confidence)
         row["uses"][nid] = max(row["uses"].get(nid, 0.0), confidence)
         row["called_at"] = joined_places([*sure_places(1.0, row["called_at"]), (use.line, None, confidence)])
+        if use.verdict is Verdict.BROKEN:
+            row.setdefault("removed_at", {}).setdefault(nid, []).append((use.line, use.where))
     return out
 
 

@@ -22,7 +22,6 @@ from code_intel.pr.markdown import render_markdown
 from code_intel.pr.removed import removed_impact
 from code_intel.review import removed_uses as removed_uses_module
 from code_intel.review.engine import review
-from code_intel.review.findings import _mark_covered
 from code_intel.review.linemap import Diff
 from code_intel.review.removed_uses import Verdict, lines_naming, named_in_code, removed_uses
 from code_intel.review.touched import range_diff, touched_symbols
@@ -463,10 +462,25 @@ class NoFiles:
 def test_the_comment_shows_an_unclear_use_of_a_name_that_a_check_reports(tmp_path):
     base = {**TWIN, "app/sure.py": MEMBER_USER, "app/bill.py": UNSETTLED["an object of unknown class"][1]}
     report = _impact(tmp_path, base, {})
-    report["findings"] = [{"rule": "removed-still-referenced", "symbol": "lib/core.py:Rule.apply_rule:Method"}]
-    _mark_covered(report)
-    text = render_markdown({k: v for k, v in report.items() if k != "findings"})
+    symbol = "lib/core.py:Rule.apply_rule:Method"
+    row = next(row for row in report["removed"] if row["id"] == symbol)
+    site = next(ref for ref in row["referenced_by"] if ref["file_path"] == "app/sure.py")
+    line = site["lines"][0]
+    report["findings"] = [
+        {
+            "rule": "removed-still-referenced",
+            "symbol": symbol,
+            "severity": "error",
+            "title": "A removed method is still referenced",
+            "path": row["file_path"],
+            "line": row["old_line"],
+            "side": "LEFT",
+            "evidence": [{"path": site["file_path"], "line": line, "side": "RIGHT"}],
+        }
+    ]
+    text = render_markdown(report)
     assert "app/bill.py:3" in text
+    assert text.count(f"app/sure.py:{line}") == 1
 
 
 def test_nothing_removed_queries_nothing():

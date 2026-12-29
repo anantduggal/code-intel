@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 from tree_sitter import Parser, Tree
 
 from code_intel.constants import BUILTIN_BLOCKLIST, RUNS, USED_ON_VALUE, EdgeType, NodeKind
-from code_intel.graph import CONFIDENT, places_of
+from code_intel.graph import CONFIDENT, each_call, places_of, sure_places
 from code_intel.models import Edge, Node, is_property
 from code_intel.review.async_contracts import check_async_contracts
 from code_intel.review.coverage import Coverage
@@ -2039,12 +2039,24 @@ def _place(e: Edge) -> tuple[int, int] | None:
     return (at[0], at[1]) if at else None
 
 
+def _call_occurrences(edges: Iterable[Edge]) -> Iterator[Edge]:
+    """Recover each recorded occurrence before asking what this argument list gives."""
+    for edge in edges:
+        for call in each_call(edge):
+            if call.type != EdgeType.CALLS or (first := _place(call)) is None:
+                continue
+            for line, column, confidence in sure_places(call.confidence, places_of(call.metadata)):
+                if column is not None:
+                    start = call.metadata.get("call_line", line) if first == (line, column) else line
+                    yield replace(call, confidence=confidence, metadata=call.metadata | {"call_line": start, "call_at": [line, column]})
+
+
 def _reached(edges: list[Edge], line_now: Callable[[int], int | None]) -> dict[tuple[int, int], set[str]]:
     """The place of each call -> the definitions that it reaches (not :func:`by_name_alone`)."""
     out: dict[tuple[int, int], set[str]] = defaultdict(set)
-    for e in edges:
+    for e in _call_occurrences(edges):
         at = _place(e)
-        if e.type != EdgeType.CALLS or at is None or by_name_alone(e):
+        if at is None or by_name_alone(e):
             continue
         if (line := line_now(at[0])) is not None:
             out[line, at[1]].add(e.target_id)
@@ -2060,7 +2072,7 @@ def _handed_over(ctx: Context) -> Iterator[tuple[Edge, str]]:
             continue
         was = _reached(before, partial(_line_now, ctx.diff, ctx.bix.file_of(sid)))
         now = _reached(edges, lambda line: line)
-        for e in edges:
+        for e in _call_occurrences(edges):
             at = _place(e)
             if at in was and e.target_id in now.get(at, ()) and not now[at] & was[at]:
                 yield e, min(was[at])
@@ -2103,12 +2115,12 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
                     sig_changed.add(cid)
     candidates: dict[str, list[Edge]] = defaultdict(list)
     for sid in sig_changed:
-        candidates[sid].extend(ix.callers(sid))
+        candidates[sid].extend(_call_occurrences(ix.callers(sid)))
     for path in ctx.added_by_file:
         if not ctx.head.is_python(path) or not (touched := _touched_calls(ctx, path)):
             continue
         for sid in (*(n.id for n in ix.by_file.get(path, [])), f"{path}:{PurePosixPath(path).name}:{NodeKind.FILE}"):
-            for e in ix.outgoing.get(sid, []):
+            for e in _call_occurrences(ix.outgoing.get(sid, ())):
                 if e.type == EdgeType.CALLS and _place(e) in touched:
                     candidates[e.target_id].append(e)
     reached_before: dict[str, set[str]] = defaultdict(set)
@@ -2148,13 +2160,16 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
                     continue  # it failed before, too
                 if problems:
                     bad.append(Evidence(path, line, "; ".join(problems), site.text, "RIGHT",
-                                        f"{_ev_fact(e)} from {qual_of(e.source_id)}", ctx.in_diff(path, line)))
+                                        f"{_ev_fact(e)} from {qual_of(e.source_id)}", ctx.in_diff(path, line),
+                                        column=at[1], occurrence_line=at[0] if at[0] != line else None))
         if not bad:
             continue
+        bad.sort(key=lambda site: (site.path, site.line or 0, site.column or 0))
         outside = [b for b in bad if not ctx.changed_file(b.path)]
         changed_sig = def_node.id in sig_changed or tid in sig_changed
         bsig = ctx.bix.symbols.get(def_node.id)
         old = Signature.parse(bsig.parameters) if bsig is not None else None
+        previous = (old.drop_first() if mode in ("instance", "class", "ctor") else old).render() if old and changed_sig else ""
         what = f"`{qual_of(tid)}`" + (" (constructor)" if mode == "ctor" else "")
         anchor = def_node if changed_sig else None
         if anchor is not None:
@@ -2171,7 +2186,7 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
             confidence=conf,
             title=f"{len(bad)} call(s) of {what} no longer match its signature",
             message=(f"{what} takes `{sig.render()}`"
-                     + (f" (was `{(old.drop_first() if old and mode in ('instance', 'class', 'ctor') else old).render()}`)" if old and changed_sig else "")
+                     + (f" (was `{previous}`)" if previous else "")
                      + f"; {len(bad)} call site(s) would raise TypeError"
                      + (f", {len(outside)} in files this change does not touch." if outside else ".")
                      + (f" Before this change such calls reached {', '.join(f'`{b}`' for b in sorted(reached_before[tid]))}."
@@ -2179,7 +2194,7 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
             path=path, line=line, side="RIGHT", symbol=tid,
             evidence=bad[:IN_A_REPORT], more=bad[IN_A_REPORT:],
             facts={"callers": ix.fan_in(tid), "broken_sites": len(bad), "sites_outside_diff": len(outside),
-                   "signature": sig.render(), "signature_changed": changed_sig},
+                   "signature": sig.render(), "previous_signature": previous, "signature_changed": changed_sig},
             suggestion=("Update the call sites listed, or give the new parameter a default so existing calls keep "
                         "working." if changed_sig else "Fix the call to match the signature."),
             tests=ix.tests_reaching(tid, limit=8),
@@ -2195,28 +2210,26 @@ def check_go_calls(ctx: Context) -> list[Finding]:
         hn, bn = ctx.hix.symbols[sid], ctx.bix.symbols[sid]
         if not hn.file_path.endswith(".go") or hn.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or (change := new_signature(ctx, bn, hn)) is None:
             continue
-        bad: dict[tuple[str, int], Evidence] = {}
-        places: set[tuple[str, int, int]] = set()  # of the calls: a line can have several
-        for e in ctx.hix.callers(sid):
+        bad: dict[tuple[str, int, int], Evidence] = {}
+        for e in _call_occurrences(ctx.hix.callers(sid)):
             path, at = ctx.hix.file_of(e.source_id), (e.metadata or {}).get("call_at")
-            if at is None or e.confidence < 0.7 or (path, *at) in places or not refused(ctx, change, hn, path, at):
+            if at is None or e.confidence < 0.7 or (path, *at) in bad or not refused(ctx, change, hn, path, at):
                 continue
-            places.add((path, *at))
-            line = at[0]
-            bad[path, line] = Evidence(path, line, "does not fit it", ctx.head.line(path, line).strip()[:160], "RIGHT",
-                                       f"{_ev_fact(e)} from {qual_of(e.source_id)}", ctx.in_diff(path, line))
+            line, column = at
+            bad[path, line, column] = Evidence(path, line, "does not fit it", ctx.head.line(path, line).strip()[:160], "RIGHT",
+                                               f"{_ev_fact(e)} from {qual_of(e.source_id)}", ctx.in_diff(path, line), column=column)
         if not bad:
             continue
-        sites = sorted(bad.values(), key=lambda b: (b.path, b.line))
-        outside = sum(not ctx.changed_file(path) for path, *_ in places)
+        sites = [bad[place] for place in sorted(bad)]
+        outside = sum(not ctx.changed_file(path) for path, *_ in bad)
         findings.append(Finding(
             rule="broken-call", severity="error", confidence=0.9,
-            title=f"{len(places)} call(s) of `{qual_of(sid)}` no longer match its signature",
-            message=(f"`{qual_of(sid)}` is `{change.written[1]}` (was `{change.written[0]}`); Go refuses {len(places)} call(s)"
+            title=f"{len(bad)} call(s) of `{qual_of(sid)}` no longer match its signature",
+            message=(f"`{qual_of(sid)}` is `{change.written[1]}` (was `{change.written[0]}`); Go refuses {len(bad)} call(s)"
                      + (f", {outside} in files this change does not touch." if outside else ".")),
             path=hn.file_path, line=ctx.anchor_head(hn), side="RIGHT", symbol=sid, evidence=sites[:IN_A_REPORT], more=sites[IN_A_REPORT:],
-            facts={"callers": ctx.hix.fan_in(sid), "broken_sites": len(places), "sites_outside_diff": outside, "signature": change.written[1],
-                   "signature_changed": True},
+            facts={"callers": ctx.hix.fan_in(sid), "broken_sites": len(bad), "sites_outside_diff": outside, "signature": change.written[1],
+                   "previous_signature": change.written[0], "signature_changed": True},
             suggestion="Update the calls listed, or keep the old function beside one with a new name.",
             tests=ctx.hix.tests_reaching(sid, limit=8),
         ))

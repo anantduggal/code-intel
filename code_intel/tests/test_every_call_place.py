@@ -437,9 +437,18 @@ def test_a_removed_name_is_shown_with_every_line_that_uses_it(repo: Repo) -> Non
     assert [ref["lines"] for ref in gone["referenced_by"]] == [[1, 5, 8, 9, 13, 17]]
     places = {row["name"]: [line for line, *_ in row["called_at"]] for row in report["outside_callers"]}
     assert places == {"order": [5, 8, 9], "quote": [13], "once": [17]}
-    for said in (_asked(repo, "diff-impact", "HEAD~1..HEAD"), render_markdown(report)):
-        row = next(line for line in said.splitlines() if "price" in line and "lib.py:1" in line)
-        assert "5, 8, 9, 13, 17" in row
+    cli = _asked(repo, "diff-impact", "HEAD~1..HEAD")
+    row = next(line for line in cli.splitlines() if "price" in line and "lib.py:1" in line)
+    assert "5, 8, 9, 13, 17" in row
+
+    removed, heading, callers = render_markdown(report).partition("#### Callers outside the diff")
+    assert heading
+    row = next(line for line in removed.splitlines() if "price" in line and "lib.py:1" in line)
+    assert row.split("|")[-2].strip() == "`shop.py:1`"
+    table = callers.partition("\n#### ")[0]
+    for name, lines in {"order": "5, 8, 9", "quote": "13", "once": "17"}.items():
+        shown = [line.split("|")[3].strip() for line in table.splitlines() if line.startswith(f"| `{name}` |")]
+        assert shown == [lines]
 
 
 def test_a_removed_name_is_shown_in_every_file_that_uses_it(repo: Repo) -> None:

@@ -41,7 +41,7 @@ def entry_source(reason: str, file: str, line: int | None, export_line: int | No
     mark = f"{file}:{line}" if line is not None else file
     prefix = "alive_framework: "
     if reason.startswith(prefix):
-        actor, sep, why = reason[len(prefix):].partition(": ")
+        actor, sep, why = reason[len(prefix) :].partition(": ")
         if sep and why.startswith(("loads ", "may load ")):
             named = f"{actor.capitalize()} {why}"
             return named + (f" at {mark}" if " via " not in why else "")
@@ -61,10 +61,19 @@ def stored_entry_source(metadata: str | None, file: str, line: int | None) -> st
     return entry_source(marks.get("alive_reason") or "", file, line, marks.get("object_export_line"))
 
 
+def _place_counts(places: Sequence[Place]) -> Counter[tuple[int, bool]]:
+    return Counter((line, len(more) > 1 and more[1] < CONFIDENT) for line, *more in places)
+
+
+def visible_place_lines(places: Sequence[Place], most: int = 10) -> set[int]:
+    """The source lines `format_places` actually names before its display limit."""
+    return {line for line, _ in list(_place_counts(places))[:most]}
+
+
 def format_places(places: Sequence[Place], most: int = 10) -> str:
     """The lines of the calls that a link stands for: ``5, 8 (2 times), 11 (uncertain)``. Of many the first *most*, and how
     many places there are."""
-    lines = Counter((line, len(more) > 1 and more[1] < CONFIDENT) for line, *more in places)
+    lines = _place_counts(places)
     shown = [f"{line}{f' ({n} times)' if n > 1 else ''}{' (uncertain)' if unsure else ''}" for (line, unsure), n in lines.items()]
     return ", ".join(shown[:most]) + (f", ... ({len(places)} places)" if len(shown) > most else "")
 

@@ -3149,13 +3149,21 @@ def test_checks_never_break_the_report(tmp_path):
     assert "did not run" in "\n".join(markdown_lines(report, lambda p, n: f"{p}:{n}"))
 
 
-def test_removed_row_is_not_listed_twice():
-    from code_intel.review.findings import _mark_covered
+def test_only_the_printed_use_of_the_same_removed_symbol_is_subsumed():
+    from code_intel.pr.comment_evidence import joined_evidence
 
-    report = {"findings": [{"rule": "removed-still-referenced", "symbol": "shop/pricing.py:round_price:Function"}],
-              "removed": [{"name": "round_price"}, {"name": "other"}]}
-    _mark_covered(report)
-    assert [x.get("covered_by_checks", False) for x in report["removed"]] == [True, False]
+    symbol = "shop/pricing.py:round_price:Function"
+    where = {"file_path": "shop/read.py", "lines": [3, 6]}
+    report = {
+        "findings": [{"severity": "error", "rule": "removed-still-referenced", "symbol": symbol,
+                      "path": "shop/pricing.py", "line": 2, "side": "LEFT",
+                      "evidence": [{"path": "shop/read.py", "line": 3, "side": "RIGHT"}]}],
+        "removed": [{"id": symbol, "old_line": 2, "file_path": "shop/pricing.py", "referenced_by": [where]},
+                    {"id": "shop/other.py:round_price:Function", "referenced_by": [where]}],
+    }
+    displayed = joined_evidence(report, 15)
+    assert [row["referenced_by"][0]["lines"] for row in displayed["removed"]] == [[6], [3, 6]]
+    assert [row["referenced_by"][0]["lines"] for row in report["removed"]] == [[3, 6], [3, 6]]
 
 
 
