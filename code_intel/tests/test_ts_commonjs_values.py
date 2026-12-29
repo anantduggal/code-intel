@@ -105,17 +105,21 @@ def test_a_long_commonjs_assignment_only_resolves_scope_at_the_start(tmp_path, m
 
     monkeypatch.setattr(ts_parser, "binder", binder)
     monkeypatch.setattr(TsCallTracer, "scope_around", scope_around)
-    graph = build_graph(tmp_path, {
-        "lib.js": chain + definitions + shadowed,
-        "use.js": "const lib = require('./lib'); function use() { lib.f0(); lib.f127(); }",
-    })
+    graph = build_graph(
+        tmp_path,
+        {
+            "lib.js": chain + definitions + shadowed,
+            "use.js": "const lib = require('./lib'); function use() { lib.f0(); lib.f127(); }",
+        },
+    )
     calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id="use.js:use:Function")
     assert {
         _body(graph, edge.target_id)
         for edge in calls
         if any(confidence == 1.0 for _, _, confidence in sure_places(edge.confidence, places_of(edge.metadata)))
     } == {
-        "lib.js:f0:Function", "lib.js:f127:Function",
+        "lib.js:f0:Function",
+        "lib.js:f127:Function",
     }
     assert not lookup_sites
 
@@ -668,6 +672,33 @@ def test_readable_commonjs_member_can_survive_an_unknown_spread(tmp_path):
     calls = load_graph(db).get_edges(edge_type=EdgeType.CALLS, source_id="use.js:use:Function")
     assert {edge.target_id for edge in calls} == {"library.js:installed:Function"}
     assert all(0 < edge.confidence < 0.7 for edge in calls)
+
+
+def test_commonjs_spreads_visit_only_the_objects_that_can_supply_each_name(tmp_path, monkeypatch):
+    count = 48
+    definitions = "".join(f"function f{i}() {{ return {i}; }}\nconst part{i} = {{ f{i} }};\n" for i in range(count))
+    spreads = ", ".join(f"...part{i}" for i in range(count))
+    uses = "".join(f"function use{i}() {{ return lib.f{i}(); }}\n" for i in range(count))
+    visits = []
+    original = TsCallTracer.copied_commonjs_property
+
+    def copied_property(tracer, module, source, name):
+        if source is not None and source.type == "identifier" and (source.text or b"").startswith(b"part"):
+            visits.append((source.start_byte, name))
+        return original(tracer, module, source, name)
+
+    monkeypatch.setattr(TsCallTracer, "copied_commonjs_property", copied_property)
+    graph = build_graph(
+        tmp_path,
+        {
+            "lib.js": definitions + f"module.exports = {{ {spreads} }};",
+            "use.js": "const lib = require('./lib');\n" + uses,
+        },
+    )
+    for i in range(count):
+        calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id=f"use.js:use{i}:Function")
+        assert {_body(graph, edge.target_id) for edge in calls} == {f"lib.js:f{i}:Function"}
+    assert len(set(visits)) == count
 
 
 def test_a_commonjs_loader_binding_can_be_reassigned_before_a_type_check(tmp_path):
