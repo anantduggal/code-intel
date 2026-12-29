@@ -480,6 +480,14 @@ class FrameworkCtx:
                 asked[reader] = read(PyFile(graph_path, self.source(graph_path) or b"", lambda: t.root_node if (t := tree()) else None))
         return asked[reader]
 
+    def replace_notes(self, path: str, reader: str) -> tuple[Mapping[str, str], dict[str, str]]:
+        """Replay only the variants requested this build. A removed installer can leave its target file unchanged."""
+        kept = self.noted(path).get(FRAMEWORK_NOTES)
+        old = kept.get(reader) if isinstance(kept, dict) else None
+        current: dict[str, str] = {}
+        self._asked[path][reader] = current
+        return old if isinstance(old, dict) else {}, current
+
     def discard_unread_notes(self, read: Callable[[PyFile], object]) -> bool:
         """Drop this reader's notes for failed reads, including failures while resolving a previously noted file."""
         reader = _reader_name(read)
