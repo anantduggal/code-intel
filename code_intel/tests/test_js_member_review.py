@@ -34,13 +34,14 @@ _FORMS = {
 }
 
 
-def _report(tmp_path, before, after, use, *, extra=None, extension="js"):
+def _report(tmp_path, before, after, use, *, extra=None, extension="js", library=None):
     repo = Repo(tmp_path / "repo")
     repo.write("package.json", '{"name":"members"}\n')
-    repo.write(f"lib.{extension}", before)
+    library = library or f"lib.{extension}"
+    repo.write(library, before)
     repo.write(f"use.{extension}", use)
     repo.commit("base")
-    repo.write(f"lib.{extension}", after)
+    repo.write(library, after)
     for path, source in (extra or {}).items():
         repo.write(path, source)
     repo.commit("head")
@@ -124,6 +125,13 @@ def test_installing_the_member_preserves_the_path_but_is_no_call(tmp_path, form)
     assert {row["name"] for row in report["outside_callers"]} == {"page"}, report["outside_callers"]
     if form == "factory":
         assert any(row["name"] == "takesFactory" for rows in report["tiers"].values() for row in rows)
+
+
+def test_a_node_script_without_an_extension_only_reports_the_call(tmp_path):
+    source = "#!/usr/bin/env node\n" + _FORMS["exports"] % {"params": "(x)", "n": 1}
+    use = _USE.replace("./lib", "./bin/tool")
+    _, report = _report(tmp_path, source, source.replace("x + 1", "x + 2"), use, library="bin/tool")
+    assert {row["name"] for row in report["outside_callers"]} == {"page"}, report["outside_callers"]
 
 
 def test_the_installation_holder_is_still_a_caller_if_it_actually_calls(tmp_path):

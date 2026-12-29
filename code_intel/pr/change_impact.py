@@ -118,9 +118,7 @@ def dependents(adapter: Any, change: Change, depth: int) -> Dependents:
     of it, see :class:`_UsesOfFiles`."""
     files = _UsesOfFiles(adapter, change.judge)
     per_seed = batch_bfs_each(adapter, [s["id"] for s in change.code], depth, change.alone, files.without_use)
-    _without_installations(
-        adapter, per_seed, {s["id"]: s["file_path"] for s in change.code if suffix(s["file_path"]) in _TS_EXTENSIONS}, files.own
-    )
+    _without_installations(adapter, per_seed, {s["id"]: s["file_path"] for s in change.code}, files.own)
     if change.judge is not None:
         per_seed = change.judge.judged(per_seed, files.own)
     merged = merge_tiers(_by_their_use(per_seed))

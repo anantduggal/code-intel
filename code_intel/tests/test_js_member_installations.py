@@ -136,6 +136,31 @@ def test_commonjs_lookup_does_not_pin_a_class_with_a_changed_binding(tmp_path, e
     )
 
 
+@pytest.mark.parametrize(
+    "whole,named",
+    [
+        ("exports.default = main;", "exports"),
+        ("module.exports = function mainExport() {};", "module.exports"),
+    ],
+)
+def test_commonjs_default_or_callable_export_keeps_named_members_visible(tmp_path, whole, named):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"members"}',
+            "lib.js": "function main() {}\nfunction f() {}\nclass K { go() {} static make() {} }\n"
+            + whole
+            + f"\n{named}.K = K;\n{named}.f = f;",
+            "use.js": "const m = require('./lib');\n"
+            "export function page() { const k = new m.K(); k.go(); m.K.make(); const go = m.f; go(); }",
+        },
+    )
+    calls = {
+        edge.target_id: edge.confidence for edge in graph.get_edges(edge_type=EdgeType.CALLS) if edge.source_id == "use.js:page:Function"
+    }
+    assert calls == {"lib.js:K:Class": 1.0, "lib.js:K.go:Method": 0.8, "lib.js:K.make:Method": 1.0, "lib.js:f:Function": 0.8}
+
+
 @pytest.mark.parametrize("write", ["K = __decorate([], K);", "K = K || Other;", "function set(value) { K = value; }"])
 def test_a_javascript_class_keeps_its_links_when_a_write_is_unresolved(tmp_path, write):
     graph = build_graph(

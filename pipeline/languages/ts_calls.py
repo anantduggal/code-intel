@@ -4827,7 +4827,7 @@ class _Walker:
         """The type of a name that is not bound around the place that reads it."""
         bound = self.tr.bind_module_name(self.m, _text(name))
         whole = None
-        if bound is not None and bound[0] == "ns" and _text(name) in self.m.required:
+        if bound is not None and bound[0] == "ns" and _text(name) in self.m.required and not bound[1].named_installations:
             whole = self.tr.whole_module(self.m, name)
             bound = whole or bound
         if bound is not None and bound[0] == "local" and bound[1] is self.m and (bound[2] in self.m.variables or bound[2] in self.m.taken):
