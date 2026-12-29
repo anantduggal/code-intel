@@ -131,7 +131,11 @@ class Paths:
         for glob in globs:
             if near := self.beginning_with(fixed_start(glob)):
                 test = Glob(glob)
-                yield from (path for path in near if test.matches(path))
+                # Before the first group or character class a literal after a star is required
+                # even when the prefix covers the whole tree, as in **/*.spec.{js,ts}.
+                piece = re.match(r"[^{(\[]*\*([\w.-]+)", glob)
+                required = piece[1] if piece else ""
+                yield from (path for path in near if required in path and test.matches(path))
 
 
 def _one_of(body: str) -> Callable[[str], bool]:

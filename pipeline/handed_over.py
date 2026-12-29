@@ -21,6 +21,7 @@ import re
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping, Set
 from dataclasses import dataclass, field
+from functools import cache
 from typing import Any, NamedTuple
 
 from code_intel.constants import EdgeType, NodeKind
@@ -135,15 +136,16 @@ def is_module(node: Node) -> bool:
 def _files(graph: KnowledgeGraph) -> dict[str, _File]:
     """The source files of TypeScript and JavaScript that are no tests."""
 
-    def is_test(node: Node) -> bool:
-        return bool(node.is_test) or is_test_path(node.file_path)
+    test_path = cache(is_test_path)
 
-    nodes = {n.id: n for n in graph.iter_nodes()}
+    def is_test(node: Node) -> bool:
+        return bool(node.is_test) or test_path(node.file_path)
+
     files: dict[str, _File] = {}
-    for node in nodes.values():
+    for node in graph.iter_nodes():
         if node.kind == NodeKind.FILE and is_module(node) and not is_test(node):
             files[node.file_path] = _File(takes={str(item["source"]) for item in _imports(node)})
-    for node in nodes.values():
+    for node in graph.iter_nodes():
         marks = node.metadata or {}
         if node.file_path in files and marks.get("exported"):
             owner = node.id.split(":")[1].split(".")[0]
@@ -151,7 +153,7 @@ def _files(graph: KnowledgeGraph) -> dict[str, _File]:
             if marks.get(NAMED_TOO):
                 files[node.file_path].exports[owner].add(node.id)
     for edge in graph.get_edges(EdgeType.IMPORTS):
-        source, target = nodes.get(edge.source_id), nodes.get(edge.target_id)
+        source, target = graph.get_node(edge.source_id), graph.get_node(edge.target_id)
         if (
             source is not None
             and target is not None

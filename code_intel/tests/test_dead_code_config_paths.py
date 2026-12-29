@@ -287,7 +287,7 @@ def test_an_update_goes_once_through_what_a_configuration_says(tmp_path: Path, m
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     assert {one.text for one in config_paths([("", tmp_path)], sources)} == {"src/run.ts", "src/**"}
     assert cleaned == [files["tool.jsonc"]]
-    assert len(asked) == 2  # one file is enough to know that src/** means some, and jobs/*.sql can only mean what is in jobs
+    assert asked == ["src/run.ts"]  # the first match settles src/**, and jobs/one.ts cannot match jobs/*.sql
 
 
 def test_only_what_can_mean_a_source_file_is_handed_on(tmp_path: Path) -> None:
