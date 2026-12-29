@@ -36,7 +36,10 @@ Definitions = dict[bytes, set[bytes]]  # macro name -> every body the repository
 
 _DEFINE = re.compile(rb"(?m)^[ \t]*#[ \t]*define[ \t]+(\w+)(?![\w(])((?:[^\n\\]|\\\n|\\.)*)")
 _DEFINE_FN = re.compile(rb"(?m)^[ \t]*#[ \t]*define[ \t]+(\w+)\([^)\n]*\)((?:[^\n\\]|\\\n|\\.)*)")
-_CALL = re.compile(rb"\b(\w+)\s*\(")
+_WORD = rb"\b(?P<macro>\w+)"
+_CALL = re.compile(_WORD + rb"\s*\(")
+_CODE_WORD = re.compile(SKIP + b"|" + _WORD, re.DOTALL | re.MULTILINE)
+_CODE_CALL = re.compile(SKIP + b"|" + _CALL.pattern, re.DOTALL | re.MULTILINE)
 _WORD_BYTES = re.sub(rb"\W", b" ", bytes(range(256)))  # split on exactly the non-word bytes of _CALL
 _COMMENT = re.compile(rb"/\*.*?\*/|//.*")
 _NS_OPEN = re.compile(rb"(?:(inline[ \t]+)?namespace[ \t]+(\w+)[ \t]*\{[ \t]*)+")
@@ -203,12 +206,14 @@ def _fit(words: list[bytes], width: int) -> bytes:
     return b" ".join(words).ljust(width)
 
 
+def _may_call(body: bytes, names: set[bytes]) -> bool:
+    # A body of ordinary calls needs no Python loop over the matches.
+    return bool(names) and b"(" in body and not names.isdisjoint(body.translate(_WORD_BYTES).split())
+
+
 def _strip_calls(body: bytes, names: set[bytes]) -> bytes | None:
     """``body`` with every invocation of a macro in ``names`` taken out; None when one is not closed."""
-    if not names:
-        return body
-    # A body of ordinary calls needs no Python loop over the matches.
-    if b"(" not in body or names.isdisjoint(body.translate(_WORD_BYTES).split()):
+    if not _may_call(body, names):
         return body
     # The set grows as annotations are found. Start over after each removal: A B(1) (2) can expose A (2).
     while True:
@@ -233,15 +238,6 @@ def _close_paren(src: bytes, i: int) -> int | None:
     return None
 
 
-def _macro_pattern(names: Iterable[bytes], after: bytes) -> re.Pattern[bytes] | None:
-    """One of ``names`` in code (longest first), followed by ``after``, as group ``macro``; comments, literals and
-    directives match as themselves, without the group, so a substitution leaves them alone."""
-    alternatives = sorted(names, key=len, reverse=True)
-    if not alternatives:
-        return None
-    return re.compile(SKIP + rb"|\b(?P<macro>" + b"|".join(re.escape(n) for n in alternatives) + rb")" + after, re.DOTALL | re.MULTILINE)
-
-
 # -- the rewrite ---------------------------------------------------------------------------------------------------
 
 
@@ -252,8 +248,7 @@ class _Rewriter:
         self.line_sub = line_sub
         self.exports = exports
         self.specifiers = specifiers
-        self.specifier_re = _macro_pattern(specifiers, rb"\b")
-        self.annotation_re = _macro_pattern(annotations, rb"\s*\(")
+        self.annotations = annotations
 
     def __call__(self, src: bytes) -> bytes:
         passes = (
@@ -288,20 +283,35 @@ class _Rewriter:
         return _MACRO_LINE.sub(lambda m: m.group(1) + self.line_sub[m.group(2)] if m.group(2) in self.line_sub else m.group(0), src)
 
     def _annotations(self, src: bytes) -> bytes:
-        if self.annotation_re is None:
+        if not _may_call(src, self.annotations):
             return src
         out, at = [], 0
-        for m in self.annotation_re.finditer(src):
-            end = _close_paren(src, m.end() - 1) if m.group("macro") is not None and m.start() >= at else None
+        for m in _CODE_CALL.finditer(src):
+            if m.start() < at or m["macro"] is None or m["macro"] not in self.annotations:
+                continue
+            end = _close_paren(src, m.end() - 1)
             if end is not None:
                 out += [src[at : m.start()], blank(src[m.start() : end])]
                 at = end
         return b"".join(out) + src[at:] if out else src
 
     def _specifiers(self, src: bytes) -> bytes:
-        if self.specifier_re is None:
+        if not self.specifiers:
             return src
-        return self.specifier_re.sub(lambda m: m.group(0) if m.group("macro") is None else self.specifiers[m.group("macro")], src)
+        out, at, pos = [], 0, 0
+        while m := _CODE_WORD.search(src, pos):
+            pos = m.end()
+            name = m["macro"]
+            if name is None:
+                continue
+            replacement = self.specifiers.get(name)
+            if replacement is None:
+                # A failed alternative never consumed the word. SKIP can still start inside it, e.g. at the R in u8R.
+                pos = m.start() + 1
+                continue
+            out += [src[at : m.start()], replacement]
+            at = pos
+        return b"".join(out) + src[at:] if out else src
 
     def _class_exports(self, src: bytes) -> bytes:
         if not self.exports:
