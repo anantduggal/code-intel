@@ -514,6 +514,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Rust glob imports inside functions resolve calls and constant reads to items the function can see.
 - After an unrelated Rust edit, an update can now see when an installed crate used by an unchanged file
   disappears or finishes installing, including when switching Cargo homes. This keeps calls to trait methods in sync with a fresh build.
 - Suggested tests in change reports include Python files with collectable tests, including tests inherited from another class. The report uses the pytest settings from the revision being reviewed, so scripts with test-like names no longer appear as pytest commands.
