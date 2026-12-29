@@ -514,6 +514,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- JavaScript callers and impact find functions installed on object and prototype members, including CommonJS exports.
 - C and C++ builds spend less time checking macro names in projects with many headers.
 - Building a C or C++ project with many macros in its headers no longer rebuilds a search pattern for every macro body.
 - Review keeps both roles when a single line reads and writes a field, so an increment appears when the review looks for other writers and when it looks for readers.
