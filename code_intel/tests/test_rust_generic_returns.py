@@ -95,3 +95,25 @@ pub fn make<T>() -> T { panic!() }
         "src/factory.rs:make:Function",
         "src/lib.rs:Local.play:Method",
     }
+
+
+def test_a_method_parameter_shadows_the_struct_parameter(tmp_path: Path) -> None:
+    source = """
+struct Red;
+struct Blue;
+impl Red { fn show(&self) {} }
+impl Blue { fn show(&self) {} }
+struct Input<T>(T);
+impl<A> Input<A> {
+    fn echo<T>(&self, arg: T) -> T { arg }
+    fn first<T>(&self, _: T) -> &A { &self.0 }
+}
+fn inferred(x: Input<Red>) { x.echo(Blue).show(); }
+fn blank(x: Input<Red>) { x.echo::<_>(Blue).show(); }
+fn supplied(x: Input<Red>) { x.echo::<Blue>(Blue).show(); }
+fn original(x: Input<Red>) { x.first::<Blue>(Blue).show(); }
+"""
+    graph = build_graph(tmp_path, {"Cargo.toml": MANIFEST, "src/lib.rs": source})
+    targets = {(e.source_id.split(":")[1], e.target_id.split(":")[1]) for e in graph.get_edges(EdgeType.CALLS) if ".show:" in e.target_id}
+    assert {user for user, target in targets if target == "Red.show"} == {"original"}
+    assert ("supplied", "Blue.show") in targets

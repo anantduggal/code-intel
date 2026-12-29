@@ -3492,6 +3492,11 @@ class CallTracer:
         self_ty = recv if on_item or owner is None or owner.kind == "trait" else Ty("item", owner)
         self_ty = self_ty.as_borrowed(borrows(callee.self_text)) if self_ty is not None else None
         subst = self._receiver_subst(callee, recv)
+        # In impl<A> Input<A>, a method's own T shadows the T of struct Input<T>, even when inferred.
+        if subst:
+            for name in callee.call_slots:
+                if name is not None:
+                    subst.pop(name, None)
         if given:
             subst.update(given)
         ty = self.ty_text(callee.ret, Scope(callee.module, callee.generics, self_ty, subst))
