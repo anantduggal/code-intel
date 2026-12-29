@@ -1283,17 +1283,16 @@ def _table_names(body: str, sep: str) -> list[tuple[str, int]]:
 
 
 def _pick_rule(rules: list[_FunctionRule], args: list[str]) -> list[tuple[int, str | int | None]]:
-    """Names and visibilities of the first function rule whose arguments match the invocation."""
+    """Keep the first function names, with the visibility every plausible rule gives those names."""
     def literal_ok(parts: list[str]) -> bool:
         return all("$" in part or re.sub(r"\s+", "", part) == re.sub(r"\s+", "", arg) for part, arg in zip(parts, args))
 
-    for parts, names in rules:  # exact arity
-        if names and len(parts) == len(args) and literal_ok(parts):
-            return names
-    for parts, names in rules:  # a trailing fragment or repetition can take commas the split sees (closure params)
-        if names and parts and "$" in parts[-1] and len(args) > len(parts) and literal_ok(parts):
-            return names
-    return []
+    exact = [names for parts, names in rules if len(parts) == len(args) and literal_ok(parts)]
+    trailing = [names for parts, names in rules
+                if parts and "$" in parts[-1] and len(args) > len(parts) and literal_ok(parts)]
+    plausible = [*exact, *trailing]
+    first = next((names for names in plausible if names), [])
+    return [(index, vis if all((index, vis) in names for names in plausible) else None) for index, vis in first]
 
 
 _TYPE_KINDS = frozenset({"struct", "union", "enum", "trait", "alias"})

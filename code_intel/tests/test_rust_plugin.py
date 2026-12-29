@@ -2173,6 +2173,54 @@ def test_globs_follow_the_visibility_of_macro_generated_functions(tmp_path: Path
     }
 
 
+MACRO_FRAGMENT_VISIBILITY = {
+    "Cargo.toml": '[package]\nname = "macro-visibility"\nversion = "0.1.0"\nedition = "2021"\n',
+    "src/generated.rs": """
+        macro_rules! make {
+            ($number:literal, $name:ident) => { fn $name() -> i32 { 1 } };
+            ($tag:ident, $name:ident) => { pub fn $name() -> i32 { 2 } };
+        }
+        macro_rules! reverse {
+            ($number:literal, $name:ident) => { pub fn $name() -> i32 { 1 } };
+            ($tag:ident, $name:ident) => { fn $name() -> i32 { 2 } };
+        }
+        macro_rules! by_expr {
+            ($body:block, $name:ident) => { fn $name() -> i32 { 1 } };
+            ($expr:expr, $name:ident) => { pub fn $name() -> i32 { $expr } };
+        }
+        macro_rules! by_type {
+            ($life:lifetime, $name:ident) => { fn $name() -> i32 { 1 } };
+            ($ty:ty, $name:ident) => { pub fn $name() -> $ty { 3 } };
+        }
+        make!(tag, help);
+        reverse!(tag, choice);
+        by_expr!(1 + 3, from_expr);
+        by_type!(i32, from_type);
+    """,
+    "src/lib.rs": """
+        mod generated;
+        mod visible { pub fn choice() -> i32 { 5 } }
+        pub fn call() -> [i32; 3] { use generated::*; [help(), from_expr(), from_type()] }
+        pub fn choose() -> i32 { use generated::*; use visible::*; choice() }
+    """,
+    "src/main.rs": """
+        fn main() {
+            assert_eq!(macro_visibility::call(), [2, 4, 3]);
+            assert_eq!(macro_visibility::choose(), 5);
+        }
+    """,
+}
+
+
+def test_macro_arm_disagreement_does_not_imply_private_visibility(tmp_path: Path) -> None:
+    graph = build_graph(tmp_path, MACRO_FRAGMENT_VISIBILITY)
+    calls = _calls(graph)
+    assert {target for source, target in calls if source == "src/lib.rs:call:Function"} == {
+        f"src/generated.rs:{name}:Function" for name in ("help", "from_expr", "from_type")
+    }
+    assert {target for source, target in calls if source == "src/lib.rs:choose:Function"} == {"src/lib.rs:visible.choice:Function"}
+
+
 def test_glob_lookup_keeps_public_extern_crate_aliases(tmp_path: Path) -> None:
     pytest.importorskip("tree_sitter_rust")
     from code_intel.graph_diff import load_graph
