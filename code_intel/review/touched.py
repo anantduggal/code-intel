@@ -35,6 +35,7 @@ from code_intel.review.heads import (
     NEW,
     TYPE_PARAMETERS,
     Differs,
+    FieldDeclarations,
     Head,
     _function_at,
     differs,
@@ -335,11 +336,22 @@ def _fields_differ(
     was: _File, before: Node, now: _File, n: Node, sides: Sides, go: GoTypes, fields: tuple[ChangedField, ...]
 ) -> dict[str, Differs]:
     out = {}
-    for f in fields:
-        if f.change == "added":
-            out[f.name] = now.new(n, f.name)
-        elif f.change == "changed" and (old := was.head(before, f.name)) is not None and (new := now.head(n, f.name)) is not None:
-            out[f.name] = _compared(was, old, now, new, sides, go, is_exported_apart=False)
+    left, right = (FieldDeclarations(), FieldDeclarations()) if len(fields) > 1 else (None, None)
+    try:
+        for f in fields:
+            if f.change == "added":
+                out[f.name] = now.new(n, f.name, right)
+            elif (
+                f.change == "changed"
+                and (old := was.head(before, f.name, left)) is not None
+                and (new := now.head(n, f.name, right)) is not None
+            ):
+                out[f.name] = _compared(was, old, now, new, sides, go, is_exported_apart=False)
+    finally:
+        # A caller may keep the exception and its traceback, including this frame.
+        if left is not None and right is not None:
+            left.close()
+            right.close()
     return out
 
 
@@ -439,13 +451,13 @@ class _File:
         """The path with the ending of its language: a program has none of its own (``bin/ship``)."""
         return self.path if suffix(self.path) else as_text_says(self.path, self._bytes)
 
-    def head(self, n: Node, field_name: str | None = None) -> Head | None:
+    def head(self, n: Node, field_name: str | None = None, fields: FieldDeclarations | None = None) -> Head | None:
         """What the declaration of the symbol, or of this field in it, says beside its body."""
         if self.root is None:
             return None
         members = [s for m in self.members[qual_of(n.id)] for s in self.spans(m)] if n.kind not in _RUNS and field_name is None else []
         point = self.function_point(n) if field_name is None else None
-        return head_of(self.root, self.written, field_name or n.name, *own_span(n, self.snap), members, point)
+        return head_of(self.root, self.written, field_name or n.name, *own_span(n, self.snap), members, point, fields=fields)
 
     def _member_body(self, n: Node) -> Node | None:
         body_id = (n.metadata or {}).get(MEMBER_BODY)
@@ -467,11 +479,11 @@ class _File:
             return own_span(n, self.snap)[0] - 1, handed
         return None
 
-    def new(self, n: Node, field_name: str | None = None) -> Differs:
+    def new(self, n: Node, field_name: str | None = None, fields: FieldDeclarations | None = None) -> Differs:
         """What is said of one that was not there before."""
         owner = qual_of(n.id) if field_name is not None else qual_of(n.id).rpartition(".")[0]
         is_member = any(s.kind == NodeKind.INTERFACE and qual_of(s.id) == owner for s in self.symbols)
-        asks = is_member and self.root is not None and is_asked_for(self.root, field_name or n.name, *own_span(n, self.snap))
+        asks = is_member and self.root is not None and is_asked_for(self.root, field_name or n.name, *own_span(n, self.snap), fields=fields)
         return ASKED if asks else NEW
 
     def source(self) -> bytes | None:
