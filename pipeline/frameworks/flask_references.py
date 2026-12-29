@@ -6,7 +6,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from typing import cast
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import MAY_RUN, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge
 from pipeline.frameworks import pynotes
@@ -14,6 +14,7 @@ from pipeline.frameworks.base import EndpointHit
 from pipeline.frameworks.context import FrameworkCtx, local_name
 from pipeline.frameworks.pyindex import py_index
 from pipeline.frameworks.python_web import router_arguments
+from pipeline.frameworks.test_clients import TIER as TEST_CLIENT
 from pipeline.package_names import ProjectFolders, pyproject, table
 from pipeline.py_imports import PyImport, bound_by
 
@@ -66,7 +67,7 @@ class _FlaskNames:
         }
         self.rules: dict[str, dict[int, tuple[str | None, str]]] = {}
         self.objects: dict[_Object, tuple[str, str | None]] = {}
-        self.incomplete: set[_Object] = set()
+        self.unread = any(note.get("unread") for note in self.notes.values())
         self.mounts: dict[_Object, set[tuple[_Object, str]]] = defaultdict(set)
         self.bound_imports: dict[tuple[str, str], dict[str, tuple[str, int]]] = {}
         self.local_packages: dict[tuple[str, str], bool] = {}
@@ -83,10 +84,11 @@ class _FlaskNames:
                 parent_key = self.mounted_on(fp, owner, receiver, line)
                 child_key = self.object_at(fp, owner, child, line)
                 if child_key is None or self.objects[child_key][0] != "blueprint":
+                    self.unread = True
                     continue
                 name = self.objects[child_key][1] if override is None else override
                 if parent_key is None or not name or prefix == "":
-                    self.incomplete.add(child_key)
+                    self.unread = True
                 else:
                     self.mounts[child_key].add((parent_key, f"{prefix}.{name}" if prefix else name))
 
@@ -230,7 +232,7 @@ class _FlaskNames:
         return None
 
     def namespaces(self, obj: _Object, seen: frozenset[_Object] = frozenset()) -> set[tuple[_Object, str]]:
-        if obj in seen or obj in self.incomplete:
+        if obj in seen:
             return set()
         if self.objects[obj][0] == "app":
             return {(obj, "")}
@@ -238,13 +240,20 @@ class _FlaskNames:
         for parent, own in self.mounts.get(obj, ()):
             parents = self.namespaces(parent, seen | {obj})
             if not parents:
-                return set()
+                self.unread = True
             result.update((app, f"{above}.{own}" if above else own) for app, above in parents)
         return result
 
     def edges(self, routes: Iterable[EndpointHit]) -> Iterator[Edge]:
         names: dict[tuple[_Object, str], set[str]] = defaultdict(set)
         contexts: dict[tuple[str, str], set[tuple[_Object, str]]] = defaultdict(set)
+        # Client requests dispatch through the app. An ordinary call can run
+        # the same view under a different request context.
+        direct = {
+            edge.target_id
+            for edge in self.ctx.graph.get_edges(EdgeType.CALLS)
+            if (edge.metadata or {}).get("resolution_tier") != TEST_CLIENT
+        }
         unknown: set[tuple[str, str]] = set()
         declared = {(hit.file_path, hit.line, cast("str | None", hit.metadata.get("router")), hit.handler_id): "" for hit in routes}
         for fp, note in self.notes.items():
@@ -261,7 +270,7 @@ class _FlaskNames:
             if obj is None or not (places := self.namespaces(obj)):
                 unknown.add(key)
                 continue
-            if handler and self.ctx.calls_to(handler.id):
+            if handler and handler.id in direct:
                 unknown.add(key)
             contexts[key].update(places)
             if handler and name != "":
@@ -272,7 +281,7 @@ class _FlaskNames:
         for fp, note in self.notes.items():
             for ref, endpoint, local, scope, line in note.get("uses", ()):
                 places = contexts.get((fp, scope))
-                if not places or (fp, scope) in unknown or len({app for app, _ in places}) != 1:
+                if not places or (fp, scope) in unknown:
                     continue
                 if self.framework_name(fp, scope, ref, line) not in _URL_BUILDERS or (owner := self.ctx.symbol(fp, local)) is None:
                     continue
@@ -292,7 +301,7 @@ class _FlaskNames:
                     source_id=owner.id,
                     target_id=target,
                     type=EdgeType.REFERENCES,
-                    confidence=1.0,
+                    confidence=MAY_RUN if self.unread else 1.0,
                     metadata={
                         "reference_kind": _URL,
                         "endpoint": endpoint,

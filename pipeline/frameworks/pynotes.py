@@ -397,17 +397,19 @@ def _calls_named(file: PyFile, names: set[str]) -> Iterator[tuple[SyntaxNode, py
                 sites.append(parent)
     for site in sorted(sites, key=lambda n: n.start_byte):
         call = pyast.as_call(site)
-        if call is not None and call.func:
+        if call is not None:
             yield site, call
 
 
-def _mounts(file: PyFile, mount: str, child_kw: str, prefix_kw: str, *, registration_name: bool = False) -> list[Any]:
+def _mounts(file: PyFile, mount: str, child_kw: str, prefix_kw: str, *, unread: list[int] | None = None) -> list[Any]:
     """[what it is mounted on, what is mounted, the prefix, whether there is one, the function around it] of each
     ``app.include_router(orders.router, prefix="/orders")``, and in a loop over names of each that it goes through."""
     out, functions = [], None
     for node, call in _calls_named(file, {mount}) if file.has(mount.encode()) else ():
         on, dot, name = (call.func or "").rpartition(".")
         child, prefix = call.arg(0, child_kw), call.kwargs.get(prefix_kw)
+        if unread is not None and (not dot or pyast.dotted(child) is None or _conditional(node)):
+            unread.append(_line(node))
         if not dot or name != mount or pyast.dotted(child) is None:
             continue
         if functions is None:
@@ -419,12 +421,12 @@ def _mounts(file: PyFile, mount: str, child_kw: str, prefix_kw: str, *, registra
             given = each.get(pyast.txt(prefix), prefix) if prefix is not None else None
             if mounted is not None:
                 row = [on, f"{mounted}.{rest}" if rest else mounted, said(given), prefix is not None, around.local if around else ""]
-                if registration_name:
+                if unread is not None:
                     row.extend(_written_name(call.kwargs.get(key)) for key in ("name", "name_prefix"))
                     row.append(_line(node))
-                    if _conditional(node):
-                        row[6] = ""
                 out.append(row)
+            elif unread is not None:
+                unread.append(_line(node))
     return out
 
 
@@ -554,9 +556,10 @@ def flask_link_names(file: PyFile) -> dict[str, list]:
     )
     rules.extend([line, more.get("name"), local.rpartition(".")[0]] for _, _, local, line, more in decorations)
     named = [[recv, local, line] for recv, _, local, line, _ in decorations]
-    mounts = _mounts(file, "register_blueprint", "blueprint", "url_prefix", registration_name=True)
+    unread: list[int] = []
+    mounts = _mounts(file, "register_blueprint", "blueprint", "url_prefix", unread=unread)
     if not (objects or mounts or use_sites or rules):
-        return {}
+        return _without_empty(unread=unread)
     reads = file.reads
     scope_functions = file.functions
     scopes_by_id = {function.node.id: function.local for function in scope_functions}
@@ -587,7 +590,15 @@ def flask_link_names(file: PyFile) -> dict[str, list]:
             scopes.append([function.local, sorted(bindings), sorted(imported), imports])
     ranges = [[f.local, f.node.start_point.row + 1, f.node.end_point.row + 1] for f in scope_functions] if objects else []
     return _without_empty(
-        objects=objects, uses=uses, rules=rules, mounts=mounts, scopes=scopes, bound=sorted(bound), named=named, ranges=ranges
+        objects=objects,
+        uses=uses,
+        rules=rules,
+        mounts=mounts,
+        scopes=scopes,
+        bound=sorted(bound),
+        named=named,
+        ranges=ranges,
+        unread=unread,
     )
 
 

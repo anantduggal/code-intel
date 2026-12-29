@@ -17,7 +17,7 @@ from click.testing import CliRunner
 from code_intel.advanced.graphview import MemoryView
 from code_intel.advanced.tests_for import select_tests
 from code_intel.cli import cli
-from code_intel.constants import EdgeType
+from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.tests.differential import Repo, build, load, stored_db_diff
 from code_intel.tests.graph_fixture import build_graph, build_python_graph
 from pipeline.frameworks.context import FrameworkCtx
@@ -816,7 +816,7 @@ def test_graphs_with_test_client_and_unwrap_links_pass_code_intel_check(tmp_path
     ("second", "option"),
     [("second.py", ""), ("tests/test_app.py", ""), ("second.py", ', name="store"')],
 )
-def test_a_view_on_two_apps_has_no_single_request_context(tmp_path: Path, second: str, option: str) -> None:
+def test_a_view_on_two_apps_links_only_the_shared_target(tmp_path: Path, second: str, option: str) -> None:
     app = "from flask import Flask\nfrom views import bp\napp = Flask(__name__)\napp.register_blueprint(bp{})\n"
     graph = build_graph(
         tmp_path,
@@ -839,7 +839,11 @@ def letter():
 """,
         },
     )
-    assert not any((e.metadata or {}).get("reference_kind") == "flask_url_for" for e in graph.get_edges(EdgeType.REFERENCES))
+    assert [
+        (e.source_id, e.target_id, e.confidence)
+        for e in graph.get_edges(EdgeType.REFERENCES)
+        if (e.metadata or {}).get("reference_kind") == "flask_url_for"
+    ] == [("views.py:cart:Function", "views.py:done:Function", 1.0)]
 
 
 @pytest.mark.parametrize("other", ["", '@b.route("/done", endpoint="done")\ndef another(): return "other"'])
@@ -1202,7 +1206,9 @@ a.register_blueprint(bp)
 """
         },
     )
-    assert not any((e.metadata or {}).get("reference_kind") == "flask_url_for" for e in graph.get_edges(EdgeType.REFERENCES))
+    assert [e.confidence for e in graph.get_edges(EdgeType.REFERENCES) if (e.metadata or {}).get("reference_kind") == "flask_url_for"] == (
+        [MAY_RUN] if change == "unknown mount" else []
+    )
 
 
 def test_hooks_and_decorators_are_not_views(tmp_path: Path) -> None:
@@ -1261,3 +1267,75 @@ def home(ctx, env):
         },
     )
     assert not any((e.metadata or {}).get("reference_kind") == "flask_url_for" for e in graph.get_edges(EdgeType.REFERENCES))
+
+
+@pytest.mark.parametrize(
+    ("mount", "confidence"),
+    [
+        ("", 1.0),
+        ("admin.register_blueprint(bp)", None),
+        ("shared = bp\nadmin.register_blueprint(shared)", MAY_RUN),
+        ("admin.register_blueprint(load())", MAY_RUN),
+        ("separate", MAY_RUN),
+        ("create_app().register_blueprint(bp)", MAY_RUN),
+        ("for item in routes:\n    admin.register_blueprint(item)", MAY_RUN),
+    ],
+)
+def test_an_unread_mount_is_possible_in_callers(tmp_path: Path, mount: str, confidence: float | None) -> None:
+    separate = {"other.py": "get_app().register_blueprint(make())"} if mount == "separate" else {}
+    build_graph(
+        tmp_path,
+        {
+            **separate,
+            "app.py": f"""from flask import Blueprint, Flask, url_for
+app = Flask("shop")
+admin = Flask("admin")
+@app.get("/shop")
+def index(): return "shop"
+@admin.get("/admin", endpoint="index")
+def dashboard(): return "admin"
+bp = Blueprint("common", __name__)
+@bp.get("/home")
+def home(): return url_for("index")
+app.register_blueprint(bp)
+{"" if separate else mount}
+""",
+        },
+    )
+    result = CliRunner().invoke(
+        cli, ["callers", "app.py:index:Function", "--repo", str(tmp_path / "repo"), "--db", str(tmp_path / "out" / "graph.db"), "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    assert [row["confidence"] for row in json.loads(result.output)["references"] if row["id"] == "app.py:home:Function"] == (
+        [] if confidence is None else [confidence]
+    )
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_client_dispatch_is_not_a_direct_call_to_the_view(tmp_path: Path, direct: bool) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "views.py": """from flask import Blueprint, Flask, url_for
+bp = Blueprint("shop", __name__)
+@bp.get("/")
+def index(): return "shop"
+@bp.get("/home")
+def home(): return url_for("shop.index")
+app = Flask(__name__)
+app.register_blueprint(bp)
+""",
+            "tests/test_shop.py": """from flask import Flask
+from views import bp, home
+def test_home():
+    app = Flask(__name__)
+    app.register_blueprint(bp)
+    assert app.test_client().get("/home").status_code == 200
+"""
+            + ("    home()\n" if direct else ""),
+        },
+    )
+    assert any(e.target_id == "views.py:home:Function" for e in graph.get_edges(EdgeType.CALLS))
+    assert [e.confidence for e in graph.get_edges(EdgeType.REFERENCES) if (e.metadata or {}).get("reference_kind") == "flask_url_for"] == (
+        [] if direct else [1.0]
+    )
