@@ -693,6 +693,46 @@ def test_a_type_that_the_crate_shows_by_another_name(tmp_path: Path) -> None:
     assert source.impls(("short", "Nowhere"), "first") is None
 
 
+@pytest.mark.parametrize("path", [("Nowhere",), ("nowhere", "Twin"), ("Gone",)], ids=["a type", "a module", "a type that each names"])
+def test_modules_that_hand_each_other_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: tuple[str, ...]) -> None:
+    """As in opendal: each of 12 modules has a `pub use` of each other one. Where all the ways are gone one by one it does not end, so it is stopped."""
+    modules = [f"m{n}" for n in range(12)]
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/lib.rs").write_text("".join(f"pub mod {name};\npub use {name}::*;\n" for name in modules))
+    for name in modules:
+        others = "".join(f"pub use crate::{other}::*;\npub use crate::{other}::Gone;\n" for other in modules if other != name)
+        (tmp_path / f"src/{name}.rs").write_text(f"{others}pub struct Of{name};\nimpl Of{name} {{\n    pub fn first(&self) {{}}\n}}\n")
+    source, asked, uses = CrateSource(files_of(tmp_path), lambda _gate: None), [], CrateSource._uses
+
+    def counted(self: CrateSource, module: tuple[str, ...], name: str, *, is_public: bool = True) -> list:
+        asked.append((module, name))
+        assert len(asked) < 2000, "the same ways are gone again and again"
+        return uses(self, module, name, is_public=is_public)
+
+    monkeypatch.setattr(CrateSource, "_uses", counted)
+    assert source.impls(path, "first") is None
+    assert len(source.impls(("Ofm7",), "first") or ()) == 1
+
+
+def test_each_name_leads_its_own_way(tmp_path: Path) -> None:
+    """Two modules, each with a `Twin`, and two types stand behind one and the same module: what the one leads to is not said of the other."""
+    body = "    impl {0} {{\n        pub fn {1}(&self) {{}}\n    }}\n"
+    deep = "".join(
+        f"pub mod {at} {{\n    pub struct Twin;\n    pub struct {of};\n{body.format('Twin', at)}{body.format(of, at)}}}\n"
+        for at, of in (("one", "One"), ("two", "Two"))
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/lib.rs").write_text("mod deep;\npub mod front;\n")
+    (tmp_path / "src/deep.rs").write_text(f"{deep}pub mod types {{\n    pub use super::one::One;\n    pub use super::two::Two;\n}}\n")
+    (tmp_path / "src/front.rs").write_text("pub use crate::deep::one;\npub use crate::deep::two;\npub use crate::deep::types::*;\n")
+    source = CrateSource(files_of(tmp_path), lambda _gate: None)
+    has = {
+        path: [name for name in ("one", "two") if source.impls(("front", *path), name) != [()]]
+        for path in (("one", "Twin"), ("two", "Twin"), ("One",), ("Two",))
+    }
+    assert has == {("one", "Twin"): ["one"], ("two", "Twin"): ["two"], ("One",): ["one"], ("Two",): ["two"]}
+
+
 def test_the_link_says_why_it_is_not_certain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CARGO_HOME", str(tmp_path / "home"))
     for name in ("it has none", "it has none, a method"):
