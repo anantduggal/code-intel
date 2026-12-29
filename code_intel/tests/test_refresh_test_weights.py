@@ -96,9 +96,7 @@ def test_refresh_pins_attempt_and_tested_checkout_and_repeats_exactly(refresh):
     snapshot = json.loads(first)
     assert snapshot["sources"] == [{"run": 10, "attempt": 2, "checkout": CHECKOUT}]
     assert snapshot["centiseconds"] == {name: index * 100 for index, name in enumerate(FILES, 1) if index != 1}
-    from test_parts import _owner_assignment
-
-    shards, _ = _owner_assignment(root, 10)
+    shards, _ = importlib.import_module("test_parts")._owner_assignment(root, 10)
     assert sorted(name for shard in shards for name in shard) == [*FILES[1:], "code_intel/tests/test_new.py"]
 
 
