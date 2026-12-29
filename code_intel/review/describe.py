@@ -6,8 +6,8 @@ reads the claims in a pull request's title and body (or the range's commit messa
 diff and both graphs:
 
 - ``description-contradiction``: a claim the change contradicts. "No behaviour change" / "non-breaking" vs broken
-  calls, public API breaks, removed-but-used symbols, flipped conditions; "docs only" / "tests only" vs code whose
-  syntax tree changed; "does not change X" vs a change to X.
+  calls, public API breaks, removed-but-used symbols, flipped conditions; the reader checks "docs only" / "tests only" against
+  code whose syntax tree changed; "does not change X" vs a change to X.
 - ``description-unclaimed-change``: a change with consequences (callers outside the diff, a public symbol, a hub)
   that the description never names. A warning when that change also has a graph finding of its own: that is the
   omission a reviewer most needs to hear about.
@@ -118,7 +118,7 @@ _REASON = re.compile(r"\b(fix(es|ed)?|bug|regression|workaround|work around|race
 
 @dataclass
 class Claim:
-    kind: str  # no-behaviour-change | non-breaking | docs-only | does-not-change | rename | remove | tests
+    kind: str  # no-behaviour-change | non-breaking | does-not-change | rename | remove | tests
     sentence: str
     targets: list[str] = field(default_factory=list)  # code names the claim is about
     new_name: str = ""  # rename: the new name
@@ -149,13 +149,53 @@ def _clean(text: str) -> str:
     return "\n".join(lines)
 
 
-def sentences(text: str) -> list[str]:
-    out: list[str] = []
+# A claim may appear in a quoted example. Keep the span opaque while matching claims,
+# including sentence breaks inside it. An apostrophe in a word is not a quotation mark.
+_QUOTATION = re.compile(
+    r'"(?:\\.|[^"\\])*"|“[^”]*”'
+    r"|(?<!\w)'(?:\\.|[^'\\]|'(?=\w))*'(?!\w)|‘(?:[^’]|’(?=\w))*’(?!\w)"
+)
+
+
+_OPENING = re.compile(r"""\\.|(?<!\w)'|["“‘]""")
+
+
+def _outside_quotes(line: str) -> str:
+    # Successful matches consume disjoint spans. A failed match has searched the
+    # remaining line for that kind of closing mark, so never search for it again.
+    exhausted: set[str] = set()
+    parts: list[str] = []
+    end = 0
+    for token in _OPENING.finditer(line):
+        mark = token[0]
+        if token.start() < end or len(mark) > 1 or mark in exhausted:
+            continue
+        quote = _QUOTATION.match(line, token.start())
+        if quote is None:
+            exhausted.add(mark)
+            continue
+        parts.extend((line[end:quote.start()], "\ufffc" * len(quote[0])))
+        end = quote.end()
+    parts.append(line[end:])
+    return "".join(parts)
+
+
+def _sentences(text: str) -> Iterator[tuple[str, str]]:
+    """Original sentence for evidence and the same positions outside quotations for automatic checks."""
     for line in _clean(text).splitlines():
         line = re.sub(r"^\s*([-*+]|\d+[.)])\s+", "", line).strip()
-        if line:
-            out += [s.strip() for s in re.split(r"(?<=[.!?])\s+(?=[A-Z`])", line) if s.strip()]
-    return out
+        if not line:
+            continue
+        plain = _outside_quotes(line)
+        start = 0
+        for boundary in re.finditer(r"(?<=[.!?])\s+(?=[A-Z`])", plain):
+            yield line[start:boundary.start()], plain[start:boundary.start()]
+            start = boundary.end()
+        yield line[start:], plain[start:]
+
+
+def sentences(text: str) -> list[str]:
+    return [sentence for sentence, _ in _sentences(text)]
 
 
 def mentions(sentence: str) -> list[str]:
@@ -243,27 +283,25 @@ def parse(text: str, source: str) -> Description:
     first = text.strip().splitlines()[0] if text.strip() else ""
     t = _TITLE_TYPE.match(first)
     if t:
-        kind = {"refactor": "no-behaviour-change", "style": "no-behaviour-change", "docs": "docs-only"}.get(t.group("type").lower())
+        kind = {"refactor": "no-behaviour-change", "style": "no-behaviour-change"}.get(t.group("type").lower())
         if kind:
             d.claims.append(Claim(kind, first.strip(), confidence=0.6))
-    for s in sentences(text):
-        if _NO_BEHAVIOUR.search(s):
+    for s, plain in _sentences(text):
+        if _NO_BEHAVIOUR.search(plain):
             d.claims.append(Claim("no-behaviour-change", s))
-        if _COMPAT.search(s):
+        if _COMPAT.search(plain):
             d.claims.append(Claim("non-breaking", s))
-        if _DOCS_ONLY.search(s):
-            d.claims.append(Claim("docs-only", s))
-        for m in _NEGATIVE.finditer(s):
+        for m in _NEGATIVE.finditer(plain):
             what = m.group("what") or m.group("what2") or m.group("what3") or ""
             targets = mentions(what)
-            if targets and not _NO_BEHAVIOUR.search(s):
+            if targets and not _NO_BEHAVIOUR.search(plain):
                 d.claims.append(Claim("does-not-change", s, targets))
-        for m in _RENAME.finditer(s):
+        for m in _RENAME.finditer(plain):
             d.claims.append(Claim("rename", s, [m.group("a")], new_name=m.group("b")))
-        if targets := _removes(s):
+        if targets := _removes(plain):
             d.claims.append(Claim("remove", s, targets, confidence=0.7))
-        named = _tests_named(s)
-        if named or _TESTS.search(s):
+        named = _tests_named(plain)
+        if named or _TESTS.search(plain):
             d.claims.append(Claim("tests", s, named))
     return d
 
@@ -670,14 +708,18 @@ def code_line(text: str) -> bool:
 _DOC_SUFFIXES = (".md", ".rst", ".txt", ".adoc")
 
 
-def test_scope_words(text: str) -> list[str]:
+def scope_words(text: str, *, docs: bool, title: bool = True) -> list[str]:
     """Possible scope statements for the reader. Only the reader can tell what 'only' qualifies."""
-    return [s for s in sentences(text) if _TESTS_ONLY.search(s) and s in text]
+    pattern = _DOCS_ONLY if docs else _TESTS_ONLY
+    words = [s for s in sentences(text) if pattern.search(s) and s in text]
+    if docs and title and (match := _TITLE_TYPE.match(text)) and match["type"].lower() == "docs":
+        words.append(text.strip().splitlines()[0].strip())
+    return words
 
 
-def changed_outside_tests(ctx: Context) -> list[str]:
+def changed_outside_scope(ctx: Context, *, docs: bool) -> list[str]:
     paths = sorted(set(ctx.added_by_file) | set(ctx.removed_by_file))
-    return [p for p in paths if not p.endswith(_DOC_SUFFIXES) and not is_test_path(p) and _ast_changed(ctx, p)]
+    return [p for p in paths if not p.endswith(_DOC_SUFFIXES) and (docs or not is_test_path(p)) and _ast_changed(ctx, p)]
 
 
 def check_description(report: Report, d: Description, repo: str | Path | None = None) -> list[Finding]:
@@ -706,19 +748,6 @@ def check_description(report: Report, d: Description, repo: str | Path | None = 
                     evidence=[_quote(c)] + [Evidence(f.path, f.line, f"{f.rule}: {f.title}", "", f.side, f.rule, True)
                                             for f in against[:6]],
                     suggestion="Correct the description (say what changes for callers), or change the code back.",
-                    facts={"claim": c.kind},
-                ))
-        elif c.kind == "docs-only":
-            code = [p for p in paths if not p.endswith(_DOC_SUFFIXES) and _ast_changed(ctx, p)]
-            if code:
-                out.append(Finding(
-                    rule="description-contradiction", severity="warning", confidence=0.85 * c.confidence + 0.1,
-                    title=f"The description says it changes only documentation, but code changed in {len(code)} file(s)",
-                    message="Files whose code (not just docstrings or comments) changed: " + ", ".join(code[:5]),
-                    path=code[0], line=None, symbol="",
-                    evidence=[_quote(c)] + [Evidence(p, None, "code changed (syntax tree differs)", "", "RIGHT",
-                                                     "ast", True) for p in code[:5]],
-                    suggestion="Describe the code change, or move it to its own pull request.",
                     facts={"claim": c.kind},
                 ))
         elif c.kind == "does-not-change":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
@@ -91,8 +92,8 @@ def test_docs_only_claim(shop):
     assert _rules(_desc(report, "Docs only: a docstring for round_price.")) == []
     _change(shop, "shop/pricing.py", "round(value, 2)", "round(value, 3)")
     report = review(shop.path, "HEAD~1..HEAD")
-    [f] = [f for f in _desc(report, "Documentation only.") if f.rule == "description-contradiction"]
-    assert f.path == "shop/pricing.py"
+    for words in ('The other claims, such as "documentation only", are checked as before.', "Documentation only.", "docs: pricing"):
+        assert not any(f.rule == "description-contradiction" for f in _desc(report, words))
 
 
 def test_does_not_change_claim(shop):
@@ -447,3 +448,34 @@ def test_tests_only_scope_is_never_a_model_free_claim(shop):
     for text in ("This patch only changes tests.", "test: more cases", "Expose prices for tests only."):
         assert not any(f.rule == "description-contradiction" for f in _desc(report, text))
         assert "tests-only" not in {c.kind for c in parse(text, "pr").claims}
+
+
+@pytest.mark.parametrize(("claim", "rule"), [
+    ("Non-breaking", "description-contradiction"),
+    ("Does not change `round_price`", "description-contradiction"),
+    ("Rename `round_price` to `round_money`", "description-claim-unmet"),
+])
+def test_quoted_example_is_not_the_authors_claim(shop, claim, rule):
+    report = _break_round_price(shop)
+    assert any(f.rule == rule for f in _desc(report, claim))
+    example = f'The guide uses "Example. {claim}." for another patch.'
+    assert not any(f.rule == rule for f in _desc(report, example))
+
+
+def test_quotation_preserves_the_authors_own_words(shop):
+    report = _break_round_price(shop)
+    sentence = "The guide’s ‘no behaviour change’ example doesn't change `round_price`."
+    [finding] = [f for f in _desc(report, sentence) if f.rule == "description-contradiction"]
+    assert "`round_price`" in finding.title and sentence in finding.evidence[0].note
+    assert not parse('No "public" API changes.', "pr").claims
+    assert not parse("The example 'Remove `round_price`' is about a different change.", "pr").claims
+
+
+def test_unclosed_quotations_leave_later_claims_readable():
+    found = []
+    start = time.process_time()
+    for unit in (" ‘a", " 'a", " “a", ' \\"'):
+        text = unit * 10000 + ' "Rename old to new." Non-breaking.'
+        found.append([c.kind for c in parse(text, "pr").claims])
+    assert time.process_time() - start < 1
+    assert found == [["non-breaking"]] * 4
