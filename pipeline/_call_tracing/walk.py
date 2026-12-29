@@ -147,6 +147,8 @@ def _extract_calls_from_file(
 def _prove_recursion(root: SyntaxNode, calls: list[RawCall], reads: _FileReads, graph: KnowledgeGraph) -> None:
     """Prove a bare recursive call independently of the ordinary call and use resolver."""
     by_caller: dict[str, tuple[SyntaxNode, _Alias, bool] | None] = {}
+    scopes: dict[SyntaxNode, dict[str, list[SyntaxNode]]] = {}
+    index = None
     for call in calls:
         if call.call_type != "simple" or call.as_value or call.one_of or call.postponed or call.at is None:
             continue
@@ -159,8 +161,10 @@ def _prove_recursion(root: SyntaxNode, calls: list[RawCall], reads: _FileReads, 
         elif call.call_name in call.local_names | call.local_imports:
             continue
         if call.caller_node_id not in by_caller:
+            if index is None:
+                index = _recursion_index(root, reads, scopes)
             fn = graph.get_node(call.caller_node_id)
-            by_caller[call.caller_node_id] = _recursive_binding(root, reads, fn) if fn is not None else None
+            by_caller[call.caller_node_id] = _recursive_binding(root, reads, scopes, *index, fn) if fn is not None else None
         if (found := by_caller[call.caller_node_id]) is not None:
             definition, alias, rebound = found
             call.recursive = all(
@@ -168,34 +172,77 @@ def _prove_recursion(root: SyntaxNode, calls: list[RawCall], reads: _FileReads, 
             )
 
 
-def _recursive_binding(root: SyntaxNode, reads: _FileReads, fn: Node) -> tuple[SyntaxNode, _Alias, bool] | None:
-    """Find the indexed definition and the places that can bind its name in the same namespace."""
-    if fn.start_line is None:
-        return None
-    at = fn.start_line - 1, 0
-    start = root.descendant_for_point_range(at, at)
-    index = bisect.bisect_left(reads.starts, start.start_byte) if start is not None else 0
-    definition = next(
-        (
-            node
-            for node in reads.nodes[index:]
-            if node.start_point.row == at[0]
-            and node.type == "function_definition"
-            and name_text(node.child_by_field_name("name")) == fn.name
-        ),
-        None,
-    )
+def _binding_sites(
+    body: SyntaxNode, reads: _FileReads, scopes: dict[SyntaxNode, dict[str, list[SyntaxNode]]]
+) -> dict[str, list[SyntaxNode]]:
+    """Index the binding statements once per scope, even if many names recurse there."""
+    if body not in scopes:
+        sites: dict[str, list[SyntaxNode]] = {}
+        for node in _binding_nodes(body, reads.under(body)):
+            for name in _names_bound_by(node):
+                sites.setdefault(name, []).append(node)
+        scopes[body] = sites
+    return scopes[body]
+
+
+def _recursion_index(
+    root: SyntaxNode, reads: _FileReads, scopes: dict[SyntaxNode, dict[str, list[SyntaxNode]]]
+) -> tuple[dict[tuple[int, str], SyntaxNode], dict[SyntaxNode, set[str]]]:
+    """Index definitions by source line and writes through global or nonlocal declarations by owning scope."""
+    definitions: dict[tuple[int, str], SyntaxNode] = {}
+    shared: dict[SyntaxNode, set[str]] = {}
+    for declared in reads.nodes:
+        if declared.type == "function_definition":
+            definitions.setdefault((declared.start_point.row + 1, name_text(declared.child_by_field_name("name"))), declared)
+            continue
+        if declared.type not in ("global_statement", "nonlocal_statement"):
+            continue
+        scope = declared.parent
+        while scope is not None and scope.type not in ("function_definition", "class_definition"):
+            scope = scope.parent
+        if scope is None or (block := scope.child_by_field_name("body")) is None:
+            continue
+        sites = _binding_sites(block, reads, scopes)
+        written = {
+            name
+            for name in _names_bound_by(declared)
+            if any(
+                _places(node, block, name) for node in sites.get(name, ()) if node.type not in ("global_statement", "nonlocal_statement")
+            )
+        }
+        if not written:
+            continue
+        if declared.type == "global_statement":
+            shared.setdefault(root, set()).update(written)
+            continue
+        while (scope := _around(scope)) is not None:
+            if (body := scope.child_by_field_name("body")) is not None:
+                shared.setdefault(body, set()).update(written)
+    return definitions, shared
+
+
+def _recursive_binding(
+    root: SyntaxNode,
+    reads: _FileReads,
+    scopes: dict[SyntaxNode, dict[str, list[SyntaxNode]]],
+    definitions: dict[tuple[int, str], SyntaxNode],
+    shared: dict[SyntaxNode, set[str]],
+    fn: Node,
+) -> tuple[SyntaxNode, _Alias, bool] | None:
+    """Find the definition and the places that can bind its name in the same namespace."""
+    definition = definitions.get((fn.start_line, fn.name)) if fn.start_line is not None else None
     if definition is None:
+        return None
+    own = definition.child_by_field_name("body")
+    if own is not None and any(node.type in _IMPORTS for node in _binding_sites(own, reads, scopes).get(fn.name, ())):
         return None
     owner = _around(definition)
     body = owner.child_by_field_name("body") if owner is not None else root
     if body is None:
         return None
     places = []
-    rebound = False
-    for node in _binding_nodes(body, reads.under(body)):
-        if fn.name not in _names_bound_by(node):
-            continue
+    rebound = fn.name in shared.get(body, ())
+    for node in _binding_sites(body, reads, scopes).get(fn.name, ()):
         if node.type in ("global_statement", "nonlocal_statement"):
             return None  # this definition writes a name whose namespace is outside the one being proved
         bound = _places(node, body, fn.name)
@@ -203,19 +250,6 @@ def _recursive_binding(root: SyntaxNode, reads: _FileReads, fn: Node) -> tuple[S
             continue
         places.extend(bound)
         rebound |= node.id != definition.id and (node.start_byte >= definition.end_byte or node.type == "function_definition")
-    declaration = "nonlocal_statement" if owner is not None else "global_statement"
-    for declared in reads.under(body):
-        if declared.type != declaration or fn.name not in _names_bound_by(declared):
-            continue
-        scope = declared.parent
-        while scope is not None and scope.type not in ("function_definition", "class_definition"):
-            scope = scope.parent
-        if scope is not None and (block := scope.child_by_field_name("body")) is not None:
-            rebound |= any(
-                fn.name in _names_bound_by(node) and bool(_places(node, block, fn.name))
-                for node in _binding_nodes(block, reads.under(block))
-                if node.id != declared.id and node.type not in ("global_statement", "nonlocal_statement")
-            )
     return definition, _Alias(fn.name, tuple(sorted(places, key=lambda binding: binding.at)), False), rebound
 
 

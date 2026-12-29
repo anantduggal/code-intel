@@ -84,6 +84,31 @@ def test_nested_local_alias_records_its_recursive_call(tmp_path: Path) -> None:
     assert edge is not None and edge.confidence == 1.0 and edge.metadata["call_line"] == 4
 
 
+def test_nested_self_proof_respects_the_scope_of_a_same_named_import(tmp_path: Path) -> None:
+    source = (
+        "def imported_in_caller():\n"
+        "    def walk(n):\n"
+        "        from math import factorial as walk\n"
+        "        return walk(n)\n"
+        "    return walk\n"
+        "def imported_before_definition():\n"
+        "    from math import factorial as walk\n"
+        "    def walk(n):\n"
+        "        return walk(n - 1) if n else 0\n"
+        "    return walk\n"
+    )
+    namespace = {}
+    exec(compile(source, "fixture.py", "exec"), namespace)
+    assert namespace["imported_in_caller"]()(3) == 6
+    assert namespace["imported_before_definition"]()(3) == 0
+    graph = build_python_graph(tmp_path, {TREE: source}, dead_code=False)
+    imported = f"{TREE}:imported_in_caller.walk:Function"
+    recursive = f"{TREE}:imported_before_definition.walk:Function"
+    assert call_edge(graph, imported, imported) is None
+    edge = call_edge(graph, recursive, recursive)
+    assert edge is not None and edge.confidence == 1.0 and edge.metadata["call_line"] == 9
+
+
 def test_module_rebinding_is_not_certain_recursion(tmp_path: Path) -> None:
     graph = build_python_graph(
         tmp_path,
