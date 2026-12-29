@@ -2278,6 +2278,8 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- Rust updates can reuse the graph after a Cargo edit that leaves crate discovery and dependency lookup unchanged.
+  If Rust files also changed, the update processes those edits as usual.
 - Large pull request reviews use less memory while the reviewer reads the changes.
 - Incremental builds reuse saved definitions from unchanged Kotlin files.
 - Builds release TypeScript route trees earlier and finish each repository before starting the next in a workspace.
