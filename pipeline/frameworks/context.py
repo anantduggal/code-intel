@@ -21,6 +21,7 @@ from pipeline import repo_files
 from pipeline.frameworks.pynotes import PyFile
 from pipeline.languages.of_file import LANGUAGE, as_text_says
 from pipeline.of_tests import FilesOfTests
+from pipeline.parse_cache import cached_parse
 from pipeline.py_fixtures import FIXTURE
 from pipeline.source import read_source
 from pipeline.ts_components import code_of
@@ -172,7 +173,9 @@ class FrameworkCtx:
             if language == "typescript" and src is not None and (component := code_of(graph_path, src)) is not None:
                 src, plain = component.source, component.language == "ts"
             parser = _parser("typescript-plain" if plain else language)
-            tree = parser.parse(src) if src is not None and parser is not None else None
+            tree = None
+            if src is not None and parser is not None:
+                tree = cached_parse(parser, src) if language == "typescript" else parser.parse(src)
             self._trees[key] = tree
         return self._trees[key]
 
