@@ -174,6 +174,31 @@ def test_a_file_that_hundreds_import(tmp_path: Path) -> None:
     assert not stored_db_diff(updated, fresh)
 
 
+def test_an_edited_type_in_a_loop_pattern_is_built_again(tmp_path: Path) -> None:
+    repo = Repo(tmp_path / "repo")
+    repo.write(
+        "src/types.ts", "export class Chunk { finish() {} }\nexport class Other { finish() {} }\nexport type Entry = [string, Chunk]\n"
+    )
+    repo.write(
+        "src/use.ts",
+        'import type { Entry } from "./types"\nexport function run(all: Entry[]) { for (const [, chunk] of all) chunk.finish() }\n',
+    )
+    repo.write("src/keep.ts", "export function keep() {}\n")
+    repo.write("src/another.ts", "export function another() {}\n")
+    repo.commit("start")
+    kept, fresh = (tmp_path / name / "graph.db" for name in ("kept", "fresh"))
+    _build(repo, "its own", kept)
+    types = repo.path / "src/types.ts"
+    repo.write("src/types.ts", types.read_text().replace("[string, Chunk]", "[string, Other]"))
+    repo.commit("change the entry type")
+    updated = _build(repo, "its own", kept, "--incremental")
+    _build(repo, "its own", fresh)
+    assert not stored_db_diff(kept, fresh)
+    assert {edge.target_id for edge in updated.get_edges(EdgeType.CALLS, source_id="src/use.ts:run:Function")} == {
+        "src/types.ts:Other.finish:Method"
+    }
+
+
 def test_an_import_whose_file_goes_and_comes_back(tmp_path: Path) -> None:
     """The file that imports it does not change. What it keeps in use goes and comes back all the same."""
     price = "export function bill() { return 1 }\n"

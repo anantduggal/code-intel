@@ -1,0 +1,1 @@
+Trace contextual TypeScript field writes when every inferred receiver type uses the same declaration for the member.

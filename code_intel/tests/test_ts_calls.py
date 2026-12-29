@@ -3222,6 +3222,121 @@ def test_a_default_value_in_the_pattern_of_a_loop_is_called(tmp_path: Path, loop
     assert _calls(tmp_path, {"a.ts": code}, "a.ts") == {"run": {"make"}}
 
 
+def test_a_loop_binds_the_parts_of_its_item(tmp_path: Path) -> None:
+    code = """class Chunk { finish() {} }
+class Key { finish() {} }
+export function objectLoop(chunks: { chunk: Chunk }[]) {
+  for (const { chunk: item } of chunks) item.finish();
+}
+export function mapLoop(chunks: Map<Key, Chunk>) {
+  for (const [key, chunk] of chunks) { key.finish(); chunk.finish(); }
+}
+export function tupleLoop(chunks: [string, Chunk][]) {
+  for (const [, chunk] of chunks) chunk.finish();
+}
+export function trackWrite(chunks: Map<Key, Chunk>) {
+  for (let [, chunk] of chunks) {
+    chunk.finish();
+    chunk = new Key();
+    chunk.finish();
+  }
+}
+export function wholeEntry(chunks: Map<Key, Chunk>) {
+  for (const entry of chunks) {
+    entry.finish();
+    entry[1].finish();
+  }
+}
+export function record(chunks: Record<string, Chunk>) {
+  for (const entry of chunks) entry.finish();
+}
+export function arrayLoop(chunks: Chunk[]) {
+  for (const chunk of chunks) chunk.finish();
+}
+export function shadow(chunks: [string, Chunk][]) {
+  for (const [, chunk] of chunks) { const chunk = new Key(); chunk.finish(); }
+}
+"""
+    graph = build_graph(tmp_path, {"a.ts": code})
+    found = {
+        (edge.source_id.split(":")[1], edge.target_id.split(":")[1], (edge.metadata or {}).get("call_line"))
+        for edge in graph.get_edges(EdgeType.CALLS)
+        if edge.target_id.endswith(".finish:Method")
+    }
+    assert found == {
+        ("objectLoop", "Chunk.finish", 4),
+        ("mapLoop", "Key.finish", 7),
+        ("mapLoop", "Chunk.finish", 7),
+        ("tupleLoop", "Chunk.finish", 10),
+        ("trackWrite", "Chunk.finish", 14),
+        ("trackWrite", "Key.finish", 16),
+        ("wholeEntry", "Chunk.finish", 22),
+        ("arrayLoop", "Chunk.finish", 29),
+        ("shadow", "Key.finish", 32),
+    }
+
+
+def test_a_loop_preserves_an_asserted_iterable_type(tmp_path: Path) -> None:
+    heads = {
+        "arrayCast": ("const item", "[unknownItem()] as Chunk[]"),
+        "aliasCast": ("const item", "([unknownItem()] as Chunks)"),
+        "readonlyCast": ("const item", "[unknownItem()] as readonly Chunk[]"),
+        "genericCast": ("const item", "[unknownItem()] as Array<Chunk>"),
+        "doubleCast": ("const item", "[unknownItem()] as unknown as Chunk[]"),
+        "angleCast": ("const item", "<Chunk[]>[unknownItem()]"),
+        "emptyCast": ("const item", "[] as Chunk[]"),
+        "typeofCast": ("const item", "[unknownItem()] as (typeof sample)[]"),
+        "tupleCast": ("const [, item]", "[[unknownItem(), unknownItem()]] as [string, Chunk][]"),
+        "fieldCast": ("const { chunk: item }", "[unknownItem()] as { chunk: Chunk }[]"),
+        "constList": ("const item", "[new Chunk()] as const"),
+        "nonnullList": ("const item", "[new Chunk()]!"),
+    }
+    code = """class Chunk { value = 1; finish() {} }
+declare function unknownItem(): any;
+const sample = new Chunk();
+type Chunks = Chunk[];
+"""
+    code += "\n".join(
+        f"export function {name}() {{ for ({binding} of {values}) {{ item.finish(); item.value; }} }}"
+        for name, (binding, values) in heads.items()
+    )
+    graph = build_graph(tmp_path, {"a.ts": code})
+    for edge_type, member in ((EdgeType.CALLS, "finish"), (EdgeType.READS, "value")):
+        assert {
+            edge.source_id.split(":")[1]
+            for edge in graph.get_edges(edge_type)
+            if edge.target_id.split(":")[1] == f"Chunk.{member}" and edge.confidence > 0.6
+        } == heads.keys()
+
+
+def test_a_loop_assignment_tracks_the_callable_in_its_entry(tmp_path: Path) -> None:
+    code = """export function later() { return 1 }
+export let run = () => 0;
+export function forward(items: Map<string, typeof later>) {
+  for ([, run] of items) run();
+}
+"""
+    graph = build_graph(tmp_path, {"a.ts": code})
+    assert "a.ts:later:Function" in {
+        edge.target_id for edge in graph.get_edges(EdgeType.CALLS, source_id="a.ts:forward:Function")
+    }
+
+
+@pytest.mark.parametrize(
+    "signature, body",
+    [
+        ("items: [Chunk, Chunk]", "items.map(chunk => chunk.finish());"),
+        ("items: [Chunk, Chunk]", "items.forEach(chunk => chunk.finish());"),
+        ("items: [Chunk, Chunk]", "const copied = [...items]; copied[0].finish();"),
+        ("[, chunk]: [string, Chunk]", "chunk.finish();"),
+    ],
+    ids=["map", "forEach", "spread", "parameter-pattern"],
+)
+def test_a_tuple_still_supplies_its_items_to_other_array_uses(tmp_path: Path, signature: str, body: str) -> None:
+    code = f"class Chunk {{ finish() {{}} }}\nexport function use({signature}) {{ {body} }}\n"
+    assert _calls(tmp_path, {"a.ts": code}, "a.ts") == {"use": {"Chunk.finish"}}
+
+
 @pytest.mark.parametrize("keyword", ["const", "let", "export const"])
 def test_a_pattern_with_a_written_type_at_the_top_of_a_file(tmp_path: Path, keyword: str) -> None:
     code = f"""class Shop {{ save() {{}} }}
