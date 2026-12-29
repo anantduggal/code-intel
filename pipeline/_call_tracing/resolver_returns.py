@@ -549,11 +549,15 @@ def _decorator_binding(self: _ClassResolver, fn: Node, for_call: bool) -> tuple[
     enclosing = _around(written)
     scope, _ = self._seen_from(fn, enclosing) if enclosing is not None else (None, frozenset())
     with self._read_from(fn.file_path, enclosing.start_point[0] + 1 if enclosing is not None else 0):
-        return self._read_decorators(fn, around, scope, for_call=for_call, late_module=enclosing is not None)
+        return self._read_decorators(fn, around, scope, for_call=for_call, enclosing=enclosing)
 
 
 def _decorator_names(
-    expr: SyntaxNode, calls: int, statement_index: dict[SyntaxNode, list[SyntaxNode]], depth: int = 0
+    expr: SyntaxNode,
+    calls: int,
+    statement_index: dict[SyntaxNode, list[SyntaxNode]],
+    sites: dict[str, list[SyntaxNode]],
+    depth: int = 0,
 ) -> set[_DecoratorArm | None]:
     """The decorator arms that can reach this expression, with their factory calls and written argument hints."""
     if depth > 4:
@@ -562,7 +566,7 @@ def _decorator_names(
         return {
             arm
             for value, _ in _value_alternatives(expr, include_none=True)
-            for arm in _decorator_names(value, calls, statement_index, depth + 1)
+            for arm in _decorator_names(value, calls, statement_index, sites, depth + 1)
         } or {None}
     called = expr.type == "call"
     target = expr.child_by_field_name("function") if called else expr
@@ -577,12 +581,22 @@ def _decorator_names(
         return {(name, calls, layer)}
     paths = reaching(target, name.encode(), at_module=True, statement_index=statement_index) or ()
     assignments = [way.binding for way in paths if way.binding is not None]
+    # Assignment reaching skips definitions and expressions in their headers. A later
+    # binding there can invalidate an earlier assignment or imported decorator.
+    prior = [node for node in sites.get(name, ()) if node.end_byte <= target.start_byte]
+    if len(prior) > 1:
+        earliest = min((node.start_byte for node in assignments), default=-1)
+        if any(
+            node.start_byte > earliest and node.type in ("function_definition", "class_definition", "named_expression")
+            for node in prior
+        ):
+            return {None}
     if not assignments:
         return {(name, calls, layer)}
     found: set[_DecoratorArm | None] = {None} if len(assignments) < len(paths) else set()
     for binding in assignments:
         value = _unparenthesized(_given_to(binding, name))
-        found.update(_decorator_names(value, calls, statement_index, depth + 1) if value is not None else {None})
+        found.update(_decorator_names(value, calls, statement_index, sites, depth + 1) if value is not None else {None})
     return found
 
 
@@ -593,19 +607,21 @@ def _read_decorators(
     scope: dict[str, tuple[str, str]] | None,
     *,
     for_call: bool,
-    late_module: bool,
+    enclosing: SyntaxNode | None,
 ) -> tuple[bool, str | None]:
+    body = enclosing.child_by_field_name("body") if enclosing is not None else self.tree(fn.file_path)
+    sites = _decoration_sites_for(self, body) if for_call else {}
     for each in around.children:
         expr = _unparenthesized(each.named_children[0]) if each.type == "decorator" and each.named_children else None
         if expr is None:
             continue
         effects = set()
-        for candidate in _decorator_names(expr, 0, self._decorator_statement_index):
+        for candidate in _decorator_names(expr, 0, self._decorator_statement_index, sites):
             if candidate is None:
                 effects.add((not for_call, None))
                 continue
             name, calls, layer = candidate
-            if for_call and late_module and name.partition(".")[0] not in (scope or {}):
+            if for_call and enclosing is not None and name.partition(".")[0] not in (scope or {}):
                 if (effect := self._late_module_decorator(name, calls, fn.file_path)) is not None:
                     effects.add(effect)
                     continue
@@ -615,19 +631,25 @@ def _read_decorators(
     return True, None
 
 
+def _decoration_sites_for(self: _ClassResolver, body: SyntaxNode | None) -> dict[str, list[SyntaxNode]]:
+    if body is None:
+        return {}
+    if body not in self._decoration_sites:
+        sites: dict[str, list[SyntaxNode]] = {}
+        for node in _binding_nodes(body, None):
+            if node.type == "assignment" and node.child_by_field_name("right") is None:
+                continue
+            for bound in _names_bound_by(node):
+                sites.setdefault(bound, []).append(node)
+        self._decoration_sites[body] = sites
+    return self._decoration_sites[body]
+
+
 def _late_module_decorator(self: _ClassResolver, name: str, calls: int, path: str) -> tuple[bool, str | None] | None:
     """Require agreement among the decorator values a module name can hold when the enclosing function runs."""
     head, dot, member = name.partition(".")
-    if path not in self._module_decoration_sites:
-        sites: dict[str, list[SyntaxNode]] = {}
-        if (tree := self.tree(path)) is not None:
-            for node in _binding_nodes(tree, None):
-                if node.type == "assignment" and node.child_by_field_name("right") is None:
-                    continue
-                for bound in _names_bound_by(node):
-                    sites.setdefault(bound, []).append(node)
-        self._module_decoration_sites[path] = sites
-    bindings = self._module_decoration_sites[path].get(head, ())
+    sites = _decoration_sites_for(self, self.tree(path))
+    bindings = sites.get(head, ())
     if (alias := self._aliases_of(path).get(head)) is not None and alias.shared:
         return False, None
     if not bindings or (len(bindings) == 1 and bindings[0].type in ("function_definition", "class_definition")):
@@ -658,7 +680,7 @@ def _late_module_decorator(self: _ClassResolver, name: str, calls: int, path: st
             continue
 
         value = _unparenthesized(_given_to(binding, head))
-        candidates = _decorator_names(value, calls, self._decorator_statement_index) if value is not None else {None}
+        candidates = _decorator_names(value, calls, self._decorator_statement_index, sites) if value is not None else {None}
         for candidate in candidates:
             if candidate is None:
                 effects.add((False, None))

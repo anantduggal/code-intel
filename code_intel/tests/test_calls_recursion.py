@@ -289,7 +289,17 @@ def test_nested_self_call_uses_the_decorator_in_the_defining_scope(tmp_path: Pat
     assert call_edge(graph, caller, caller) is None
 
 
-def test_a_decorator_assignment_still_reaches_a_later_decorator(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "change",
+    [
+        "@(chosen := swap)\ndef marker(): pass",
+        "def chosen(fn): return replacement",
+        "class chosen:\n    def __new__(cls, fn): return replacement",
+        "def marker(value=(chosen := swap)): pass",
+        "class Marker((chosen := swap) and object): pass",
+    ],
+)
+def test_a_later_decorator_reads_the_current_binding(tmp_path: Path, change: str) -> None:
     source = (
         "def same(fn): return fn\n"
         "def replacement(n): return 42\n"
@@ -297,8 +307,7 @@ def test_a_decorator_assignment_still_reaches_a_later_decorator(tmp_path: Path) 
         "chosen = same\n"
         "@same\n"
         "def scan(n): return scan(n - 1) if n else 0\n"
-        "@(chosen := swap)\n"
-        "def marker(): pass\n"
+        f"{change}\n"
         "@chosen\n"
         "def walk(n): return walk(n - 1) if n else 0\n"
     )

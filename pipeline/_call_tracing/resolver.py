@@ -95,7 +95,7 @@ class _ClassResolver:
         self._recursive_decorator_cache: dict[tuple[str, bool], _Kept] = {}
         self._recursive_decorator_defs: dict[str, dict[tuple[int, str], list[SyntaxNode]]] = {}
         self._decorator_statement_index: dict[SyntaxNode, list[SyntaxNode]] = {}
-        self._module_decoration_sites: dict[str, dict[str, list[SyntaxNode]]] = {}
+        self._decoration_sites: dict[SyntaxNode, dict[str, list[SyntaxNode]]] = {}
         self._exact_cache: dict[tuple[str, str | None, _Exact], _Kept] = {}
         self._imports_by_file: dict[str, list[Edge]] | None = None
         self._import_names: dict[str, frozenset[str]] = {}
