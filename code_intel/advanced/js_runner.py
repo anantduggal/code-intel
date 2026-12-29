@@ -513,6 +513,45 @@ def _imported(path: str, text: str) -> set[str]:
     return {name for name in out if name}
 
 
+def only_values(path: str, text: str) -> bool:
+    """Recognize literal data declarations and exports. Keep anything that could run or define a test."""
+    root, _ = _tree(path, text)
+    if root.has_error:
+        return False
+    pending = list(root.named_children)
+    value = False
+    while pending:
+        node = pending.pop()
+        if node.type == "export_statement" and node.child_by_field_name("source"):
+            return False
+        if node.type in {"comment", "empty_statement", "property_identifier"}:
+            continue
+        if node.type in {"string", "number", "true", "false", "null", "object", "array"}:
+            value = True
+            if node.type not in {"object", "array"}:
+                continue
+        elif node.type == "variable_declarator":
+            if node.child_by_field_name("name").type != "identifier" or not node.child_by_field_name("value"):
+                return False
+            pending.append(node.child_by_field_name("value"))
+            continue
+        elif node.type == "assignment_expression" and _text(node.child_by_field_name("left")) == "module.exports":
+            pending.append(node.child_by_field_name("right"))
+            continue
+        elif node.type not in {
+            "export_statement",
+            "lexical_declaration",
+            "variable_declaration",
+            "expression_statement",
+            "pair",
+            "parenthesized_expression",
+            "as_expression",
+        }:
+            return False
+        pending.extend(node.named_children)
+    return value
+
+
 def _tree(path: str, text: str) -> tuple[Any, Any]:
     language = language_of(PurePosixPath(as_text_says(path, text)).suffix)
     return Parser(language).parse(text.encode()).root_node, language

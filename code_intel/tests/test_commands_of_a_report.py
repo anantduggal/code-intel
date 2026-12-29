@@ -323,3 +323,26 @@ def test_a_long_command_stays_one_line_and_says_how_many_files_it_leaves_out(
     page, shown = _said(report, capsys)
     assert page == [f"python -m pytest {' '.join(report['tests'][:25])}"] == shown[-1:] and len(report["tests"]) == 27
     assert "…and 2 more test files" in render_markdown(report)
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "keep"),
+    [
+        ("orders.ts", "export const orders = [{id: 1}] as const;", False),
+        ("items.js", "module.exports = [1];", False),
+        ("config.js", "export default {count: 1};", False),
+        ("orders.test.ts", "export const orders = [1];", True),
+        ("index.js", "export * from './sum'; // 1", True),
+        ("test.js", "module.exports = [1];", True),
+        ("index.js", "import './sum'; // 1", True),
+        ("check.js", "require('./sum'); // 1", True),
+        ("suite.js", "module.exports = {case: () => 1};", True),
+        ("load.js", "export default function () { return 1; }", True),
+        ("shape.ts", "export type Size = 1;", True),
+        ("init.js", "export const result = run(1);", True),
+    ],
+)
+def test_only_values_in_a_test_folder(tmp_path: Path, path: str, body: str, keep: bool) -> None:
+    path = "tests/data/" + path
+    _, report = _changed(tmp_path, {path: body}, path, ("1", "2"))
+    assert report["tests"] == ([path] if keep else [])
