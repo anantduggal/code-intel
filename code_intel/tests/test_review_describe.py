@@ -439,3 +439,11 @@ def test_a_description_and_findings_come_from_stdin_too(shop):
     assert any(f["rule"] == "description-contradiction" for f in json.loads(told.output)["findings"])
     checked = CliRunner().invoke(cli, [*ask, "--verify", "-"], input="[]")
     assert checked.exit_code == 0, checked.output
+
+
+def test_tests_only_scope_is_never_a_model_free_claim(shop):
+    _change(shop, "shop/pricing.py", "round(value, 2)", "round(value, 3)")
+    report = review(shop.path, "HEAD~1..HEAD")
+    for text in ("This patch only changes tests.", "test: more cases", "Expose prices for tests only."):
+        assert not any(f.rule == "description-contradiction" for f in _desc(report, text))
+        assert "tests-only" not in {c.kind for c in parse(text, "pr").claims}

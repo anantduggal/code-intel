@@ -36,7 +36,7 @@ from code_intel.review.backend import CODEX_REVIEW_OFF, MOST_OF_AN_ANSWER, NoRun
 from code_intel.review.certain import certain
 from code_intel.review.checks import Context, is_test_path
 from code_intel.review.children import Children
-from code_intel.review.describe import parse
+from code_intel.review.describe import changed_outside_tests, code_line, parse, test_scope_words
 from code_intel.review.engine import examined
 from code_intel.review.flows import (
     AGAIN,
@@ -66,7 +66,7 @@ from code_intel.review.flows import (
     read_answer,
 )
 from code_intel.review.graph_tools import Clock, GraphTools
-from code_intel.review.issues import Issue, as_one
+from code_intel.review.issues import Cite, Issue, as_one
 from code_intel.review.latency import DaemonWorkers, beside, wait_heard
 from code_intel.review.llm import AT_ONCE, _answer_object, in_parts, unread_in
 from code_intel.review.model import Report
@@ -404,7 +404,7 @@ def review(
         runs = [future.result() for future in running]
         done = [one for one in runs if isinstance(one, Run)]
         if runs and not done:
-            rows = _checked(None, leads, None, sure)
+            rows = _checked(None, leads[: len(sure)], None, sure)
             notes = [*read.scope_notes(), *_apart([], rows, ctx, change)]
             raise Unread(
                 [one for one in runs if isinstance(one, Exception)], rows, notes, _spent(runs), checks_say(0), unread=read.scope_unread()
@@ -484,7 +484,77 @@ def _asked(
             unfiltered = read_of(change, after, most, ctx, links, weights=weights).text
         readers = alone.reader_count(repo, report, unfiltered, says, model, after) or None
     asked = alone.questions(repo, report, read.text, says, model, filtered=bool(excluded), tools=tools, readers=readers)
-    return read, sure, [_lead(issue) for issue in sure], asked, links
+    leads = [_lead(issue) for issue in sure]
+    if ctx is not None and "description-contradiction" not in rules_off and test_scope_words(says):
+        paths = changed_outside_tests(ctx)
+        if paths:
+            places = [(p, min(ctx.added_by_file.get(p) or ctx.removed_by_file[p])) for p in paths]
+            leads.append(
+                Lead(
+                    "Does the author say this entire patch changes only tests? Check the description in context. "
+                    "A purpose, a denial or a test title alone does not say so. For this lead only, answer in leads instead of found. "
+                    "Include quote (the exact complete sentence or title), why (what it restricts), and for either answer give at "
+                    "and code for a changed non-test operation (file:line for added, file:bLINE for removed). "
+                    "Set holds true only if that operation contradicts the stated scope.",
+                    places,
+                )
+            )
+    return read, sure, leads, asked, links
+
+
+def _scope_answer(second: Flows, rows: object, ctx: Context, lead: Lead, n: int, says: str) -> None:
+    """A description question is not a graph assertion. Neither verdict counts without both sources."""
+    if not isinstance(rows, list):
+        return
+    answers = [r for r in rows if isinstance(r, dict) and type(r.get("n")) is int and r["n"] == n]
+    if len(answers) != 1:
+        return
+    row = answers[0]
+    holds, quote, why = row.get("holds"), row.get("quote"), row.get("why")
+    if not isinstance(holds, bool) or quote not in test_scope_words(says) or not isinstance(why, str) or not why.strip():
+        return
+    at, code = row.get("at"), row.get("code")
+    if not isinstance(at, str) or not isinstance(code, str) or not code_line(code):
+        return
+    path, _, number = at.rpartition(":")
+    old = number.startswith("b")
+    number = number.removeprefix("b")
+    if not number.isascii() or not number.isdigit() or len(number) > 9 or path not in {p for p, _ in lead.places}:
+        return
+    line = int(number)
+    changed = ctx.removed_by_file if old else ctx.added_by_file
+    if line not in changed.get(path, ()) or (ctx.base if old else ctx.head).line(path, line).strip() != code.strip():
+        return
+    side = "LEFT" if old else ""
+    second.leads.append(
+        {
+            "n": n,
+            "by": "program",
+            "path": path,
+            "line": line,
+            "side": side,
+            "symbol": "",
+            "what": quote,
+            "holds": holds,
+            "at": "" if old else at,
+            "why": why,
+            "issue": at if holds else "",
+            "places": [] if old else [{"at": at, "holds": holds}],
+        }
+    )
+    if holds:
+        second.issues.append(
+            Issue(
+                "minor",
+                path,
+                line,
+                f"The description says “{quote}” but changes code outside tests. {why}",
+                [Cite("diff", code, path, line, side=side)],
+                "Describe the code change.",
+                side=side,
+                severity="low",
+            )
+        )
 
 
 def _found(
@@ -517,7 +587,10 @@ def _found(
         if isinstance(one, Run) and one.left and not one.is_ended
     )
     second.open = [second.left] if second.left else []
-    second.leads = [row | {"by": "program"} for row in _checked(said.get("leads"), leads, report.context, sure)]
+    rows = said.get("leads")
+    second.leads = [row | {"by": "program"} for row in _checked(rows, leads[: len(sure)], report.context, sure)]
+    if len(leads) > len(sure) and report.context is not None:
+        _scope_answer(second, rows, report.context, leads[-1], len(leads), says)
     second.looked = len({place[0] for one in done for place in _opened(report, one.calls)}) if report.context is not None else 0
     found = _joined(read, asked.whole, second, sure, report, open_, problems, notes)
     if report.context is not None:

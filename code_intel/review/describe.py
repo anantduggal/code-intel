@@ -118,7 +118,7 @@ _REASON = re.compile(r"\b(fix(es|ed)?|bug|regression|workaround|work around|race
 
 @dataclass
 class Claim:
-    kind: str  # no-behaviour-change | non-breaking | docs-only | tests-only | does-not-change | rename | remove | tests
+    kind: str  # no-behaviour-change | non-breaking | docs-only | does-not-change | rename | remove | tests
     sentence: str
     targets: list[str] = field(default_factory=list)  # code names the claim is about
     new_name: str = ""  # rename: the new name
@@ -243,8 +243,7 @@ def parse(text: str, source: str) -> Description:
     first = text.strip().splitlines()[0] if text.strip() else ""
     t = _TITLE_TYPE.match(first)
     if t:
-        kind = {"refactor": "no-behaviour-change", "style": "no-behaviour-change", "docs": "docs-only",
-                "test": "tests-only", "tests": "tests-only"}.get(t.group("type").lower())
+        kind = {"refactor": "no-behaviour-change", "style": "no-behaviour-change", "docs": "docs-only"}.get(t.group("type").lower())
         if kind:
             d.claims.append(Claim(kind, first.strip(), confidence=0.6))
     for s in sentences(text):
@@ -254,8 +253,6 @@ def parse(text: str, source: str) -> Description:
             d.claims.append(Claim("non-breaking", s))
         if _DOCS_ONLY.search(s):
             d.claims.append(Claim("docs-only", s))
-        if _TESTS_ONLY.search(s):
-            d.claims.append(Claim("tests-only", s))
         for m in _NEGATIVE.finditer(s):
             what = m.group("what") or m.group("what2") or m.group("what3") or ""
             targets = mentions(what)
@@ -663,10 +660,27 @@ def _ast_changed(ctx, path: str) -> bool:
         return trees[0] != trees[1]
     texts = [ctx.head.line(path, ln) for ln in ctx.added_by_file.get(path, ())]
     texts += [ctx.base.line(path, ln) for ln in ctx.removed_by_file.get(path, ())]
-    return any(t.strip() and not re.match(r"\s*(#|//|/\*|\*|--|<!--)", t) for t in texts)
+    return any(code_line(t) for t in texts)
+
+
+def code_line(text: str) -> bool:
+    return bool(text.strip()) and not re.match(r"\s*(#|//|/\*|\*|--|<!--)", text)
 
 
 _DOC_SUFFIXES = (".md", ".rst", ".txt", ".adoc")
+
+
+def test_scope_words(text: str) -> list[str]:
+    """Possible scope statements for the reader. Only the reader can tell what 'only' qualifies."""
+    first = text.strip().partition("\n")[0].strip()
+    title = _TITLE_TYPE.match(first)
+    words = [first] if title and title.group("type").lower() in ("test", "tests") else []
+    return words + [s for s in sentences(text) if _TESTS_ONLY.search(s) and s not in words and s in text]
+
+
+def changed_outside_tests(ctx: Context) -> list[str]:
+    paths = sorted(set(ctx.added_by_file) | set(ctx.removed_by_file))
+    return [p for p in paths if not p.endswith(_DOC_SUFFIXES) and not is_test_path(p) and _ast_changed(ctx, p)]
 
 
 def check_description(report: Report, d: Description, repo: str | Path | None = None) -> list[Finding]:
@@ -697,14 +711,12 @@ def check_description(report: Report, d: Description, repo: str | Path | None = 
                     suggestion="Correct the description (say what changes for callers), or change the code back.",
                     facts={"claim": c.kind},
                 ))
-        elif c.kind in ("docs-only", "tests-only"):
-            code = [p for p in paths if not p.endswith(_DOC_SUFFIXES)
-                    and (c.kind == "docs-only" or not is_test_path(p)) and _ast_changed(ctx, p)]
+        elif c.kind == "docs-only":
+            code = [p for p in paths if not p.endswith(_DOC_SUFFIXES) and _ast_changed(ctx, p)]
             if code:
-                scope = "documentation" if c.kind == "docs-only" else "tests"
                 out.append(Finding(
                     rule="description-contradiction", severity="warning", confidence=0.85 * c.confidence + 0.1,
-                    title=f"The description says it changes only {scope}, but code changed in {len(code)} file(s)",
+                    title=f"The description says it changes only documentation, but code changed in {len(code)} file(s)",
                     message="Files whose code (not just docstrings or comments) changed: " + ", ".join(code[:5]),
                     path=code[0], line=None, symbol="",
                     evidence=[_quote(c)] + [Evidence(p, None, "code changed (syntax tree differs)", "", "RIGHT",

@@ -1155,3 +1155,76 @@ def test_what_somebody_relies_on_stands_first_and_a_change_of_texts_says_that_th
     other.commit("two")
     ctx = review(other.path, "HEAD~1..HEAD").context
     assert altered(ctx, front(ctx)) == "The graph sees nothing altered: no function, type or field."
+
+
+def test_tests_only_scope_needs_the_readers_quote_and_changed_line(changed_shop, monkeypatch, capsys, tmp_path):  # noqa: F811
+    words = tmp_path / "pr.md"
+    claim = "This patch only changes tests."
+    purpose = "Export the helper for tests only."
+    row = {
+        "n": 1,
+        "holds": True,
+        "quote": claim,
+        "why": "The author limits the whole patch to tests but empty carts now raise.",
+        "at": "shop/cart.py:12",
+        "code": "raise ValueError('empty')",
+    }
+
+    def read(text, answer, *options):
+        words.write_text(text + "\nMore examples.\n")
+        ask, seen = _model(json.dumps({"issues": [], "leads": [answer] if answer else []}))
+        result = _run(changed_shop, monkeypatch, capsys, ask, "--says", str(words), "--source=pr.md", *options)
+        assert not any(f["rule"] == "description-contradiction" for f in result["examined"]["findings"])
+        assert ("Does the author" in seen["prompts"][0]) == (not options)
+        return result
+
+    yes = read(claim, row)
+    [issue] = yes["issues"]
+    assert claim in issue["what"] and issue["line"] == 12 and issue["path"] == "shop/cart.py"
+    no = read(purpose, row | {"quote": purpose, "holds": False, "why": "Only limits the purpose of the export."})
+    assert not no["issues"] and [lead["holds"] for lead in no["leads"]] == [False]
+    for bad in (
+        {},
+        {"n": 1, "holds": False},
+        row | {"quote": ""},
+        row | {"quote": "More examples."},
+        row | {"code": "return None"},
+        row | {"why": ""},
+        row | {"holds": False, "quote": purpose},
+        row | {"at": "shop/cart.py:1", "code": "unrelated"},
+    ):
+        result = read(claim, bad)
+        assert not result["issues"] and not result["leads"] and not result["unanswered"]
+    assert not read("test: cover empty carts", {}, "--rules-off=description-contradiction")["issues"]
+    assert not read("test: cover empty carts", {})["issues"]
+
+
+def test_tests_only_scope_checks_the_side_and_skips_comments_and_tests(committed_repo, monkeypatch, capsys, tmp_path):
+    path = "price.py"
+    before = "def price():\n    return 2\n"
+    after = "def price():\n    # updated price\n    return 3\n"
+    repo = committed_repo("prices", ("original", {path: before}), ("update", {path: after}))
+    words = tmp_path / "pr.md"
+    words.write_text("Only tests.")
+    row = {
+        "n": 1,
+        "holds": True,
+        "quote": "Only tests.",
+        "why": "The scope excludes the changed price.",
+        "at": "price.py:b2",
+        "code": "return 2",
+    }
+
+    def read(answer):
+        ask, seen = _model(json.dumps({"issues": [], "leads": [answer]}))
+        said = _run(repo, monkeypatch, capsys, ask, "--says", str(words), "--source=pr.md")
+        return said["issues"], seen["prompts"][0]
+
+    issues, _ = read(row)
+    assert issues and issues[0]["side"] == "LEFT"
+    for at, code in (("price.py:2", "# updated price"), ("price.py:1", "def price():"), ("price.py:2", "return 2")):
+        assert not read(row | {"at": at, "code": code})[0]
+    repo.write("test_price.py", "def test_price():\n    assert True\n")
+    repo.git("add", "test_price.py")
+    repo.git("commit", "-qm", "tests")
+    assert "Does the author" not in read(row)[1]
