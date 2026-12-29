@@ -54,10 +54,14 @@ def test_shared_prefix_and_new_writer(tmp_path: Path) -> None:
         ("item0.ts", "export const item0=42;", old),
         ("writer.ts", 'import {opts} from "./barrel";\nopts.prefix="/written";\n', {"GET /a?", "GET /b?"}),
         ("writer.ts", None, old),
+        ("writer.test.ts", 'import {opts} from "./barrel";\nopts.prefix="/test";\n', old),
+        ("writer.test.ts", None, old),
+        ("options/index.ts", 'export const opts = {prefix:"/moved"};\n', {"GET /moved/a", "GET /moved/b"}),
+        ("options/index.ts", files["options/index.ts"], old),
         ("options.ts", 'export const opts={prefix:"/new"};\n', {"GET /new/a", "GET /new/b"}),
         ("options.ts", None, old),
     ]
-    assert _updates(tmp_path, files, edits) == [set(), *[{"a.ts", "b.ts"}] * 4]
+    assert _updates(tmp_path, files, edits) == [set(), *[{"a.ts", "b.ts"}] * 8]
 
 
 def test_install_cycle_loses_its_last_seed(tmp_path: Path) -> None:
@@ -112,3 +116,28 @@ def test_corrupt_or_obsolete_variant_is_replaced(tmp_path: Path) -> None:
     with patch.object(FrameworkCtx, "replace_notes", alter):
         reads = _updates(tmp_path, {"app.ts": app}, [("item1.ts", f"export const k={i};", {"GET /x"}) for i in range(4)])
     assert reads == [{"app.ts"}] * 3 + [set()]
+
+
+def test_settings_change_import_target_without_editing_reader(tmp_path: Path) -> None:
+    settings = '{"compilerOptions":{"paths":{"@opts":["./old"]}}}\n'
+    old = 'export const path="/old";\n'
+    files = {
+        "app.ts": 'import express from "express";\nimport {path} from "@opts";\nconst app=express();\napp.get(path, list);\nfunction list() {}\n',
+        "old.ts": old,
+        "new.ts": old.replace("old", "new"),
+        "tsconfig.json": settings,
+    }
+    assert _updates(tmp_path, files, [("tsconfig.json", settings.replace("old", "new"), {"GET /new"})]) == [{"app.ts"}]
+
+
+def test_factory_package_changes(tmp_path: Path) -> None:
+    files = {
+        "app.ts": 'import express from "./factory";\nimport {Router} from "express";\nconst app=express();\napp.get("/x", list);\nfunction list() {}\n',
+        "factory/index.ts": "export default function express() {}\n",
+        "factory/package.json": '{"name":"local"}\n',
+    }
+    assert _updates(
+        tmp_path,
+        files,
+        [("factory/package.json", '{"name":"express"}\n', {"GET /x"}), ("factory/package.json", '{"name":"other"}\n', set())],
+    ) == [{"app.ts"}, {"app.ts"}]
