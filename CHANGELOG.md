@@ -2279,6 +2279,7 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- Incremental builds reuse Java syntax and resolve imports and calls against the updated project.
 - Updating an unrelated package in `Cargo.lock` can now leave Rust calls in place. The update checks which versions,
   sources and dependencies the Rust reader used, including lookups that found nothing.
 - Rust updates can reuse the graph after a Cargo edit that leaves crate discovery and dependency lookup unchanged.
