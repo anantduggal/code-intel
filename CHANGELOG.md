@@ -514,6 +514,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- TypeScript member-removal reviews use the receiver at each access after its guards and assignments. An unresolved guard only makes the access it affects tentative.
 - TypeScript callers include methods reached through the parts of a loop's item, such as the key and the value of a Map entry or the places of a tuple.
   Objects given to an overloaded API keep their field writes where all overloads share the field's declaration.
 - Reviews ask the reader whether the description limits the whole change to tests. A contradiction needs the author’s words and a changed line outside tests. Reviews without a model skip this check.
