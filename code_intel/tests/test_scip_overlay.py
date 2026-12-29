@@ -866,3 +866,30 @@ def test_where_the_hook_has_no_answer_the_nesting_names_the_definition(named_by_
         "<Listener as fmt.Display>.fmt",
         "<Listener as Colorable>.path",
     }
+
+
+def test_index_adds_a_resolved_recursive_call(tmp_path: Path) -> None:
+    path = "recursion.py"
+    name = "scip-python python shop 0 recursion/walk()."
+    graph = build_python_graph(tmp_path, {path: "def walk(n):\n    return walk(n - 1) if n else 0\n"}, dead_code=False)
+    graph.remove_edges_of_type(EdgeType.CALLS)
+    index = ScipIndex(
+        "scip-test",
+        "1",
+        "",
+        [
+            Document(
+                path,
+                "python",
+                [
+                    Occurrence(0, 4, 0, 8, name, DEFINITION, (0, 0, 1, 34)),
+                    Occurrence(1, 11, 1, 15, name, 0, None),
+                ],
+            ),
+        ],
+    )
+    overlaid = _overlay(graph, index, tmp_path)
+    sid = f"{path}:walk:Function"
+    edge = overlaid.after[sid, sid]
+    assert edge.metadata["resolution_tier"] == "scip"
+    assert edge.metadata["call_line"] == 2

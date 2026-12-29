@@ -20,6 +20,7 @@ from code_intel.models import Node
 from pipeline._call_tracing.bindings import _LAYER, _changed_at_heads, _collect_receiver_hints, _hints_at, _seen_inside
 from pipeline._call_tracing.callee_syntax import (
     _add_value_ref,
+    _Alias,
     _collect_local_aliases,
     _context_manager_calls,
     _extract_decorator_calls,
@@ -27,7 +28,14 @@ from pipeline._call_tracing.callee_syntax import (
     _text_calls,
     _walk_for_calls,
 )
-from pipeline._call_tracing.expressions import _given_by_pytest, _in_class_body, _named_defaults, _sent_in_words, _type_comprehension_calls
+from pipeline._call_tracing.expressions import (
+    _around,
+    _given_by_pytest,
+    _in_class_body,
+    _named_defaults,
+    _sent_in_words,
+    _type_comprehension_calls,
+)
 from pipeline._call_tracing.model import PY_LANGUAGE, RawCall
 from pipeline._call_tracing.scope_syntax import (
     _IMPORTS,
@@ -46,6 +54,7 @@ from pipeline._call_tracing.scope_syntax import (
     _only_read,
     _pack,
     _param_names,
+    _places,
     _scope_nodes,
     _Stands,
 )
@@ -57,7 +66,6 @@ from pipeline.syntax_search import captures
 
 if TYPE_CHECKING:
     from pipeline._call_tracing.bindings import _Rebound
-    from pipeline._call_tracing.callee_syntax import _Alias
     from pipeline._call_tracing.model import _T, _Called, _Named
 
 
@@ -126,6 +134,7 @@ def _extract_calls_from_file(
             if raw.call_type == "attribute" and raw.receiver_hint is None:
                 raw.receiver_hint = module_hints.get(raw.receiver or "")
     _type_comprehension_calls(calls.comps, calls)
+    _prove_recursion(tree.root_node, calls, file_reads, graph)
 
     places = Places(source)
     for raw in calls:
@@ -133,6 +142,96 @@ def _extract_calls_from_file(
             line, column = places.at(place[0] - 1, place[1])
             raw.call_at = (line, column)
     return calls
+
+
+def _prove_recursion(root: SyntaxNode, calls: list[RawCall], reads: _FileReads, graph: KnowledgeGraph) -> None:
+    """Prove a bare recursive call independently of the ordinary call and use resolver."""
+    by_caller: dict[str, tuple[SyntaxNode, _Alias, bool] | None] = {}
+    for call in calls:
+        if call.call_type != "simple" or call.as_value or call.one_of or call.postponed or call.at is None:
+            continue
+        _, qualified, kind = call.caller_node_id.rsplit(":", 2)
+        if kind != NodeKind.FUNCTION or qualified.rsplit(".", 1)[-1] != call.call_name:
+            continue
+        if "." in qualified:
+            if (call.local_defs or {}).get(call.call_name) != call.caller_node_id:
+                continue
+        elif call.call_name in call.local_names | call.local_imports:
+            continue
+        if call.caller_node_id not in by_caller:
+            fn = graph.get_node(call.caller_node_id)
+            by_caller[call.caller_node_id] = _recursive_binding(root, reads, fn) if fn is not None else None
+        if (found := by_caller[call.caller_node_id]) is not None:
+            definition, alias, rebound = found
+            call.recursive = all(
+                _reads_definition(root, definition, alias, rebound, (line - 1, column)) for line, column in (call.at, *call.also_at)
+            )
+
+
+def _recursive_binding(root: SyntaxNode, reads: _FileReads, fn: Node) -> tuple[SyntaxNode, _Alias, bool] | None:
+    """Find the indexed definition and the places that can bind its name in the same namespace."""
+    if fn.start_line is None:
+        return None
+    at = fn.start_line - 1, 0
+    start = root.descendant_for_point_range(at, at)
+    index = bisect.bisect_left(reads.starts, start.start_byte) if start is not None else 0
+    definition = next(
+        (
+            node
+            for node in reads.nodes[index:]
+            if node.start_point.row == at[0]
+            and node.type == "function_definition"
+            and name_text(node.child_by_field_name("name")) == fn.name
+        ),
+        None,
+    )
+    if definition is None:
+        return None
+    owner = _around(definition)
+    body = owner.child_by_field_name("body") if owner is not None else root
+    if body is None:
+        return None
+    places = []
+    rebound = False
+    for node in _binding_nodes(body, reads.under(body)):
+        if fn.name not in _names_bound_by(node):
+            continue
+        if node.type in ("global_statement", "nonlocal_statement"):
+            return None  # this definition writes a name whose namespace is outside the one being proved
+        bound = _places(node, body, fn.name)
+        if not bound:
+            continue
+        places.extend(bound)
+        rebound |= node.id != definition.id and (node.start_byte >= definition.end_byte or node.type == "function_definition")
+    declaration = "nonlocal_statement" if owner is not None else "global_statement"
+    for declared in reads.under(body):
+        if declared.type != declaration or fn.name not in _names_bound_by(declared):
+            continue
+        scope = declared.parent
+        while scope is not None and scope.type not in ("function_definition", "class_definition"):
+            scope = scope.parent
+        if scope is not None and (block := scope.child_by_field_name("body")) is not None:
+            rebound |= any(
+                fn.name in _names_bound_by(node) and bool(_places(node, block, fn.name))
+                for node in _binding_nodes(block, reads.under(block))
+                if node.id != declared.id and node.type not in ("global_statement", "nonlocal_statement")
+            )
+    return definition, _Alias(fn.name, tuple(sorted(places, key=lambda binding: binding.at)), False), rebound
+
+
+def _reads_definition(root: SyntaxNode, definition: SyntaxNode, alias: _Alias, rebound: bool, point: tuple[int, int]) -> bool:
+    read = root.descendant_for_point_range(point, point)
+    if read is None or alias._is_another(read):
+        return False
+    body = definition.child_by_field_name("body")
+    if body is not None and body.start_byte <= read.start_byte < body.end_byte:
+        return not rebound  # the cell is read when the function or the closure inside it runs
+    if (binding := alias._bound_above(read)) is not None:
+        return binding.at == definition.start_byte
+    parent = definition.parent
+    if parent is not None and parent.type == "decorated_definition":
+        parent = parent.parent
+    return parent == root and definition.end_byte <= read.start_byte and not rebound
 
 
 def _unimported_file_defs(root: Any) -> frozenset[str]:

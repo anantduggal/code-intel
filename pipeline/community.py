@@ -154,6 +154,8 @@ def _build_call_graph(graph: KnowledgeGraph) -> CallGraph:
     in_degree: Counter[str] = Counter()
     for et in edge_types:
         for e in graph.get_edges(edge_type=et):
+            if et == EdgeType.CALLS and e.source_id == e.target_id:
+                continue
             cg.edges.append((e.source_id, e.target_id, float(e.confidence)))
             seen.setdefault(e.source_id)
             seen.setdefault(e.target_id)

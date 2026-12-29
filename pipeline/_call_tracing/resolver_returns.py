@@ -39,11 +39,15 @@ from pipeline._call_tracing.scope_syntax import (
     _TAKES,
     _UNTYPED,
     _as_falsy,
+    _binding_nodes,
     _chain_parts,
     _collect_local_bindings,
+    _given_to,
+    _names_bound_by,
     _one_of,
     _options,
     _unpack,
+    _value_alternatives,
 )
 from pipeline._call_tracing.type_text import (
     _MAKE_MANAGERS,
@@ -63,12 +67,17 @@ from pipeline.py_declared_types import call_hint as _declared_call_hint
 from pipeline.py_declared_types import holds_class as _is_type_of
 from pipeline.py_declared_types import is_out_of_a_table, name_text, place_of
 from pipeline.py_declared_types import unparenthesized as _unparenthesized
-from pipeline.py_imports import bound_by_record, imported_name
+from pipeline.py_imports import bound_by_record, imported_as, imported_name, records
+from pipeline.py_reaching import reaching
 from pipeline.py_wrappers import hands_on
 
 if TYPE_CHECKING:
     from pipeline._call_tracing.bindings import _Rebound
     from pipeline._call_tracing.resolver import _ClassResolver
+
+
+_NATIVE_PROPERTY_CONSTRUCTORS = frozenset({"property", "builtins.property", "functools.cached_property"})
+_DecoratorArm = tuple[str, int, tuple[str, str] | None]
 
 
 def _name_hint(name: str, scope: dict[str, tuple[str, str]] | None) -> tuple[str, str] | None:
@@ -523,6 +532,198 @@ def _decorator_hands_on(self: _ClassResolver, name: str, calls: int, path: str, 
     bound = made.kind == NodeKind.METHOD and "@staticmethod" not in (made.decorators or ())
     written = self._each_def_of(made)
     return bool(written) and all(hands_on(func, said, called=calls == 1, bound=bound) for func in written)
+
+
+def _decorated_binding(self: _ClassResolver, fn: Node, *, for_call: bool = False) -> tuple[bool, str | None]:
+    """Whether the decorators pass the function on and, if replaced, which function the name holds."""
+    return self._memo(self._recursive_decorator_cache, (fn.id, for_call), (True, None), self._decorator_binding, fn, for_call)
+
+
+def _decorator_binding(self: _ClassResolver, fn: Node, for_call: bool) -> tuple[bool, str | None]:
+    """Read decorators as the enclosing scope does when the definition executes."""
+    self._note(fn.file_path)
+    written = self._defs(fn.file_path).get(fn.start_line or 0)
+    around = written.parent if written is not None else None
+    if written is None or around is None or around.type != "decorated_definition":
+        return True, None
+    enclosing = _around(written)
+    scope, _ = self._seen_from(fn, enclosing) if enclosing is not None else (None, frozenset())
+    with self._read_from(fn.file_path, enclosing.start_point[0] + 1 if enclosing is not None else 0):
+        return self._read_decorators(fn, around, scope, for_call=for_call, late_module=enclosing is not None)
+
+
+def _decorator_names(expr: SyntaxNode, calls: int, depth: int = 0) -> set[_DecoratorArm | None]:
+    """The decorator arms that can reach this expression, with their factory calls and written argument hints."""
+    if depth > 4:
+        return {None}
+    if expr.type in ("conditional_expression", "boolean_operator", "named_expression"):
+        return {arm for value, _ in _value_alternatives(expr, include_none=True) for arm in _decorator_names(value, calls, depth + 1)} or {
+            None
+        }
+    called = expr.type == "call"
+    target = expr.child_by_field_name("function") if called else expr
+    if target is None or target.type not in ("identifier", "attribute"):
+        return {None}
+    name = name_text(target)
+    if not all(part.isidentifier() for part in name.split(".")):
+        return {None}
+    layer = _decorator_result_hint(expr) if calls == 0 else None
+    calls += int(called)
+    if target.type != "identifier":
+        return {(name, calls, layer)}
+    paths = reaching(target, name.encode(), at_module=True) or ()
+    assignments = [way.binding for way in paths if way.binding is not None]
+    if not assignments:
+        return {(name, calls, layer)}
+    found: set[_DecoratorArm | None] = {None} if len(assignments) < len(paths) else set()
+    for binding in assignments:
+        value = _unparenthesized(_given_to(binding, name))
+        found.update(_decorator_names(value, calls, depth + 1) if value is not None else {None})
+    return found
+
+
+def _read_decorators(
+    self: _ClassResolver,
+    fn: Node,
+    around: SyntaxNode,
+    scope: dict[str, tuple[str, str]] | None,
+    *,
+    for_call: bool,
+    late_module: bool,
+) -> tuple[bool, str | None]:
+    for each in around.children:
+        expr = _unparenthesized(each.named_children[0]) if each.type == "decorator" and each.named_children else None
+        if expr is None:
+            continue
+        effects = set()
+        for candidate in _decorator_names(expr, 0):
+            if candidate is None:
+                effects.add((not for_call, None))
+                continue
+            name, calls, layer = candidate
+            if for_call and late_module and name.partition(".")[0] not in (scope or {}):
+                if (effect := self._late_module_decorator(name, calls, fn.file_path)) is not None:
+                    effects.add(effect)
+                    continue
+            effects.add(self._decorator_effect(name, calls, fn.file_path, scope=scope, for_call=for_call, layer=layer))
+        if effects != {(True, None)}:
+            return next(iter(effects)) if len(effects) == 1 else (False, None)
+    return True, None
+
+
+def _late_module_decorator(self: _ClassResolver, name: str, calls: int, path: str) -> tuple[bool, str | None] | None:
+    """Require agreement among the decorator values a module name can hold when the enclosing function runs."""
+    head, dot, member = name.partition(".")
+    if path not in self._module_decoration_sites:
+        sites: dict[str, list[SyntaxNode]] = {}
+        if (tree := self.tree(path)) is not None:
+            for node in _binding_nodes(tree, None):
+                if node.type == "assignment" and node.child_by_field_name("right") is None:
+                    continue
+                for bound in _names_bound_by(node):
+                    sites.setdefault(bound, []).append(node)
+        self._module_decoration_sites[path] = sites
+    bindings = self._module_decoration_sites[path].get(head, ())
+    if (alias := self._aliases_of(path).get(head)) is not None and alias.shared:
+        return False, None
+    if not bindings or (len(bindings) == 1 and bindings[0].type in ("function_definition", "class_definition")):
+        return None
+
+    file = self.graph.get_node(_file_id(path))
+    imports = {record.get("line"): record for record in records(file) if not record.get("deferred")}
+    effects = set()
+    for binding in bindings:
+        if binding.type in ("import_statement", "import_from_statement"):
+            record = imports.get(binding.start_point[0] + 1)
+            if record is None:
+                effects.add((False, None))
+                continue
+            dots = record.get("dot_count", 0)
+            if dots:
+                module = record.get("module_path", "")
+                there = (imported_name(record, head) or "") + dot + member
+            else:
+                module, there = next(imported_as((record,), name), ("", ""))
+            origin = self._module_files.find(path, dots, module) if module or dots else None
+            if origin is not None and there:
+                effects.add(self._decorator_effect(there, calls, origin, for_call=True))
+            elif module and there and not dots:
+                effects.add(self._decorator_effect(there, calls, path, for_call=True, external=f"{module}.{there}"))
+            else:
+                effects.add((False, None))
+            continue
+
+        value = _unparenthesized(_given_to(binding, head))
+        candidates = _decorator_names(value, calls) if value is not None else {None}
+        for candidate in candidates:
+            if candidate is None:
+                effects.add((False, None))
+                continue
+            target, times, layer = candidate
+            if self._bound_in(path, target.partition(".")[0]) is None and not self.outside_name(path, target):
+                effects.add((False, None))
+                continue
+            effects.add(self._decorator_effect(target + dot + member, times, path, for_call=True, layer=layer if not dot else None))
+    return next(iter(effects)) if len(effects) == 1 else (False, None)
+
+
+def _decorator_effect(
+    self: _ClassResolver,
+    name: str,
+    calls: int,
+    path: str,
+    depth: int = 0,
+    *,
+    scope: dict[str, tuple[str, str]] | None = None,
+    for_call: bool = False,
+    layer: tuple[str, str] | None = None,
+    external: str | None = None,
+) -> tuple[bool, str | None]:
+    """Whether what ``name`` is in a file, called so many times (``@d``, ``@d(1)``), hands on what the def that it is given gives. A value
+    is read by what it was set to: ``d = Swap()``, ``d = factory(1)``. One from outside is taken to hand it on."""
+    if external is not None:
+        return not for_call or external not in _NATIVE_PROPERTY_CONSTRUCTORS, None
+    if (not for_call and is_property([name])) or self.fixtures.makes_fixtures(path, name):
+        return True, None
+    how = "call_attr" if "." in name else "constructor"
+    if layer is None and calls == 0:
+        layer = how, name
+    if layer is not None and self._gives_back(layer, path, None, scope, 0):
+        return True, None
+    cls, made, _ = self._callee(how, name, path, None, scope, 0)
+    if cls is None and made is None and name.partition(".")[0] in (scope or {}):
+        return False, None  # a local binding hides a same-named module or external decorator
+    if cls is None and made is None:
+        starred = self.graph.get_node(self.star_member(path, name) or "") if "." not in name else None
+        if starred is not None and starred.kind in (NodeKind.CLASS, NodeKind.FUNCTION):
+            cls, made = (starred.id, None) if starred.kind == NodeKind.CLASS else (None, starred)
+    if cls is None and made is None and (held := self._held_in_a_module(path, name)) is not None:
+        hint, module = held
+        if hint[0] in ("constructor", "call_attr"):
+            return self._decorator_effect(hint[1], calls + 1, module, depth + 1, for_call=for_call) if depth < 4 else (False, None)
+        if hint[0] == "classref":
+            return self._decorator_effect(hint[1], calls, module, depth + 1, for_call=for_call) if depth < 4 else (False, None)
+    if cls is None and made is None and "." in name:  # ``registry.add``: a method of an object of the project
+        made = self._method_of_what_is_held(path, *name.rsplit(".", 1))
+    if cls is None and made is None:
+        if for_call and (self.outside_name(path, name) or name) in _NATIVE_PROPERTY_CONSTRUCTORS:
+            return False, None  # calling the property object does not call through to its getter
+        return True, None
+    if cls is not None:  # ``Timer()``: the object that it makes is called with the def
+        if calls == 0:
+            return False, None
+        made, calls = self._method(cls, "__call__"), calls - 1
+    if self._runs_it_as_it_is(made, cls, calls):
+        return True, None
+    if made is None or calls > 1 or (made.decorators and not self._decorated_binding(made, for_call=for_call)[0]):
+        return False, None
+    self._note(made.file_path)
+    said = functools.partial(self.outside_name, made.file_path)
+    bound = made.kind == NodeKind.METHOD and "@staticmethod" not in (made.decorators or ())
+    written = self._each_def_of(made)
+    if written and all(hands_on(func, said, called=calls == 1, bound=bound) for func in written):
+        return True, None
+    return False, None
 
 
 def _held_in_a_module(self: _ClassResolver, path: str, name: str) -> tuple[tuple[str, str], str] | None:

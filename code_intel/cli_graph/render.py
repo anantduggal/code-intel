@@ -18,6 +18,7 @@ from code_intel.mcp.formatting import (
     field_places,
     files_not_imported_heading,
     format_places,
+    format_self_calls,
     lines_left,
     notes_of,
     users_of_values,
@@ -139,6 +140,8 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
     summary = "  ".join(f"{n} {TIER_LABEL[k].lower()}" for k, n in c.items() if n)
     within = "" if d["depth"] is None else f" within {d['depth']} hop{'' if d['depth'] == 1 else 's'}"
     out.line(f"{total} dependents{within}" + (f": {summary}" if summary else ""))
+    if recursion := format_self_calls(s["file_path"], d.get("calls_itself", ())):
+        out.line(recursion)
     if d["whole"]:
         out.line(f"{whole('', [row for rows in d['tiers'].values() for row in rows], d['asked_by_text'], bool(d['only_have_its_name'] or d['only_have_a_users_name']))}.")
     if entry := _entry(s):
@@ -194,10 +197,12 @@ def render_callers(out: Out, d: dict[str, Any], limit: int) -> None:
     is_field = s.get("kind") in ASIDE_KINDS
     title = f"{'Users' if is_field else 'Callers'} of {s.get('kind', '')} {s.get('qualified_name') or s.get('name')}"
     out.styled((title, "bold"), "  ", (loc(s), "dim"))
+    if recursion := format_self_calls(s["file_path"], d.get("calls_itself", ())):
+        out.line(recursion)
     if d["own_uses"]:
         out.line(own_uses_line(s["id"], d["own_uses"]))
     entry = _entry(s)
-    if not d["callers"]:
+    if not d["callers"] and not d.get("calls_itself"):
         if entry and not is_field:
             out.line(f"No callers{outside_of(s['id'], bool(d['own_uses']))} in this project are recorded.", style="dim")
         else:
@@ -207,6 +212,8 @@ def render_callers(out: Out, d: dict[str, Any], limit: int) -> None:
         out.line(entry)
     title = f"{d['count']} {'set or read it' if is_field else 'callers'}" + (f", {d['may_call']} of them only may call it" if d["may_call"] else "")
     _dependents(out, s, title, ("user" if is_field else "caller", "calls"), d["callers"], limit)
+    if d.get("calls_itself") and not d["callers"]:
+        out.line(title)
     referring = len({r["id"] for r in d["references"]})
     _dependents(out, s, f"{referring} refer to it in other ways", ("symbol", "refers to"), d["references"], limit)
 

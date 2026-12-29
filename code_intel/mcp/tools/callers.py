@@ -13,11 +13,18 @@ from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import ByShape
 from code_intel.graph import CONFIDENT, places_at
 from code_intel.mcp.code import Source, cut
-from code_intel.mcp.formatting import doubtful_lines, format_symbol_ref, qualified_name_of, stable_key, stored_entry_source
+from code_intel.mcp.formatting import (
+    doubtful_lines,
+    format_self_calls,
+    format_symbol_ref,
+    qualified_name_of,
+    stable_key,
+    stored_entry_source,
+)
 from code_intel.mcp.room import Place, Room
 from code_intel.mcp.serving import METADATA
 from code_intel.mcp.tools.asked_by_text import Asked, asking_lines
-from code_intel.mcp.tools.impact import _seed_members, how_called, only_shape
+from code_intel.mcp.tools.impact import _seed_members, how_called, only_shape, self_call_sites, self_calls
 from code_intel.mcp.tools.own_uses import outside_of, own_uses, own_uses_line
 from code_intel.mcp.tools.users import users_of
 from code_intel.models import is_aside, is_unnamed
@@ -158,8 +165,10 @@ def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphSto
     unnamed = {i: node for i, node in all_nodes.items() if node and i not in nodes and is_unnamed(i, str(node[1]))}
     nameless = any(not node or (i not in nodes and i not in unnamed) for i, node in all_nodes.items())
     users = {i: users_of(adapter, i, _seed_members(adapter, i)) for i in nodes}
+    recursive = self_call_sites(adapter, nodes)
     explained = [
-        {(row["file_path"], line) for i in same for rows in users[i] for row in rows for line, *_ in row["places"]}
+        {(nodes[i][3], line) for i in same for line, *_ in recursive.get(i, ())}
+        | {(row["file_path"], line) for i in same for rows in users[i] for row in rows for line, *_ in row["places"]}
         | {(row["file_path"], line) for i in same for row in own_uses(adapter, i) for line, *_ in row["called_at"]}
         for same in of_name.values()
     ]
@@ -294,6 +303,9 @@ def _users(node_id: str, adapter: Any, source: Source | None, text: _InText, roo
         )
     if entry:
         lines.append(entry)
+    recursive = self_calls(adapter, node_id)
+    if note := format_self_calls(target[3], recursive):
+        lines.append(note)
     room.left -= sum(map(len, lines))
     lines += room.show(((f"{n}. {_user(rows, node_id, code)}", _places(rows)) for n, rows in enumerate(running, 1)), "callers")
     if others:
@@ -314,7 +326,8 @@ def _users(node_id: str, adapter: Any, source: Source | None, text: _InText, roo
         lines.append(
             f"\nWho makes one names the class: for every line that does, ask with `{qualified_name_of(node_id).rpartition('.')[0]}`."
         )
-    return lines, {place for rows in [*running, *others, *own] for place in _places(rows)}
+    shown = {(target[3], line) for line, *_ in recursive}
+    return lines, shown | {place for rows in [*running, *others, *own] for place in _places(rows)}
 
 
 def _how_many(users: list[Rows], via: str, does: str) -> str:
@@ -501,7 +514,7 @@ class _InText:
                 self.code.setdefault(place, (hit.enclosing, hit.code))
             elif hit.cls == "calls-other" and hit.how == AT_LINE and not any(i == to or by_shape.may_run(to, i) for i in ids):
                 self.other[place] = to
-            elif hit.cls in OPEN_CLASSES or hit.cls in ("calls-target", "decorator", "calls-other"):
+            elif hit.cls in OPEN_CLASSES or hit.cls in ("calls-target", "calls-itself", "decorator", "calls-other"):
                 self.code[place] = (hit.enclosing, hit.code)
             elif hit.cls == "itself":
                 self.itself.add(place)

@@ -5348,12 +5348,69 @@ class _Walker:
             place["call_at"] = _at((self.lines, self.written_at(name)))
         return place
 
+    def shadows_self_call(self, named: Any, target: str) -> bool:
+        """A local binding or a write to the module binding can change the target of a bare self call."""
+        name = _unwrap(named)
+        if name is None or name.type != "identifier":
+            return False
+        text = _text(name)
+        scope = self.tr.scope_of(self.m, name)
+        if scope is None:
+            flow = self.tr.flow(self.m, text, self.m.tree.root_node)
+            if flow is None:
+                return False
+            values = flow.at(name)
+            if not values:
+                return True
+            pending, seen, proved = list(values), set(), False
+            while pending:
+                held = pending.pop()
+                if held in seen:
+                    continue
+                seen.add(held)
+                value = held.node
+                if held.how == "declared" and value is not None:
+                    value = value.child_by_field_name("value")
+                if held.how != "own" and (value := _unwrap(value)) is not None and value.type == "identifier":
+                    if held.how == "set" and _text(value) == text and (before := flow.at(value)):
+                        pending.extend(before)
+                        continue
+                    return True  # a declaration alone does not prove the value read by another assignment
+                functions = self.tr.set_to(self.m, text, held)
+                if not functions or any(
+                    module is not self.m or function is None or self.symbol_of(function) != target for module, function in functions
+                ):
+                    return True
+                proved = True
+            return not proved
+        symbol = self.tr.graph.get_node(target)
+        if symbol is None:
+            return False
+        owner = scope
+        while owner.parent is not None:
+            if owner.type in _FUNCTIONS and self.symbol_of(owner) == target:
+                own_name = _text(owner.child_by_field_name("name"))
+                if text in (symbol.name, own_name):
+                    local = self.lookup(text, name)
+                    # A named function expression declares its own name, unless a parameter or local shadows it.
+                    return not (
+                        scope == owner
+                        and owner.type == "function_expression"
+                        and local is not None
+                        and local[0] == "function"
+                        and local[2] == (self.m.path, extent(owner))
+                    )
+            owner = owner.parent
+        return False
+
     def edge(self, site: Any, named: Any, target: str | None, tier: str, kind: str, etype: EdgeType = EdgeType.CALLS) -> None:
         """One link for one call; *named*: what is called, as it is written."""
         if target is None:
             return
         place = self.place(site, named)
         caller = self.owner(place["call_line"])
+        if caller == target and kind == "call" and self.shadows_self_call(named, target):
+            return
         for built in self.building:
             self.tr.built[self.m.path, built].append((target, 0.8 if tier == "receiver_method" else 1.0, place))
         if self.names:
@@ -5366,7 +5423,9 @@ class _Walker:
         if caller == target:
             if kind == "new":  # ``static readonly ZERO = new Vec(0)``
                 self.tr.own_built.setdefault(target, set()).add((site.start_point[0] + 1, site.start_point[1]))
-            return
+            if kind != "call":
+                return
+            etype = EdgeType.CALLS
         self.tr.called[caller, target] += places_of(place)
         conf = 0.8 if tier == "receiver_method" else 1.0
         if self.tr.is_guess(caller, target):
@@ -7762,8 +7821,11 @@ class _Walker:
         targets = [target for target in dict.fromkeys(found) if target is not None]
         if targets:
             place = self.place(site, named)
+            caller = self.owner(place["call_line"])
             for target in targets:
-                self.possible.append((place, self.owner(place["call_line"]), target))
+                if caller == target and self.shadows_self_call(named, target):
+                    continue
+                self.possible.append((place, caller, target))
                 for built in self.building:
                     self.tr.built[self.m.path, built].append((target, MAY_RUN, place))
 
@@ -7804,10 +7866,9 @@ class _Walker:
     def link_possible(self) -> None:
         """One uncertain link to each method a call may run."""
         for place, caller, target in self.possible:
-            if caller != target:
-                self.tr.called[caller, target] += places_of(place)
-                metadata = {"resolution_tier": "receiver_method", **place, "call_kind": "possible", "language": "typescript"}
-                self.edges.append(Edge(source_id=caller, target_id=target, type=EdgeType.CALLS, confidence=MAY_RUN, metadata=metadata))
+            self.tr.called[caller, target] += places_of(place)
+            metadata = {"resolution_tier": "receiver_method", **place, "call_kind": "possible", "language": "typescript"}
+            self.edges.append(Edge(source_id=caller, target_id=target, type=EdgeType.CALLS, confidence=MAY_RUN, metadata=metadata))
 
     def own_classes(self) -> list[GraphNode]:
         return [n for n in self.tr.nodes_by_file.get(self.m.path, ()) if n.kind == NodeKind.CLASS]

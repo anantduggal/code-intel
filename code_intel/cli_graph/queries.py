@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from code_intel.cli_graph.resolve import caller_counts
 from code_intel.constants import DEFINITION_KINDS, MAY_RUN, RUNS, USED_ON_VALUE
-from code_intel.db import LINKS, among
+from code_intel.db import DEPENDENCY_LINKS, LINKS, among
 from code_intel.mcp.tools.impact import (
     _TIER_ORDER,
     _batch_callees,
@@ -20,6 +20,7 @@ from code_intel.mcp.tools.impact import (
     _test_files,
     add_uses,
     rank_impact_files,
+    self_calls,
     who_reaches,
 )
 from code_intel.mcp.tools.own_uses import own_uses
@@ -99,6 +100,7 @@ def impact_data(adapter: Any, node_id: str, depth: int | None = None, source: So
         "counts": {TIER_KEYS[t]: len(tiers[t]) for t in _TIER_ORDER},
         "needs_only_its_shape": [{**_slim(s), "called_at": s["called_at"]} for s in shape],
         **unexplained(node_id, reached, depth, adapter, source, adapter)._asdict(),
+        "calls_itself": self_calls(adapter, node_id),
         "callees": [_slim(c) for c in callees],
         "tests": _test_files(tiers),
         "top_files": top_files,
@@ -144,7 +146,10 @@ def callers_data(adapter: Any, node_id: str) -> dict[str, Any]:
     )
     calling = {r["id"] for r in running}
     may_call = {r["id"] for r in running if r["via"] in RUNS} - {r["id"] for r in running if r["confidence"] > MAY_RUN}
-    return {"symbol": seed, "callers": callers, "count": len(calling), "may_call": len(may_call), "references": references, "own_uses": own}
+    return {
+        "symbol": seed, "callers": callers, "count": len(calling), "may_call": len(may_call),
+        "references": references, "own_uses": own, "calls_itself": self_calls(adapter, node_id),
+    }
 
 
 def _why(row: dict[str, Any], whys: dict[tuple[str, str], str]) -> dict[str, Any]:
@@ -169,7 +174,7 @@ def where_data(adapter: Any, name: str, limit: int = 25) -> dict[str, Any]:
         # A part of a name can match thousands: for them a list of ids takes the database a second, the condition 20 ms.
         callers = dict(
             adapter.query(
-                f"SELECT b.id, count(*) FROM {LINKS} WHERE {holds} AND r.type {among('types')} GROUP BY b.id",
+                f"SELECT b.id, count(*) FROM {DEPENDENCY_LINKS} WHERE {holds} AND r.type {among('types')} GROUP BY b.id",
                 {**params, "types": list(RUNS)},
             )
         )

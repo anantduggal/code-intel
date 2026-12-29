@@ -181,7 +181,7 @@ class _Tally:
         if etype == _MEMBER_OF:
             self.communities.add(name, source)
             return
-        if etype == _CALLS:
+        if etype == _CALLS and sid != oid:
             self.callees[sid].add(oid)
         if oid in self.nodes:
             return
@@ -195,7 +195,7 @@ class _Tally:
         inside = oid in self.nodes
         if is_test and not inside:
             self.tests.add("tests", path)
-        if etype == _CALLS and (not is_test or self.nodes[sid].is_test):
+        if etype == _CALLS and sid != oid and (not is_test or self.nodes[sid].is_test):
             self.callers[sid].add(oid)
         if not (inside or is_test):
             self.used_by.add(self.scope.place(path), path)

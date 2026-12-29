@@ -22,11 +22,11 @@ SPACE = """namespace N {
 @pytest.mark.parametrize(
     ("code", "called"),
     [
-        ("const use = function f(n) { return n ? f(n - 1) : 0 }", {}),
-        ("const use = { sum: function f(n) { return n ? f(n - 1) : 0 } }", {}),
+        ("const use = function f(n) { return n ? f(n - 1) : 0 }", {"use": {"use"}}),
+        ("const use = { sum: function f(n) { return n ? f(n - 1) : 0 } }", {"use.sum": {"use.sum"}}),
         ("[1].map(function f(n) { return n ? f(n - 1) : 0 })", {}),
         ("const use = function (n) { return f(n) }", {"use": {"f"}}),  # it has no name of its own
-        ("const use = function f(n) { const g = f; return g(n) }", {}),
+        ("const use = function f(n) { const g = f; return g(n) }", {"use": {"use"}}),
         (
             "const K = class Shop { again() { const Made = Shop; new Made().open() } }",
             {"K.again": {"K"}},

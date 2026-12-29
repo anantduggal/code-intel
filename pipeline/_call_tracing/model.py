@@ -85,6 +85,7 @@ class RawCall:
     defaults: Mapping[str, str] = field(default_factory=dict)  # Parameter -> the name that it stands for by default (``_named_defaults``)
     receiver_hint: tuple[str, str] | None = None  # (how, type text) known for ``receiver``
     file_defs: frozenset[str] = frozenset()  # Non-method def/class names anywhere in the file, never imported there
+    recursive: bool = False  # An independent proof that this read names its own function.
     scope_hints: dict[str, tuple[str, str]] | None = None  # Known types of names in the caller's scope
     local_defs: dict[str, str] | None = None  # Nested defs and classes visible from the caller: name -> node
     on_own: bool = False  # The receiver is proven to be the method's own object, or its class (``_own_object``)

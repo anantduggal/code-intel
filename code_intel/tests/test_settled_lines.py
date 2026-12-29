@@ -280,19 +280,18 @@ def left_open(root: Path, symbol: str) -> set[str]:
         # The links say of which type each value is.
         ("go", "cart/cart.go:Cart.Total:Method", set()),
         # What a function defines for itself is named in that function alone, and so is another one's of the same name.
-        ("python", "walk.py:first.walk:Function", {"walk.py: return [walk(n) for n in node]", 'walk.py: return getattr(graph, "walk")'}),
+        ("python", "walk.py:first.walk:Function", {'walk.py: return getattr(graph, "walk")'}),
         ("python", "walk.py:first.ids:Function", set()),
         # Unless it is handed on: then what holds it has it under its name.
         ("python", "walk.py:cached.clear:Function", {"walk.py: f.clear = clear", "walk.py: cached(f).clear()"}),
         # The links know what each file imports, by whatever way.
         ("python", "seed.py:main:Function", {"calls.py: return thing.main([])", "calls.py: unittest.main()", "waits.py: queue.main([])"}),
-        ("python", "walk.py:deep:Function", {"walk.py: return deep(n - 1) if n else 0", "walk.py: return x.deep()"}),
+        ("python", "walk.py:deep:Function", {"walk.py: return x.deep()"}),
         (
             "typescript",
             "price.ts:price:Function",
             {
                 "about.ts: return thing.price() + other",
-                "price.ts: return n ? price(n - 1) : 0",
             },
         ),
         # An import over several lines, the end of an element, an export of its own file and the field of a type.

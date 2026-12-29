@@ -70,12 +70,19 @@ def visible_place_lines(places: Sequence[Place], most: int = 10) -> set[int]:
     return {line for line, _ in list(_place_counts(places))[:most]}
 
 
-def format_places(places: Sequence[Place], most: int = 10) -> str:
+def format_places(places: Sequence[Place], most: int = 10, *, path: str = "") -> str:
     """The lines of the calls that a link stands for: ``5, 8 (2 times), 11 (uncertain)``. Of many the first *most*, and how
     many places there are."""
     lines = _place_counts(places)
-    shown = [f"{line}{f' ({n} times)' if n > 1 else ''}{' (uncertain)' if unsure else ''}" for (line, unsure), n in lines.items()]
+    prefix = f"{path}:" if path else ""
+    shown = [f"{prefix}{line}{f' ({n} times)' if n > 1 else ''}{' (uncertain)' if unsure else ''}" for (line, unsure), n in lines.items()]
     return ", ".join(shown[:most]) + (f", ... ({len(places)} places)" if len(shown) > most else "")
+
+
+def format_self_calls(path: str, places: Sequence[Place]) -> str:
+    if not places:
+        return ""
+    return "Calls itself at " + format_places(places, len(places), path=path)
 
 
 #: The characters for the lines of direct users beyond the first ten of each.

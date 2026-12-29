@@ -65,6 +65,7 @@ def reaching(
     tested: Callable[[Node], Iterable[str]] = lambda _condition: (),
     *,
     narrow_at: Node | None = None,
+    at_module: bool = False,
 ) -> list[Reach] | None:
     """Every way that ``name`` can have come by the value it has at ``place``; None where the place runs at another time (a lambda).
     ``tested``: the classes that a condition asks the name for. One that asks for none is not kept: a way through a hundred of ``if y:`` would
@@ -73,6 +74,10 @@ def reaching(
     back = _Back(name, tested, narrow_at)
     child, around = place, place.parent
     while around is not None and (around.type not in _SCOPES or (around.type != "class_definition" and child != _body(around))):
+        if at_module and around.type == "module":
+            if not back._run([node for node in around.named_children if node.end_byte <= child.start_byte]):
+                back.add(None)
+            return [*back.found.values()]
         if back.before(around, child):
             return [*back.found.values()]
         child, around = around, around.parent

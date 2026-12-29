@@ -145,7 +145,7 @@ def enrich_symbols(adapter: GraphStore, symbol_ids: list[str]) -> dict[str, dict
     Returns:
         Dict mapping symbol_id to enrichment data.
     """
-    from code_intel.db import LINKS, surest_first  # late, like the store itself
+    from code_intel.db import DEPENDENCY_LINKS, LINKS, surest_first  # late, like the store itself
 
     enriched: dict[str, dict[str, Any]] = {}
 
@@ -164,13 +164,13 @@ def enrich_symbols(adapter: GraphStore, symbol_ids: list[str]) -> dict[str, dict
 
         # Top-3 callers (CALLS edges incoming, ordered by confidence DESC)
         callers = adapter.query(
-            f"SELECT a.name FROM {LINKS} WHERE b.id = :symbol_id AND r.type = 'CALLS' ORDER BY {surest_first('a')} LIMIT 3",
+            f"SELECT a.name FROM {DEPENDENCY_LINKS} WHERE b.id = :symbol_id AND r.type = 'CALLS' ORDER BY {surest_first('a')} LIMIT 3",
             {"symbol_id": sid},
         )
 
         # Top-3 callees (CALLS edges outgoing, ordered by confidence DESC)
         callees = adapter.query(
-            f"SELECT b.name FROM {LINKS} WHERE a.id = :symbol_id AND r.type = 'CALLS' ORDER BY {surest_first('b')} LIMIT 3",
+            f"SELECT b.name FROM {DEPENDENCY_LINKS} WHERE a.id = :symbol_id AND r.type = 'CALLS' ORDER BY {surest_first('b')} LIMIT 3",
             {"symbol_id": sid},
         )
 
