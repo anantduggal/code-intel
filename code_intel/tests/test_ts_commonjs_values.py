@@ -17,6 +17,43 @@ from pipeline.languages.ts_calls import TsCallTracer
 from pipeline.ts_parser import MEMBER_BODY
 
 
+def test_commonjs_receiver_replay_does_not_parse_untouched_typed_targets(tmp_path, monkeypatch):
+    repo = Repo(tmp_path / "repo")
+    repo.write("package.json", '{"name":"typed-calls"}')
+    repo.write("use.ts", "import { speak } from './target'; export function run() { return speak(); }")
+    repo.write("target.ts", 'export function speak() { return "hello"; }')
+    repo.write("edit.ts", "export function tick() { return 1; }")
+    for index in range(8):
+        repo.write(f"spare{index}.ts", f"export const spare{index} = {index};")
+    repo.commit("typed calls before the edit")
+    db = tmp_path / "updated" / "graph.db"
+    build(repo.path, db, incremental=False)
+    repo.write("edit.ts", "export function tick() { return 2; }")
+    repo.commit("change one unrelated function")
+
+    parsed = set()
+    parse = ts_parser.parse_file
+
+    def note(path, text):
+        parsed.add(path)
+        return parse(path, text)
+
+    with monkeypatch.context() as watch:
+        watch.setattr(ts_parser, "parse_file", note)
+        result = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), "--json", "--incremental"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["mode"] == "incremental"
+    updated = load_graph(db)
+    calls = updated.get_edges(edge_type=EdgeType.CALLS, source_id="use.ts:run:Function")
+    assert {edge.target_id for edge in calls} == {"target.ts:speak:Function"}
+    assert parsed == {"edit.ts"}
+
+    fresh = tmp_path / "fresh" / "graph.db"
+    build(repo.path, fresh, incremental=False)
+    difference = diff_graphs(updated, load_graph(fresh), all_columns=True)
+    assert difference.identical, difference.to_dict(samples=5)
+
+
 @pytest.mark.parametrize(
     ("writes", "use"),
     (

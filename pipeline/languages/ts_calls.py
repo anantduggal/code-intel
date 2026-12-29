@@ -58,6 +58,7 @@ from code_intel.models import Node as GraphNode
 from pipeline.api_client_mapper import ASKED_ANEW, OF_REQUESTS, place_requests, put_notes, put_requests
 from pipeline.frameworks.tsast import walk as walk_syntax
 from pipeline.languages import ts_builtins as builtin
+from pipeline.languages.of_file import suffix
 from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch, link_given_bases
 from pipeline.languages.ts_field_uses import MORE, OWN, FieldUses, set_anew
 from pipeline.languages.ts_given import Given
@@ -71,7 +72,7 @@ from pipeline.source import read_source
 from pipeline.ts_checks import REPEATS, Check, Use, checks_of, path_of
 from pipeline.ts_components import Code
 from pipeline.ts_fields import alias_of
-from pipeline.ts_file_walker import is_ts
+from pipeline.ts_file_walker import TS_ONLY_EXTENSIONS, is_ts
 from pipeline.ts_files import note_prefix, ts_mount
 from pipeline.ts_flow import Flow, Held, Marks
 from pipeline.ts_modules import below
@@ -4207,6 +4208,8 @@ class TsCallTracer:
                     surviving.extend(ordinary)
             target = self.graph.get_node(edge.target_id)
             if target is None or target.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or not is_ts(target):
+                continue
+            if suffix(target.file_path) in TS_ONLY_EXTENSIONS:
                 continue
             body = self._body_of_call(edge.target_id)
             target_module = self.module(target.file_path)
