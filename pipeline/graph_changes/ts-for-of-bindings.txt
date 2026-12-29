@@ -1,0 +1,1 @@
+Bind TypeScript for-of patterns from the iterated item and preserve Map entry positions instead of treating each entry as its value.

@@ -669,6 +669,49 @@ export function use(arrow: Arrow, line: Line, sub: Sub, any: any, ready: Known) 
     assert {e.target_id.split(":")[1]: e.confidence for e in links} == set_
 
 
+def test_overloaded_tuple_returns_keep_shared_member_declarations(tmp_path: Path) -> None:
+    lib = """
+interface Dataset { value: unknown }
+interface Options { abortEarly: boolean }
+interface Standard { vendor: string }
+interface Base {
+  readonly '~run': (data: Dataset, options: Options) => void;
+  readonly '~standard': Standard;
+}
+interface StringSchema extends Base { type: 'string' }
+type First<T extends readonly unknown[]> = T[0];
+type Piped<T extends readonly [Base, ...unknown[]]> = Omit<First<T>, '~run' | '~standard'> & {
+  readonly '~run': (data: Dataset, options: Options) => void;
+  readonly '~standard': Standard;
+};
+export function string(): StringSchema { return null!; }
+export function pipe<Schema extends Base, Item>(schema: Schema, item: Item): Piped<readonly [Schema, Item]>;
+export function pipe<Schema extends Base, Items extends readonly unknown[]>(
+  schema: Schema, ...items: Items
+): Piped<readonly [Schema, ...Items]>;
+export function pipe<Schema extends Base, Items extends readonly unknown[]>(
+  ...pipeline: [Schema, ...Items]
+): Piped<readonly [Schema, ...Items]> { return null!; }
+"""
+    use = """
+import { pipe, string } from './lib';
+const schema = pipe(string(), {});
+schema['~run']({ value: ' ' }, { abortEarly: true });
+({ '~standard': { vendor: 'v' } } satisfies typeof schema);
+
+interface FirstOptions { id: string }
+interface SecondOptions { id: string }
+interface FirstResult { run(options: FirstOptions): void; meta: FirstOptions }
+interface SecondResult { run(options: SecondOptions): void; meta: SecondOptions }
+declare const unknownResult: FirstResult | SecondResult;
+unknownResult.run({ id: 'id' });
+({ meta: { id: 'id' } } satisfies typeof unknownResult);
+"""
+    graph = build_graph(tmp_path, {"lib.ts": lib, "use.ts": use})
+    writes = {e.target_id.split(":")[1]: e.confidence for e in graph.iter_edges() if e.type == EdgeType.WRITES}
+    assert writes == {"Dataset.value": 1.0, "Options.abortEarly": 1.0, "Piped.~standard": 1.0, "Standard.vendor": 1.0}
+
+
 @pytest.mark.parametrize("ann", ["Box | Oval", "Any"])
 @pytest.mark.parametrize("begin", ["let c: {ann}\n  c = make()", "let c: {ann} = make()", "const c: {ann} = make()"])
 def test_a_variable_with_a_written_type_is_one_of_its_parts_whatever_is_put_there(tmp_path: Path, ann: str, begin: str) -> None:

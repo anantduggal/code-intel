@@ -1,0 +1,1 @@
+Preserve TypeScript iterable annotations in loop headers and yield record values in Vue template loops.

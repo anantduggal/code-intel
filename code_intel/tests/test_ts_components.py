@@ -91,6 +91,34 @@ def test_a_vue_component_uses_what_its_script_and_its_markup_use(tmp_path: Path)
     }  # fmt: skip
 
 
+def test_a_vue_loop_over_a_record_iterates_values_only_in_the_template(tmp_path: Path) -> None:
+    app = """<script setup lang="ts">
+import { Item } from "./item"
+const byName: Record<string, Item> = {};
+const groups: Partial<Record<string, Item[]>> = {};
+const entries: Map<string, Item> = new Map();
+function ordinary() {
+    for (const item of byName) item.inScript();
+}
+</script>
+<template>
+    <i v-for="(item, name) in byName">{{ item.fromRecord() }}</i>
+    <section v-for="(items, name) in groups">
+        <i v-for="item in items">{{ item.fromGroup() }}</i>
+    </section>
+    <i v-for="entry in entries">{{ entry[1].fromMap() }}</i>
+</template>
+"""
+    item = "export class Item { fromRecord() {} fromGroup() {} fromMap() {} inScript() {} }"
+    links = _links(tmp_path, {"App.vue": app, "item.ts": item})
+    assert {link for link in links.get("App.vue:App", ()) if link[0] == "CALLS" and link[1].startswith("item.ts:Item.")} == {
+        ("CALLS", "item.ts:Item.fromRecord"),
+        ("CALLS", "item.ts:Item.fromGroup"),
+        ("CALLS", "item.ts:Item.fromMap"),
+    }
+    assert ("CALLS", "item.ts:Item.inScript") not in links.get("App.vue:ordinary", set())
+
+
 def test_a_svelte_component_uses_what_its_script_and_its_markup_use(tmp_path: Path) -> None:
     files = {"App.svelte": SVELTE, "Row.svelte": "<i>x</i>\n", "shop.ts": SHOP, "actions.ts": "export function tooltip(node: any) {}\n"}
     links = _links(tmp_path, files)
