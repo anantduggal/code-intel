@@ -80,6 +80,10 @@ class CrateSource:
         self._own_names: dict[str, bool] = {}
         self._all_shown: dict[_Type, bool] = {}
         self._built: dict[Path_, bool | None] = {(): True}
+        # a crate can have thousands of modules in as many files: what each of them holds and uses is picked out once
+        self._in_files: dict[Path_, list[SourceFile]] = {}
+        self._used: dict[tuple[Path_, str, bool], list[Path_]] = {}
+        self._types_in: dict[tuple[SourceFile, str], list[_Type]] = {}
 
     def impls(self, path: Path_, name: str) -> list[tuple[Impl, ...]] | None:
         """For each type that ``path`` can be (one, unless a `cfg` chooses) its impls with a method ``name``, none where it has none; None where the
@@ -181,7 +185,9 @@ class CrateSource:
 
     def _of_module(self, module: Path_) -> list[SourceFile]:
         """The files that can hold what stands in a module."""
-        return [file for file in self._files if file.module == module[: len(file.module)]]
+        if module not in self._in_files:
+            self._in_files[module] = [file for file in self._files if file.module == module[: len(file.module)]]
+        return self._in_files[module]
 
     def _is_built(self, file: SourceFile, at: int, beside: Path_ | None = None) -> bool | None:
         """Whether what stands at a place is in the build: by its attributes, and by what it stands in. ``beside``: a module that is in it."""
@@ -320,12 +326,15 @@ class CrateSource:
 
     def _written(self, file: SourceFile, name: str) -> list[_Type]:
         """The types of a name in a file, in no function and no impl, that the build can have."""
-        return [
-            _Type(file, m.start(), name, file.module_at(m.start()))
-            for m in re.finditer(rf"\b(?:struct|enum|union|type)\s+{re.escape(name)}\b", file.text)
-            if not any(re.search(r"\b(?:impl|trait)\b|\bfn\s", head) for head in file.around(m.start()))
-            and self._is_built(file, m.start()) is not False
-        ]
+        key = file, name
+        if key not in self._types_in:
+            self._types_in[key] = [
+                _Type(file, m.start(), name, file.module_at(m.start()))
+                for m in re.finditer(rf"\b(?:struct|enum|union|type)\s+{re.escape(name)}\b", file.text)
+                if not any(re.search(r"\b(?:impl|trait)\b|\bfn\s", head) for head in file.around(m.start()))
+                and self._is_built(file, m.start()) is not False
+            ]
+        return self._types_in[key]
 
     def _module(self, base: Path_, path: Path_, steps: int = 0) -> Path_ | None:
         """The module at a path, also where a `pub use` leads to it; None where it is none of this crate."""
@@ -368,13 +377,19 @@ class CrateSource:
 
     def _uses(self, module: Path_, name: str, *, is_public: bool = True) -> list[tuple[Path_, bool]]:
         """The paths of each `pub use` of a module, or of any `use`, that can give the name; and whether it does so by the name, not by a glob."""
-        found = []
-        for file in self._of_module(module):
-            for m in re.finditer(r"\bpub\s+use\s+([^;]*);" if is_public else r"\buse\s+([^;]*);", file.text):
-                named = [(of, by) for of, by in _use_paths(m[1].replace(WITHIN, ";")) if by in (name, "*")]
-                if named and file.module_at(m.start()) == module and self._is_built(file, m.start()) is not False:
-                    found += [(of, by == name) for of, by in named]
-        return sorted(found, key=lambda each: not each[1])
+        return [(of, by == name) for by in (name, "*") for of in self._uses_by(module, by, is_public=is_public)]
+
+    def _uses_by(self, module: Path_, by: str, *, is_public: bool) -> list[Path_]:
+        """Those that give one name, or the globs, `*`, in the order of the source."""
+        key = module, by, is_public
+        if key not in self._used:
+            self._used[key] = [
+                of
+                for file in self._of_module(module)
+                for at, of in file.uses_by(by, is_public=is_public).get(module, ())
+                if self._is_built(file, at) is not False
+            ]
+        return self._used[key]
 
     def _exported(self, module: Path_, name: str, steps: int = 0) -> list[_Type] | None:
         """The types that a module gives under a name: its own, and through each `pub use`; None where one of these leads out of the crate."""
@@ -594,6 +609,23 @@ class SourceFile:
         self.whole = whole
         *folders, last = path.with_suffix("").parts
         self.module = tuple(folders if last in ("mod", "lib") else (*folders, last))
+        self._uses: dict[bool, dict[str, list[tuple[int, Path_]]]] = {}
+        self._uses_in: dict[tuple[str, bool], dict[Path_, list[tuple[int, Path_]]]] = {}
+
+    def uses_by(self, name: str, *, is_public: bool) -> dict[Path_, list[tuple[int, Path_]]]:
+        """By the module where it stands: the place and the path of each `pub use`, or of any `use`, that gives a name, `*` for the globs."""
+        if is_public not in self._uses:
+            self._uses[is_public] = found = defaultdict[str, list[tuple[int, Path_]]](list)
+            for m in re.finditer(r"\bpub\s+use\s+([^;]*);" if is_public else r"\buse\s+([^;]*);", self.text):
+                for of, by in _use_paths(m[1].replace(WITHIN, ";")):
+                    found[by].append((m.start(), of))
+        if name not in self._uses[is_public]:
+            return {}
+        if (name, is_public) not in self._uses_in:
+            self._uses_in[name, is_public] = by_module = defaultdict[Path_, list[tuple[int, Path_]]](list)
+            for at, of in self._uses[is_public][name]:
+                by_module[self.module_at(at)].append((at, of))
+        return self._uses_in[name, is_public]
 
     @cached_property
     def text(self) -> str:

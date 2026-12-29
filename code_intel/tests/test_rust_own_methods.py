@@ -19,7 +19,7 @@ from code_intel.freshness.revisions import graph_dir
 from code_intel.tests.differential import Repo, build, load, run_replay, stored_db_diff
 from code_intel.tests.graph_fixture import build_graph
 from pipeline.fingerprint import BuildManifest
-from pipeline.languages import rust_heads, rust_own_methods
+from pipeline.languages import rust_crate_source, rust_heads, rust_own_methods
 from pipeline.languages.rust_crate_source import CrateSource, SourceFile, files_of
 
 pytest.importorskip("tree_sitter_rust")
@@ -1099,3 +1099,59 @@ def _as_a_path(path: str, head: str) -> str | None:
             else path
         )
     return path
+
+
+def test_the_uses_of_a_crate_of_many_modules_are_read_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """As in web-sys: one file has a module and a `pub use` for each type. It stands above all these modules, and was read anew for each of them."""
+    names = [f"T{n}" for n in range(40)]
+    (tmp_path / "src/types").mkdir(parents=True)
+    (tmp_path / "src/lib.rs").write_text("mod types;\npub use types::*;\nuse types::t1::Hidden;\n")
+    (tmp_path / "src/types/mod.rs").write_text("".join(f"mod {name.lower()};\npub use {name.lower()}::*;\n" for name in names))
+    for name in names:
+        hidden = "pub struct Hidden;\n" if name == "T1" else ""
+        (tmp_path / f"src/types/{name.lower()}.rs").write_text(
+            f"pub struct {name};\n{hidden}impl {name} {{\n    pub fn first(&self) {{}}\n}}\n"
+        )
+    source, read, uses = CrateSource(files_of(tmp_path), lambda _gate: True), [], rust_crate_source._use_paths
+
+    def counted(tree: str, before: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], str]]:
+        read.append(tree)
+        return uses(tree, before)
+
+    monkeypatch.setattr(rust_crate_source, "_use_paths", counted)
+    assert [len((source.impls((name,), "first") or [()])[0]) for name in names] == [1] * len(names)
+    assert source.impls(("Nowhere",), "first") is None
+    assert len(read) <= 2 * (len(names) + 2), "a `use` is read once as one that is public, and once as any"
+
+
+@pytest.mark.parametrize("first", ["the impl", "the path"])
+def test_a_use_that_is_not_public_gives_nothing_out(tmp_path: Path, first: str) -> None:
+    """`front` has an impl of a type that it names by a `use` of its own: that says whose impl it is, and not that `front::Sock` is a path. A module
+    in the same file gives another `Sock` out."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/lib.rs").write_text("pub mod one;\npub mod two;\npub mod front;\n")
+    for name in ("one", "two"):
+        (tmp_path / f"src/{name}.rs").write_text("pub struct Sock;\n")
+    (tmp_path / "src/front.rs").write_text(
+        "use crate::one::Sock;\nimpl Sock {\n    pub fn close(&self) {}\n}\npub mod out {\n    pub use crate::two::Sock;\n}\n"
+    )
+    source = CrateSource(files_of(tmp_path), lambda _gate: True)
+    asked = {
+        "the impl": lambda: [len((source.impls((name, "Sock"), "close") or [()])[0]) for name in ("one", "two")],
+        "the path": lambda: source.has_a_type(("front", "Sock")),
+    }
+    said = {name: asked[name]() for name in sorted(asked, key=lambda name: name != first)}
+    assert said == {"the impl": [1, 0], "the path": False}
+    assert source.has_a_type(("front", "out", "Sock"))
+
+
+def test_a_use_that_is_not_built_gives_nothing_out(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/lib.rs").write_text(
+        "mod unix;\nmod windows;\n#[cfg(windows)]\npub use windows::Sock;\n#[cfg(windows)]\npub use windows::*;\n#[cfg(unix)]\npub use unix::*;\n"
+    )
+    (tmp_path / "src/unix.rs").write_text("pub struct Sock;\nimpl Sock {\n    pub fn fd(&self) {}\n}\n")
+    (tmp_path / "src/windows.rs").write_text("pub struct Sock;\npub struct Handle;\n")
+    source = CrateSource(files_of(tmp_path), lambda gate: gate == "cfg(unix)")
+    assert [len(each) for each in source.impls(("Sock",), "fd") or ()] == [1]
+    assert source.has_a_type(("Handle",)) is False
