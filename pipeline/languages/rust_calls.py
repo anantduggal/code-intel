@@ -234,12 +234,13 @@ class Ty:
     ``either``: read from what has another type under another `cfg`; ``bare``: named by a path in an expression, `Vec::new()`, which does not say of
     what it is. The links do not ask for these two, `rust_unplaced.MadeOn` does."""
 
-    __slots__ = ("args", "bare", "borrowed", "either", "is_dyn", "item", "kind", "likely", "outside", "path", "traits")
+    __slots__ = ("args", "bare", "borrowed", "either", "is_dyn", "item", "kind", "likely", "outside", "path", "raw", "traits")
 
     def __init__(self, kind: str, item=None, path: tuple = (), args: tuple = (), traits: tuple = (), likely: bool = False) -> None:
         self.kind, self.item, self.path, self.traits, self.likely = kind, item, path, traits, likely
         self.args = tuple(a.as_borrowed(None) if isinstance(a, Ty) else a for a in args)
         self.borrowed: Borrows | None = None
+        self.raw: tuple[str, ...] = ()  # outermost pointer first
         self.bare = self.either = False
         self.is_dyn = False  # a "bound" that is a type by itself, `dyn Trait`
         self.outside: tuple[str, ...] = ()  # of a "bound": the last names of its traits of other crates
@@ -385,11 +386,10 @@ class _TypeParser:
         return self.type(depth + 1)
 
     def _pointer(self, depth: int):
-        """`*const T`, `*mut T`: T."""
+        """Keep each pointer layer until an explicit dereference."""
         self.take()
-        if self.peek() in ("const", "mut"):
-            self.take()
-        return self.type(depth + 1)
+        kind = self.take() if self.peek() in ("const", "mut") else ""
+        return ("pointer", self.type(depth + 1), kind)
 
     def _tuple(self, depth: int):
         """`(A, B)`, `(A,)`, `()`; `(dyn A + Send)` without a comma is the type in the brackets."""
@@ -2605,6 +2605,13 @@ class CallTracer:
         """The type a parsed type (`parse_type`) names in ``scope``: a tuple, a bound, or a path."""
         if ast is None or depth > 6:
             return None
+        if ast[0] == "pointer":
+            inner = self.resolve_ast(ast[1], scope, depth + 1)
+            if inner is None:
+                return None
+            ty = copy(inner)
+            ty.raw = (ast[2], *inner.raw)
+            return ty
         if ast[0] == "tuple":
             return Ty("tuple", args=tuple(self.resolve_ast(a, scope, depth + 1) for a in ast[1]))
         if ast[0] == "bound":
@@ -3084,27 +3091,39 @@ class CallTracer:
         in_its_own_impl = frame.item is not None and name == frame.item.trait
         return name in _PRELUDE_TRAITS or in_its_own_impl or any(use.glob or use.path[-1] == name for use in self._uses_in_force(frame.module, frame.uses))
 
-    def find_method(self, ty: Ty | None, name: str, depth: int = 0, frame: Frame | None = None, *, by_path: bool = False) -> _Found | None:
+    def find_method(self, ty: Ty | None, name: str, depth: int = 0, frame: Frame | None = None, chain: tuple[Ty, ...] = (), *, by_path: bool = False) -> _Found | None:
         """What ``recv.name()`` runs, or `Type::name` where it is ``by_path``. ``frame``: where the call stands, which says what traits are in
         scope."""
         if ty is None or depth > 4:
             return None
+        if ty.raw and not by_path:
+            # A pointer does not lend its pointee. Preserve trait dispatch, which shares
+            # an index with the pointee, and allow explicit receivers earlier in the chain.
+            inner = copy(ty)
+            inner.raw = ()
+            found = self.find_method(inner, name, depth, frame)
+            if found is None:
+                return None
+            methods = [m for m in (found.method, *found.beside)
+                       if m.trait is not None or (not found.by_trait and m.owner_item is not None and m.owner_item.kind == "trait")
+                       or self._takes_wrapper(m, inner, chain)]
+            return found._replace(method=methods[0], beside=tuple(methods[1:])) if methods else None
         if ty.kind == "item" and ty.item is not None:
-            return self._item_method(ty, ty.item, name, depth, frame, by_path=by_path)
+            return self._item_method(ty, ty.item, name, depth, frame, chain, by_path=by_path)
         if ty.kind == "bound":
             found = self._trait_method(ty.traits, name)
             return _Found(found, by_trait=True) if found is not None else self._blanket_method(ty, name, frame)
         if ty.kind == "ext":
             if by_path:  # path_value asks if the type has it itself
-                return self._ext_method(ty, name, depth, frame) or self._blanket_method(ty, name, frame, by_path=True)
-            return self._beside_its_own(ty, name, depth, frame)
+                return self._ext_method(ty, name, depth, frame, chain) or self._blanket_method(ty, name, frame, by_path=True)
+            return self._beside_its_own(ty, name, depth, frame, chain)
         return None
 
-    def _beside_its_own(self, ty: Ty, name: str, depth: int, frame: Frame | None) -> _Found | None:
+    def _beside_its_own(self, ty: Ty, name: str, depth: int, frame: Frame | None, chain: tuple[Ty, ...] = ()) -> _Found | None:
         """A method that the project gives a type of another crate, where Rust comes to it before one that the type has itself. Where that one is
         first the search is at its end, behind a pointer as well. Only possible where nobody here can say what the type has, or which of two types
         of one name it is: that the one has the method itself does not make the other one surer."""
-        found = self._ext_method(ty, name, depth, frame) or self._blanket_method(ty, name, frame)
+        found = self._ext_method(ty, name, depth, frame, chain) or self._blanket_method(ty, name, frame)
         if found is None:
             return None
         impls = [m for m in getattr(self.st, "ext_impls", {}).get(ty.last, {}).get(name, ()) if m.trait is not None]
@@ -3276,11 +3295,11 @@ class CallTracer:
         asked = self._asked(ty)
         return asked.written(trait) if asked is not None else None
 
-    def _ext_method(self, ty: Ty, name: str, depth: int, frame: Frame | None) -> _Found | None:
+    def _ext_method(self, ty: Ty, name: str, depth: int, frame: Frame | None, chain: tuple[Ty, ...] = ()) -> _Found | None:
         """The method of a type outside of the project that the plug-in follows: what stands behind it has it, or a workspace trait's impl for it."""
         if self._points_on(ty, name):
-            return self._on_the_pointer(ty, name, frame) or self._for_the_pointer(ty, name, depth, frame)
-        return self._ext_impl_method(ty, name, frame) or self._pointee_method(ty, name, depth, frame)
+            return self._on_the_pointer(ty, name, frame) or self._for_the_pointer(ty, name, depth, frame, chain)
+        return self._ext_impl_method(ty, name, frame) or self._pointee_method(ty, name, depth, frame, chain)
 
     def _on_the_pointer(self, ty: Ty, name: str, frame: Frame | None) -> _Found | None:
         """A method that takes the pointer itself, `self: Box<Self>`: Rust comes to it before it looks behind the pointer."""
@@ -3294,7 +3313,7 @@ class CallTracer:
                 return _Found(found[0], beside=tuple(found[1:]))
         return None
 
-    def _for_the_pointer(self, ty: Ty, name: str, depth: int, frame: Frame | None) -> _Found | None:
+    def _for_the_pointer(self, ty: Ty, name: str, depth: int, frame: Frame | None, chain: tuple[Ty, ...] = ()) -> _Found | None:
         """What an `impl Mark for Box<Boxed>` gives, which Rust comes to before it looks behind the pointer; else the method behind it. Each
         of them, where nobody here can say whether the impl is for what this pointer holds. One that takes `self: Pin<&mut Self>` is meant where
         the pointer holds such a pointer: `impl Reads for Box<T>` on a `Pin<&mut Box<T>>`, `impl Reads for Pin<P>` on no `Pin<&mut File>`."""
@@ -3308,12 +3327,20 @@ class CallTracer:
             said is not False for _m, said in given) else []
         if any(said for _m, said in given):
             return for_it[0]
-        behind = self._pointee_method(ty, name, depth, frame)
+        behind = self._pointee_method(ty, name, depth, frame, chain)
         return _either(*for_it, behind) if for_it and behind is not None else for_it[0]._replace(likely=True) if for_it else behind
 
-    def _takes_as_self(self, method: Item, of: Ty, value: Ty) -> bool:
+    def _written_self(self, method: Item, of: Ty) -> Ty | None:
         written = next((text for name, text in method.params if name == "self"), None)
-        ty = self.ty_text(written, Scope(method.module, method.generics, of)) if written else None
+        return self.ty_text(written, Scope(method.module, method.generics, of)) if written else None
+
+    def _takes_wrapper(self, method: Item, of: Ty, chain: tuple[Ty, ...]) -> bool:
+        expected = self._written_self(method, of)
+        return expected is not None and expected.item is not None and any(
+            _is_named(expected, value, pointers=True) and _can_be_one(expected, value) for value in chain)
+
+    def _takes_as_self(self, method: Item, of: Ty, value: Ty) -> bool:
+        ty = self._written_self(method, of)
         return ty is not None and _can_be_one(ty, value)
 
     def _ext_impl_method(self, ty: Ty, name: str, frame: Frame | None) -> _Found | None:
@@ -3324,7 +3351,7 @@ class CallTracer:
         own = [o for o in offers if o.method.trait is None]  # of a type that a macro writes: it is not in the graph
         return self._that_runs(own, [o for o in offers if o.method.trait is not None], ty.borrowed) if offers else None
 
-    def _item_method(self, ty: Ty, it, name: str, depth: int, frame: Frame | None, *, by_path: bool = False) -> _Found | None:
+    def _item_method(self, ty: Ty, it, name: str, depth: int, frame: Frame | None, chain: tuple[Ty, ...] = (), *, by_path: bool = False) -> _Found | None:
         """A workspace type's method: a trait's own; else the one that Rust finds on the type; else its `Deref` target's."""
         if it.kind == "trait":
             found = self.trait_member(it, name)
@@ -3337,7 +3364,7 @@ class CallTracer:
         by_a_bound = self._blanket_method(ty, name, frame)
         if by_a_bound is not None and not by_a_bound.likely:
             return by_a_bound
-        behind = self.find_method(self.deref_target(ty), name, depth + 1, frame) if it.deref is not None else None
+        behind = self.find_method(self.deref_target(ty), name, depth + 1, frame, (*chain, ty)) if it.deref is not None else None
         if behind is None and _is_hidden(ty):  # a `use` that nobody sees may have brought the type here: an `impl` for one of its name elsewhere can be its own
             found = self._ext_impl_method(_ext(it.name, *ty.args).as_borrowed(ty.borrowed), name, frame)
             behind = found._replace(likely=True) if found is not None else None
@@ -3440,11 +3467,11 @@ class CallTracer:
                 return found
         return None
 
-    def _pointee_method(self, ty: Ty, name: str, depth: int, frame: Frame | None) -> _Found | None:
+    def _pointee_method(self, ty: Ty, name: str, depth: int, frame: Frame | None, chain: tuple[Ty, ...] = ()) -> _Found | None:
         """`Box<T>`, `Arc<T>`, a guard: T's method, unless it is a std trait's the wrapper implements itself (its own
         `Display`, say)."""
         inner = self.behind(ty, name)
-        found = self.find_method(inner, name, depth + 1, frame)
+        found = self.find_method(inner, name, depth + 1, frame, (*chain, ty))
         if found is not None and ty.last not in _DEREF:
             lent = [m for m in (found.method, *found.beside) if not self._takes_the_value(m)]
             found = found._replace(method=lent[0], beside=tuple(lent[1:])) if lent else None
@@ -3639,6 +3666,10 @@ class CallTracer:
             self.on_an_either = True  # `-x` and `!x` give the `Output` of an impl, which can be another type
         if inner is not None and inner.borrowed and node.children[0].type == "*":
             return inner.as_borrowed(inner.borrowed[1:])
+        if inner is not None and inner.raw and node.children[0].type == "*":
+            pointee = copy(inner)
+            pointee.raw = inner.raw[1:]
+            return pointee
         if (behind := self.behind(inner)) is not None or (inner is not None and inner.kind == "ext" and inner.last in _DEREF):
             return behind
         if inner is not None and inner.kind == "item" and inner.item is not None and inner.item.deref is not None:
@@ -4461,14 +4492,14 @@ def _is_hidden(ty: Ty | None) -> TypeGuard[Ty]:
     return ty is not None and ty.kind == "item" and ty.item is not None and not ty.item.node_id
 
 
-def _is_named(written: Ty | None, ty: Ty | None) -> bool:
+def _is_named(written: Ty | None, ty: Ty | None, pointers: bool = False) -> bool:
     """Whether what an impl writes as an argument is this type, also where other crates have one of the same name: `tokio::sync::Mutex<V>`."""
-    if written is None or ty is None:
+    if written is None or ty is None or (pointers and written.raw != ty.raw):
         return False
     if written.kind == "bound":
         return True
     same = (written.kind, written.path) == (ty.kind, ty.path) and written.item is ty.item
-    return same and all(starmap(_is_named, zip_longest(written.args, ty.args)))
+    return same and all(_is_named(a, b, pointers) for a, b in zip_longest(written.args, ty.args))
 
 
 @overload
