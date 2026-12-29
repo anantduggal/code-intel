@@ -2219,6 +2219,9 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`code-intel pr` and `code-intel prepush` can reuse the report's graph for review.** When the graph matches the commit or open edits
+  under review, the checks can use it without applying the change again. For edits that wait for a build, such as Rust changes, the checks
+  can reuse the graph once the build includes them.
 - **Rust graph updates reuse declarations and calls from unaffected files.** An edit follows the calls that could depend on what changed, including calls whose target was previously missing. The first build takes longer because it saves the declarations and lookups that later edits can reuse.
 - `code-intel build --incremental` reuses NestJS app settings when an edit inside a controller method leaves their inputs unchanged.
 - Owner pull requests start their ten test parts from the timing snapshot in the checkout. The final check verifies every assigned file, including reports kept from earlier attempts.
