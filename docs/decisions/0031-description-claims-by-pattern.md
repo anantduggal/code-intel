@@ -15,13 +15,15 @@ facts rather than against a reading of the diff.
 
 ## Decision
 
-- **Claims are read with patterns, not a model.** Each claim keeps the sentence it came from, and every finding
+- **Graph checks read claims with patterns.** Each claim keeps the sentence it came from, and every finding
   quotes that sentence, so a reader sees why it fired. The same text always gives the same findings. Fenced code,
-  HTML comments (unfilled templates) and quoted replies are skipped. A conventional-commit title (`refactor:`,
-  `docs:`, `test:`) counts as a weaker claim, with lower confidence.
+  HTML comments (unfilled templates) and quoted replies are skipped. Inline quotations stay in the evidence but do not supply automatic claims. A `refactor:` title counts as a weaker claim.
+- **The reader checks the scope of the whole patch.** A title can name a category and a sentence can
+  quote an example. Neither establishes that every edit is to documentation or tests. These two checks
+  require a model to compare the author's words with a changed line outside the stated scope.
 - **Strict on contradictions, lenient on omissions.**
-  - A contradiction needs a graph finding or a syntax-tree change behind it: "no behaviour change" against a
-    broken call; "docs only" against code whose syntax tree changed, docstrings aside.
+  - A contradiction needs evidence such as a broken call for a claim of unchanged behaviour or a code
+    change for a claim limited to documentation. Changes to Python docstrings alone do not count as code.
   - Coverage ("does the text name this change?") counts any word equal to the symbol's name, its class, its file
     stem or its module. Only changes that matter outside the diff are checked: callers outside the diff, public
     reach, or hub fan-in.
@@ -52,6 +54,9 @@ facts rather than against a reading of the diff.
   - an honest one;
   - one that lies ("Refactor: no behaviour change.", or "Docs only." for the added helper);
   - one that omits the change (it names another symbol of the same file).
+
+  The current offline benchmark names the added helper and denies any change to it. The original run below used
+  "Docs only." for that case. The review reader now decides whether the author claims a documentation-only change.
 
   The last 30 merged commits are checked against their own commit messages.
 

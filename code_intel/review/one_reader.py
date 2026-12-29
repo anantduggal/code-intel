@@ -36,7 +36,7 @@ from code_intel.review.backend import CODEX_REVIEW_OFF, MOST_OF_AN_ANSWER, NoRun
 from code_intel.review.certain import certain
 from code_intel.review.checks import Context, is_test_path
 from code_intel.review.children import Children
-from code_intel.review.describe import changed_outside_tests, code_line, parse, test_scope_words
+from code_intel.review.describe import changed_outside_scope, code_line, parse, scope_words
 from code_intel.review.engine import examined
 from code_intel.review.flows import (
     AGAIN,
@@ -188,8 +188,11 @@ class Run:
     complete: bool = False
 
 
+@dataclass(kw_only=True)
 class _Scope(Lead):
     """The author’s words need a different answer from a claim about the graph."""
+
+    docs: bool
 
 
 def _question(ctx: Context | None, text: str, leads: Sequence[Lead], missing: Collection[str]) -> tuple[str, int, int]:
@@ -202,20 +205,22 @@ def _question(ctx: Context | None, text: str, leads: Sequence[Lead], missing: Co
     # read, and there is one answer
     reads = size + int(left_after(size) * (1 - FOR_WRITING))
     away = [path for path in missing if not (is_test_path(path) or is_docs(path))]
-    scope = leads[-1] if leads and isinstance(leads[-1], _Scope) else None
-    graph = leads[:-1] if scope else leads
+    scopes = [lead for lead in leads if isinstance(lead, _Scope)]
+    graph = leads[: len(leads) - len(scopes)]
     questions = LEADS.format(rows=_listed(ctx, graph)) if graph else ""
     answers = LEADS_FORM if graph else ""
-    if scope:
-        if not graph:
-            questions = "\n## LEADS\n"
-        questions += f"{len(leads)}. {scope.what}\n"
+    if scopes and not graph:
+        questions = "\n## LEADS\n"
+    for n, scope in enumerate(scopes, len(graph) + 1):
+        subject = "documentation" if scope.docs else "tests"
+        operation = "code operation outside documentation" if scope.docs else "non-test operation"
+        questions += f"{n}. {scope.what}\n"
         answers += (
             f' For the description lead, include this row in "leads" for either verdict, without a separate issue or found call: '
-            f'{{"n": {len(leads)}, "quote": "<complete sentence verbatim from the description>", '
+            f'{{"n": {n}, "quote": "<complete sentence verbatim from the description>", '
             '"why": "<name every item the author says changed, explain what only covers, then compare with the cited operation>", '
-            '"at": "<file:line for added or file:bLINE for removed>", "code": "<exact changed non-test operation>", '
-            '"holds": <true only if the author limits the entire patch to tests and the cited operation contradicts that limit, otherwise false>}.'
+            f'"at": "<file:line for added or file:bLINE for removed>", "code": "<exact changed {operation}>", '
+            f'"holds": <true only if the author limits the entire patch to {subject} and the cited operation contradicts that limit, otherwise false>}}.'
         )
     asked = text + LOOK.format(
         most=graph_tools.MOST_AT_ONCE,
@@ -504,24 +509,35 @@ def _asked(
         readers = alone.reader_count(repo, report, unfiltered, says, model, after) or None
     asked = alone.questions(repo, report, read.text, says, model, filtered=bool(excluded), tools=tools, readers=readers)
     leads = [_lead(issue) for issue in sure]
-    if ctx is not None and "description-contradiction" not in rules_off and test_scope_words(says):
-        paths = changed_outside_tests(ctx)
-        if paths:
+    if ctx is not None and "description-contradiction" not in rules_off:
+        for docs in (False, True):
+            if not scope_words(says, docs=docs):
+                continue
+            paths = changed_outside_scope(ctx, docs=docs)
+            if not paths:
+                continue
             places = [(p, min(ctx.added_by_file.get(p) or ctx.removed_by_file[p])) for p in paths]
             where = ", ".join(f"{p}:{'' if ctx.added_by_file.get(p) else 'b'}{line}" for p, line in places[:PLACES])
+            subject = "documentation" if docs else "tests"
+            guidance = (
+                "A quoted example, a denial, a purpose or a docs: title alone does not say so. Test code counts as code. "
+                if docs
+                else "Several kinds of tests still count as tests. A reason for changing them is not another edit. "
+                "A purpose, a denial or a test title alone does not say so. "
+            )
             leads.append(
                 _Scope(
-                    "Does the author say this entire patch changes only tests? Read the whole list governed by ‘only’. "
-                    "If it includes anything besides tests, answer false even if the code differs from the description in another way. "
-                    "Several kinds of tests still count as tests. A reason for changing them is not another edit. "
-                    "A purpose, a denial or a test title alone does not say so. Check the changes outside tests at " + where,
+                    f"Does the author say this entire patch changes only {subject}? Read the whole list governed by ‘only’. "
+                    f"If it includes anything besides {subject}, answer false even if the code differs from the description in another way. "
+                    f"{guidance}Check the changes outside {subject} at {where}",
                     places,
+                    docs=docs,
                 )
             )
     return read, sure, leads, asked, links
 
 
-def _scope_answer(second: Flows, rows: object, ctx: Context, lead: Lead, n: int, says: str) -> None:
+def _scope_answer(second: Flows, rows: object, ctx: Context, lead: _Scope, n: int, says: str) -> None:
     """A description question is not a graph assertion. Neither verdict counts without both sources."""
     if not isinstance(rows, list):
         return
@@ -530,7 +546,12 @@ def _scope_answer(second: Flows, rows: object, ctx: Context, lead: Lead, n: int,
         return
     row = answers[0]
     holds, quote, why = row.get("holds"), row.get("quote"), row.get("why")
-    if not isinstance(holds, bool) or quote not in test_scope_words(says) or not isinstance(why, str) or not why.strip():
+    if (
+        not isinstance(holds, bool)
+        or quote not in scope_words(says, docs=lead.docs, title=not holds)
+        or not isinstance(why, str)
+        or not why.strip()
+    ):
         return
     at, code = row.get("at"), row.get("code")
     if not isinstance(at, str) or not isinstance(code, str) or not code_line(code):
@@ -563,6 +584,7 @@ def _scope_answer(second: Flows, rows: object, ctx: Context, lead: Lead, n: int,
         }
     )
     if holds:
+        subject = "documentation" if lead.docs else "tests"
         second.issues = _once(
             second.issues,
             [
@@ -570,7 +592,7 @@ def _scope_answer(second: Flows, rows: object, ctx: Context, lead: Lead, n: int,
                     "minor",
                     path,
                     line,
-                    f"The description says “{quote}” but changes code outside tests. {why}",
+                    f"The description says “{quote}” but changes code outside {subject}. {why}",
                     [Cite("diff", code, path, line, side=side)],
                     "Describe the code change.",
                     side=side,
@@ -612,8 +634,10 @@ def _found(
     second.open = [second.left] if second.left else []
     rows = said.get("leads")
     second.leads = [row | {"by": "program"} for row in _checked(rows, leads[: len(sure)], report.context, sure)]
-    if len(leads) > len(sure) and report.context is not None:
-        _scope_answer(second, rows, report.context, leads[-1], len(leads), says)
+    if report.context is not None:
+        for n, lead in enumerate(leads[len(sure) :], len(sure) + 1):
+            if isinstance(lead, _Scope):
+                _scope_answer(second, rows, report.context, lead, n, says)
     second.looked = len({place[0] for one in done for place in _opened(report, one.calls)}) if report.context is not None else 0
     found = _joined(read, asked.whole, second, sure, report, open_, problems, notes)
     if report.context is not None:

@@ -52,12 +52,15 @@ so a number can always be traced back to the lines behind it.
 
 ## Descriptions that lie or omit (`describe_bench.py`)
 
-The same seeded edits, each reviewed once and then checked against three descriptions: **honest** (names the
-symbol and what changes for its callers; the check should stay quiet), **lie** ("Refactor: no behaviour change.",
-or "Docs only." for the unreachable helper; the check should report a contradiction) and **omit** (describes another
-symbol of the same file; the check should report the edited symbol as unmentioned). Then the last N merged commits
-are checked against their own commit messages, and every finding is listed for audit, since a real description can
-really be wrong.
+Each seeded edit is reviewed once and checked against three descriptions.
+
+- **Honest** names the symbol and explains what changes for callers. The check should stay quiet.
+- **Lie** says "Refactor: no behaviour change." For an unreachable helper it names the added helper in backticks
+  and denies any change to it. The check should report a contradiction.
+- **Omit** describes another symbol in the same file. The check should report the edited symbol as unmentioned.
+
+The benchmark then checks the last N merged commits against their own messages and lists each finding for audit.
+A real description can also be wrong.
 
 ```bash
 taskpolicy -c background python -m eval.review.describe_bench --repo ../click --per-kind 8 --clean 30 \

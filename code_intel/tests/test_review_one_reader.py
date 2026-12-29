@@ -1269,3 +1269,62 @@ def test_tests_only_scope_lists_every_changed_item_before_the_verdict(changed_sh
         assert lead.index('"quote"') < lead.index('"why"') < lead.index('"holds"')
         assert [answer["holds"] for answer in result["leads"]] == [holds]
         assert bool(result["issues"]) == holds
+
+
+def test_documentation_scope(changed_shop, monkeypatch, capsys, tmp_path):  # noqa: F811
+    words = tmp_path / "pr.md"
+    example = 'The other claims, such as "documentation only", are checked as before.'
+    title = "docs: explain carts\u2028and pricing"
+    claim = "Only documentation changed."
+    mixed = "Only documentation and cart logic changed."
+    row = {"n": 1, "at": "shop/cart.py:12", "code": "raise ValueError('empty')", "why": "The patch changes cart logic.", "holds": True}
+
+    def read(text, *answers):
+        words.write_text(text)
+        ask, seen = _model(json.dumps({"issues": [], "leads": answers}))
+        result = _run(changed_shop, monkeypatch, capsys, ask, "--says", str(words), "--source=pr.md")
+        prompt = seen["prompts"][0]
+        assert "entire patch changes only documentation" in prompt and "quoted example" in prompt
+        assert not any(f["rule"] == "description-contradiction" for f in result["examined"]["findings"])
+        return result
+
+    for text in (example, mixed, title):
+        no = read(text, row | {"quote": text, "holds": False})
+        assert not no["issues"] and [lead["holds"] for lead in no["leads"]] == [False]
+    assert not read(title, row | {"quote": title})["issues"]
+    for bad in ({"quote": example}, {"code": "pass"}, {"holds": False, "why": ""}):
+        assert not read(claim, row | {"quote": claim} | bad)["leads"]
+    [issue] = read(title + "\n" + claim, row | {"quote": claim})["issues"]
+    assert claim in issue["what"] and issue["line"] == 12
+    tests = "For tests only."
+    both = read(tests + "\n" + claim, row | {"quote": tests, "holds": False}, row | {"n": 2, "quote": claim})
+    assert [lead["holds"] for lead in both["leads"]] == [False, True]
+    assert claim in both["issues"][0]["what"]
+
+
+def test_documentation_scope_includes_removed_test_code_but_skips_comments(committed_repo, monkeypatch, capsys, tmp_path):
+    path = "test_price.py"
+    before = "def test_price():\n    assert price() == 2\n    assert tax() == 1\n"
+    after = "def test_price():\n    assert price() == 2\n"
+    repo = committed_repo("docs", ("before", {path: before}), ("after", {path: after}))
+    words = tmp_path / "pr.md"
+    words.write_text("Documentation only.")
+    row = {
+        "n": 1,
+        "quote": "Documentation only.",
+        "why": "The entire patch is limited to documentation but it removes an assertion.",
+        "at": "test_price.py:b3",
+        "code": "assert tax() == 1",
+        "holds": True,
+    }
+    ask, seen = _model(json.dumps({"issues": [], "leads": [row]}))
+    result = _run(repo, monkeypatch, capsys, ask, "--says", str(words), "--source=pr.md")
+    assert row["at"] in seen["prompts"][0]
+    assert result["issues"][0]["side"] == "LEFT"
+    repo.write(path, after + "    # price excludes tax\n")
+    repo.git("add", path)
+    repo.git("commit", "-qm", "comment")
+    ask, seen = _model(json.dumps({"issues": [], "leads": [row]}))
+    result = _run(repo, monkeypatch, capsys, ask, "--says", str(words), "--source=pr.md")
+    assert "entire patch changes only documentation" not in seen["prompts"][0]
+    assert not result["issues"]

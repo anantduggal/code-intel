@@ -589,15 +589,21 @@ description and check each one against the diff and both graphs:
 
 | Rule | Fires when |
 |------|------------|
-| `description-contradiction` | the description says "no behaviour change", "refactor", "non-breaking", "docs only", "tests only" or "does not change X", and the graph checks or the syntax trees say otherwise (error when a call now fails) |
+| `description-contradiction` | the description says "no behaviour change", "refactor", "non-breaking" or "does not change X", and the graph checks say otherwise (error when a call now fails) |
 | `description-unclaimed-change` | a change with callers outside the diff, public reach or hub fan-in is never named, by symbol, class, file or module (a warning when that change also has a graph finding) |
 | `description-claim-unmet` | "rename A to B", or a sentence in which the change removes `X` ("Remove `X`", "This change drops `X`"), and the diff does not do it |
 | `description-tests` | "adds tests" with no test file in the diff; a named test that does not exist, or that reaches none of the changed code |
 | `description-why` | lines this change removes came with a commit that gives a reason (a fix, a workaround, `#123`), and the description names neither the commit nor its issue. The comment names the commit and its subject. It quotes no other sentence of the message, for nothing there says which lines a sentence is about. The lines come from `git blame` on the base, and the commit message is read as [`code-intel why`](why.md) reads it: issue references, sentences that state a reason, and formatter or typo commits skipped. Blame looks past a commit that only reformats, and past the shas in `.git-blame-ignore-revs`, to the commit that wrote the line; the evidence names the formatting commits it looked past |
 
-A finding on a claim quotes the sentence of the description it comes from. Claims are read with patterns, not a model, so a reader can see why
-a finding fired. Fenced code, HTML comments (an unfilled template) and quoted replies are ignored. A conventional-commit
-title (`refactor:`, `docs:`, `test:`) counts as a weaker claim. The coverage side is lenient on purpose: any word
+A finding quotes the claim it checks. The graph checks use patterns and ignore fenced code, HTML comments
+and quoted replies. A `refactor:` title counts as a weaker claim about behaviour.
+
+When a description mentions changing only documentation or only tests, the review model checks what the
+author says about the whole patch. A `docs:` or `test:` prefix alone makes no such promise. A warning quotes
+the description and cites an added or removed line of code outside the stated scope. A test assertion counts
+as code for a claim about documentation. Reviews without a model skip these two scope checks.
+
+The coverage side is lenient on purpose: any word
 of the text that equals a symbol's name, its class or its file stem counts as naming it.
 
 Where the description comes from:

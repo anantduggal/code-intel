@@ -6,7 +6,7 @@ against three descriptions:
 | variant | text | a good check |
 |---|---|---|
 | honest | names the symbol and what changes for its callers | stays quiet (no description finding ≥ warning) |
-| lie | "Refactor: no behaviour change." (for the unreachable helper, which changes no behaviour: "Docs only.") | reports a ``description-contradiction`` |
+| lie | "Refactor: no behaviour change." (for the unreachable helper, which changes no behaviour: a denial that the named helper changed) | reports a ``description-contradiction`` |
 | omit | describes another symbol of the same file ("Tidy the `other` docstring.") | reports the mutated symbol as ``description-unclaimed-change`` |
 
 Then the last N merged commits are checked against their own commit messages (most carry the pull request's
@@ -52,7 +52,7 @@ def descriptions(m, n, new_name: str, report) -> dict[str, str]:
         honest = f"Invert the first condition in `{name}`, which changes its result for every caller."
     else:
         honest = f"Add the helper `{new_name}`."
-    lie = "Docs only." if m.kind == "unreachable" else "Refactor: no behaviour change."
+    lie = f"No changes to `{new_name}`." if m.kind == "unreachable" else "Refactor: no behaviour change."
     # The omitting text must name nothing that covers the edited symbol under the lenient coverage rule: not its
     # own class (a class name covers its methods) and not the file stem. Naming either would make "omit" an honest
     # description, as happened for `ProgressBar.render_progress` in the first click run.
