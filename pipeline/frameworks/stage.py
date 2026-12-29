@@ -28,6 +28,7 @@ from pipeline.frameworks.click_parameters import link_click_parameters
 from pipeline.frameworks.context import FileCache, FrameworkCtx, PreviousNotes
 from pipeline.frameworks.test_clients import link_test_clients
 from pipeline.frameworks.wrapped_calls import link_wrapped_calls
+from pipeline.parse_cache import let_go_of_typescript
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,16 @@ def _hand_over(graph: KnowledgeGraph, roots: Sequence[tuple[str, Path]], cache: 
         weakref.finalize(graph, _forget, key)
         _WATCHED.add(key)
     _BUILD_FILES[key] = (_roots_key(roots), cache)
+
+
+def _end_stage(ctx: FrameworkCtx) -> None:
+    # Both indexes point back to their context. A build defers cyclic collection.
+    ctx.__dict__.pop("_ts_index", None)
+    ctx.__dict__.pop("_py_index", None)
+    trees = ctx.file_cache.trees
+    for key in [key for key in trees if key[1] == "typescript"]:
+        del trees[key]
+    let_go_of_typescript()
 
 
 def _take_over(graph: KnowledgeGraph, roots: Sequence[tuple[str, Path]]) -> FileCache | None:
@@ -148,6 +159,7 @@ def detect_framework_endpoints(
     linked += link_wrapped_calls(graph, ctx)  # and those that call it past its decorators
     linked += link_click_parameters(graph, ctx)
     ctx.keep_notes()
+    _end_stage(ctx)
     _LAST_TIMINGS["test_links"] = time.perf_counter() - t0
     _LAST_TIMINGS["endpoints"] = time.perf_counter() - t_start
     logger.info("Framework endpoints: %d routes from %d plug-ins, %d framework call links, in %.3fs", len(hits),
@@ -269,6 +281,7 @@ def framework_alive_roots(
         except Exception as exc:
             logger.warning("framework plug-in %s failed on alive roots: %s", plugin.id, exc, exc_info=True)
         _LAST_TIMINGS[f"alive:{plugin.id}"] = time.perf_counter() - t0
+    _end_stage(ctx)
     _LAST_TIMINGS["alive"] = time.perf_counter() - t_start
     logger.info("Framework alive roots: %d in %.3fs (%s)", len(out), _LAST_TIMINGS["alive"],
                 ", ".join(f"{k.split(':', 1)[1]} {v:.3f}" for k, v in _LAST_TIMINGS.items() if k.startswith("alive:")))

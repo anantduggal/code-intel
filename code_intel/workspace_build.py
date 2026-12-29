@@ -2,9 +2,8 @@
 
 Each repository is built on its own through the single build's stages: languages (TS/JS at its real paths, as
 ``build --repo`` builds it: :mod:`pipeline.ts_real_paths`), entry points, API clients (TS/JS),
-heritage, types, dead code and coupling. Between entry points and API clients each one waits for the others, so an API
-call can link to a route another repository serves. Each graph then moves under its mount and joins the others
-(:class:`pipeline.workspace_graph.WorkspaceGraph`); communities and processes run once, on the merged graph. Dead code
+heritage, types, dead code and coupling. Each graph moves under its mount and joins the others
+(:class:`pipeline.workspace_graph.WorkspaceGraph`); API matching, communities and processes run once, on the merged graph. Dead code
 and coupling run before them here and after them in a single build: neither reads the other's output.
 """
 
@@ -102,10 +101,10 @@ def _build_repositories(
     """Every repository built alone and merged under its mount; also each one's scan (its exclude counts)."""
     scans = workspace_scans(workspace, scan)
     workspace_states(workspace, scans, noted())  # taken now, before anything is parsed
-    builds = [_RepoBuild.start(repo, disabled, scans[repo.name], log) for repo in workspace.repos]
     merged = WorkspaceGraph()
-    for build in builds:
-        merged.add(build.finish())
+    # Consume the route scans in the alive stage before the next repository starts.
+    for repo in workspace.repos:
+        merged.add(_RepoBuild.start(repo, disabled, scans[repo.name], log).finish())
     return merged, scans
 
 

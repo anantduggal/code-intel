@@ -100,6 +100,13 @@ def release_build_trees() -> None:
         _session.typescript.clear()
 
 
+def let_go_of_typescript() -> None:
+    """Drop route trees even in a caller's session. Other grammars still serve heritage and type analysis."""
+    if _session is not None:
+        for key in [key for key in _session.trees if key[1] in _typescript()]:
+            del _session.trees[key]
+
+
 def cached_parse(parser: Parser, source: bytes) -> Tree:
     """``parser.parse(source)``, reusing this session's tree for the same bytes and grammar."""
     session = _session
@@ -134,3 +141,10 @@ def _python() -> Language:
     import tree_sitter_python
 
     return Language(tree_sitter_python.language())
+
+
+@functools.cache
+def _typescript() -> tuple[Language, ...]:
+    import tree_sitter_typescript
+
+    return Language(tree_sitter_typescript.language_tsx()), Language(tree_sitter_typescript.language_typescript())
