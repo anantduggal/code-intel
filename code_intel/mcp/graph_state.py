@@ -25,14 +25,17 @@ import time
 import weakref
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, ContentBlock, TextContent
+from pydantic import ValidationError
 
 from code_intel.db import GraphStore
-from code_intel.freshness.ask import is_read_over, up_to_date
+from code_intel.freshness.ask import can_be_mended, is_read_over, up_to_date
 from code_intel.freshness.revisions import CURRENT_FILE, DATABASE, RevisionStore, resolve_graph, state_dir_of, state_of
 from code_intel.freshness.seen import Seen
 from code_intel.mcp.serving import ServingGraph
@@ -109,6 +112,10 @@ class GraphFollower:
         if self._not_loaded is not None:
             raise RuntimeError(f"The graph of the code as it is now cannot be loaded: {self._not_loaded}") from self._not_loaded
         return state
+
+    def can_be_mended(self, error: Exception, began: datetime) -> bool:
+        """:func:`~code_intel.freshness.ask.can_be_mended` of the graph that a question is answered from."""
+        return can_be_mended(error, self.db, self._repo, resolve_graph(self.db), began)
 
     def start_with(self, state: GraphState) -> None:
         """Serve ``state`` until there is a graph that can be read, also one that was published while ``state`` was made. After a
@@ -202,7 +209,16 @@ class FollowingFastMCP(FastMCP):
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Answer:  # type: ignore[override]
         """What the tool answers, and after it what the graph lacks of the code as it is now."""
-        answer = cast("Answer", await (await self._asked()).call_tool(name, arguments))
+        began = datetime.now(UTC)
+        try:
+            answer = cast("Answer", await (await self._asked()).call_tool(name, arguments))
+        except Exception as failed:
+            error = failed.__cause__ if isinstance(failed, ToolError) else failed
+            if not isinstance(error, Exception) or isinstance(error, ValidationError):  # no such tool, or not its arguments
+                raise
+            if not await asyncio.to_thread(self.graph_follower.can_be_mended, error, began):
+                raise
+            answer = cast("Answer", await (await self._asked()).call_tool(name, arguments))
         notes: list[ContentBlock] = [TextContent(type="text", text=text) for text in self.graph_follower.missing]
         if not notes or isinstance(answer, dict):
             return answer

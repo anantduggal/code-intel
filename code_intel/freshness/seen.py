@@ -59,6 +59,7 @@ _OF_PEOPLE = (
     "GIT_TRACE",
 )
 
+_OWN = "same "  # how `_identity` begins
 _LONG_AGO = 1_000_000_000  # in 2001: FAT knows no time before 1980
 
 #: A place on the disk: its stamp, None where nothing is, with its content where the stamp does not tell it (a young one, and a folder's
@@ -130,6 +131,17 @@ def as_noted(graph: Path, repo: str | Path | None = None, *, names_alone: bool =
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     return None
+
+
+def is_untouched(graph: Path) -> bool:
+    """Whether nobody has written in the graph's own files since it was noted as up to date, by whomever: then it is whole, and none of them is
+    read. The note in a copy of the graph is of the files in the first one."""
+    here = f"{graph.absolute()}{os.sep}"
+    try:
+        own = {path: found for path, found in _note(graph)["files"].items() if isinstance(found, str) and found.startswith(_OWN)}
+        return bool(own) and all(path.startswith(here) and _as_noted(path, found) for path, found in own.items())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
 
 
 def what_is_left(graph: Path, repo: str | Path | None = None) -> dict[str, str] | None:
@@ -265,7 +277,8 @@ class Look:
             differs = directory() if self._is_alone() else {}
             if not all(_as_noted(path, found) for path, found in disk.items()):  # after all that was asked for the note
                 return
-            made = {str(file): _identity(str(file)) for file in graph.iterdir() if not file.name.startswith(NOTE) and file.is_file()}
+            own = (file for top in graph.iterdir() if not top.name.startswith(NOTE) for file in (top, *top.rglob("*")))
+            made = {str(file): _identity(str(file)) for file in own if file.is_file()}
             with tempfile.NamedTemporaryFile("w", dir=graph, prefix=NOTE, delete=False) as f:
                 note = {
                     "of": _of(graph),
@@ -373,7 +386,7 @@ def _names(entries: Iterable[os.DirEntry[str]]) -> str:
 def _identity(path: str) -> str:
     """Of a file that never changes while it is there: the graph's own."""
     there = os.stat(path)
-    return f"same {there.st_dev} {there.st_ino} {there.st_size}"
+    return f"{_OWN}{there.st_dev} {there.st_ino} {there.st_size} {there.st_mtime_ns}"
 
 
 def _kind(path: str) -> str:
@@ -414,7 +427,7 @@ def _parts(found: list[int] | tuple[list[int], str] | None) -> tuple[Any, str | 
 
 def _as_noted(path: str, found: Found) -> bool:
     if isinstance(found, str):
-        return (_identity(path) if found.startswith("same ") else _kind(path)) == found
+        return (_identity(path) if found.startswith(_OWN) else _kind(path)) == found
     stamp, content = _parts(found)
     return _stamp(path) == stamp and (content is None or _content(path) == content)
 

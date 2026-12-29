@@ -370,6 +370,13 @@ def as_it_was(folder: Path, *names: str) -> list[Path]:
     return revisions
 
 
+def as_before_the_sums(graph: Path) -> None:
+    """The stored graph as a build made it that kept no sums of its files."""
+    (graph / "sums.json").unlink(missing_ok=True)
+    manifest = json.loads((graph / "manifest.json").read_text())
+    (graph / "manifest.json").write_text(json.dumps({name: value for name, value in manifest.items() if name != "keeps_sums"}))
+
+
 def build(repo: Path, db: Path, *, incremental: bool) -> str:
     """Run `code-intel build` in-process; return its output (raises on failure)."""
     from code_intel.cli import cli

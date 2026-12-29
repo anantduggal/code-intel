@@ -15,13 +15,15 @@ if __name__ == "__main__":  # before the imports: the table of commands loads th
 
 import contextlib
 import dataclasses
+import errno
 import importlib.util
 import json
 import logging
 import os
+import sqlite3
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -41,7 +43,7 @@ from code_intel.for_others import for_others
 from code_intel.freshness import copies
 from code_intel.freshness.ask import OVERTAKEN, leaving_a_note, up_to_date
 from code_intel.freshness.current import inputs_digest, matching_revision, mounts
-from code_intel.freshness.made_here import MadeHere, digests_of
+from code_intel.freshness.made_here import MadeHere, hand_on_what_costs, keep_sums
 from code_intel.freshness.options import BuildOptions
 from code_intel.freshness.refresh import refresh
 from code_intel.freshness.revisions import (
@@ -50,7 +52,6 @@ from code_intel.freshness.revisions import (
     LinkedState,
     Revision,
     RevisionStore,
-    clone_or_copy,
     graph_dir,
     resolve_graph,
     state_of,
@@ -94,6 +95,10 @@ from search.local_embed import load_local_embedder, turned_off
 from search.text_repr import generate_text_representations
 
 DEFAULT_DB_PATH = ".code-intel/graph.db"
+
+
+#: The system's numbers for a disk, or a user's share of it, that is full.
+_NO_ROOM = frozenset({errno.ENOSPC, errno.EDQUOT})
 
 
 def _fail(message: str, next_step: str = "", code: int = 1) -> NoReturn:
@@ -294,7 +299,7 @@ def build(
     store = RevisionStore(state_of(db), ours=Path(db).name != DATABASE)
     started = time.perf_counter()
     # With --json, stdout carries only the summary: every progress line the build prints goes to stderr.
-    with contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext():
+    with contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext(), _saying_why(store, db):
         # Before the graph reads them, and only by a person's own command: not in CI, not by a question, nor by a command that builds at its end.
         if not for_a_question and os.environ.get("CI", "").lower() in ("", "0", "false") and click.get_current_context().parent is not None:
             _renew_what_setup_wrote(repo_path, exclude, exclude_file, config)
@@ -311,6 +316,49 @@ def build(
                                             in_place_of, files)
     if as_json:
         click.echo(_build_json(mode, revision, time.perf_counter() - started, db, store.state_dir))
+
+
+def _cure_of(exc: OSError | sqlite3.Error, state_dir: Path) -> str | None:
+    """What to do about a build that has no room, a disk that may only be read, or not the right to a file. None for any other error."""
+    if isinstance(exc, sqlite3.Error):
+        code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+        no_room, read_only = code == sqlite3.SQLITE_FULL, code == sqlite3.SQLITE_READONLY
+    else:
+        no_room = exc.errno in _NO_ROOM or (exc.errno is None and type(exc) is OSError)  # numpy gives no number for a file that it wrote in part
+        read_only = exc.errno == errno.EROFS
+    if no_room:
+        return f"make room on the disk of {state_dir}"
+    if read_only:
+        named = getattr(exc, "filename", None)
+        place = f"the disk of {os.fsdecode(named)}" if named else state_dir
+        return f"give the graph another place with `--db`, or make {place} writable"
+    if isinstance(exc, PermissionError) and exc.filename:  # which the error names
+        name = os.fsdecode(exc.filename)
+        named = Path(name).absolute()
+        try:
+            named.lstat()
+        except FileNotFoundError:
+            # A program is named without a folder ("git"). Of what a build makes, only the state folder and those above it can be.
+            if os.path.dirname(name) or state_dir.absolute().is_relative_to(named):
+                return f"give this user the right to write in {named.parent}"
+        except OSError:  # it lies behind a folder that this user may not go through
+            closed = next((folder for folder in reversed(named.parents) if not os.access(folder, os.X_OK)), None)
+            if closed is not None:
+                also = " and write in it" if closed.is_relative_to(state_dir.absolute()) else ""
+                return f"give this user the right to open {closed}{also}"
+        return "give this user the right to it"
+    return None
+
+
+@contextlib.contextmanager
+def _saying_why(store: RevisionStore, db: str) -> Iterator[None]:
+    """One sentence, and what to do, in place of a traceback."""
+    try:
+        yield
+    except (OSError, sqlite3.Error) as exc:
+        if (cure := _cure_of(exc, store.state_dir)) is None:
+            raise
+        _fail(f"the graph was not built: {exc}.", f"{cure}, then run `{how_to_build(db)}`")
 
 
 def _renew_what_setup_wrote(repo_path: Path, exclude: tuple[str, ...], exclude_file: Path | None, config: Path | None) -> None:
@@ -370,19 +418,20 @@ def _publish_build(
                 sys.exit(OVERTAKEN)
             queryable = BuildManifest.load(before) if before else None
             # A graph can have come with a branch, and `code-intel pr` would say what that branch wants. Or somebody made it who may not write in
-            # the git folder, as a program in a sandbox: then the last one that is noted lies beside it. Else nothing of it is taken.
+            # the git folder, as a program in a sandbox: then the last one that is noted lies beside it. Else nothing of it is taken. Nor is
+            # anything of one that is damaged.
             made_here, start = MadeHere(repo_path), before
             of_our_own = made_here.files_of(before) if before is not None else []
-            if of_our_own is None and made_here.can_note():
+            if of_our_own is None and before is not None and (made_here.can_note() or not made_here.is_whole(before)):
                 start = made_here.newest_of(store.reuse_order())
                 of_our_own = made_here.files_of(start) if start is not None else []
                 if verbose:
-                    click.echo("  The stored graph was not made here")
+                    click.echo("  The stored graph was not made here, or is damaged")
             # An incremental build patches a private copy of the current database (GraphStore.update).
             staging = store.stage(seed_from=start, seed_db=incremental, only=of_our_own)
             try:
                 if before is not None and start is not before:  # it is not of our own, and these say nothing of the code
-                    _hand_on_what_costs(before, staging)
+                    hand_on_what_costs(before, staging)
                 texts_before = _written_at(staging / TEXTS_FILE)
                 went_incremental, history, settings = _build_into(
                     repo, str(staging / DATABASE), verbose, enrich, full_enrichment, incremental, frontend,
@@ -390,10 +439,11 @@ def _publish_build(
                     files if before == looked_at else None,  # else another build was waited for
                 )
                 sha = history.head if history else manifest.be_commit_sha if (manifest := BuildManifest.load(staging)) else ""
-                options.save(staging)
+                options.save(staging, repo_path)
                 if _written_at(staging / TEXTS_FILE) != texts_before:
                     _send_texts(repo_path, staging, verbose)
-                written = digests_of(staging) if of_our_own is not None else {}
+                sums = keep_sums(staging)
+                written = sums if of_our_own is not None else {}
                 revision = store.publish(staging, sha)
                 made_here.note_build(revision.rev, written)
                 copies.remember(repo_path, settings, revision, written)
@@ -410,17 +460,6 @@ def _publish_build(
         _fail(f"{exc}.", "remove the link, or name the folder to use with --db")
     click.echo(f"Published revision {revision.rev}")
     return ("incremental" if went_incremental else "full"), revision
-
-
-def _hand_on_what_costs(graph: Path, staging: Path) -> None:
-    """The vectors and the answers of services that a build kept, by the names that it gives them: a service is paid for each again. A search
-    can rank otherwise by them; no link of the code comes from them."""
-    from code_intel.intent.models import ENRICHMENT_STATE_FILE  # both only where they are needed: a question waits for each import
-    from search.local_embed import CACHE_FILE
-
-    for name in (*embeddings.CACHE_FILES, CACHE_FILE, ENRICHMENT_STATE_FILE):
-        if (graph / name).is_file() and not (graph / name).is_symlink() and not (staging / name).exists():
-            clone_or_copy(graph / name, staging / name)
 
 
 def _is_another(graph: Path | None, in_place_of: str | None) -> bool:

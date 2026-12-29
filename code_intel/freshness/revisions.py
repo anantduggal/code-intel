@@ -56,6 +56,7 @@ STAGING_PREFIX = ".staging-"
 STATE_DIR = ".code-intel"
 DATABASE = "graph.db"  # in every revision, whatever name ``--db`` gives
 OLD_HUBS = "hot_graph.json"
+SUMS = "sums.json"  # in every revision, of its other files (:func:`code_intel.freshness.made_here.keep_sums`)
 DEFAULT_KEEP = 3
 
 _REVISION_NAME = re.compile(r"[0-9]{8}T[0-9]{12}Z-[^/\\]{1,12}")  # as ``publish`` gives it
@@ -332,7 +333,11 @@ class RevisionStore:
         now = datetime.now(UTC)
         target = self.graphs / f"{now:%Y%m%dT%H%M%S%fZ}-{(sha or 'nogit')[:12]}"
         os.replace(staging, target)
-        return self._point_current(target, sha, now)
+        try:
+            return self._point_current(target, sha, now)
+        except OSError:  # nobody knows of it
+            self.discard(target)
+            raise
 
     def republish(self, revision: Path, sha: str) -> Revision:
         """Point CURRENT at a kept revision again: a switch back to a commit that was built before. It keeps its name,

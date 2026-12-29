@@ -96,11 +96,15 @@ class BuildManifest:
     # The GRAPH_FORMAT the graph was built in: the current one for a new manifest, None for one saved before formats
     # were recorded. An incremental build re-does only the changed files, so a graph of another format is rebuilt.
     graph_format: int | None = field(default_factory=lambda: pipeline.GRAPH_FORMAT)
+    # Whether the build kept the sums of its files beside them (:func:`code_intel.freshness.made_here.keep_sums`), as each does that saves a
+    # manifest now: where they are gone the graph is damaged. False for one from before.
+    keeps_sums: bool = False
 
     def save(self, output_dir: Path) -> Path:
         """Write manifest to ``output_dir/manifest.json``. Returns the path."""
         path = output_dir / "manifest.json"
-        path.write_text(json.dumps({**asdict(replace(self, looked_for=RepoReads())), "looked_for": self.looked_for.to_json()}))
+        data = asdict(replace(self, looked_for=RepoReads(), keeps_sums=True))
+        path.write_text(json.dumps({**data, "looked_for": self.looked_for.to_json()}))
         (output_dir / _SOURCES).write_text(sources_digest(self.read_files) if self.read_files is not None else "")
         return path
 
@@ -142,8 +146,8 @@ class BuildManifest:
         thousands of files, need not be read for a no."""
         try:
             return (output_dir / _SOURCES).read_text() == sources
-        except OSError:
-            return True  # from before builds noted it
+        except (OSError, ValueError):
+            return True  # from before builds noted it, or damaged: its manifest says it
 
     def changed_since_build(self, graph_path: str, path: Path | None = None) -> bool | None:
         """Whether a source file was edited or deleted after this build read it; None when the build did not record it.
