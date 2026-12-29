@@ -32,23 +32,22 @@ FILES = {
 
 
 @pytest.fixture
-def change(git_repo):
-    repo = git_repo("shop")
-    for path, text in FILES.items():
-        repo.write(path, text)
-    repo.commit("a shop")
+def changed_shop(committed_repo):
     new = CART.replace("        return None\n", "        raise ValueError('empty')\n").replace(
         "        self.paid = True\n", "        self.items = []\n"
     )
-    repo.write("shop/cart.py", new)
-    repo.commit("an empty cart has no total")
-    return repo, review(repo.path, "HEAD~1..HEAD")
+    return committed_repo("shop", ("a shop", FILES), ("an empty cart has no total", {"shop/cart.py": new}))
 
 
 @pytest.fixture
-def unfit(change):
+def change(changed_shop):
+    return changed_shop, review(changed_shop.path, "HEAD~1..HEAD")
+
+
+@pytest.fixture
+def unfit(changed_shop):
     """The same, and ``total`` asks for one thing more, which ``pay`` does not give: the program is certain of that."""
-    repo, _ = change
+    repo = changed_shop
     repo.write("tests/test_cart.py", FILES["tests/test_cart.py"].replace("total([1])", "total([1], 1)"))
     repo.write("shop/cart.py", (repo.path / "shop/cart.py").read_text().replace("def total(items)", "def total(items, day)"))
     repo.git("commit", "-q", "-a", "--amend", "--no-edit")
@@ -102,8 +101,8 @@ def _leads_of(prompt: str) -> list[str]:
     ]
 
 
-def test_what_breaks_comes_back_as_an_issue_with_its_chain_and_its_proof(change, monkeypatch, tmp_path, capsys):
-    repo, _report = change
+def test_what_breaks_comes_back_as_an_issue_with_its_chain_and_its_proof(changed_shop, monkeypatch, tmp_path, capsys):
+    repo = changed_shop
     ask, seen = _model(
         json.dumps({"walk": [], "issues": [ISSUE]}), [("context", {"symbol": ["pay", "Cart.paid"]}), ("search", {"pattern": "please pay"})]
     )
@@ -165,8 +164,8 @@ def _run(repo, monkeypatch, capsys, ask, *more: str) -> dict:
     return json.loads(capsys.readouterr().out.splitlines()[-1])
 
 
-def test_nothing_that_breaks_is_an_empty_list_and_an_answer_without_one_is_an_error(change, monkeypatch, capsys):
-    repo, _report = change
+def test_nothing_that_breaks_is_an_empty_list_and_an_answer_without_one_is_an_error(changed_shop, monkeypatch, capsys):
+    repo = changed_shop
     said = _run(repo, monkeypatch, capsys, _model(EMPTY)[0])
     assert said["issues"] == [] and len(said["uses"]) == 1
     cut = (
@@ -188,9 +187,9 @@ def test_nothing_that_breaks_is_an_empty_list_and_an_answer_without_one_is_an_er
     [(" }", False), (', {"path": "shop/cart.py", "line": 11, "what": "An em', True)],
     ids=["the list is open before the last brace", "cut in a sentence"],
 )
-def test_what_is_finished_of_a_broken_answer_stands(change, monkeypatch, capsys, end, is_cut):
+def test_what_is_finished_of_a_broken_answer_stands(changed_shop, monkeypatch, capsys, end, is_cut):
     """With one finished issue; where something is lost behind it, the review is not complete and says so."""
-    repo, _report = change
+    repo = changed_shop
     said = _run(repo, monkeypatch, capsys, lambda *_args, **_how: f'{{"issues": [{json.dumps(ISSUE)}{end}')
     assert [issue["what"] for issue in said["issues"]] == [ISSUE["what"]]
     assert said["problems"] == ([f"not read to the end: {flows.CUT}"] if is_cut else []) and (said["problems"] == said["open"])
@@ -201,9 +200,9 @@ def test_what_is_finished_of_a_broken_answer_stands(change, monkeypatch, capsys,
     [(["--seconds", "-1"], 1, "its -1 seconds were"), ([], 0, "what it may read was")],
     ids=["the time", "the room"],
 )
-def test_why_a_question_had_no_answer_is_said_as_it_was(change, monkeypatch, capsys, more, room, gone):
+def test_why_a_question_had_no_answer_is_said_as_it_was(changed_shop, monkeypatch, capsys, more, room, gone):
     """Of a run of 63 seconds the review said that its 720 seconds were over: it was the room."""
-    repo, _report = change
+    repo = changed_shop
     monkeypatch.setattr(one_reader, "left_after", lambda size: room * flows.left_after(size))
     said = _run(repo, monkeypatch, capsys, _model(EMPTY, [("callers", {"symbol": "total"})])[0], *more)
     assert said["left"] == f"{gone} used up, with 1 question still open" and said["left"] in said["open"]
@@ -216,9 +215,9 @@ def test_of_many_things_that_nobody_checked_ten_are_named_and_the_others_counted
     assert notes[-1] == "noticed by the graph, not checked: 2 more (--format json: stats.with_graph.leads)"
 
 
-def test_every_issue_says_the_function_that_its_line_stands_in(change, monkeypatch, capsys):
+def test_every_issue_says_the_function_that_its_line_stands_in(changed_shop, monkeypatch, capsys):
     """The reader did not name it: the graph knows it."""
-    repo, _report = change
+    repo = changed_shop
     nameless = ISSUE | {"symbol": "", "path": "shop/pay.py", "line": 6}
     ask = _model(json.dumps({"issues": [nameless, nameless | {"line": 1, "what": "Nothing is around it."}, ALONE | {"symbol": ""}]}))[0]
     said = _run(repo, monkeypatch, capsys, ask)
@@ -352,8 +351,8 @@ def test_a_number_alone_is_of_the_new_file_where_that_one_has_the_line(git_repo,
     }
 
 
-def test_a_folder_below_the_top_is_the_whole_repository(change, monkeypatch, capsys):
-    repo, _report = change
+def test_a_folder_below_the_top_is_the_whole_repository(changed_shop, monkeypatch, capsys):
+    repo = changed_shop
     monkeypatch.setattr(one_reader, "_without_a_shell", _model(json.dumps({"issues": [ISSUE]}))[0])
     flows.main(["--repo", str(repo.path / "shop"), *HOW], one_reader.review, one_reader.questions)
     [issue] = json.loads(capsys.readouterr().out)["issues"]
@@ -371,9 +370,9 @@ def test_a_change_of_which_no_file_can_be_read_asks_nobody(git_repo, monkeypatch
     assert said["uses"] == said["issues"] == said["problems"] == [] and "client.py" in said["notes"][0] and said["steps"] == 0, said
 
 
-def test_no_point_is_lost_for_the_form_that_it_is_written_in(change, monkeypatch, capsys):
+def test_no_point_is_lost_for_the_form_that_it_is_written_in(changed_shop, monkeypatch, capsys):
     """One with a list for its sentence was in no list and in no note, and `--fail-on` ended with 0. Whatever stands there is shown as text."""
-    repo, _report = change
+    repo = changed_shop
     odd = (
         '{"path": "a.py", "line": 1e999, "what": "far away"}, {"path": "a.py", "line": 3.0, "what": ["in", {"two": "parts"}]}, '
         '{"path": "a.py", "line": 5, "what": 5, "fix": ["one", 2]}, {"path": "a.py", "line": 7}, {"severity": "high", "fix": "Return 0."}, {}'
@@ -429,8 +428,8 @@ def test_whatever_stands_in_a_row_it_is_told_and_costs_no_other(change, key):
         json.dumps([issue.to_dict() for issue in found])
 
 
-def test_the_ordinary_harm_comes_first_and_a_worse_one_behind_it(change, monkeypatch, capsys):
-    repo, _report = change
+def test_the_ordinary_harm_comes_first_and_a_worse_one_behind_it(changed_shop, monkeypatch, capsys):
+    repo = changed_shop
     said = [
         ISSUE | {"worst": "A paid cart is paid again."},
         ISSUE | {"line": 6, "worst": ""},
@@ -444,8 +443,8 @@ def test_the_ordinary_harm_comes_first_and_a_worse_one_behind_it(change, monkeyp
     ]
 
 
-def test_what_was_wrong_before_stands_where_its_severity_puts_it(change, monkeypatch, capsys):
-    repo, _report = change
+def test_what_was_wrong_before_stands_where_its_severity_puts_it(changed_shop, monkeypatch, capsys):
+    repo = changed_shop
     rows = [
         ISSUE | {"what": "Was so before.", "new": False},
         ALONE | {"line": 11, "what": "Raised before.", "new": False},  # the change writes line 12, and not 11
@@ -461,8 +460,8 @@ def test_what_was_wrong_before_stands_where_its_severity_puts_it(change, monkeyp
     ]
 
 
-def test_what_had_no_answer_in_time_is_said(change, monkeypatch, capsys):
-    repo, _report = change
+def test_what_had_no_answer_in_time_is_said(changed_shop, monkeypatch, capsys):
+    repo = changed_shop
     monkeypatch.setattr(one_reader, "_without_a_shell", _model(EMPTY, [("callers", {"symbol": "total"})] * 2)[0])
     how = ["--repo", str(repo.path), "--base", "HEAD~1", "--head", "HEAD", "--model", "m", "--stays"]
     flows.main([*how, "--seconds", "-1"], one_reader.review, one_reader.questions)
@@ -470,8 +469,8 @@ def test_what_had_no_answer_in_time_is_said(change, monkeypatch, capsys):
     assert said["left"] == "its -1 seconds were used up, with 2 questions still open" and said["calls"] == 2 and said["graph_seconds"] >= 0
 
 
-def test_nobody_is_asked_where_the_graph_lacks_a_changed_file(change, monkeypatch, capsys):
-    repo, _report = change
+def test_nobody_is_asked_where_the_graph_lacks_a_changed_file(changed_shop, monkeypatch, capsys):
+    repo = changed_shop
     repo.write("shop/pay.py", "def pay(:\n")
     repo.commit("a slip")
     monkeypatch.setattr(one_reader, "_without_a_shell", lambda *a, **k: pytest.fail("asked"))
@@ -500,8 +499,8 @@ def test_search_stays_in_the_project_and_says_what_git_cannot_read(change):
     )
 
 
-def test_open_edits_are_read_as_they_were_when_it_began(change, monkeypatch, capsys):
-    repo, _report = change
+def test_open_edits_are_read_as_they_were_when_it_began(changed_shop, monkeypatch, capsys):
+    repo = changed_shop
     repo.write("shop/pay.py", FILES["shop/pay.py"].replace("'nothing to pay'", "'first edit'"))
 
     def ask(prompt, model, **how):
@@ -524,8 +523,8 @@ def test_open_edits_are_read_as_they_were_when_it_began(change, monkeypatch, cap
     assert issue["evidence"][0]["text"] == "return 'first edit'"
 
 
-def test_open_edits_are_read_as_they_were_also_when_the_graph_cannot_be_built(change, monkeypatch, capsys):
-    repo, _report = change
+def test_open_edits_are_read_as_they_were_also_when_the_graph_cannot_be_built(changed_shop, monkeypatch, capsys):
+    repo = changed_shop
     repo.write("shop/pay.py", FILES["shop/pay.py"].replace("'nothing to pay'", "'first edit'"))
     failed = threading.Event()
 
@@ -549,9 +548,9 @@ def test_open_edits_are_read_as_they_were_also_when_the_graph_cannot_be_built(ch
     assert [issue["evidence"][0]["text"] for issue in said["issues"]] == ["return 'first edit'"] and "no room" in said["open"][0]
 
 
-def test_the_collector_does_not_walk_both_graphs_again_while_they_are_asked(change):
+def test_the_collector_does_not_walk_both_graphs_again_while_they_are_asked(changed_shop):
     """All that it would find is still in use, and an answer waited for it."""
-    repo, _report = change
+    repo = changed_shop
     before = gc.get_threshold()
     try:
         gc.set_threshold(700, 10, 10)
@@ -603,9 +602,9 @@ runpy.run_module("code_intel.review.one_reader", run_name="__main__", alter_sys=
 """
 
 
-def test_the_program_of_a_review_keeps_both_graphs_out_of_the_collectors_way(change, tmp_path: Path) -> None:
+def test_the_program_of_a_review_keeps_both_graphs_out_of_the_collectors_way(changed_shop, tmp_path: Path) -> None:
     """It ends with them, so none of it can go before: neither while they are loaded and their indexes laid, nor later."""
-    repo, _report = change
+    repo = changed_shop
     asked = [
         "--repo",
         str(repo.path),
@@ -626,8 +625,8 @@ def test_the_program_of_a_review_keeps_both_graphs_out_of_the_collectors_way(cha
     assert "MEANWHILE: []" in done.stdout and "LATER: False" in done.stdout, done.stdout
 
 
-def test_a_review_by_a_model_loads_its_graphs_as_its_program_says(change, monkeypatch: pytest.MonkeyPatch) -> None:
-    repo, _report = change
+def test_a_review_by_a_model_loads_its_graphs_as_its_program_says(changed_shop, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = changed_shop
     said: list[object] = []
 
     def run(*_: object, loading: object, **_more: object) -> NoReturn:
@@ -668,10 +667,10 @@ print(sum(ref() is not None for ref in left[:8]))  # of the first four: the last
 """
 
 
-def test_a_process_that_reviews_again_and_again_lets_the_graphs_go(change, tmp_path: Path) -> None:
+def test_a_process_that_reviews_again_and_again_lets_the_graphs_go(changed_shop, tmp_path: Path) -> None:
     """A server does. An index and what finds names in it hold each other, so only the collector frees them, and nobody calls it here: it has to
     come by itself, as it does when it sees what has grown old."""
-    repo, _report = change
+    repo = changed_shop
     done = subprocess.run(
         [sys.executable, "-P", "-c", _ONE_AFTER_THE_OTHER, repo.path, tmp_path], capture_output=True, text=True, check=True
     )

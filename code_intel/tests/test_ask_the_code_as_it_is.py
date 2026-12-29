@@ -34,7 +34,8 @@ from code_intel.freshness.revisions import DEFAULT_KEEP, RevisionStore, graph_di
 from code_intel.freshness.seen import NOTE
 from code_intel.mcp.graph_state import FollowingFastMCP, GraphState
 from code_intel.mcp.stdio_server import cli as stdio
-from code_intel.tests.differential import Repo, as_it_was, build, load, load_search, stored_db_diff
+from code_intel.tests.conftest import GitRepo as Repo
+from code_intel.tests.differential import as_it_was, build, load, load_search, stored_db_diff
 from pipeline.checker import native_program
 from pipeline.fingerprint import resolve_repo_root
 from pipeline.languages import load_plugins
@@ -61,15 +62,11 @@ NOT_QUICK = {
 
 
 @pytest.fixture
-def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Repo:
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, committed_repo) -> Repo:
     for key in ("GCP_CREDENTIALS_JSON", "GOOGLE_CREDENTIALS_JSON"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    repo = Repo(tmp_path / "repo")
-    for path, text in SHOP.items():
-        repo.write(path, text)
-    repo.write(".gitignore", ".code-intel/\n")
-    repo.commit("shop")
+    repo = committed_repo("repo", ("shop", {**SHOP, ".gitignore": ".code-intel/\n"}))
     monkeypatch.chdir(repo.path)
     return repo
 

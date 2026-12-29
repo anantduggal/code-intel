@@ -6,15 +6,10 @@ import json
 import re
 import shlex
 
-import pytest
-
 from code_intel.tests import test_review_checks as base
 from code_intel.tests.test_review_checks import _change
 
-
-@pytest.fixture
-def shop(git_repo):
-    return base.shop.__wrapped__(git_repo)  # type: ignore[attr-defined]  # pytest keeps the plain function there
+shop = base.shop
 
 
 def test_review_pack_install_is_idempotent_and_safe(tmp_path):

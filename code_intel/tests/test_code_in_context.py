@@ -42,18 +42,12 @@ LONG = "def long(n):\n" + "".join(f"    n += {i}\n" for i in range(1000)) + "   
 LOGO = "LOGO = 'data:image/png;base64," + "iVBOR" * 40_000 + "'\n\n\ndef logo():\n    return LOGO\n"
 
 
+SHOP = {"shop/price.py": PRICE, "shop/long.py": LONG, "shop/logo.py": LOGO, "shop/__init__.py": ""}
+
+
 @pytest.fixture
 def shop(tmp_path: Path) -> Path:
-    build_graph(
-        tmp_path,
-        {
-            "shop/price.py": PRICE,
-            "shop/long.py": LONG,
-            "shop/logo.py": LOGO,
-            **{f"shop/n{i}.py": LONG.replace("long", f"long{i}") for i in range(30)},
-            "shop/__init__.py": "",
-        },
-    )
+    build_graph(tmp_path, SHOP)
     return tmp_path
 
 
@@ -501,7 +495,9 @@ def test_a_line_that_is_a_picture_does_not_fill_the_answer(shop: Path) -> None:
 
 
 @pytest.mark.parametrize(("include", "most"), [(None, 20_000), (["code"], 62_000)], ids=["with callers", "code alone"])
-def test_many_long_ones_in_one_question_stay_within_what_a_client_takes(shop: Path, include: list[str] | None, most: int) -> None:
+def test_many_long_ones_in_one_question_stay_within_what_a_client_takes(tmp_path: Path, include: list[str] | None, most: int) -> None:
+    shop = tmp_path
+    build_graph(shop, {**SHOP, **{f"shop/n{i}.py": LONG.replace("long", f"long{i}") for i in range(30)}})
     more = {"include": include} if include else {}
     five = ask(shop, "long, long1, long2, long3, long4", **more)
     assert len(five) < most and five.count("## Code ") == 5, len(five)

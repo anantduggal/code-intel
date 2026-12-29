@@ -20,7 +20,8 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.review import accepted, after, backend, llm
 from code_intel.review import cli as command
-from code_intel.tests.test_review_issues import API, CART, CART_HEAD, FLAGGED, _no_shell, plays
+from code_intel.tests import test_review_issues
+from code_intel.tests.test_review_issues import CART, CART_HEAD, FLAGGED, _no_shell, plays
 
 EMPTY = {"path": "shop/cart.py", "line": 3, "what": "An empty cart gives None.", "severity": "high", "confidence": 9, "new": True}
 EMPTY["evidence"] = ["caller shop/api.py:5 checkout"]
@@ -94,15 +95,8 @@ def codex(monkeypatch) -> Codex:
     return it
 
 
-@pytest.fixture
-def shop(git_repo):
-    repo = git_repo("shop")
-    repo.write("shop/cart.py", CART)
-    repo.write("shop/api.py", API)
-    repo.commit("cart")
-    repo.write("shop/cart.py", CART_HEAD)
-    repo.commit("an empty cart has no total")
-    return repo
+shop_template = test_review_issues.shop_template
+shop = test_review_issues.shop
 
 
 def _run(shop, *args: str, code: int = 0) -> str:

@@ -63,14 +63,15 @@ FOR_EVER = "import itertools\nfor _ in itertools.count():\n    text = call('call
 
 
 @pytest.fixture
-def program(git_repo, tmp_path, monkeypatch):
+def program(committed_repo, tmp_path, monkeypatch):
     """Start the second half on a small change, with codex played as the text says; its input stays open."""
-    repo = git_repo("shop")
-    repo.write("cart.py", "def total(items):\n    if not items:\n        return 0\n    return sum(items)\n")
-    repo.write("pay.py", "from cart import total\n\n\ndef pay(items):\n    return total(items) + 1\n")
-    repo.commit("a shop")
-    repo.write("cart.py", "def total(items):\n    if not items:\n        return None\n    return sum(items)\n")
-    repo.commit("nothing has no total")
+    cart = "def total(items):\n    if not items:\n        return 0\n    return sum(items)\n"
+    pay = "from cart import total\n\n\ndef pay(items):\n    return total(items) + 1\n"
+    repo = committed_repo(
+        "shop",
+        ("a shop", {"cart.py": cart, "pay.py": pay}),
+        ("nothing has no total", {"cart.py": cart.replace("return 0", "return None")}),
+    )
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("CODEX_API_KEY", "made-up")

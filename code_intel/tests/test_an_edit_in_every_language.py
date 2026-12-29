@@ -15,7 +15,8 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge
 from code_intel.review.snapshot import SnapshotBuilder
-from code_intel.tests.differential import Repo, build, load_search, stored_db_diff
+from code_intel.tests.conftest import GitRepo as Repo
+from code_intel.tests.differential import build, load_search, stored_db_diff
 from pipeline import call_tracer, parse_cache
 from pipeline.frameworks.context import FrameworkCtx
 from search import text_repr
@@ -114,15 +115,11 @@ def python_read(monkeypatch: pytest.MonkeyPatch) -> list[bytes]:
     return read
 
 
-def _shop(folder: Path) -> Repo:
+@pytest.fixture
+def repo(committed_repo) -> Repo:
     """A project of Python, in which the other languages have a small part."""
-    repo = Repo(folder)
-    for path, text in SHOP.items():
-        repo.write(path, text)
-    for n in range(60):
-        repo.write(f"py/m{n}.py", f"def f{n}():\n    return {n}\n")
-    repo.commit("shop")
-    return repo
+    files = {**SHOP, **{f"py/m{n}.py": f"def f{n}():\n    return {n}\n" for n in range(60)}}
+    return committed_repo("repo", ("shop", files))
 
 
 def _edit(repo: Repo, path: str, *edit: str | None) -> None:
@@ -139,8 +136,7 @@ def _edit(repo: Repo, path: str, *edit: str | None) -> None:
 
 
 @pytest.mark.parametrize("language", EDITS)
-def test_an_edit_is_an_update_and_equals_a_fresh_build(tmp_path: Path, python_read: list[bytes], language: str) -> None:
-    repo = _shop(tmp_path / "repo")
+def test_an_edit_is_an_update_and_equals_a_fresh_build(tmp_path: Path, repo: Repo, python_read: list[bytes], language: str) -> None:
     updated = tmp_path / "updated" / "graph.db"
     build(repo.path, updated, incremental=False)
     assert python_read
@@ -163,9 +159,8 @@ def test_an_edit_is_an_update_and_equals_a_fresh_build(tmp_path: Path, python_re
     ],
 )
 def test_the_search_index_reads_only_the_edited_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, old: str, new: str
+    tmp_path: Path, repo: Repo, monkeypatch: pytest.MonkeyPatch, path: str, old: str, new: str
 ) -> None:
-    repo = _shop(tmp_path / "repo")
     updated = tmp_path / "updated" / "graph.db"
     build(repo.path, updated, incremental=False)
     read: list[str] = []
@@ -201,8 +196,7 @@ def _in_order(links: list[str]) -> list[str]:
 
 
 @pytest.mark.parametrize("language", EDITS)
-def test_a_review_of_an_edit_reads_only_that_language_again(tmp_path: Path, python_read: list[bytes], language: str) -> None:
-    repo = _shop(tmp_path / "repo")
+def test_a_review_of_an_edit_reads_only_that_language_again(repo: Repo, python_read: list[bytes], language: str) -> None:
     said: list[str] = []
     with SnapshotBuilder(repo.path, log=said.append) as builder:
         before = builder.at("HEAD")
@@ -222,9 +216,8 @@ def test_a_review_of_an_edit_reads_only_that_language_again(tmp_path: Path, pyth
             before = after
 
 
-def test_a_review_has_the_routes_in_the_order_of_a_build(tmp_path: Path) -> None:
+def test_a_review_has_the_routes_in_the_order_of_a_build(repo: Repo) -> None:
     """A build finds the routes of all frameworks, then what runs in the background. A route can be declared in two files."""
-    repo = _shop(tmp_path / "repo")
     for name, path in (("alive", "/health"), ("bills", "/bills"), ("zone", "/health")):
         repo.write(
             f"py/{name}.py", f'from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get("{path}")\ndef {name}():\n    return True\n'
@@ -286,9 +279,8 @@ MORE = {
 }
 
 
-def test_a_review_and_a_build_name_the_same_first_users(tmp_path: Path) -> None:
+def test_a_review_and_a_build_name_the_same_first_users(repo: Repo) -> None:
     """After an edit in any language each link stands where a fresh build has it, whatever pass made it."""
-    repo = _shop(tmp_path / "repo")
     for path, text in MORE.items():
         repo.write(path, text)
     repo.commit("more")
@@ -311,7 +303,7 @@ def test_a_review_and_a_build_name_the_same_first_users(tmp_path: Path) -> None:
             assert links == fresh_links, path
 
 
-def test_kinds_of_links_that_the_table_does_not_know_have_one_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_kinds_of_links_that_the_table_does_not_know_have_one_place(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
     """Two from each file: one that each update makes anew for the whole graph, as it does overrides, and one that stays while its file does."""
     real = call_tracer.link_used_values
 
@@ -326,7 +318,6 @@ def test_kinds_of_links_that_the_table_does_not_know_have_one_place(tmp_path: Pa
         return real(graph, classes)
 
     monkeypatch.setattr(call_tracer, "link_used_values", with_new_kinds)
-    repo = _shop(tmp_path / "repo")
     said: list[str] = []
     with SnapshotBuilder(repo.path, log=said.append) as builder:
         before = builder.at("HEAD")
@@ -340,8 +331,7 @@ def test_kinds_of_links_that_the_table_does_not_know_have_one_place(tmp_path: Pa
     assert links == _in_order(_whole(fresh.graph)[1])
 
 
-def test_a_route_that_the_settings_name_comes_with_an_edit_of_them(tmp_path: Path) -> None:
-    repo = _shop(tmp_path / "repo")
+def test_a_route_that_the_settings_name_comes_with_an_edit_of_them(tmp_path: Path, repo: Repo) -> None:
     repo.write("py/own.py", '@route("/own")\ndef own():\n    return 1\n')
     repo.commit("own")
     updated = tmp_path / "updated" / "graph.db"
@@ -358,11 +348,10 @@ def test_a_route_that_the_settings_name_comes_with_an_edit_of_them(tmp_path: Pat
             assert _whole(before.graph)[0] == _whole(builder.at(sha).graph)[0]
 
 
-def test_a_review_sees_that_a_module_of_go_was_downloaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_review_sees_that_a_module_of_go_was_downloaded(tmp_path: Path, repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
     """Go's part of the graph stays as it is after an edit in Python, but types of other modules are read outside of the project."""
     downloads = tmp_path / "downloads"
     monkeypatch.setenv("GOMODCACHE", str(downloads))
-    repo = _shop(tmp_path / "repo")
     repo.write("go.mod", SHOP["go.mod"] + "\nrequire example.com/table v1.2.0\n")
     repo.write(
         "cart/row.go", 'package cart\n\nimport "example.com/table"\n\nfunc row(t *table.Table[*Cart]) int { return t.Last.Total() }\n'
@@ -380,8 +369,7 @@ def test_a_review_sees_that_a_module_of_go_was_downloaded(tmp_path: Path, monkey
         assert Counter(_whole(after.graph)[1]) == Counter(_whole(fresh.graph)[1])
 
 
-def test_a_module_in_c_that_python_imports_is_seen_to_come_and_to_go(tmp_path: Path) -> None:
-    repo = _shop(tmp_path / "repo")
+def test_a_module_in_c_that_python_imports_is_seen_to_come_and_to_go(tmp_path: Path, repo: Repo) -> None:
     updated = tmp_path / "updated" / "graph.db"
     build(repo.path, updated, incremental=False)
     for turn, text in enumerate(("int run(void) { return 1; }\n", None)):
@@ -390,8 +378,7 @@ def test_a_module_in_c_that_python_imports_is_seen_to_come_and_to_go(tmp_path: P
         _equals_a_fresh_build(repo, updated, tmp_path / f"fresh{turn}" / "graph.db")
 
 
-def test_an_edit_in_several_languages_at_once(tmp_path: Path) -> None:
-    repo = _shop(tmp_path / "repo")
+def test_an_edit_in_several_languages_at_once(tmp_path: Path, repo: Repo) -> None:
     updated = tmp_path / "updated" / "graph.db"
     build(repo.path, updated, incremental=False)
     for turn in range(3):
@@ -442,8 +429,7 @@ def test_the_first_and_the_last_file_of_a_language(tmp_path: Path, python_read: 
                 assert _whole(before.graph)[0] == _whole(builder.at(sha).graph)[0]
 
 
-def test_a_language_that_is_off_stays_off_after_an_edit(tmp_path: Path) -> None:
-    repo = _shop(tmp_path / "repo")
+def test_a_language_that_is_off_stays_off_after_an_edit(tmp_path: Path, repo: Repo) -> None:
     repo.write(".code-intel.toml", '[languages]\ndisabled = ["go"]\n')
     updated = tmp_path / "updated" / "graph.db"
     build(repo.path, updated, incremental=False)

@@ -12,10 +12,8 @@ from code_intel.review.engine import review
 from code_intel.tests import test_review_checks as base
 from code_intel.tests.test_review_checks import _change
 
-
-@pytest.fixture
-def shop(git_repo):
-    return base.shop.__wrapped__(git_repo)
+shop = base.shop
+cart_pr = base.cart_pr
 
 
 def _desc(report, text: str, repo=None):
@@ -401,11 +399,6 @@ def _sha(root, ref):
     import subprocess
 
     return subprocess.run(["git", "rev-parse", ref], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
-
-
-@pytest.fixture(scope="module")
-def cart_pr(tmp_path_factory):
-    return base.cart_pr.__wrapped__(tmp_path_factory)
 
 
 def test_describe_bench_runs_end_to_end_on_a_small_repo(shop, tmp_path):

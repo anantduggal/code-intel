@@ -30,16 +30,11 @@ def _module(name: str, lines: int = 40) -> str:
 
 
 @pytest.fixture
-def long_change(git_repo):
+def long_change(committed_repo):
     """Five modules, each longer than half a part, and one that calls into another."""
-    repo = git_repo("long")
-    for name in "abcde":
-        repo.write(f"pkg/{name}.py", _module(name))
-    repo.commit("before")
-    for name in "abcde":
-        repo.write(f"pkg/{name}.py", _module(name).replace("return y *", f"return PLANTED_{name.upper()} *"))
-    repo.commit("after")
-    return repo
+    before = {f"pkg/{name}.py": _module(name) for name in "abcde"}
+    after = {f"pkg/{name}.py": _module(name).replace("return y *", f"return PLANTED_{name.upper()} *") for name in "abcde"}
+    return committed_repo("long", ("before", before), ("after", after))
 
 
 def _diff(repo) -> str:

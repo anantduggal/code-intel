@@ -1134,22 +1134,6 @@
         ],
         "./code_intel/tests/test_packaging.py": [
             {
-                "code": "reportOptionalMemberAccess",
-                "range": {
-                    "startColumn": 74,
-                    "endColumn": 79,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportOptionalMemberAccess",
-                "range": {
-                    "startColumn": 75,
-                    "endColumn": 80,
-                    "lineCount": 1
-                }
-            },
-            {
                 "code": "reportAttributeAccessIssue",
                 "range": {
                     "startColumn": 17,
@@ -1204,24 +1188,6 @@
                 "range": {
                     "startColumn": 52,
                     "endColumn": 82,
-                    "lineCount": 1
-                }
-            }
-        ],
-        "./code_intel/tests/test_review_describe.py": [
-            {
-                "code": "reportAttributeAccessIssue",
-                "range": {
-                    "startColumn": 21,
-                    "endColumn": 32,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportAttributeAccessIssue",
-                "range": {
-                    "startColumn": 24,
-                    "endColumn": 35,
                     "lineCount": 1
                 }
             }

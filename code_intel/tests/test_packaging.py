@@ -44,17 +44,15 @@ def _locked_version(name: str) -> str:
     return m.group(1)
 
 
-def test_requires_python_has_upper_bound() -> None:
-    rp = _project()["requires-python"]
-    assert re.search(r"<\s*3\.(\d+)", rp), f"requires-python needs an upper bound: {rp!r}"
-
-
 def test_python_version_file_inside_range() -> None:
     pinned = (ROOT / ".python-version").read_text().strip()
     minor = int(pinned.split(".")[1])
-    upper = int(re.search(r"<\s*3\.(\d+)", _project()["requires-python"]).group(1))
-    lower = int(re.search(r">=\s*3\.(\d+)", _project()["requires-python"]).group(1))
-    assert lower <= minor < upper
+    rp = _project()["requires-python"]
+    upper = re.search(r"<\s*3\.(\d+)", rp)
+    lower = re.search(r">=\s*3\.(\d+)", rp)
+    assert upper, f"requires-python needs an upper bound: {rp!r}"
+    assert lower, f"requires-python needs a lower bound: {rp!r}"
+    assert int(lower.group(1)) <= minor < int(upper.group(1))
 
 
 def test_locked_numpy_has_a_wheel_for_this_runner() -> None:

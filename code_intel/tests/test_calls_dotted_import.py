@@ -29,11 +29,6 @@ def _callees(tmp_path: Path, app: str) -> set[str]:
     return {e.target_id for e in graph.get_edges(edge_type=EdgeType.CALLS) if e.source_id == "app.py:checkout:Function"}
 
 
-def test_a_dotted_import_binds_the_package_name_for_its_attribute_calls(tmp_path: Path) -> None:
-    app = 'import shop.util\n\n\ndef checkout():\n    return shop.add_item("a")\n'
-    assert ADD_ITEM in _callees(tmp_path, app)
-
-
 def test_a_dotted_import_resolves_like_the_plain_import_of_its_package(tmp_path: Path) -> None:
     plain = 'import shop\n\n\ndef checkout():\n    return shop.add_item("a")\n'
     dotted = 'import shop.util\n\n\ndef checkout():\n    return shop.add_item("a")\n'

@@ -19,7 +19,7 @@ from code_intel.tests.test_review_around import (
     _review,
 )
 from code_intel.tests.test_review_issues import FLAGGED
-from code_intel.tests.test_review_quick import shop  # noqa: F401 -- fixtures
+from code_intel.tests.test_review_quick import shop, shop_template  # noqa: F401 -- fixtures
 
 
 def test_the_whole_way_with_the_real_program_and_its_tools(shop, monkeypatch, tmp_path):  # noqa: F811
