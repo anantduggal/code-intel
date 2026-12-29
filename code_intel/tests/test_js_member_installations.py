@@ -152,13 +152,166 @@ def test_commonjs_default_or_callable_export_keeps_named_members_visible(tmp_pat
             + whole
             + f"\n{named}.K = K;\n{named}.f = f;",
             "use.js": "const m = require('./lib');\n"
-            "export function page() { const k = new m.K(); k.go(); m.K.make(); const go = m.f; go(); }",
+            "class Derived extends m.K {}\n"
+            "const { f: moduleTake } = m;\n"
+            "export function page() { const k = new m.K(); k.go(); m.K.make(); const go = m.f; go(); }\n"
+            "export function byPattern() { const { f: take } = m; take(); }\n"
+            "export function byModulePattern() { moduleTake(); }",
         },
     )
     calls = {
         edge.target_id: edge.confidence for edge in graph.get_edges(edge_type=EdgeType.CALLS) if edge.source_id == "use.js:page:Function"
     }
     assert calls == {"lib.js:K:Class": 1.0, "lib.js:K.go:Method": 0.8, "lib.js:K.make:Method": 1.0, "lib.js:f:Function": 0.8}
+    pattern_callers = {
+        edge.source_id
+        for edge in graph.get_edges(edge_type=EdgeType.CALLS)
+        if edge.target_id == "lib.js:f:Function" and edge.confidence == 0.8
+    }
+    assert {"use.js:byPattern:Function", "use.js:byModulePattern:Function"} <= pattern_callers
+    assert any(
+        (edge.source_id, edge.target_id) == ("use.js:Derived:Class", "lib.js:K:Class")
+        for edge in graph.get_edges(edge_type=EdgeType.EXTENDS)
+    )
+
+
+def test_commonjs_destructuring_with_default_builds_when_the_whole_export_is_unknown(tmp_path):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"members"}',
+            "lib.js": "function f() {}\nconst primary = globalThis.makeExport();\nmodule.exports = primary;\nmodule.exports.f = f;\n",
+            "use.js": "const m = require('./lib');\nfunction fallback() {}\n"
+            "const { f: take = fallback } = m;\nexport function page() { take(); }",
+        },
+    )
+    assert graph.get_node("use.js:page:Function") is not None
+
+
+@pytest.mark.parametrize("binding", ["const { f } = m;", "let f; ({ f } = m);"])
+def test_commonjs_local_destructuring_reads_names_beside_an_unknown_whole_export(tmp_path, binding):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"members"}',
+            "lib.js": "function f() {}\nclass K { go() {} static make() {} }\n"
+            "const whole = require('pkg')();\nmodule.exports = whole;\nmodule.exports.f = f;\nmodule.exports.K = K;\n",
+            "use.js": "const m = require('./lib');\nclass Other {}\n"
+            f"export function page() {{ {binding} const {{ K = Other }} = m; f(); new K().go(); K.make(); }}",
+        },
+    )
+    calls = {
+        edge.target_id: edge.confidence for edge in graph.get_edges(edge_type=EdgeType.CALLS) if edge.source_id == "use.js:page:Function"
+    }
+    assert calls == {"lib.js:f:Function": 0.8, "lib.js:K:Class": 1.0, "lib.js:K.go:Method": 0.8, "lib.js:K.make:Method": 1.0}
+
+
+def test_commonjs_destructuring_considers_the_default_when_only_the_module_names_the_member(tmp_path):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"members"}',
+            "lib.js": "function f() {}\nexports.f = f;\nconst whole = {};\nmodule.exports = whole;\n",
+            "use.js": "const m = require('./lib');\nfunction fallback() {}\nconst { f = fallback } = m;\nexport function page() { f(); }",
+        },
+    )
+    calls = {
+        edge.target_id: edge.confidence for edge in graph.get_edges(edge_type=EdgeType.CALLS) if edge.source_id == "use.js:page:Function"
+    }
+    assert calls == {"lib.js:f:Function": 0.6, "use.js:fallback:Function": 0.6}
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "let api = require('./lib'); api = replacement;",
+        "const { api } = require('./bridge.mjs');",
+    ],
+)
+@pytest.mark.parametrize("whole", ["function parse() {}\nmodule.exports = parse;", "module.exports = function parse() {};"])
+def test_commonjs_call_projects_only_a_known_whole_require_value(tmp_path, binding, whole):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"members"}',
+            "lib.js": whole,
+            "bridge.mjs": "export * as api from './lib.js';",
+            "use.js": "function replacement() {}\n"
+            + binding
+            + "\nfunction notParse() { const alias = api; alias(); }"
+            + "\nconst parse = require('./lib'); function doesParse() { const alias = parse; alias(); }",
+        },
+    )
+    callers = {
+        edge.source_id
+        for edge in graph.get_edges(edge_type=EdgeType.CALLS)
+        if edge.target_id in ("lib.js:parse:Function", "lib.js:module.exports.default:Function") and edge.confidence > MAY_RUN
+    }
+    assert "use.js:doesParse:Function" in callers
+    assert "use.js:notParse:Function" not in callers
+
+
+def test_commonjs_whole_class_can_supply_a_mixin_base(tmp_path):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"members"}',
+            "base.js": "class Base { work() {} }\nmodule.exports = Base;",
+            "use.js": "const Base = require('./base');\n"
+            "function mix(Parent) { return class extends Parent {}; }\n"
+            "const Child = mix(Base);\nfunction run() { new Child().work(); }",
+        },
+    )
+    assert any(
+        edge.source_id == "use.js:run:Function" and edge.target_id == "base.js:Base.work:Method" and edge.confidence > MAY_RUN
+        for edge in graph.get_edges(edge_type=EdgeType.CALLS)
+    )
+
+
+@pytest.mark.parametrize("imp", ["./lib", "./other"])
+@pytest.mark.parametrize("whole", ["process.env.PICK ? prior : {}", "Object.create(prior)"])
+def test_commonjs_whole_export_can_revisit_its_module(tmp_path, imp, whole):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"members"}',
+            "lib.js": f"const prior = require('{imp}');\nfunction f() {{}}\nmodule.exports = {whole};",
+            "other.js": "const prior = require('./lib');\nmodule.exports = prior;",
+            "use.js": "const lib = require('./lib');\nfunction run() { lib.f(); lib.missing(); }",
+        },
+    )
+    assert graph.get_node("use.js:run:Function") is not None
+
+
+def test_commonjs_uncertain_whole_write_keeps_the_declared_answer(tmp_path):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"members"}',
+            "lib.js": "function f() {}\nconst api = { f };\nif (false) api.f = function other() {};\nmodule.exports = api;",
+            "use.js": "const lib = require('./lib');\nfunction run() { const fn = lib.f; fn(); }",
+        },
+    )
+    assert any(
+        edge.source_id == "use.js:run:Function" and edge.target_id == "lib.js:f:Function" and edge.confidence > MAY_RUN
+        for edge in graph.get_edges(edge_type=EdgeType.CALLS)
+    )
+
+
+@pytest.mark.parametrize("whole", ["process.env.PICK ? {} : { K, f }", "globalThis.PICK || { K, f }"])
+def test_commonjs_choice_with_only_the_declared_names_keeps_their_calls(tmp_path, whole):
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"name":"members"}',
+            "lib.js": f"class K {{ static of() {{}} }}\nfunction f() {{}}\nmodule.exports = {whole};",
+            "use.js": "const lib = require('./lib');\nfunction run() { lib.K.of(); const { f } = lib; f(); }",
+        },
+    )
+    targets = {
+        (edge.target_id, edge.confidence) for edge in graph.get_edges(edge_type=EdgeType.CALLS) if edge.source_id == "use.js:run:Function"
+    }
+    assert {("lib.js:K.of:Method", 1.0), ("lib.js:f:Function", 0.8)} <= targets
 
 
 @pytest.mark.parametrize("write", ["K = __decorate([], K);", "K = K || Other;", "function set(value) { K = value; }"])
