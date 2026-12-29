@@ -6,6 +6,7 @@ import pytest
 
 from code_intel.review import graph_tools, ts_member_uses
 from code_intel.review.engine import review, review_snapshots
+from code_intel.review.issues import from_graph
 from code_intel.review.linemap import git_diff
 from code_intel.review.snapshot import SnapshotBuilder
 from code_intel.review.sources import SnapshotFiles
@@ -183,6 +184,8 @@ def test_keeps_an_edited_use_with_a_derived_receiver_uncertain(tmp_path: Path) -
     assert report.context is not None
     assert report.context.ts_member_breaks == []
     assert report.context.ts_member_leads == [("order.ts:Order.total:Field", "pay.ts", 3)]
+    assert not any("may still use" in note for note in from_graph(report, with_model=False)[1])
+    assert "pay.ts:3 may use `Order.total`" in altered(report.context, front(report.context))
 
 
 def test_guarded_reads_of_a_removed_member_stay_uncertain(tmp_path: Path) -> None:
@@ -316,6 +319,36 @@ def test_renamed_method_retains_the_existing_finding_details(tmp_path: Path) -> 
     assert report.context is not None
     assert len(report.context.ts_member_leads) == 10
     assert report.context.omitted_ts_member_leads == 2
+
+
+def test_described_leads_have_their_own_no_model_limit(tmp_path: Path) -> None:
+    schema = 'import { make, integer } from "describer";\nexport const runs = make("runs", { id: integer(), attempt: integer() });\n'
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            "cart.ts": "export class Cart { total() { return 1 } }\n",
+            "a-use.ts": 'import { Cart } from "./cart";\n'
+            "export function confirmed(c: Cart) { return c.total(); }\n"
+            + "".join(f"export function unknown{i}(c) {{ return c.total(); }}\n" for i in range(12)),
+            "schema.ts": schema,
+            "z-use.ts": 'import { runs } from "./schema";\n'
+            'import { load } from "describer";\n'
+            + "".join(f"export function use{i}() {{ return load(runs).attempt; }}\n" for i in range(11)),
+        },
+    )
+    git(root, "commit", "-qm", "base")
+    (root / "cart.ts").write_text("export class Cart { sum() { return 1 } }\n", encoding="utf-8")
+    (root / "schema.ts").write_text(schema.replace(", attempt: integer()", ""), encoding="utf-8")
+    git(root, "commit", "-qam", "change both members")
+    report = review(root, "HEAD~1..HEAD")
+    ctx = report.context
+    assert ctx is not None
+    assert len(ctx.ts_member_leads) == 10
+    assert all(path == "a-use.ts" for _, path, _ in ctx.ts_member_leads)
+    assert ctx.omitted_ts_member_leads == 13
+    notes = from_graph(report, with_model=False)[1]
+    assert [note for note in notes if "may still use" in note] == [f"z-use.ts:{line} may still use `runs.attempt`" for line in range(3, 13)]
+    assert "1 more described TypeScript field use has an unverified type." in notes
 
 
 def test_implementing_a_removed_type_member_is_not_a_remaining_use(tmp_path: Path) -> None:

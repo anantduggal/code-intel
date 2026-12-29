@@ -47,7 +47,7 @@ from code_intel.review.snapshot import Snapshot
 from code_intel.review.written import ONLY_BEHIND, Does, _grammar, declared, does, language_of
 from pipeline.languages.of_file import as_text_says, as_written, is_python, suffix
 from pipeline.source import parse_python, python_literal
-from pipeline.ts_fields import _of_a_body
+from pipeline.ts_fields import _of_a_body, description_owner
 from pipeline.ts_file_walker import is_ts
 
 if TYPE_CHECKING:
@@ -588,6 +588,8 @@ class Context:
     ts_member_leads: list[tuple[str, str, int]] = field(default_factory=list)  # removed member, path, line
     ts_member_breaks: list[tuple[str, str, int]] = field(default_factory=list)
     omitted_ts_member_leads: int = 0
+    ts_described_field_leads: list[tuple[str, str, int]] = field(default_factory=list)
+    omitted_ts_described_field_leads: int = 0
     _ancestry: dict[Path, Ancestry] = field(default_factory=dict, repr=False)
     _old_lines: dict[str, tuple[int, dict[int, int]]] = field(default_factory=dict, init=False, repr=False, compare=False)
 
@@ -1462,7 +1464,13 @@ def check_removed_references(ctx: Context) -> list[Finding]:
     findings.extend(declaration_errors)
     if checked:
         ctx.ts_member_breaks.clear()
-    open_members: list[tuple[str, str, int]] = []
+    open_members = [
+        place
+        for sid in sorted(removed_fields)
+        if description_owner(node := ctx.bix.nodes[sid]) is not None
+        and node.file_path not in ctx.names.ignored_removed
+        for place in _described_field_leads(ctx, node)
+    ]
     left = uses_left(ctx.names, [bn for sid, bn in went.items() if sid not in checked and as_written(bn).endswith(looked_up)])
     for sid, bn in (went | {sid: ctx.bix.nodes[sid] for sid in sorted(checked.keys() - went.keys())}).items():
         member = checked.get(sid)
@@ -1653,8 +1661,11 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             abs(line - (member.start_line or 1)) if same_file else 0
         ), path, line, sid
 
-    if checked:
+    if open_members:
         open_members.sort(key=distance)
+        described = [use for use in open_members if description_owner(ctx.bix.nodes[use[0]]) is not None]
+        ctx.ts_described_field_leads = described[:10]
+        ctx.omitted_ts_described_field_leads = len(described) - len(ctx.ts_described_field_leads)
         ctx.ts_member_leads = open_members[:10]
         ctx.omitted_ts_member_leads = max(0, len(open_members) - len(ctx.ts_member_leads))
     told = {(ctx.bix.nodes[f.symbol].name, e.path, e.line) for f in findings if f.rule == "removed-still-referenced" and f.symbol for e in f.places}
@@ -1815,6 +1826,24 @@ class _Names:
         elif language in ONLY_BEHIND:
             another.add(Does.READ)
         return not lines[line] <= another
+
+
+def _described_field_leads(ctx: Context, field: Node) -> Iterator[tuple[str, str, int]]:
+    """An unchanged name that may still read or set a field of an opaque described object."""
+    moved = ctx.names.moved.get(field.file_path)
+    if moved is not None and moved + field.id.removeprefix(field.file_path) in ctx.hix.nodes:
+        return
+    places: set[tuple[str, int]] = set()
+    for edge in ctx.bix.used_by(field.id):
+        if edge.type not in (EdgeType.READS, EdgeType.WRITES):
+            continue
+        path = ctx.bix.file_of(edge.source_id)
+        for line, *_ in places_of(edge.metadata):
+            home, where = ctx.diff.map_line(path, line)
+            if home is not None and where is not None:
+                places.add((home, where))
+    for path, line in sorted(places):
+        yield field.id, path, line
 
 
 def _text_references(

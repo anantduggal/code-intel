@@ -11,10 +11,10 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.constants import EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph
+from code_intel.constants import MAY_RUN, EdgeType, NodeKind
+from code_intel.graph import KnowledgeGraph, places_of
 from code_intel.models import Edge
-from code_intel.tests.differential import Repo, load
+from code_intel.tests.differential import Repo, build, load, stored_db_diff
 from code_intel.tests.graph_fixture import build_graph
 from pipeline.languages import ts_field_uses
 from pipeline.languages.ts_calls import TsCallTracer
@@ -86,6 +86,329 @@ export const config = {kit_name}.make({{ size: 1 }})
         "Order.id": ("Order", f"{kit_name}.string().min(1)", None, None),
         "Order.note": ("Order", f"{kit_name}.string().optional()", None, None),
     }
+
+
+def test_described_keys_at_any_argument_are_read_from_their_own_object(tmp_path: Path) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "schema.ts": """
+import { make, integer } from 'describer'
+export const runs = make({ ignored: 1 }, 'runs', ({ attempt: (integer()) } as const), { ignoredAgain: 2 })
+export const jobs = make({ attempt: integer(), parse: integer(), shape: integer() }, { notAField: 1 })
+function unrelatedWrite() { let runs = 1; runs = 2 }
+export let changed = make({ attempt: integer() })
+export function replace() { changed = {} }
+""",
+            "use.ts": """
+import { runs as table, jobs, changed } from './schema'
+export function read() { return (table).attempt + (jobs!)["attempt"] }
+export function maybeRead() { return changed.attempt }
+export function api() { return jobs.parse('input') + jobs.shape.parse }
+function unrelatedWrite() { let table = 1; table = 2 }
+export function unrelated(table: { attempt: number }) { return table.attempt }
+""",
+        },
+    )
+    expected = {"schema.ts:runs.attempt:Field", "schema.ts:jobs.attempt:Field"}
+    found = {node.id for node in graph.iter_nodes() if node.kind == NodeKind.FIELD}
+    assert expected <= found
+    assert not any("ignored" in id_ or "notAField" in id_ for id_ in found)
+    seen = {
+        (edge.source_id, edge.target_id, edge.confidence)
+        for edge in graph.get_edges(edge_type=EdgeType.READS)
+        if edge.target_id in expected | {"schema.ts:changed.attempt:Field"}
+    }
+    assert seen == {("use.ts:read:Function", id_, MAY_RUN) for id_ in expected}
+    assert {(edge.target_id, edge.confidence) for edge in graph.get_edges(edge_type=EdgeType.READS, source_id="use.ts:api:Function")} == {
+        ("schema.ts:jobs.shape:Field", MAY_RUN)
+    }
+
+
+def test_described_field_uses_follow_written_types_without_borrowing_members(tmp_path: Path) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "schema.ts": """
+import { make, integer, schema } from 'describer'
+export const runs = make("runs", { attempt: integer(), id: integer() })
+export const order = schema.object({ total: schema.integer() })
+export type Order = schema.Infer<typeof order>
+type Independent = { total: number }
+export const written: Independent = schema.object({ total: schema.integer() })
+""",
+            "use.ts": """
+import { runs, written, type Order } from './schema'
+type Run = typeof runs.$inferSelect
+type Indexed = (typeof runs)["$inferSelect"]
+interface Extra { tag: string }
+type Own<T> = { attempt: number; of: T }
+export function read(run: Run) { return run.attempt }
+export function indexed(run: Indexed) { return run.attempt }
+export function intersection(run: Run & Extra) { return run.attempt }
+export function pickedIntersection(run: Pick<Run & Extra, "attempt">) { return run.attempt }
+export function omittedIntersection(run: Omit<Run & Extra, "attempt">) { return run.attempt }
+export function write(order: Order): Order { return { total: 42 } }
+export function own(run: Own<typeof runs>) { return run.attempt }
+export function distinct(order: { total: number }) { return order.total }
+export function independent(value: typeof written) { return value.total }
+export function included(run: Pick<Run, "attempt">) { return run.attempt }
+export function excluded(run: Omit<Run, "attempt">) { return run.attempt }
+""",
+        },
+    )
+    ids = {"schema.ts:runs.attempt:Field", "schema.ts:order.total:Field", "schema.ts:written.total:Field"}
+    seen = {
+        (edge.source_id, edge.target_id, edge.type, edge.confidence)
+        for edge in graph.iter_edges()
+        if edge.type in (EdgeType.READS, EdgeType.WRITES) and edge.target_id in ids
+    }
+    assert seen == {
+        ("use.ts:read:Function", "schema.ts:runs.attempt:Field", EdgeType.READS, MAY_RUN),
+        ("use.ts:included:Function", "schema.ts:runs.attempt:Field", EdgeType.READS, MAY_RUN),
+        ("use.ts:indexed:Function", "schema.ts:runs.attempt:Field", EdgeType.READS, MAY_RUN),
+        ("use.ts:intersection:Function", "schema.ts:runs.attempt:Field", EdgeType.READS, MAY_RUN),
+        ("use.ts:pickedIntersection:Function", "schema.ts:runs.attempt:Field", EdgeType.READS, MAY_RUN),
+        ("use.ts:write:Function", "schema.ts:order.total:Field", EdgeType.WRITES, MAY_RUN),
+    }
+
+
+def test_described_query_fields_follow_the_table_used_by_the_chain(tmp_path: Path) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "query.ts": """
+import { connect, make, integer } from 'describer'
+const db = connect()
+export const runs = make("runs", { attempt: integer(), id: integer() })
+export async function read() {
+    const [row] = await db.select().from(runs).where({ attempt: 7 })
+    return row.attempt
+}
+export async function write() {
+    await db.update(runs).set({ attempt: 3, unrelated: "control" })
+    await db.insert(runs).values([{ id: 4 }, { id: 5 }])
+}
+export function shadow(runs: { attempt: number }) {
+    return db.update(runs).set({ attempt: 4 })
+}
+export function unknown(runs: unknown) {
+    return db.update(runs).where({ attempt: 7 })
+}
+""",
+        },
+    )
+    seen = {
+        (edge.source_id, edge.target_id, edge.type, tuple(edge.metadata.get("lines", ())))
+        for edge in graph.iter_edges()
+        if edge.type in (EdgeType.READS, EdgeType.WRITES) and edge.target_id.startswith("query.ts:runs.")
+    }
+    assert seen == {
+        ("query.ts:read:Function", "query.ts:runs.attempt:Field", EdgeType.READS, (7,)),
+        ("query.ts:write:Function", "query.ts:runs.attempt:Field", EdgeType.WRITES, (10,)),
+        ("query.ts:write:Function", "query.ts:runs.id:Field", EdgeType.WRITES, (11,)),
+    }
+
+
+def test_described_chain_results_keep_the_actual_callback_result(tmp_path: Path) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "query.ts": """
+import { connect, make, integer } from 'describer'
+const db = connect()
+export const runs = make("runs", { attempt: integer() })
+function service() {
+    async function first() {
+        const [row] = await db.select().from(runs)
+        return row
+    }
+    async function typed(): Promise<typeof runs.$inferSelect> { return first() }
+    const latest = () => db.select().from(runs).then(rows => rows[0])
+    return { first, get: typed, latest }
+}
+export async function inferred() { return (await service().first()).attempt }
+export async function written() { return (await service().get()).attempt }
+export async function callback() { return (await service().latest()).attempt }
+export async function transaction() {
+    const row = await db.transaction(async tx => {
+        const [one] = await tx.update(runs).set({ attempt: 1 }).returning()
+        return one
+    })
+    return row.attempt
+}
+export async function replaced() {
+    const row = await db.select().from(runs).then(() => ({ attempt: 12 }))
+    return row.attempt
+}
+const local = {
+    transaction(_work: () => unknown) { return { attempt: "local" }; },
+    update(_table: unknown) { return { set(_values: unknown) {} }; },
+}
+export async function unrelatedTransaction() {
+    const row = await local.transaction(async () => {
+        const [one] = await db.select().from(runs)
+        return one
+    });
+    return row.attempt;
+}
+export function unrelatedSetter() {
+    local.update(runs).set({ attempt: 42 });
+}
+""",
+            "prototype.js": """
+import { connect, make, integer } from 'describer';
+const db = connect();
+export const jobs = make("jobs", { attempt: integer() });
+class Holder {}
+Holder.prototype.transaction = () => JSON.parse('{"attempt": 0}');
+export async function localPrototype() {
+    const row = await new Holder().transaction(async () => {
+        const [one] = await db.select().from(jobs);
+        return one;
+    });
+    return row.attempt;
+}
+""",
+            "validator.ts": """
+import { z } from 'validator'
+export const order = z.object({ total: z.number() })
+export function parse(body: unknown) {
+    const result = order.parse(body)
+    return result.total + order.shape.total.parse(1)
+}
+""",
+        },
+    )
+    assert any(
+        edge.target_id == "prototype.js:Holder.prototype.transaction:Function"
+        for edge in graph.get_edges(EdgeType.CALLS, source_id="prototype.js:localPrototype:Function")
+    )
+    assert not any(
+        edge.target_id == "prototype.js:jobs.attempt:Field"
+        for edge in graph.get_edges(EdgeType.READS, source_id="prototype.js:localPrototype:Function")
+    )
+    reads = {
+        (e.source_id, e.target_id, e.confidence)
+        for e in graph.get_edges(edge_type=EdgeType.READS)
+        if e.target_id in {"query.ts:runs.attempt:Field", "validator.ts:order.total:Field"}
+    }
+    assert reads == {
+        ("query.ts:inferred:Function", "query.ts:runs.attempt:Field", MAY_RUN),
+        ("query.ts:written:Function", "query.ts:runs.attempt:Field", MAY_RUN),
+        ("query.ts:callback:Function", "query.ts:runs.attempt:Field", MAY_RUN),
+        ("query.ts:transaction:Function", "query.ts:runs.attempt:Field", MAY_RUN),
+        ("validator.ts:parse:Function", "validator.ts:order.total:Field", MAY_RUN),
+    }
+    assert not any(
+        edge.target_id == "query.ts:runs.attempt:Field"
+        for edge in graph.get_edges(edge_type=EdgeType.WRITES, source_id="query.ts:unrelatedSetter:Function")
+    )
+
+
+def test_opaque_external_results_report_only_possible_argument_field_reads(tmp_path: Path) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "package.json": '{"dependencies":{"tables":"1.0.0","contexts":"1.0.0"}}',
+            "schema.ts": """import { columns, alias, integer } from "tables";
+import { box } from "contexts";
+export const runs = columns({ id: integer(), attempt: integer() });
+export const films = columns({ id: integer() });
+export const Settings = box({ options: "", save: (name: string) => console.log(name) });
+export function both() {
+  const pair = alias(runs, films);
+  const second = pair;
+  return [second.id, second.attempt, runs.id];
+}
+export function writes() {
+  const row = alias(runs);
+  row.attempt = 2;
+}
+export function reassigned() {
+  let row = alias(runs);
+  row = { attempt: "own" };
+  return row.attempt;
+}
+export interface Written { attempt: number }
+export function written() {
+  const row = alias(runs) as Written;
+  return row.attempt;
+}
+""",
+            "context.ts": """import { unbox } from "contexts";
+import { Settings } from "./schema";
+export function takes() {
+  const { options } = unbox(Settings);
+  return options;
+}
+export function invokes() {
+  const settings = unbox(Settings);
+  settings.save("a");
+  settings.options();
+}
+""",
+        },
+    )
+    inferred = {
+        (e.source_id.rsplit(":", 2)[1], e.target_id.rsplit(":", 2)[1], e.type, at[0], at[2] if len(at) > 2 else e.confidence)
+        for e in graph.iter_edges()
+        if e.target_id.rsplit(":", 1)[1] == NodeKind.FIELD and e.type in (EdgeType.READS, EdgeType.WRITES)
+        for at in places_of(e.metadata)
+    }
+    assert inferred == {
+        ("both", "films.id", EdgeType.READS, 9, MAY_RUN),
+        ("both", "runs.id", EdgeType.READS, 9, MAY_RUN),
+        ("both", "runs.attempt", EdgeType.READS, 9, MAY_RUN),
+        ("written", "Written.attempt", EdgeType.READS, 23, 1.0),
+        ("takes", "Settings.options", EdgeType.READS, 4, MAY_RUN),
+        ("invokes", "Settings.save", EdgeType.READS, 9, MAY_RUN),
+    }
+
+
+def test_named_field_checks_a_compiled_commonjs_default_binding(tmp_path: Path) -> None:
+    repo = Repo(tmp_path / "project")
+    repo.write("tsconfig.json", '{"compilerOptions":{"module":"commonjs","moduleResolution":"node10"}}')
+    repo.write("lib.js", "module.exports = function box() {};\nmodule.exports.default = function () {};\n")
+    repo.write(
+        "use.ts",
+        'import box from "./lib.js";\nenum Known { make }\nexport function read() { return [box.make, Known.make]; }\n',
+    )
+    repo.commit("default property and a declared enum field")
+    db = tmp_path / "out" / "graph.db"
+    build(repo.path, db, incremental=False)
+    read = "use.ts:read:Function"
+    edges = load(db).get_edges(EdgeType.READS, read)
+    assert [(edge.target_id, edge.confidence) for edge in edges] == [("use.ts:Known.make:Field", 1.0)]
+
+
+@pytest.mark.parametrize("directory", ["", "frontend/"], ids=["root", "frontend"])
+@pytest.mark.parametrize("initial_read", [False, True], ids=["add-a-read", "remove-the-last-read"])
+def test_external_literal_field_lifetime_matches_a_fresh_graph(tmp_path: Path, directory: str, initial_read: bool) -> None:
+    repo = Repo(tmp_path / "project")
+    repo.write("package.json", '{"dependencies":{"contexts":"1.0.0"}}')
+    repo.write("app.py", "def unrelated(): return 1\n")
+    repo.write(f"{directory}beside.ts", "export const beside = 1;\n")
+    repo.write(f"{directory}also-beside.ts", "export const alsoBeside = 2;\n")
+    repo.write(f"{directory}settings.ts", 'import { box } from "contexts";\nexport const Settings = box({ options: "" });\n')
+    source = 'import { unbox } from "contexts";\nimport { Settings } from "./settings";\n'
+    with_read = source + "export function read() { return unbox(Settings).options; }\n"
+    without_read = source + "export function read() { return 0; }\n"
+    repo.write(f"{directory}use.ts", with_read if initial_read else without_read)
+    repo.commit("before the edit")
+    updated = tmp_path / "updated" / "graph.db"
+    build(repo.path, updated, incremental=False)
+    target = f"{directory}settings.ts:Settings.options:Field"
+    assert (load(updated).get_node(target) is not None) == initial_read
+
+    repo.write(f"{directory}use.ts", without_read if initial_read else with_read)
+    repo.commit("edit the reader")
+    output = build(repo.path, updated, incremental=True)
+    assert "Incremental build complete" in output and "falling back to full build" not in output, output
+    fresh = tmp_path / "fresh" / "graph.db"
+    build(repo.path, fresh, incremental=False)
+    assert (load(fresh).get_node(target) is not None) != initial_read
+    assert not (diff := stored_db_diff(updated, fresh)), diff
 
 
 def test_javascript_declares_a_field_where_a_class_sets_it_first(tmp_path: Path) -> None:

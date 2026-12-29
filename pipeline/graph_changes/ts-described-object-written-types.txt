@@ -1,0 +1,1 @@
+Propagate described TypeScript field identities through written projected types and field selections.

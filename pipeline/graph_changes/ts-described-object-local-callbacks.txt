@@ -1,0 +1,1 @@
+Keep locally implemented object calls from borrowing described field identities from their arguments.

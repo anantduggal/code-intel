@@ -1,0 +1,1 @@
+Carry described TypeScript field uses through query and callback results and through key setters.

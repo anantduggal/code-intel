@@ -1,0 +1,1 @@
+Discover TypeScript described object fields in any argument position and link direct reads to their field declarations.

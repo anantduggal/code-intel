@@ -15,7 +15,8 @@ from typing import TYPE_CHECKING, Any
 from code_intel.constants import MAY_RUN, EdgeType, NodeKind
 from code_intel.graph import joined_places, without_the_name
 from code_intel.models import Edge
-from pipeline.ts_fields import alias_of, is_static, one_line
+from pipeline.ts_fields import EXTERNAL_LITERAL, alias_of, is_static, one_line
+from pipeline.ts_parser import unwrap_expression
 from pipeline.ts_scopes import member_key
 
 if TYPE_CHECKING:
@@ -80,7 +81,17 @@ class FieldUses:
         tr, info, static = self.walker.tr, ty[1].side(ty[0]), ty[0] == "static"
         ways = tr._ways(info, name)
         if ways is None:  # a part of it cannot be read, and may have the name
-            return set(), set()
+            described = (
+                {
+                    field
+                    for way in (tr._ways(info, name, known=True) or [])
+                    if way[-1].described
+                    if (field := self._declared(way[-1], name, static=static)) is not None
+                }
+                if tr.has_described_fields(info)
+                else set()
+            )
+            return set(), described
         if not ways:
             return None
         found = {self._declared(way[-1], name, static=static) for way in ways}
@@ -101,38 +112,64 @@ class FieldUses:
             info.declared[name, static] = field.id if field is not None else None
         return info.declared[name, static]
 
-    def _of_an_enum(self, obj: Any, name: str) -> dict[str, float]:
-        """``Kind.Big``."""
-        if obj is None or obj.type not in ("identifier", "member_expression") or self.walker.lookup(member_key(obj)) is not None:
+    def _of_a_named_value(self, obj: Any, name: str, *, called: bool) -> dict[str, float]:
+        """An enum member or a key declared by the object that a package was given."""
+        tr, module = self.walker.tr, self.walker.m
+        if name not in tr.named_value_keys:
             return {}
-        b = self.walker.tr.bind_reference(self.walker.m, obj)
-        symbol = b[1].decls.get(b[2]) if b is not None else None
-        if symbol is None or not symbol.endswith(f":{NodeKind.ENUM}"):
+        obj = root = unwrap_expression(obj)
+        while root is not None and root.type == "member_expression":
+            root = root.child_by_field_name("object")
+        if root is None or root.type != "identifier" or self.walker.lookup(member_key(root)) is not None:
+            return {}
+        if (binding := tr.bind_reference(module, obj)) is None:
+            return {}
+        at, key = binding[1], binding[2]
+        symbol = at.decls.get(key)
+        if symbol is None:
             return {}
         id_ = f"{symbol.rsplit(':', 1)[0]}.{name}:{NodeKind.FIELD}"
-        return {id_: 1.0} if self.graph.get_node(id_) is not None else {}
+        field = self.graph.get_node(id_)
+        if field is None or ((field.metadata or {}).get("typescript") or {}).get(EXTERNAL_LITERAL):
+            return {}
+        if symbol.endswith(f":{NodeKind.ENUM}"):
+            return {id_: 1.0}
+        if called or not symbol.endswith(f":{NodeKind.CONSTANT}"):
+            return {}
+        if tr.flow(at, key, at.tree.root_node) or tr.flow(module, member_key(root), module.tree.root_node):
+            return {}
+        return {id_: MAY_RUN}  # The package may expose the described key or a member of its own.
 
     # -- where it is used --------------------------------------------------------------------------------------------------
 
-    def member(self, node: Any, obj: Any, name: str) -> None:
+    def member(self, node: Any, obj: Any, name: str, *, called: bool = False) -> None:
         """``x.count`` and ``x["count"]``. An expression always stands in something, the program at last."""
         ty = self.walker.infer(obj)
-        fields = self.named(ty, name) or self._of_an_enum(obj, name)
+        fields = self.named(ty, name) or self._of_a_named_value(obj, name, called=called)
+        if (
+            not fields
+            and not called
+            and name in self.walker.tr.described_keys
+            and obj.type == "member_expression"
+            and member_key(obj.child_by_field_name("property")) == "shape"
+            and (owner := self.walker.description_at(obj.child_by_field_name("object"))) is not None
+            and "shape" not in owner.fields
+            and (id_ := owner.declared.get((name, False))) is not None
+        ):
+            fields = {id_: MAY_RUN}
         if not fields and obj.type == "this":
             fields = self.of_any(self.walker.said_of_this(obj), name)
-        if not fields:
-            return
         whole, around = node, node.parent
         while around.type in _TRANSPARENT:
             whole, around = around, around.parent
         kind = around.type
         if kind in ("assignment_expression", "augmented_assignment_expression") and around.child_by_field_name("left") == whole:
             if kind == "augmented_assignment_expression":
-                self.note(fields, node, EdgeType.READS)
+                self._read(fields, node, obj, name, called)
             value = around if kind == "augmented_assignment_expression" else around.child_by_field_name("right")
             self.note(fields, node, EdgeType.WRITES, self._written(value))
         elif kind == "update_expression":
-            self.note(fields, node, EdgeType.READS)
+            self._read(fields, node, obj, name, called)
             self.note(fields, node, EdgeType.WRITES, self._written(around))
         elif kind == "unary_expression" and member_key(around.child_by_field_name("operator")) == "delete":
             self.note(fields, node, EdgeType.WRITES, self._written(around))
@@ -141,11 +178,16 @@ class FieldUses:
         ):  # ``[a.size] = sizes``: what it is set to stands elsewhere
             self.note(fields, node, EdgeType.WRITES)
         else:
-            self.note(fields, node, EdgeType.READS)
+            self._read(fields, node, obj, name, called)
 
-    def taken(self, key: Any, ty: Any, name: str) -> None:
+    def _read(self, fields: dict[str, float], key: Any, value: Any, name: str, called: bool = False) -> None:
+        if not fields and value is not None:
+            fields = self.walker.possible_result_fields(value, name, called=called)
+        self.note(fields, key, EdgeType.READS)
+
+    def taken(self, key: Any, ty: Any, name: str, value: Any = None) -> None:
         """``const { count } = till``, and a parameter ``({ count }: Till)``."""
-        self.note(self.named(ty, name), key, EdgeType.READS)
+        self._read(self.named(ty, name), key, value, name)
 
     def literal(self, node: Any) -> None:
         """``{ count: 4 }`` where a type is written for the place it stands in sets the fields of that type."""
