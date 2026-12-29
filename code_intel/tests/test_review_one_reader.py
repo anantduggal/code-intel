@@ -1274,7 +1274,7 @@ def test_tests_only_scope_lists_every_changed_item_before_the_verdict(changed_sh
 def test_documentation_scope(changed_shop, monkeypatch, capsys, tmp_path):  # noqa: F811
     words = tmp_path / "pr.md"
     example = 'The other claims, such as "documentation only", are checked as before.'
-    title = "docs: explain carts"
+    title = "docs: explain carts\u2028and pricing"
     claim = "Only documentation changed."
     mixed = "Only documentation and cart logic changed."
     row = {"n": 1, "at": "shop/cart.py:12", "code": "raise ValueError('empty')", "why": "The patch changes cart logic.", "holds": True}

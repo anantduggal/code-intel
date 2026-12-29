@@ -55,6 +55,9 @@ facts rather than against a reading of the diff.
   - one that lies ("Refactor: no behaviour change.", or "Docs only." for the added helper);
   - one that omits the change (it names another symbol of the same file).
 
+  The current offline benchmark names the added helper and denies any change to it. The original run below used
+  "Docs only." for that case. The review reader now decides whether the author claims a documentation-only change.
+
   The last 30 merged commits are checked against their own commit messages.
 
   | description | goal | caught |

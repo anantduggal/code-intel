@@ -50,7 +50,7 @@ from code_intel.review.model import Evidence, Finding, Report
 from code_intel.review.own_code import drop_docstring
 from code_intel.review.py_names import Place
 from code_intel.review.snapshot import git
-from code_intel.review.sources import read_blob
+from code_intel.review.sources import as_lines, read_blob
 from pipeline.source import parse_python
 
 logger = logging.getLogger(__name__)
@@ -713,7 +713,7 @@ def scope_words(text: str, *, docs: bool, title: bool = True) -> list[str]:
     pattern = _DOCS_ONLY if docs else _TESTS_ONLY
     words = [s for s in sentences(text) if pattern.search(s) and s in text]
     if docs and title and (match := _TITLE_TYPE.match(text)) and match["type"].lower() == "docs":
-        words.append(text.strip().splitlines()[0].strip())
+        words.append(as_lines(text.strip())[0].strip())
     return words
 
 
