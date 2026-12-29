@@ -29,6 +29,7 @@ class Check(NamedTuple):
     end: int
     passed: tuple[int, int] = (0, 0)  # behind an ``if``: its branch that goes on, which the code has passed then
     kept: bool = False  # by a constant, ``const isBox = c instanceof Box``: asked in another place than the condition stands in
+    narrows: bool = True  # a mutable alias or a parenthesized assertion cannot narrow the receiver
 
 
 def path_of(expr: Node | None) -> tuple[str, ...] | None:
@@ -52,9 +53,33 @@ def checks_of(found: list[Node], marks: Marks) -> dict[tuple[str, ...], list[Che
         value, cls = node.child_by_field_name("left"), node.child_by_field_name("right")
         path = path_of(value)
         if path is not None and value is not None and cls is not None:
-            regions, ends = _regions(node, {True: True, False: False}, marks, 0), _condition_end(node)
-            out.setdefault(path, []).extend(Check(region.holds, cls, value, *region[1:], region.until > ends) for region in regions)
+            out.setdefault(path, []).extend(check_regions(node, value, cls, marks))
     return out
+
+
+def check_regions(
+    node: Node,
+    value: Node,
+    test: Node,
+    marks: Marks,
+    *,
+    assertion: bool = False,
+    include_rejected: bool = False,
+    same_binding: Callable[[Node, Node], bool] | None = None,
+) -> Iterator[Check]:
+    """Where this check applies, including after a standalone assertion or an early exit."""
+    if assertion:
+        statement = node.parent
+        if include_rejected:
+            while statement is not None and statement.type == "parenthesized_expression":
+                statement = statement.parent
+        block = statement.parent if statement is not None else None
+        if statement is not None and statement.type == "expression_statement" and block is not None and block.type in _BLOCKS:
+            yield Check(True, test, value, statement.end_byte, statement.end_byte, block.end_byte, narrows=statement == node.parent)
+        return
+    ends = _condition_end(node)
+    for region in _regions(node, {True: True, False: False}, marks, 0, same_binding, include_rejected):
+        yield Check(region.holds, test, value, region.until, region.start, region.end, region.passed, region.until > ends, region.narrows)
 
 
 class _Region(NamedTuple):
@@ -65,6 +90,7 @@ class _Region(NamedTuple):
     start: int
     end: int
     passed: tuple[int, int] = (0, 0)
+    narrows: bool = True
 
 
 def _condition_end(node: Node) -> int:
@@ -74,7 +100,14 @@ def _condition_end(node: Node) -> int:
     return node.end_byte
 
 
-def _regions(node: Node, says: dict[bool, bool], marks: Marks, aliases: int) -> Iterator[_Region]:
+def _regions(
+    node: Node,
+    says: dict[bool, bool],
+    marks: Marks,
+    aliases: int,
+    same_binding: Callable[[Node, Node], bool] | None,
+    include_rejected: bool,
+) -> Iterator[_Region]:
     """*says*: for ``True`` and ``False``, where it tells anything, whether the value is one when *node* gives that."""
     while says and (around := node.parent) is not None:
         t = around.type
@@ -90,12 +123,14 @@ def _regions(node: Node, says: dict[bool, bool], marks: Marks, aliases: int) -> 
             right = around.child_by_field_name("right")
             if says and right is not None and right != node:
                 yield _Region(says[given], node.end_byte, right.start_byte, right.end_byte)
-        elif t == "variable_declarator" and around.child_by_field_name("value") == node and _is_const(around):
+        elif t == "variable_declarator" and around.child_by_field_name("value") == node and (_is_const(around) or include_rejected):
+            constant = _is_const(around)
             name = around.child_by_field_name("name")
             if aliases < _MOST_ALIASES and name is not None and name.type == "identifier":
                 for place in marks.places(_text(name), _block_around(around)):
-                    if place.start_byte > node.end_byte:
-                        yield from _regions(place, says, marks, aliases + 1)
+                    if place.start_byte > node.end_byte and (same_binding is None or same_binding(name, place)):
+                        for region in _regions(place, says, marks, aliases + 1, same_binding, include_rejected):
+                            yield region if constant else region._replace(narrows=False)
             return
         else:
             yield from _of_statement(node, around, says, marks)
