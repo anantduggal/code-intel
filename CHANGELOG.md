@@ -2249,6 +2249,7 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Updating the graph skips unchanged route scans for Express, Fastify, Hono and Koa.** A change to a shared prefix, import or middleware lookup refreshes the routes that depend on it.
 - TypeScript and JavaScript updates reuse constructor lookups when the class and the files it depends on are unchanged.
 - Express, Fastify, Hono and Koa route discovery shares one syntax search and reuses decoded calls within each file scan.
 - `code-intel build` no longer looks through all functions of a block again each time it asks what one of them gives
