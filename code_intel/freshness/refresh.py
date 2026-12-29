@@ -56,6 +56,7 @@ from pipeline.fingerprint import (
     listed,
     source_states,
 )
+from pipeline.frameworks.context import PreviousNotes
 from pipeline.frameworks.stage import finds_routes_in
 from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import STAR, loaders, resolve_imports, waits_for
@@ -383,12 +384,15 @@ def _update_sources(
         typescript = replace(typescript, importers=typescript.importers | asked - changes.fe_paths)
         changes = replace(changes, fe=replace(changes.fe, modified=sorted({*changes.fe.modified, *(moved - changes.fe_paths)})))
     before = _stored_part(work.graph, changes.whole) if changes.whole.files and changes.whole.told != changes.whole.languages else None
+    previous = None
+    if changes.fe.modified and changes.paths == set(changes.fe.modified) and not (changes.ts_settings or changes.routes):
+        previous = PreviousNotes(work.graph, changes.fe.modified)
     cascade = _invalidate(work, changes, typescript, repo_path, log)
     _reparse(work, changes, before, cascade.reparse, repo_path, frontend_root, ts_walk, scan, log, disabled, ts_real_paths)
     resolved = _reresolve(work, changes, cascade, repo_path, frontend_root, scan, log)
     if ts_real_paths and (changes.ts_settings or not changes.fe.is_empty):  # the settings also say what a package gives its users
         _redo_own_typescript(work, changes, cascade.reparse, typescript.quiet, repo_path, log)
-    _reanalyze_changed(work, changes, resolved, repo_path, frontend_root, log)
+    _reanalyze_changed(work, changes, resolved, repo_path, frontend_root, log, previous)
     release_build_trees()
     return changes
 
@@ -1263,6 +1267,7 @@ def _reanalyze_changed(
     repo_path: Path,
     frontend_root: Path | None,
     log: Log,
+    previous: PreviousNotes | None,
 ) -> None:
     """Scoped analysis stages: only over the changed and cascade files. Routes are found again in every file, also when only
     a file that is no source changed and the search for them read it (``package.json`` tells a Next app)."""
@@ -1275,7 +1280,7 @@ def _reanalyze_changed(
         # The scope covers workflows and activities. Framework endpoints are found again in every file: a router mounted
         # with a prefix in one file moves the paths of routes declared in another.
         routes = None if work.replay_routes else changes.paths | work.route_files
-        work.graph = detect_entry_points(work.graph, repo_path, changed_files=routes, frontend_root=frontend_root)
+        work.graph = detect_entry_points(work.graph, repo_path, changed_files=routes, frontend_root=frontend_root, previous=previous)
     if routes_can_move or changes.count:  # after any edit, for `_invalidate` took the requests' links out
         match_api_calls(work.graph)
     reanalyze = changes.paths | cascade

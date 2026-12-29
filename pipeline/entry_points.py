@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import tree_sitter_python
 from tree_sitter import Language, Parser
@@ -24,6 +24,9 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.parse_cache import cached_parse
 from pipeline.source import read_source
+
+if TYPE_CHECKING:
+    from pipeline.frameworks.context import PreviousNotes
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +51,8 @@ def detect_entry_points(
     repo_path: Path,
     changed_files: set[str] | None = None,
     frontend_root: Path | None = None,
+    *,
+    previous: PreviousNotes | None = None,
 ) -> KnowledgeGraph:
     """Detect entry points and add Endpoint/Workflow/Activity nodes + ROUTES_TO edges.
 
@@ -67,6 +72,7 @@ def detect_entry_points(
             (a route's path can come from another file's mount).
         frontend_root: The ``--frontend`` repository, whose files the graph holds under ``frontend/``; the
             TypeScript/JavaScript framework plug-ins read them from there.
+        previous: Previous framework notes for comparing edited files with their replacements.
 
     Returns:
         The same KnowledgeGraph enriched with entry point nodes and ROUTES_TO edges.
@@ -75,7 +81,7 @@ def detect_entry_points(
     from pipeline.frameworks.stage import detect_framework_endpoints
 
     roots = [("", repo_path)] + ([("frontend/", frontend_root)] if frontend_root is not None else [])
-    detect_framework_endpoints(graph, roots)
+    detect_framework_endpoints(graph, roots, previous=previous)
 
     if changed_files is not None:  # what the last build found in these files is found again
         graph.remove_edges([edge for edge in graph.get_edges(EdgeType.ROUTES_TO) if _is_found_in(graph, edge, changed_files)])

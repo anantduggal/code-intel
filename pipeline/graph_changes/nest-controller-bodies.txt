@@ -1,0 +1,1 @@
+Nest controller notes keep the inputs outside route method bodies and the paths, prefixes and versions of the apps serving them.
