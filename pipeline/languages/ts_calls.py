@@ -7341,7 +7341,10 @@ class _Walker:
             if self.called_on is not None and c is self.called_on[0]:
                 c = self.called_on[1]
             return (_side_of(this), c) if c is not None else None
-        ty = ("obj", (self.m.path, obj.start_byte), self.tr.object_members(self.m, obj))
+        ty = self.tr.worked_out(
+            ("this_members", self.m.path, obj.start_byte),
+            lambda: ("obj", (self.m.path, obj.start_byte), self.tr.object_members(self.m, obj)),
+        )
         ty = self.tr.after_writes(self.m, obj, "this", ty)
         holder = obj.parent
         if holder is None or holder.type != "variable_declarator":
