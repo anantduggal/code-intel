@@ -1048,6 +1048,8 @@ export function wrap() {
 export function use() { build(wrap()).hooks.read(); }
 """,
     )
+    repo.write("web/common.js", "const one = { open() { return 1 } }\nmodule.exports = one\nmodule.exports.more = () => one.open()\n")
+    repo.write("web/common_user.js", "const { open, more } = require('./common')\nexports.run = () => { open(); more() }\n")
     repo.commit("base")
     tracers: list[weakref.ref[TsCallTracer]] = []
     cached_walkers: list[bool] = []
