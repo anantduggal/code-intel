@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import tomllib
@@ -14,6 +15,7 @@ from typing import NamedTuple
 from pipeline import repo_files
 from pipeline.cargo_home import cargo_home
 from pipeline.file_state import FOLDER, MISSING, MIXED, UNREAD, as_read
+from pipeline.what_was_read import Entry, Reads
 
 DEP_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
 
@@ -91,8 +93,18 @@ def same_cargo(root: Path, notes: repo_files.RepoReads, paths: Iterable[str]) ->
             data = path.read_bytes()
             if hashlib.sha256(data).hexdigest() != state.sha256:
                 return False
-            question = _project if path.name == "Cargo.toml" else _locked
-            if not repo_files.same_for_update(notes, "rust", name, question, home, data):
+            if path.name == "Cargo.lock":
+                if not repo_files.same_for_update(
+                    notes,
+                    "rust",
+                    name,
+                    _locked,
+                    home,
+                    data,
+                    lambda answer, path=path, name=name: Lock(path.parent, *answer).matches(name, notes),
+                ):
+                    return False
+            elif not repo_files.same_for_update(notes, "rust", name, _project, home, data):
                 return False
         except (OSError, ValueError, RuntimeError):
             return False
@@ -107,6 +119,33 @@ class Cargo:
         self.home = cargo_home(os.environ)
         self._manifests: dict[Path, tuple[dict, str | None]] = {}
         self._locks: dict[Path, Lock] = {}
+        self._choices: dict[tuple[Path, tuple[str, str], str], tuple[Choice, str]] = {}
+        self._complete = True
+
+    def choice(self, lock: Lock, asking: tuple[str, str], package: str, reads: Reads) -> Choice:
+        key = lock.place, asking, package
+        if key not in self._choices:
+            answer = lock.choice(asking, package)
+            path = (lock.place / "Cargo.lock").relative_to(self.root).as_posix()
+            self._choices[key] = answer, json.dumps([path, *asking, package, answer.digest()])
+        choice, question = self._choices[key]
+        reads.now.add((repo_files.LOCK_READ, question))
+        return choice
+
+    def take_queries(self, asked: dict[str, set[Entry]]) -> dict[str, list[str]] | None:
+        """Move the checks into the manifest. Never infer that an unattributed request had no users."""
+        queries = {(repo_files.LOCK_READ, row) for _, row in self._choices.values()}
+        locks: dict[str, list[str]] = {}
+        if queries:
+            unaccounted = queries.copy()
+            for caller, seen in asked.items():
+                if found := seen & queries:
+                    locks[caller] = sorted(row for _, row in found)
+                    seen -= found
+                    unaccounted -= found
+            if unaccounted:
+                return None
+        return locks if self._complete else None
 
     def manifest(self, place: Path) -> tuple[dict, str | None]:
         if place not in self._manifests:
@@ -128,8 +167,22 @@ class Cargo:
             try:
                 self._locks[place] = Lock(place, *file.ask_for_update(_locked, self.home)) if file else Lock(place, {}, {})
             except ValueError:
+                self._complete = False
                 self._locks[place] = Lock(place, {}, {})
         return self._locks[place]
+
+
+class Choice(NamedTuple):
+    """One resolution, including other possible sources and the dependencies used to infer features."""
+
+    available: bool
+    selected: tuple[str, str] | None
+    candidates: list[tuple[str, str]]
+    local: list[tuple[str, str] | None]
+    dependencies: list[str]
+
+    def digest(self) -> str:
+        return hashlib.sha256(repr(self).encode()).hexdigest()
 
 
 class Lock(NamedTuple):
@@ -138,6 +191,22 @@ class Lock(NamedTuple):
     place: Path
     packages: dict[str, list[tuple[str, str]]]
     gets: dict[tuple[str, str], list[str]]
+
+    def matches(self, name: str, notes: repo_files.RepoReads) -> bool:
+        if notes.rust_locks is None:
+            return False
+        for row in {row for rows in notes.rust_locks.values() for row in rows}:
+            path, caller, version, package, before = json.loads(row)
+            if path == name and self.choice((caller, version), package).digest() != before:
+                return False
+        return True
+
+    def choice(self, asking: tuple[str, str], package: str) -> Choice:
+        selected = self.version_for(asking, package)
+        dependencies = self.gets.get((package, selected[0]), []) if selected else []
+        return Choice(
+            bool(self.packages), selected, self.packages.get(package, []), sorted(self.versions_here(package), key=repr), dependencies
+        )
 
     def versions_here(self, package: str) -> set[tuple[str, str] | None]:
         """Those that the packages of the repository get of a dependency."""

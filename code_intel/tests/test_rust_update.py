@@ -20,6 +20,7 @@ from code_intel import db as storage
 from code_intel.constants import EdgeType
 from code_intel.db import GraphStore
 from code_intel.tests.differential import Repo, build, load, stored_db_diff
+from code_intel.tests.test_rust_own_methods import LOCKED, REGISTRY, _of_another, _put, _shop_using_wire
 from pipeline import repo_files
 from pipeline.languages import rust_calls, rust_cargo, rust_records, rust_roots, rust_update
 from pipeline.languages.rust import Crate, Item, Module
@@ -280,6 +281,91 @@ def test_cargo_beside_an_edit(tmp_path: Path, read: list[str]) -> None:
         for file, text in edits.items():
             repo.write(file, text)
         _check_edit(repo, db, read, count, step)
+
+
+def test_a_lock_edit_checks_the_packages_used_by_the_calls_it_keeps(
+    tmp_path: Path, read: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "cargo"
+    monkeypatch.setenv("CARGO_HOME", str(home))
+    _put(home / "registry/src/index.crates.io-1949cf8c6b5b557f/wire-1.2.0")
+    repo, db = Repo(tmp_path / "shop"), tmp_path / "updated/graph.db"
+    files = _of_another("it has it")
+    wire = files["Cargo.lock"]
+    other = LOCKED.format(REGISTRY).split("\n", 1)[1].replace('"wire"', '"other"')
+    bumped = other.replace("1.2.0", "1.3.0")
+    files["Cargo.lock"] += other
+    main = files["src/main.rs"]
+    files["src/bin/also.rs"] = main
+    for path, text in files.items():
+        repo.write(path, text)
+    repo.commit("both files ask for wire")
+    build(repo.path, db, incremental=False)
+    without = main.replace("wire::Sock::bind(1);", "")
+    for step, (file, text, count) in enumerate(
+        [
+            ("Cargo.lock", wire + bumped, 0),
+            ("src/main.rs", without, 1),
+            ("Cargo.lock", wire + other, 0),
+            ("Cargo.lock", wire.replace("1.2.0", "1.3.0") + other, 2),
+            ("Cargo.lock", wire + other, 2),
+            ("src/bin/also.rs", without, 1),
+            ("Cargo.lock", wire.replace("1.2.0", "1.3.0") + other, 0),
+        ]
+    ):
+        repo.write(file, text)
+        _check_edit(repo, db, read, count, step)
+
+
+def test_a_lock_edit_sees_a_missing_indirect_dependency_arrive(tmp_path: Path, read: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "cargo"
+    monkeypatch.setenv("CARGO_HOME", str(home))
+    registry = home / "registry/src/index.crates.io-1949cf8c6b5b557f"
+    shop = _shop_using_wire(registry)
+    (registry / "shop-3.0.0/src/lib.rs").write_text("pub use wire::Sock;")
+    repo, db = Repo(tmp_path / "shop"), tmp_path / "updated/graph.db"
+    files = _of_another("it has it")
+    files["Cargo.toml"] = files["Cargo.toml"].replace("wire =", "shop =")
+    files["src/main.rs"] = files["src/main.rs"].replace("wire::Sock", "shop::Sock")
+    files["Cargo.lock"] = shop
+    wire = LOCKED.format(REGISTRY)
+    for path, text in files.items():
+        repo.write("app/" + path, text)
+    repo.write("tool/Cargo.toml", '[package]\nname = "tool"\nversion = "0.1.0"\n')
+    repo.write("tool/src/main.rs", "fn main() {}")
+    repo.write("tool/Cargo.lock", wire)
+    repo.commit("wire is installed but only locked for the other workspace")
+    build(repo.path, db, incremental=False)
+    changed = wire.replace('"used"', '"odd"')
+    moved = changed.replace(REGISTRY, "registry+https://example.org/index")
+    for step, (path, lock, count) in enumerate(
+        [
+            ("tool/Cargo.lock", changed, 0),
+            ("app/Cargo.lock", wire + shop, 2),
+            ("app/Cargo.lock", changed + shop, 2),
+            ("app/Cargo.lock", moved + shop, 2),
+            ("app/Cargo.lock", moved + wire.split("\n", 1)[1].replace("1.2.0", "1.3.0") + shop, 2),
+        ]
+    ):
+        repo.write(path, lock)
+        _check_edit(repo, db, read, count, step)
+
+
+def test_a_partial_update_cannot_certify_a_lock_from_an_older_graph(
+    tmp_path: Path, read: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, db = _shop(tmp_path), tmp_path / "updated/graph.db"
+    lock = LOCKED.format(REGISTRY)
+    repo.write("Cargo.lock", lock)
+    repo.commit("locked")
+    with monkeypatch.context() as patcher:
+        patcher.setattr(rust_cargo.Cargo, "take_queries", lambda self, asked: None)
+        build(repo.path, db, incremental=False)
+    path, old, new, _ = EDITS["a call in a function"]
+    repo.write(path, PROJECT[path].replace(old, new))
+    _check_edit(repo, db, read, 1, 0)
+    repo.write("Cargo.lock", lock.replace("1.2.0", "1.3.0"))
+    _check_edit(repo, db, read, ALL, 1)
 
 
 def test_no_cargo_answer_from_an_older_build(tmp_path: Path, read: list[str], monkeypatch: pytest.MonkeyPatch) -> None:

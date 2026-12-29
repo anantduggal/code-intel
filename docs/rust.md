@@ -78,7 +78,9 @@ a type are listed at the first one.
   `package = "..."` renames and `workspace = true`.
   When only the local package version or a comment changes, an update can reuse the Rust graph.
   It compares the settings used by the Rust reader, including locked dependencies, the Rust version
-  pin and the selected Cargo home. Rust source edits in the same update still run as usual.
+  pin and the selected Cargo home. For a change in `Cargo.lock`, it checks the packages each call
+  looked up, including indirect dependencies and failed lookups. A change to an unrelated package
+  can leave the calls in place. Rust source edits in the same update still run as usual.
 - **Modules follow `mod` declarations as rustc does:** `x.rs`, `x/mod.rs`, non-mod-rs directories, `#[path]` and
   inline `mod x { }`. Directories are not used. A file that no `mod` reaches still gets a module derived from its
   path, and is marked `orphan`.
