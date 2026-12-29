@@ -514,6 +514,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Updates keep Python files and their links under `frontend/`, including when `--frontend` points elsewhere. A build no longer counts a Python call in that folder a second time as TypeScript.
 - When you edit TypeScript or JavaScript in your repository, the update now traces calls directly in the graph at the files’ own paths.
 - **The test commands that a report suggests run the tests they name.** This covers test scripts of several steps, tests in a nested
   package, Go build tags, Cargo test targets and features, and a pull request that changes a test alone.
