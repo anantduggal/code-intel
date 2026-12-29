@@ -44,6 +44,7 @@ from pipeline.languages.cfamily_macros import object_macros
 from pipeline.syntax_search import captures
 
 _WORD = re.compile(r"[A-Za-z_]\w*")
+_ARG_WORD = re.compile(f"({_WORD.pattern})")
 _PASTED = re.compile(r"\w+(?:\s*##\s*\w+)+")  # `RM_ ## name`: one identifier once the arguments are in
 _STRINGIFIED = re.compile(r"#\s*\w+")
 _INCLUDE = re.compile(rb'(?m)^[ \t]*#[ \t]*include[ \t]*"([^"\n]+)"')
@@ -196,19 +197,22 @@ class _Uses:
         macros = [n for nodes in functions.by_name.values() for n in nodes if _is_macro(n)]
         self.pasting = needs_arguments(macros)
         self._found: dict[tuple[str, str], list[Node]] = {}
+        self._prepared: dict[str, _MacroBody] = {}
         self._expanded: dict[tuple[str, str, tuple[str, ...]], frozenset[str]] = {}
-        self._plain: dict[tuple[str, str], frozenset[str]] = {}
+        self.plain: dict[str, dict[bytes, frozenset[str]]] = defaultdict(dict)
 
     def at(self, f: ParsedFile, ident, parent=None) -> Iterable[str]:
         """What an identifier written in a file may stand for; a use's arguments are read only for a pasting macro."""
-        name = f.source[ident.start_byte : ident.end_byte].decode("utf-8", "replace")
+        spelling = f.source[ident.start_byte : ident.end_byte]
+        name = spelling.decode("utf-8", "replace")
         if name not in self.known:
             return ()
         if name in self.pasting:
             return self.of(name, f.path, _arguments(f, ident, parent))
-        if (name, f.path) not in self._plain:
-            self._plain[(name, f.path)] = frozenset(self.of(name, f.path))
-        return self._plain[(name, f.path)]
+        plain = self.plain[f.path]
+        if spelling not in plain:
+            plain[spelling] = frozenset(self.of(name, f.path))
+        return plain[spelling]
 
     def of(self, name: str, path: str, args: tuple[str, ...] = (), depth: int = 0) -> set[str]:
         """``args``: the arguments when the name is called, which a macro's body may paste into a name."""
@@ -253,7 +257,9 @@ class _Uses:
         key = (macro.id, path, args)
         if key not in self._expanded:
             self._expanded[key] = frozenset()  # a macro that reaches itself again adds nothing more
-            uses = _macro_uses(macro, args)
+            if macro.id not in self._prepared:
+                self._prepared[macro.id] = _MacroBody(macro)
+            uses = self._prepared[macro.id].uses(args)
             self._expanded[key] = frozenset(t for inner, given in uses for t in self.of(inner, path, given, depth + 1))
         return self._expanded[key]
 
@@ -264,7 +270,7 @@ def _aliases(functions: Functions) -> dict[str, list[str]]:
     out: dict[str, list[str]] = defaultdict(list)
     for nodes in functions.by_name.values():
         for n in nodes:
-            body = Functions.body_calls(n) if _is_macro(n) and n.kind == NodeKind.CONSTANT else []
+            body = functions.body_calls(n) if _is_macro(n) and n.kind == NodeKind.CONSTANT else []
             if body:
                 out[body[0]].append(n.name)
     return out
@@ -276,18 +282,43 @@ def _macro_uses(macro: Node, args: tuple[str, ...]) -> list[tuple[str, tuple[str
     invocation passes its own arguments on: jemalloc's `ITERATE_OVER_ALL_EVENTS` writes `E(tcache_gc, ..)`, and the
     `E` in force pastes `event##_new_event_wait`. Strings, characters, comments and stringified parameters are left
     out."""
-    parts = _definition(macro)
-    if parts is None:
-        return []
-    params, body = parts
-    values = dict(zip(params, args, strict=False))
-    pasted = ["".join(values.get(t, t) for t in re.split(r"\s*##\s*", m.group())) for m in _PASTED.finditer(body)]
-    rest = _PASTED.sub(" ", body)
-    out: list[tuple[str, tuple[str, ...]]] = [(name, ()) for name in pasted]
-    for m in _WORD.finditer(rest):
-        if m.group() not in values and m.group() not in params:
-            out.append((m.group(), _invoked_with(rest, m.end(), values)))
-    return out
+    return _MacroBody(macro).uses(args)
+
+
+class _MacroBody:
+    """Prepare lexical uses once. Arguments may affect a paste here or in a nested invocation."""
+
+    __slots__ = ("forwarded", "params", "pastes", "plain")
+
+    def __init__(self, macro: Node) -> None:
+        params, body = _definition(macro) or ([], "")
+        self.params = params
+        self.pastes = [re.split(r"\s*##\s*", m.group()) for m in _PASTED.finditer(body)]
+        self.plain: list[tuple[str, tuple[str, ...]]] = [("".join(tokens), ()) for tokens in self.pastes]
+        self.forwarded: list[tuple[int, list[list[str]]]] = []
+        rest = _PASTED.sub(" ", body)
+        for m in _WORD.finditer(rest):
+            if m.group() in params:
+                continue
+            given = _invoked_with(rest, m.end())
+            if params and given:
+                pieces = [_ARG_WORD.split(arg) for arg in given]
+                if any(token in params for part in pieces for token in part[1::2]):
+                    self.forwarded.append((len(self.plain), pieces))
+            self.plain.append((m.group(), given))
+        if not any(t in params for tokens in self.pastes for t in tokens):
+            self.pastes = []
+
+    def uses(self, args: tuple[str, ...]) -> list[tuple[str, tuple[str, ...]]]:
+        if not args or not (self.pastes or self.forwarded):
+            return self.plain
+        values = dict(zip(self.params, args, strict=False))
+        out = self.plain.copy()
+        for i, tokens in enumerate(self.pastes):
+            out[i] = ("".join(values.get(t, t) for t in tokens), ())
+        for i, pieces in self.forwarded:
+            out[i] = (out[i][0], tuple("".join(values.get(t, t) if j % 2 else t for j, t in enumerate(part)) for part in pieces))
+        return out
 
 
 def _definition(macro: Node) -> tuple[list[str], str] | None:
@@ -301,8 +332,8 @@ def _definition(macro: Node) -> tuple[list[str], str] | None:
     return params, body
 
 
-def _invoked_with(body: str, end: int, values: dict[str, str]) -> tuple[str, ...]:
-    """The arguments of an invocation `NAME(a, b)` whose name ends at ``end``, with the outer parameters replaced; none
+def _invoked_with(body: str, end: int) -> tuple[str, ...]:
+    """The arguments of an invocation `NAME(a, b)` whose name ends at ``end``, before parameter substitution; none
     if no `(` follows."""
     rest = body[end:].lstrip()
     if not rest.startswith("("):
@@ -317,7 +348,7 @@ def _invoked_with(body: str, end: int, values: dict[str, str]) -> tuple[str, ...
                 break
             continue
         current.append(ch)
-    return tuple(_WORD.sub(lambda w: values.get(w.group(), w.group()), a) for a in args)
+    return tuple(args)
 
 
 def needs_arguments(macros: Iterable[Node]) -> frozenset[str]:
@@ -355,8 +386,11 @@ def _body_names(f: ParsedFile, definition, names: frozenset[str], known: frozens
     key = (f.tree.language, names)
     if key not in _QUERIES:
         _QUERIES[key] = Query(f.tree.language, "[" + " ".join(f"({kind})" for kind in sorted(names)) + "] @i")
-    found = captures(_QUERIES[key], definition).get("i", ())
-    return [n for n in found if start <= n.start_byte < n.end_byte and f.source[n.start_byte : n.end_byte] in known]
+
+    def uses(found):
+        return [n for n in found if start <= n.start_byte < n.end_byte and f.source[n.start_byte : n.end_byte] in known]
+
+    return captures(_QUERIES[key], definition, select=uses).get("i", [])
 
 
 def _arguments(f: ParsedFile, ident, call) -> tuple[str, ...]:
@@ -401,6 +435,8 @@ class Collector:
         looking up a parent starts from the root again, even for a missing identifier."""
         stack = [(f.tree.root_node, None, False, True)]
         known = self.uses.known_bytes
+        # Only C records argument-independent answers here. A pasted name must always see its arguments.
+        plain = self.uses.plain[f.path] if isinstance(self.uses, _Uses) else None
         while stack:
             node, parent, directive, outside = stack.pop()
             kind = node.type
@@ -409,7 +445,8 @@ class Collector:
                     user = self.by_start.get((f.path, node.start_point[0] + 1))
                     if user is not None:
                         for ident in _body_names(f, node, self.names, known, _uses_start(node, body)):
-                            self.refs[user].update(self.uses.at(f, ident))
+                            targets = plain.get(f.source[ident.start_byte : ident.end_byte]) if plain is not None else None
+                            self.refs[user].update(self.uses.at(f, ident) if targets is None else targets)
                     continue
                 # As in function_bodies, only the outermost definition can own uses. A constructor
                 # try block has no body field, so even a local class's methods stay at file scope.
@@ -417,6 +454,8 @@ class Collector:
             if not directive and kind in self.names and node.start_byte < node.end_byte:
                 if f.source[node.start_byte : node.end_byte] in known and parent is not None:
                     self._at_file_scope(f, node, parent)
+            if not node.named_child_count:
+                continue
             directive = directive or kind in _DIRECTIVES
             # In an #if or #ifdef the branches themselves still contain uses.
             condition = (node.child_by_field_name("condition"), node.child_by_field_name("name")) if kind in _CONDITIONS else ()

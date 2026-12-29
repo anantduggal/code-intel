@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from operator import attrgetter
 
 from tree_sitter import Node, Query, QueryCursor
@@ -9,11 +10,13 @@ from tree_sitter import Node, Query, QueryCursor
 _START = attrgetter("start_byte")
 
 
-def captures(query: Query, node: Node) -> dict[str, list[Node]]:
-    """For each name, the nodes a walk would meet, outer before inner even at identical spans."""
+def captures(query: Query, node: Node, *, select: Callable[[list[Node]], list[Node]] | None = None) -> dict[str, list[Node]]:
+    """For each name, select from unordered matches before sorting in walk order, outer before inner even at identical spans."""
     groups = QueryCursor(query).captures(node)
     empty: dict[Node, int] | None = None
-    for nodes in groups.values():
+    for name, nodes in groups.items():
+        if select is not None:
+            groups[name] = nodes = select(nodes)
         if len(nodes) < 2:
             continue
         # Most lists have distinct starts. They need neither end positions nor a second pass over pairs.

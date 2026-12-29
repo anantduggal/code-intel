@@ -186,6 +186,7 @@ class Functions:
         self.declared = _prototypes(files)
         self.build = DefaultBuild(self._macro_files(), self._macro_definitions())
         self._conditions: dict[tuple[str, str], bool | None] = {}
+        self._body_calls: dict[str, list[str]] = {}
         self._expansions: dict[tuple[str, str], list[tuple[Node, str]]] = {}
 
     def _span(self, n: Node) -> None:
@@ -222,8 +223,14 @@ class Functions:
                 defs[n.name].append(MacroDef(n.file_path, tuple((n.metadata or {}).get("cfg", ())), body))
         return defs
 
+    def body_calls(self, n: Node) -> list[str]:
+        """Only the spellings are shared. Each expansion resolves them in its own file."""
+        if n.id not in self._body_calls:
+            self._body_calls[n.id] = self._read_calls(n)
+        return self._body_calls[n.id]
+
     @staticmethod
-    def body_calls(n: Node) -> list[str]:
+    def _read_calls(n: Node) -> list[str]:
         """The names a macro's body calls, in order: a function-like macro's `name(..)`s, or the one name an object-like
         macro stands for (`#define sdsfree hi_sdsfree`: `sdsfree(s)` calls `hi_sdsfree`). None for a function."""
         if not _is_macro(n) or not n.source:
