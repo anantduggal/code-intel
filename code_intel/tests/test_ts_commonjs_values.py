@@ -177,6 +177,89 @@ def test_own_commonjs_reads_follow_the_object_reaching_each_place(tmp_path):
             assert not (difference := stored_db_diff(db, fresh)), difference
 
 
+def test_commonjs_this_follows_actual_invocations_including_after_an_edit(tmp_path):
+    repo = Repo(tmp_path / "repo")
+    repo.write("package.json", '{"name":"commonjs-this"}')
+    repo.write(
+        "lib.js",
+        """'use strict';
+function original() { return 1; }
+function viaExports() { return this.a(); }
+function detached() { return this.a(); }
+function borrowed() { return this.a(); }
+function withArrow() {
+    const another = { a: () => 9, run: () => this.a() };
+    return another.run();
+}
+module.exports = { a: original, viaExports, detached, borrowed, withArrow };
+""",
+    )
+    for index in range(8):
+        repo.write(f"other{index}.js", f"export function other{index}() {{ return {index} }}")
+    db = tmp_path / "updated" / "graph.db"
+    for edit, target in enumerate(("second", "third")):
+        repo.write(
+            "use.js",
+            f"""const lib = require('./lib');
+function second() {{ return 2; }}
+function third() {{ return 3; }}
+lib.viaExports();
+const taken = lib.detached;
+try {{ taken() }} catch {{}}
+const other = {{ a: {target} }};
+lib.borrowed.call(other);
+lib.withArrow();
+""",
+        )
+        repo.commit(f"borrow with {target}")
+        args = ["build", "--repo", str(repo.path), "--db", str(db), "--json"]
+        result = CliRunner().invoke(cli, args + (["--incremental"] if edit else []))
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["mode"] == ("incremental" if edit else "full")
+        graph = load_graph(db)
+        assert {
+            (row, _body(graph, edge.target_id), confidence)
+            for edge in graph.get_edges(edge_type=EdgeType.CALLS)
+            if edge.source_id.removeprefix("frontend/").startswith("lib.js:")
+            for row, _, confidence in sure_places(edge.confidence, places_of(edge.metadata))
+            if row in {3, 4, 5, 7}
+        } == {
+            (3, "lib.js:original:Function", 0.8),
+            (5, f"use.js:{target}:Function", 0.8),
+            (7, "lib.js:original:Function", 0.8),
+        }
+        if edit:
+            fresh = tmp_path / "fresh" / "graph.db"
+            build(repo.path, fresh, incremental=False)
+            assert not (difference := stored_db_diff(db, fresh)), difference
+
+
+def test_exported_method_retains_its_library_receiver_when_borrowed(tmp_path):
+    repo = Repo(tmp_path / "repo")
+    repo.write("package.json", '{"name":"commonjs-library-receiver"}')
+    repo.write("lib.js", "module.exports = { a() { return this.b(); }, b() { return 1; } };")
+    for index in range(8):
+        repo.write(f"other{index}.js", f"export function other{index}() {{ return {index} }}")
+    db = tmp_path / "updated" / "graph.db"
+    for step, use in enumerate(("lib.a.call({ b: other });", "void lib;")):
+        repo.write("use.js", "const lib = require('./lib');\nfunction other() { return 2; }\n" + use)
+        repo.commit(f"library receiver case {step}")
+        args = ["build", "--repo", str(repo.path), "--db", str(db), "--json"]
+        result = CliRunner().invoke(cli, args + (["--incremental"] if step else []))
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["mode"] == ("incremental" if step else "full")
+        graph = load_graph(db)
+        calls = graph.get_edges(source_id="lib.js:a:Function", edge_type=EdgeType.CALLS)
+        expected = {"lib.js:b:Function": 0.8}
+        if not step:
+            expected["use.js:other:Function"] = 0.8
+        assert {_body(graph, edge.target_id): edge.confidence for edge in calls} == expected
+        if step:
+            fresh = tmp_path / "fresh" / "graph.db"
+            build(repo.path, fresh, incremental=False)
+            assert not (difference := stored_db_diff(db, fresh)), difference
+
+
 @pytest.mark.parametrize(
     ("exported", "targets"),
     (

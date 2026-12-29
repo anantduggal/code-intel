@@ -504,9 +504,9 @@ class _CommonJSFlow:
     own_writes: dict[str, list[tuple[str, SyntaxNode, Held]]] = dataclass_field(default_factory=dict)
     property_reads: dict[str, list[SyntaxNode]] | None = None
     receiver_states: dict[str, Flow] = dataclass_field(default_factory=dict)
-    property_states: dict[tuple[Held, str], Flow] = dataclass_field(default_factory=dict)
+    property_states: dict[tuple[Held, str, bool], Flow] = dataclass_field(default_factory=dict)
 
-    def own_member(self, receiver: str, name: str, place: SyntaxNode) -> frozenset[Held]:
+    def own_member(self, receiver: str, name: str, place: SyntaxNode, *, through_receiver: bool = False) -> frozenset[Held]:
         """The property on the object a loader binding names at this read."""
         if self.property_reads is None:
             grouped: dict[str, list[SyntaxNode]] = defaultdict(list)
@@ -515,13 +515,13 @@ class _CommonJSFlow:
                 if (len(path) == 2 and path[0] == "exports") or (len(path) == 3 and path[:2] == ("module", "exports")):
                     grouped[path[-1]].append(node)
             self.property_reads = grouped
-        reads = self.property_reads.get(name, ())
+        reads = [site for places in self.property_reads.values() for site in places] if through_receiver else self.property_reads.get(name, ())
         values: set[Held] = set()
         for identity in self._receiver_at(receiver, place, set()):
             if identity.how == "changed":
                 values.add(identity)
                 continue
-            key = identity, name
+            key = identity, name, through_receiver
             if key not in self.property_states:
                 writes = {}
                 for writer, site, held in (*self.own_writes.get("", ()), *self.own_writes.get(name, ())):
