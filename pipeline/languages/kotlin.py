@@ -34,7 +34,7 @@ from typing import Any, ClassVar
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.models import Edge, Node
-from pipeline.languages.base import BaseLanguagePlugin
+from pipeline.languages.base import BaseLanguagePlugin, RepoCtx
 from pipeline.languages.engine import Grammar, LanguageSpec, text
 from pipeline.languages.java import GENERATED, TEST_ANNOTATIONS, annotation_name, doc_comment, is_test_path
 from pipeline.languages.java_calls import erase
@@ -275,6 +275,22 @@ class _Walker:
     }
 
 
+def _saved_definitions(ctx: RepoCtx, files: list[Node]) -> dict[str, list[tuple[Node, Edge]]]:
+    """Kotlin emits only file-local definitions. A bare file could have failed to read, so parse it again."""
+    before, changed = ctx.before, ctx.changed
+    if before is None or changed is None:
+        return {}
+    edited = {*changed.added, *changed.modified, *changed.removed}
+    same = {f.file_path for f in files if f.file_path not in edited and before.get_node(f.id) is not None}
+    saved: dict[str, list[tuple[Node, Edge]]] = {}
+    for edge in before.iter_edges():
+        if edge.type == EdgeType.DEFINES:
+            node = before.get_node(edge.target_id)
+            if node is not None and node.file_path in same and (node.metadata or {}).get("language") == "kotlin":
+                saved.setdefault(node.file_path, []).append((node, edge))
+    return saved
+
+
 class KotlinPlugin(BaseLanguagePlugin):
     id = "kotlin"
     display_name = "Kotlin"
@@ -297,7 +313,14 @@ class KotlinPlugin(BaseLanguagePlugin):
         ]
         ctx.log(f"Parsing {len(files)} Kotlin files...")
         self.stats = Counter()
+        saved = _saved_definitions(ctx, files)
         for fnode in sorted(files, key=lambda n: n.file_path):
+            if definitions := saved.get(fnode.file_path):
+                for node, edge in definitions:
+                    graph.add_node(node)
+                    graph.add_edge(edge)
+                    symtab.add(node)
+                continue
             try:
                 source = self._parseable(read_source(ctx.root / fnode.file_path[len(mount) :]).replace(b"\x00", b" "))
             except OSError:
@@ -308,6 +331,8 @@ class KotlinPlugin(BaseLanguagePlugin):
                 continue
             self._add_file(graph, symtab, fnode, source)
         s = self.stats
+        if saved:
+            ctx.log(f"Reused definitions from {len(saved)} Kotlin files")
         ctx.log(
             f"Parsed {s['files']} Kotlin files ({s['files_with_errors']} with syntax errors, {s['generated']} generated "
             f"skipped): {s['types']} types, {s['functions']} functions, {s['methods']} methods, {s['constants']} constants"
