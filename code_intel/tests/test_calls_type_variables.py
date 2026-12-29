@@ -223,3 +223,31 @@ def test_what_the_class_was_made_with_is_not_the_bound(tmp_path):
     links = {(e.source_id.split(":")[1], e.target_id.split(":")[1]) for e in graph.get_edges(edge_type=EdgeType.CALLS)}
     assert {target for user, target in links if user in ("by_place", "by_name") and target.endswith(".value")} <= {"Text.value"}
     assert ("Rds.find", "Rds.describe") in links and ("inside", "Base.common") in links
+
+
+@pytest.mark.parametrize("order", [("first", "second"), ("second", "first")])
+def test_what_a_function_gives_is_the_same_whoever_asks_first(tmp_path, order):
+    """A name in its annotation is what it is around the function, not what a caller imports under that name."""
+    callers = {
+        "first": "def first(x):\n    from a import T\n    return find(x).run(), T\n",
+        "second": "def second(x):\n    return find(x).run()\n",
+    }
+    files = {
+        "a.py": "from typing import TypeVar\n\nT = TypeVar('T')\n",
+        "b.py": "class T:\n    def run(self): ...\n",
+        "top.py": "\n\n".join(["from b import T\n", "def find(kind: T) -> T:\n    return kind\n", *(callers[each] for each in order)]),
+        "inside.py": """from a import T
+
+
+def third(x):
+    from b import T
+
+    def find(kind: T) -> T:
+        return kind
+
+    return find(x).run()
+""",
+    }
+    graph = build_python_graph(tmp_path, files)
+    calls = graph.get_edges(edge_type=EdgeType.CALLS)
+    assert {e.source_id.split(":")[1] for e in calls if e.target_id == "b.py:T.run:Method"} == {"first", "second", "third"}

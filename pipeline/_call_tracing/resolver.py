@@ -98,7 +98,7 @@ class _ClassResolver:
         self._naming: dict[str, dict[str, list[tuple[PyImport, str]]]] = {}  # file -> what its imports call something, see ``_naming_it``
         self._typing_names: dict[tuple[str, str], str | None] = {}
         self._class_heads: dict[str, str] = {}
-        self._return_types: dict[str, str | None] = {}
+        self._return_types: dict[str, _Kept] = {}
         self._star_cache: dict[tuple[str, str], _Kept] = {}
         self._ways_cache: dict[tuple[str, str], _Kept] = {}
         self._binders: dict[str, Binders | None] = {}  # by file, None for one that cannot be read
@@ -424,6 +424,7 @@ class _ClassResolver:
     _chain_owner = resolver_returns._chain_owner
     _callee = resolver_returns._callee
     _return_type = resolver_returns._return_type
+    _return_type_read = resolver_returns._return_type_read
     _without_what_others_say = resolver_returns._without_what_others_say
     _as_field = resolver_returns._as_field
     _class_head = resolver_returns._class_head
