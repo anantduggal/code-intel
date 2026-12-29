@@ -1028,6 +1028,35 @@ def _unread_requirements_changed(
     return False
 
 
+def _primitive(annotation: Node | None) -> str:
+    if annotation is not None and annotation.type == "type_annotation" and annotation.named_children:
+        annotation = annotation.named_children[-1]
+    return _text(annotation) if annotation is not None and annotation.type == "predefined_type" else ""
+
+
+def _incompatible_override(owner: ClassInfo, kept: Node, name: str) -> bool:
+    """Only report a conflict proved by the declarations. A method parameter is bivariant."""
+    signatures = owner.functions.get(name, ())
+    if len(signatures) != 1:
+        return False
+    parent = signatures[0]
+    if any(c.type == "accessibility_modifier" and _text(c) == "private" for c in parent.children):
+        return True
+    old, new = _parameters(parent), _parameters(kept)
+    if not any("..." in _text(p) for p in old) and sum(not _is_optional(p) and p.child_by_field_name("value") is None for p in new) > len(
+        old
+    ):
+        return True
+    primitives = {"string", "number", "boolean", "symbol", "bigint"}
+    for a, b in [(p.child_by_field_name("type"), q.child_by_field_name("type")) for p, q in zip(old, new)] + [
+        (parent.child_by_field_name("return_type"), kept.child_by_field_name("return_type"))
+    ]:
+        x, y = _primitive(a), _primitive(b)
+        if x in primitives and y in primitives and x != y:
+            return True
+    return False
+
+
 def _missing_requirements(
     base: TsCallTracer,
     tracer: TsCallTracer,
@@ -1047,14 +1076,11 @@ def _missing_requirements(
         else set()
     )
     missing = []
-    unknown = False
     for name in sorted(new_public | new_abstract):
         ways = _class_member_ways(tracer, cls, name)
-        if ways is None:
-            unknown = True
-        elif not any(_supplies_requirement(way[-1], name, abstract, name in new_public) for way in ways):
+        if ways is not None and not any(_supplies_requirement(way[-1], name, abstract, name in new_public) for way in ways):
             missing.append(name)
-    return missing, not missing and (unknown or _unread_requirements_changed(tracer, cls, abstract, before_implemented, implemented))
+    return missing, not missing and _unread_requirements_changed(tracer, cls, abstract, before_implemented, implemented)
 
 
 def _supplies_requirement(owner: ClassInfo, name: str, abstract: bool, implements: bool) -> bool:
@@ -1271,7 +1297,19 @@ def recheck_member_declarations(
                     parent = head.base_of(cls.side(side))
                     inherited = _class_member_ways(head, parent, name) if parent is not None else None
                     if inherited is None:
-                        uncertain.add((sid, old_class))
+                        # The old IMPLEMENTS link is no proof that the parent lost this method.
+                        continue
+                    if inherited and _incompatible_override(inherited[0][-1], kept, name):
+                        _declaration_error(
+                            ctx,
+                            findings,
+                            sid,
+                            name,
+                            path,
+                            cls.module,
+                            kept,
+                            f"`{cls.name}.{name}` is incompatible with the inherited declaration",
+                        )
                     elif not inherited:
                         base_parent = base.base_of(previous.side(side))
                         if base_parent is not None and _class_member_ways(base, base_parent, name):
