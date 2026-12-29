@@ -17,7 +17,9 @@ from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.graph_diff import load_graph
+from code_intel.models import Edge, Node
 from pipeline.scan import _listed
+from pipeline.ts_real_paths import ts_alone
 
 _G = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
 
@@ -95,6 +97,23 @@ def test_python_and_ts_of_one_repository_are_both_built(shop: KnowledgeGraph) ->
 
 def test_a_real_frontend_folder_keeps_its_python_and_its_ts_apart(shop: KnowledgeGraph) -> None:
     assert {"frontend/tools.py:price:Function", "frontend/checkout.ts:pay:Function"} <= _ids(shop, NodeKind.FUNCTION)
+
+
+def test_removing_a_ts_target_removes_incoming_edges_from_other_languages() -> None:
+    graph = KnowledgeGraph()
+    field = "frontend/settings.ts:Settings.options:Field"
+    reader = "frontend/tools.py:read:Function"
+    graph.add_node(Node(id=field, file_path="frontend/settings.ts", name="options", kind=NodeKind.FIELD))
+    graph.add_node(Node(id=reader, file_path="frontend/tools.py", name="read", kind=NodeKind.FUNCTION))
+    graph.add_edge(Edge(source_id=reader, target_id=field, type=EdgeType.REFERENCES))
+
+    view = ts_alone(graph)
+    assert view.get_node(field) is not None
+    assert view.get_node(reader) is None
+    view.remove_nodes({field})
+    assert view.remove_edges_for_targets({field}) == 1
+    assert graph.get_node(field) is None
+    assert not graph.get_edges(source_id=reader)
 
 
 def test_a_mounted_frontend_does_not_trace_python_as_typescript(tmp_path: Path) -> None:

@@ -52,6 +52,10 @@ class OwnTypeScript(KnowledgeGraph):
     def remove_edges(self, edges: list[Edge]) -> int:
         return self.graph.remove_edges(edges)
 
+    def remove_edges_for_targets(self, target_ids: set[str]) -> int:
+        """Remove incoming links in every language when a published TS target goes away."""
+        return self.graph.remove_edges_for_targets(target_ids)
+
     def edges(self) -> list[Edge]:
         return list(self.iter_edges())
 

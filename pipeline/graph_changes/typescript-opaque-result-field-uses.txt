@@ -1,0 +1,1 @@
+Reads of an opaque external result can refer to fields of a described object passed directly into that call.

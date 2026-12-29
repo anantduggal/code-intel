@@ -1028,6 +1028,11 @@ def test_the_parsed_files_are_free_when_the_walk_ends(tmp_path: Path, monkeypatc
     repo.write("web/package.json", json.dumps({"name": "web", "dependencies": DEPENDENCIES}))
     repo.write("web/send.ts", CALL_MADE)
     repo.write("web/made.ts", MADE)
+    repo.write(
+        "web/schema.ts",
+        'import { z } from "zod"; export const order = z.object({ id: z.string() });'
+        "export function read(o: z.infer<typeof order>) { return o.id; }",
+    )
     for path, text in ANIMALS.items():
         repo.write(path, text)
     repo.write(

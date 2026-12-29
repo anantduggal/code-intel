@@ -6,6 +6,8 @@ from __future__ import annotations
 import pytest
 
 from code_intel.review import flows, ts_names
+from code_intel.review.checks import check_removed_references
+from code_intel.review.issues import from_graph, text_only
 from code_intel.review.ways import relying
 from code_intel.review.ways.links import Around
 from code_intel.review.ways.meant import Meant
@@ -593,3 +595,34 @@ def test_a_member_is_not_told_as_gone_when_its_type_comes_from_elsewhere_now(tol
     after = USES_GROUP % home + "\n# Group had more than this once\nOTHER = 1\n"
     suspicions, _ = told({"grp.py": GROUP, "use.py": USES_GROUP % "grp"}, {"grp.py": "def stay(): ...\n", "use.py": after})
     assert suspicions == ({("use.py", 1), ("use.py", 5)} if is_told else set())
+
+
+def test_review_leaves_open_uses_of_a_removed_described_field(git_repo) -> None:
+    repo = git_repo("described")
+    schema = 'import { make, integer } from "describer";\nexport const runs = make("runs", { id: integer(), attempt: integer() });\n'
+    repo.write("schema.ts", schema)
+    repo.write(
+        "use.ts",
+        'import { runs } from "./schema";\n'
+        'import { load, db } from "describer";\n'
+        "export function open(el: unknown) {\n"
+        "  const row = load(runs);\n"
+        "  const alias = row;\n"
+        "  (el as any).attempt;\n"
+        "  db.insert(runs).values({ attempt: 1 });\n"
+        "  return alias.attempt;\n"
+        "}\n"
+        "export interface Other { attempt: number }\n"
+        "export function own(row: Other) { return row.attempt; }\n",
+    )
+    repo.commit("with the field")
+    repo.write("schema.ts", schema.replace(", attempt: integer()", ""))
+    repo.commit("remove the field")
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, _):
+        assert report.context is not None
+        report.findings.extend(check_removed_references(report.context))
+        assert report.context.ts_member_leads == [("schema.ts:runs.attempt:Field", "use.ts", line) for line in (7, 8)]
+        issues, notes = from_graph(report, with_model=False)
+        assert not issues
+        assert [note for note in notes if "runs.attempt" in note] == [f"use.ts:{line} may still use `runs.attempt`" for line in (7, 8)]
+        assert not text_only(report)

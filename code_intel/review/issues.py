@@ -400,7 +400,13 @@ def _place(i: Issue) -> str:
 def text_only(report: Report) -> list[str]:
     """The notice for a change with no code symbol in it: the graph checks have nothing to look at. Not when a changed
     file is missing from a graph: its symbols are unknown, not absent (:attr:`Report.not_in_graph` says so)."""
-    if report.files and not report.changed and report.context is not None and not report.not_in_graph:
+    if (
+        report.files
+        and not report.changed
+        and report.context is not None
+        and not report.not_in_graph
+        and not report.context.ts_described_field_leads
+    ):
         return ["text-only change: no code symbol changed, so the graph checks do not apply"]
     return []
 
@@ -429,6 +435,11 @@ def from_graph(report: Report, *, with_model: bool, every_place: bool = False) -
             first = ", ".join(f"{s.title.removesuffix(said).strip()} ({s.path}:{s.line})" for s in same[:3])
             each = f"all of them: --format json --max-findings {len(ranked)}"
             notes.append(f"each of {len(same)} names {said}: {first} and {len(same) - 3} more ({each})")
+    if not with_model and report.context is not None:
+        notes.extend(f"{path}:{line} may still use `{qual_of(sid)}`" for sid, path, line in report.context.ts_described_field_leads)
+        if omitted := report.context.omitted_ts_described_field_leads:
+            words = "use has" if omitted == 1 else "uses have"
+            notes.append(f"{omitted} more described TypeScript field {words} an unverified type.")
     return issues, notes
 
 

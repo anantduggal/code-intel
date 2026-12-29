@@ -17,17 +17,21 @@ from tree_sitter import Node as SyntaxNode
 
 from code_intel.constants import NodeKind
 from code_intel.models import Node
+from pipeline.frameworks.tsast import unwrap
 from pipeline.languages.ts_builtins import SAME_MEMBERS
 from pipeline.syntax_search import captures
-from pipeline.ts_scopes import CLASSES, member_key
+from pipeline.ts_scopes import CLASSES, FUNCTIONS, member_key
 
 MAX_TEXT = 400  # characters of a type, a default or a value that is written
 _OWNERS = frozenset({NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.TYPE_ALIAS, NodeKind.ENUM, NodeKind.CONSTANT})
 PATTERNS = """[
   (class_body) @body (interface_body) @body (enum_body) @body (type_alias_declaration value: (_) @type)
-  (variable_declarator value: (call_expression) @validator) (variable_declarator) @variable
+  (variable_declarator value: (call_expression) @description) (variable_declarator) @variable
 ]"""
 _SAID = ("readonly", "static", "declare", "override", "accessor")
+EXTERNAL_LITERAL = "external_literal"
+EXTERNAL_LITERAL_KEYS = "external_literal_keys"
+CALLABLE_VALUE = "callable_value"
 
 
 class Declared(NamedTuple):
@@ -38,6 +42,8 @@ class Declared(NamedTuple):
     type: SyntaxNode | None = None
     default: SyntaxNode | None = None
     optional: bool = False
+    external_literal: bool = False
+    callable_value: bool = False
 
 
 def one_line(node: SyntaxNode | None, source: bytes) -> str:
@@ -77,12 +83,21 @@ def fields_of(
         owner = written.get((around.start_point.row + 1, around.start_point.column)) if around is not None else None
         if owner is None and (around is None or around.type != "class"):
             owner = _owner(holder, owners)
-        if owner is None or (how == "validator") != (owner.kind == NodeKind.CONSTANT):
+        if owner is None or (how == "description") != (owner.kind == NodeKind.CONSTANT):
             continue
         declared = (
-            _of_a_validator(holder, imported) if how == "validator" else _of_a_type(holder) if how == "type" else _of_a_body(holder, typed)
+            _of_a_description(holder, imported)
+            if how == "description"
+            else _of_a_type(holder)
+            if how == "type"
+            else _of_a_body(holder, typed)
         )
         for field in declared:
+            if field.external_literal:
+                meta = owner.metadata if owner.metadata is not None else {}
+                meta.setdefault(EXTERNAL_LITERAL_KEYS, []).append([field.name, field.place.start_byte, field.place.end_byte])
+                owner.metadata = meta
+                continue
             path = f"{owner.id.rsplit(':', 1)[0]}.{field.name}"
             if path in statics and statics[path] != _has(field.place, "static"):  # ``static log`` beside ``private log`` of each object
                 path += "#2"
@@ -103,6 +118,10 @@ def _symbol(field: Declared, path: str, owner: Node, file_path: str, source: byt
     said = {word: True for word in _SAID if _has(field.place, word)}
     about = {"owner": owner.id, "type": one_line(field.type, source), "default": one_line(field.default, source)}
     typescript = {**said, **({"optional": True} if field.optional else {})}
+    if field.external_literal:
+        typescript[EXTERNAL_LITERAL] = True
+    if field.callable_value:
+        typescript[CALLABLE_VALUE] = True
     return Node(
         id=f"{path}:{NodeKind.FIELD}", name=field.name, kind=NodeKind.FIELD, file_path=file_path,
         start_line=field.place.start_point.row + 1, end_line=field.place.end_point.row + 1,
@@ -111,8 +130,33 @@ def _symbol(field: Declared, path: str, owner: Node, file_path: str, source: byt
     )  # fmt: skip
 
 
+def external_literal_symbols(owner: Node, tree: Tree, source: bytes) -> Iterator[Node]:
+    """Materialize fields of a plain description once it supplies a possible external result."""
+    prefix = owner.id.rsplit(":", 1)[0]
+    for name, start, end in (owner.metadata or {}).get(EXTERNAL_LITERAL_KEYS, ()):
+        part = tree.root_node.descendant_for_byte_range(start, end)
+        if part is None or (part.start_byte, part.end_byte) != (start, end):
+            continue
+        field = _literal_field(part)
+        if field is not None and field.name == name:
+            yield _symbol(field, f"{prefix}.{name}", owner, owner.file_path, source)
+
+
+def is_external_literal(field: Node) -> bool:
+    """Whether the tracer publishes this field only while a read cites it."""
+    return field.kind == NodeKind.FIELD and bool(((field.metadata or {}).get("typescript") or {}).get(EXTERNAL_LITERAL))
+
+
 def _has(member: SyntaxNode, word: str) -> bool:
     return any(c.type == word for c in member.children)
+
+
+def description_owner(field: Node) -> str | None:
+    """The constant declaring a field through a description supplied to a package."""
+    if field.kind != NodeKind.FIELD:
+        return None
+    owner = (field.metadata or {}).get("owner")
+    return owner if isinstance(owner, str) and owner.endswith(f":{NodeKind.CONSTANT}") else None
 
 
 def is_static(field: Node) -> bool:
@@ -240,28 +284,52 @@ def _imported(root: SyntaxNode) -> dict[str, str]:
     return names
 
 
-def _of_a_validator(call: SyntaxNode, imported: dict[str, str]) -> Iterator[Declared]:
-    """``z.object({ id: z.string() })``, with any package: a call of it is given an object in which each value comes from the same package, or
-    is a constant by itself. ``z.object({...}).strict()`` is that object, too. What the package does with it is not known here."""
+def _of_a_description(call: SyntaxNode, imported: dict[str, str]) -> Iterator[Declared]:
+    """Keys supplied to a package, through a validator or a direct literal whose fields an opaque result may carry."""
+    direct, plain = call, None
     while call.type == "call_expression":
         called, arguments = call.child_by_field_name("function"), call.child_by_field_name("arguments")
         given = [a for a in arguments.named_children if a.type != "comment"] if arguments is not None else []
         package = imported.get(_root(call))
-        shape = next((a for a in given[:1] if a.type == "object"), None)
-        pairs = [p for p in shape.named_children if p.type == "pair"] if shape is not None else []
-        values = [(p, p.child_by_field_name("value")) for p in pairs]
-        if package is not None and any(
-            v is not None and v.type == "call_expression" and imported.get(_root(v)) == package for _, v in values
-        ):
-            for pair, value in values:
-                key = pair.child_by_field_name("key")
-                if key is not None and key.type != "computed_property_name":
-                    yield Declared(member_key(key), pair, value)
-            return
+        if package is not None:
+            for argument in given:
+                shape = unwrap(argument)
+                if shape is None or shape.type != "object":
+                    continue
+                values = [(pair, pair.child_by_field_name("value")) for pair in shape.named_children if pair.type == "pair"]
+                if not any(
+                    inner.type == "call_expression" and imported.get(_root(inner)) == package
+                    for _, value in values
+                    if (inner := unwrap(value)) is not None
+                ):
+                    if call == direct and len(given) == 1:
+                        plain = shape
+                    continue
+                for pair, value in values:
+                    key = pair.child_by_field_name("key")
+                    if key is not None and key.type != "computed_property_name":
+                        yield Declared(member_key(key), pair, value)
+                return
         inner = called.child_by_field_name("object") if called is not None and called.type == "member_expression" else None
         if inner is None or inner.type != "call_expression":
-            return
+            break
         call = inner
+    if plain is not None:
+        for part in plain.named_children:
+            if (field := _literal_field(part)) is not None:
+                yield field
+
+
+def _literal_field(part: SyntaxNode) -> Declared | None:
+    if part.type == "shorthand_property_identifier":
+        key = part
+    else:
+        key = part.child_by_field_name("key" if part.type == "pair" else "name")
+    if key is None or key.type == "computed_property_name":
+        return None
+    value = unwrap(part.child_by_field_name("value"))
+    callable_value = part.type == "method_definition" or (value is not None and value.type in FUNCTIONS)
+    return Declared(member_key(key), part, default=value, external_literal=True, callable_value=callable_value)
 
 
 def _root(node: SyntaxNode | None) -> str:
