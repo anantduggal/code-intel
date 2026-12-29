@@ -1,0 +1,1 @@
+Keep Java syntax records for incremental builds.

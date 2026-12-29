@@ -98,6 +98,7 @@ _INSERT_LINK = "INSERT INTO Link VALUES (?, ?, ?, ?, ?)"
 _DELETE_LINK = "DELETE FROM Link WHERE source = ? AND target = ? AND type = ?"
 _KEEP = "INSERT OR REPLACE INTO Kept VALUES (?, ?)"
 _KEEP_CHANGED = "INSERT INTO Kept VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value WHERE Kept.value != excluded.value"
+_SYNTAX_FILE = "syntax:"
 _RUST_HEADER = "rust:0"
 _RUST_FILE = "rust:file:"
 _RUST_FILE_FIELDS = ("records", "reads", "uses", "unplaced")
@@ -257,6 +258,14 @@ def _read_rust_row(value: bytes) -> dict:
 def _kept(graph: KnowledgeGraph) -> Iterator[tuple[str, str | bytes]]:
     """Encode one row at a time so the serialized Rust files never need to coexist."""
     for name, value in graph.kept_for_updates().items():
+        if name == "kept":
+            value = value.copy()
+            for language in sorted(value):
+                data = value[language]
+                if isinstance(data, dict) and data.keys() == {"syntax"}:
+                    for path, row in sorted(data["syntax"].items()):
+                        yield f"{_SYNTAX_FILE}{language}:{path}", row
+                    del value[language]
         rust = value.get("rust") if name == "kept" else None
         if not isinstance(rust, dict) or not all(isinstance(rust.get(field), dict) for field in _RUST_FILE_FIELDS):
             yield name, json.dumps(value)
@@ -281,6 +290,11 @@ def _read_kept(rows: Iterable[tuple[str, str | bytes]]) -> tuple[dict[str, Any],
     positions: dict[tuple, int] = {}
     for name, text in rows:
         keys.add(name)
+        if name.startswith(_SYNTAX_FILE):
+            language, sep, path = name.removeprefix(_SYNTAX_FILE).partition(":")
+            if language and sep and isinstance(text, bytes):
+                kept["kept"].setdefault(language, {"syntax": {}})["syntax"][path] = text
+            continue
         if name == _RUST_HEADER:
             try:
                 if not isinstance(text, bytes):
@@ -639,7 +653,7 @@ class GraphStore:
                 else:
                     number[node.id] = conn.execute(_INSERT_NODE, (None, *_node_row(node))).lastrowid or 0
             conn.executemany(_INSERT_LINK, _link_rows(new, number))
-            gone_kept = {name for name in held.kept if name == _RUST_HEADER or name.startswith(_RUST_FILE)}
+            gone_kept = {name for name in held.kept if name == _RUST_HEADER or name.startswith((_RUST_FILE, _SYNTAX_FILE))}
 
             def kept_rows() -> Iterator[tuple[str, str | bytes]]:
                 for name, value in _kept(graph):

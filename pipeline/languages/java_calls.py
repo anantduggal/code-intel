@@ -235,7 +235,7 @@ class JavaIndex:
         self._supers_memo: dict[TypeKey, frozenset[str]] = {}
 
     # == collection ================================================================================================
-    def add_file(self, path: str, package: str, facts, defs_with_ids: list[tuple[Any, str, dict]], source: bytes) -> None:
+    def add_file(self, path: str, package: str, facts, defs_with_ids: list[tuple[Any, str, dict]], source: bytes) -> list[TypeInfo]:
         """Index one parsed file: ``defs_with_ids`` holds (definition, node id, node metadata) per symbol."""
         from pipeline.languages.java import TYPE_DECLS, JavaImport, _param_types
 
@@ -343,7 +343,7 @@ class JavaIndex:
                                    bounds=owner.bounds))
 
         if not units:
-            return
+            return list(infos.values())
         units.sort(key=lambda u: (u.start, -u.end))
         stack: list[_Unit] = []
         for u in units:
@@ -382,6 +382,7 @@ class JavaIndex:
             site = self._site(kind, node, u, path, source, anon)
             if site is not None:
                 self.sites.append(site)
+        return list(infos.values())
 
     # -- local types -----------------------------------------------------------------------------------------------
     def _typed(self, type_text: str, u: _Unit) -> tuple:

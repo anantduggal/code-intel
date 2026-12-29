@@ -22,6 +22,7 @@ symbols out instead of calling every method dead.
 from __future__ import annotations
 
 import dataclasses
+import importlib.metadata
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -30,9 +31,11 @@ from typing import Any
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.models import Edge, Node
+from pipeline.file_records import FileRecords
 from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.engine import Grammar, LanguageSpec, text
 from pipeline.languages.java_calls import JavaIndex, erase
+from pipeline.languages.java_records import Syntax
 from pipeline.source import read_source
 from pipeline.symbol_names import DefinitionIds
 
@@ -260,6 +263,16 @@ class JavaPlugin(BaseLanguagePlugin):
                  and self.owns(n.file_path[len(mount):])]
         ctx.log(f"Parsing {len(files)} Java files...")
         self.stats = Counter()
+        if not files:
+            return graph
+        records = FileRecords(graph, ctx.before, self.id, "1-" + importlib.metadata.version("tree-sitter-java"))
+        saved: dict[str, list[tuple[Node, Edge]]] = defaultdict(list)
+        if ctx.before is not None and records.previous:
+            for edge in ctx.before.iter_edges():
+                if edge.type == EdgeType.DEFINES:
+                    node = ctx.before.get_node(edge.target_id)
+                    if node is not None and node.file_path in records.previous and (node.metadata or {}).get("language") == "java":
+                        saved[node.file_path].append((node, edge))
         for fnode in sorted(files, key=lambda n: n.file_path):
             try:
                 source = read_source(ctx.root / fnode.file_path[len(mount):])
@@ -269,8 +282,30 @@ class JavaPlugin(BaseLanguagePlugin):
             if GENERATED.search(source[:2048].decode("utf-8", errors="replace")):
                 self.stats["generated"] += 1
                 continue
-            self._parse_file(graph, symtab, fnode, source)
+            path = fnode.file_path
+            key = records.key(path, source, fnode.id, mount, is_test_path(path))
+            data = records.get(path, key)
+            syntax = Syntax.decode(path, data) if data is not None else None
+            if syntax is not None and syntax.count == len(saved[path]):
+                for node, edge in saved[path]:
+                    graph.add_node(node)
+                    graph.add_edge(edge)
+                    symtab.add(node)
+                package = syntax.scope.package
+                imports = [JavaImport(*row) for row in syntax.imports]
+                self._files[path] = JavaFile(path, package, imports, frozenset(_TYPE_REF.findall(source.decode("utf-8", errors="replace"))))
+                for name in syntax.names:
+                    self._types[(package, name)].append(path)
+                self._index.files[path] = syntax.scope
+                for info in syntax.types:
+                    self._index.types[info.key].append(info)
+                self._index.sites.extend(syntax.sites)
+                self.stats["reused"] += 1
+            else:
+                records.put(path, key, self._parse_file(graph, symtab, fnode, source).encode())
         s = self.stats
+        if s["reused"]:
+            ctx.log(f"Reused syntax from {s['reused']} Java files")
         ctx.log(f"Parsed {s['files']} Java files ({s['files_with_errors']} with syntax errors, {s['generated']} generated "
                 f"skipped): {s['types']} types, {s['methods']} methods, {s['constants']} constants")
         return graph
@@ -349,7 +384,7 @@ class JavaPlugin(BaseLanguagePlugin):
         # fields of an interface or annotation type are implicitly static final
         return decl.parent is not None and decl.parent.type in ("interface_body", "annotation_type_body")
 
-    def _parse_file(self, graph, symtab, fnode: Node, source: bytes) -> None:
+    def _parse_file(self, graph, symtab, fnode: Node, source: bytes) -> Syntax:
         path = fnode.file_path
         source = source.replace(b"\x00", b" ")  # as extract() parses it: same offsets, no NUL in stored text
         facts = self.extract(source)
@@ -359,9 +394,9 @@ class JavaPlugin(BaseLanguagePlugin):
         file_test = is_test_path(path)
         self._files[path] = JavaFile(path, package, facts.imports,
                                      frozenset(_TYPE_REF.findall(source.decode("utf-8", errors="replace"))))
-        for d in defs:
-            if not d.owners and d.decl.type in TYPE_DECLS:
-                self._types[(package, d.name)].append(path)
+        names = [d.name for d in defs if not d.owners and d.decl.type in TYPE_DECLS]
+        for name in names:
+            self._types[(package, name)].append(path)
 
         def type_path(owners: list) -> list[str]:
             return [text(o.child_by_field_name("name"), source) for o in owners]
@@ -435,7 +470,10 @@ class JavaPlugin(BaseLanguagePlugin):
             parent = type_id(d.owners) if d.owners else fnode.id
             graph.add_edge(Edge(source_id=parent, target_id=node_id, type=EdgeType.DEFINES))
             symtab.add(node)
-        self._index.add_file(path, package, facts, defs_with_ids, source)
+        start = len(self._index.sites)
+        types = self._index.add_file(path, package, facts, defs_with_ids, source)
+        imports = [(i.name, i.static, i.on_demand, i.line) for i in facts.imports]
+        return Syntax(len(defs), imports, names, self._index.files[path], types, self._index.sites[start:])
 
     @staticmethod
     def _type_meta(d: _Def, source: bytes, meta: dict[str, Any]) -> None:
