@@ -400,6 +400,11 @@ class Scanner:
         self._states: dict[Path, FileState | None] = {}
         self._stamps: dict[Path, tuple[int, int, int, int] | None] = {}  # of the files in _states, taken just before
 
+    @property
+    def roots(self) -> tuple[Path, ...]:
+        """All repositories scanned for this build, including a separate frontend."""
+        return tuple(self._cache)
+
     def files(self, root: Path) -> list[str]:
         """Tracked files under *root* that no link takes out. Later calls reuse the lists."""
         key = root.resolve()

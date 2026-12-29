@@ -28,6 +28,7 @@ import hashlib
 import logging
 import re
 import sys
+import threading
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Container, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
@@ -79,6 +80,7 @@ from pipeline.languages.go_parse import (
 )
 from pipeline.languages.go_roots import mark_roots
 from pipeline.languages.go_std import std_declarations, std_name
+from pipeline.languages.go_std_cache import StandardLibrary
 from pipeline.languages.go_tables import VERSION, Ask, Compared, Tables, compared, has_a_word_of, spelled, to_follow
 from pipeline.languages.go_types import (
     ERROR,
@@ -552,6 +554,7 @@ class GoPlugin(BaseLanguagePlugin):
         self.local_types: dict[tuple[str, int], tuple[str, GoType | None]] = {}
         self._packages: dict[str, GoPackage] = {}
         self._others: OtherModules | None = None  # the modules that go.mod names
+        self._standard: StandardLibrary | None = None
         self._unread: dict[str, Outside] = {}  # packages of other modules, see go_outside.py
         self._read_from: GoPlugin | None = None  # what was read of these, as if they were of a module
         self._asked: set[str] = set()  # by that one: the packages looked for
@@ -583,6 +586,7 @@ class GoPlugin(BaseLanguagePlugin):
     # -- parse ---------------------------------------------------------------------------------------------------
     def parse(self, graph, symtab, ctx):
         mods = _module_paths(ctx.root)
+        self._standard = StandardLibrary(ctx)
         self._others = OtherModules(ctx.root, mods.written)
         self._from_outside.clear()
         if (said := self._said_before(ctx)) is not None:
@@ -1520,7 +1524,7 @@ class GoPlugin(BaseLanguagePlugin):
         return found
 
     def _outside_package(self, ipath: str) -> GoPackage | None:
-        return _std_package(ipath) or self._other_package(ipath)
+        return _std_package(ipath, self._standard) or self._other_package(ipath)
 
     def _reader(self, ipath: str) -> GoPlugin:
         """The one that read the package: for the module, for the standard library or for the other modules."""
@@ -1534,6 +1538,7 @@ class GoPlugin(BaseLanguagePlugin):
             return None
         if self._read_from is None:
             self._read_from = GoPlugin()
+            self._read_from._standard = self._standard
             self._read_from._others, self._read_from._read_from = self._others, self._read_from
             self._read_from._as_text_before = self._outside_before
         reader = self._read_from
@@ -2181,26 +2186,34 @@ def _ways(way: Way, conditions: tuple[str, ...]) -> list[tuple[int, Way]]:
     return [(i, way if (i, conditions) in way else (*way, (i, conditions))) for i in range(len(conditions))]
 
 
+_STD_LOCK = threading.RLock()
+
+
 @cache
 def _std() -> GoPlugin:
     """The standard library, with the packages that `_std_package` was asked for."""
     return GoPlugin()
 
 
-@cache
-def _std_package(path: str) -> GoPackage | None:
+def _std_package(path: str, standard: StandardLibrary | None) -> GoPackage | None:
     """What is known of a package of the standard library, read as if it were of a module."""
     declared = std_declarations().get(path)
     if declared is None:
         return None
-    name = std_name(path)
-    items = []
-    for i, (condition, source) in enumerate(declared.items()):
-        file, whole = f"{path}/{name}{i or ''}.go", f"package {name}\n{source}".encode()
-        items.append(Item(file, Path(file), whole, path, build_rank(condition), condition=condition, own=False))
-    for read in _std()._parsed(items).files:
-        _std()._take_in(read)
-    return _std()._packages[path]
+    # _take_in adds the package on its first file. Other readers need the last file's tables too.
+    with _STD_LOCK:
+        reader = _std()
+        if path in reader._packages:
+            return reader._packages[path]
+        name = std_name(path)
+        items = []
+        for i, (condition, source) in enumerate(declared.items()):
+            file, whole = f"{path}/{name}{i or ''}.go", f"package {name}\n{source}".encode()
+            items.append(Item(file, Path(file), whole, path, build_rank(condition), condition=condition, own=False))
+        folder = standard.read(reader, items) if standard is not None else reader._parsed(items)
+        for read in folder.files:
+            reader._take_in(read)
+        return reader._packages[path]
 
 
 # Nodes that open a block of their own (Go spec, "Blocks"): the names declared inside end with them. A function's body
