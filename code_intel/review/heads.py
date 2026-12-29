@@ -9,11 +9,13 @@ Nothing is on a list of things that may differ, so what nobody thought of is nev
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Generator, Iterator, Sequence
 from dataclasses import dataclass, replace
 from itertools import zip_longest
 from pathlib import PurePosixPath
 from typing import Any
+
+from tree_sitter import Node
 
 from code_intel.review.parameters import C, Parameter, _each, declarator, parameters_of
 from code_intel.review.wording import COMMENTS, says
@@ -110,10 +112,12 @@ def head_of(
     last: int,
     members: Collection[tuple[int, int]] = (),
     function_at: tuple[int, int] | None = None,
+    *,
+    fields: FieldDeclarations | None = None,
 ) -> Head | None:
     """The head of what is declared as *name* in these lines; None where nothing is found there, or it cannot be read. *members*: the lines of
     those that are told by themselves. *function_at*: the syntax point of a supplied function, such as ``exports.run = (x) => ...``."""
-    node = _declaration(root, name, first, last, function_at)
+    node = _declaration(root, name, first, last, function_at, fields=fields)
     if node is None:
         return None
     holder = next(_functions(node), None) or function_type(node) or node  # an interface declares a method without a body
@@ -288,10 +292,10 @@ def exported_apart(root: Any, name: str) -> bool:
     return any(name.encode() == leaf.text for n in lines for leaf in _leaves(n))
 
 
-def is_asked_for(root: Any, name: str, first: int, last: int) -> bool:
+def is_asked_for(root: Any, name: str, first: int, last: int, *, fields: FieldDeclarations | None = None) -> bool:
     """Whether what an interface, a trait or an abstract class declares there has to be given by whoever is taken for one: it has no body, and can not
     be left out."""
-    node = _declaration(root, name, first, last)
+    node = _declaration(root, name, first, last, fields=fields)
     return node is not None and not any(True for _ in _functions(node)) and all(c.type != "?" for c in node.children)
 
 
@@ -303,22 +307,59 @@ def function_type(node: Any) -> Any | None:
     return kind if kind is not None and kind.type == "function_type" else None
 
 
-def _declaration(root: Any, name: str, first: int, last: int, function_at: tuple[int, int] | None = None) -> Any | None:
-    """The outermost node in these lines that declares *name*; one that only begins there where none is in them. A Java constructor has the name of
-    the class around it."""
-    if function_at is not None:
-        return _function_at(root, function_at)
-    todo, begins = deque([root]), None
+def _in_lines(root: Node, first: int, last: int) -> Generator[tuple[Node, bool], None, None]:
+    """Breadth first, with the whole declaration preferred to one that just begins here."""
+    todo = deque([root])
     while todo:
         node = todo.popleft()
         if node.end_point[0] + 1 < first or node.start_point[0] + 1 > last:
             continue
-        if node.start_point[0] + 1 >= first - 1 and name in _names(node):
-            if node.start_point[0] + 1 >= first and node.end_point[0] + 1 <= last:
-                return node
-            begins = begins or node
+        if node.start_point[0] + 1 >= first - 1:
+            yield node, node.start_point[0] + 1 >= first and node.end_point[0] + 1 <= last
         todo.extend(node.children)
-    return begins
+
+
+class FieldDeclarations:
+    """One side of one type. Resume after a hit so the next field can be a child of that very node."""
+
+    def __init__(self) -> None:
+        self.remaining: Generator[tuple[Node, bool], None, None] | None = None
+        self.whole: dict[str, Node] = {}
+        self.begins: dict[str, Node] = {}
+
+    def close(self) -> None:
+        if self.remaining is not None:
+            self.remaining.close()
+            self.remaining = None  # A closed generator can still hold its queue while the traceback lives.
+        self.whole.clear()
+        self.begins.clear()
+
+
+def _declaration(
+    root: Node, name: str, first: int, last: int, function_at: tuple[int, int] | None = None, *, fields: FieldDeclarations | None = None
+) -> Node | None:
+    """The outermost node declaring *name*. A Java constructor has the name of the class around it."""
+    if function_at is not None:
+        return _function_at(root, function_at)
+    if fields is None:
+        begins = None
+        for node, whole in _in_lines(root, first, last):
+            if name in _names(node):
+                if whole:
+                    return node
+                begins = begins or node
+        return begins
+
+    if fields.remaining is None:
+        fields.remaining = _in_lines(root, first, last)
+    if name not in fields.whole:
+        for node, whole in fields.remaining:
+            found = fields.whole if whole else fields.begins
+            for spelling in _names(node):
+                found.setdefault(spelling, node)
+            if name in fields.whole:
+                break
+    return fields.whole.get(name) or fields.begins.get(name)
 
 
 def _function_at(root: Any, at: tuple[int, int]) -> Any | None:
