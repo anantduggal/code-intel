@@ -158,7 +158,9 @@ def test_hosted_macos_runs_the_same_suite_separately() -> None:
     divide, tests, proof = mac["jobs"]["divide"], mac["jobs"]["tests"], mac["jobs"]["pytest"]
     assert tests["runs-on"] == "macos-latest" and tests["timeout-minutes"] == linux["timeout-minutes"]
     assert tests["strategy"]["matrix"]["python"] == proof["strategy"]["matrix"]["python"] == [python]
-    assert tests["steps"] == linux["steps"] and tests["env"] == linux["env"]  # the same environment, the same way to run and to report
+    linux_steps = [step for step in linux["steps"] if step.get("name") != "Assign this owner's part"]
+    assert tests["steps"] == linux_steps  # the same way to run and to report after assigning files
+    assert tests["env"] == {"TEST_FILES": "${{ fromJSON(needs.divide.outputs.parts)[matrix.part] }}"}
     # the whole suite no longer fits into one Mac's time: each runs a part, and one job proves that every file ran, once
     parts = tests["strategy"]["matrix"]["part"]
     assert parts == [str(n) for n in range(1, len(parts) + 1)] and tests["needs"] == "divide"
@@ -166,7 +168,7 @@ def test_hosted_macos_runs_the_same_suite_separately() -> None:
     assert proof["needs"] == ["divide", "tests"] and proof["if"] == "always()"
     green, _, reports, once = proof["steps"]
     assert [green, reports] == [gather["steps"][0], gather["steps"][2]]
-    assert once["run"] == gather["steps"][3]["run"].replace(' gather "$PART_COUNT" ', f" gather {len(parts)} ")
+    assert once["run"] == gather["steps"][3]["run"].replace(' "$GATHER" "$PART_COUNT" ', f" gather {len(parts)} ")
 
 
 def test_the_test_parts_fit_the_python_matrix_and_prove_each_file_ran_once() -> None:
@@ -179,19 +181,25 @@ def test_the_test_parts_fit_the_python_matrix_and_prove_each_file_ran_once() -> 
     assert full_parts == [str(n) for n in range(1, 6)] and full_counts == ["5"]
     assert tests["name"].endswith("of ${{ matrix.count }})")
     [divide_step] = [step for step in divide["steps"] if step.get("id") == "divide"]
-    expression = divide_step["env"]["PART_COUNT"].removeprefix("${{ ").removesuffix(" }}")
-    # The release-line matrix and divider must use the identical owner predicate and counts.
-    count_expression = expression.removesuffix("'10' || '5'") + """'["10"]' || '["5"]'"""
-    assert matrix["count"] == "${{ fromJSON(" + count_expression + ") }}"
-    assert 'test_parts.py divide "$PART_COUNT"' in divide_step["run"]
-    assert 'echo "count=$PART_COUNT" >> "$GITHUB_OUTPUT"' in divide_step["run"]
+    matrix_gate = " ".join(matrix["count"].split()).removeprefix("${{ fromJSON(").split(" && '[", 1)[0]
+    assert " ".join(divide["if"].split()) == "${{ !(" + matrix_gate + ") }}"
+    assert "test_parts.py divide 5" in divide_step["run"]
+    assert 'echo "count=5" >> "$GITHUB_OUTPUT"' in divide_step["run"]
     assert divide["outputs"]["count"] == "${{ steps.divide.outputs.count }}"
+    assert tests["if"] == "${{ !cancelled() && (needs.divide.result == 'skipped' || needs.divide.result == 'success') }}"
+    [owner] = [step for step in tests["steps"] if step.get("name") == "Assign this owner's part"]
+    assert owner["if"] == "needs.divide.result == 'skipped'"
+    assert owner["run"] == "python3 .github/scripts/test_parts.py owner-part ${{ matrix.count }} ${{ matrix.part }}"
     [gather_step] = [step for step in gather["steps"] if step.get("name") == "Every test file ran, once"]
-    assert gather_step["env"] == {"PART_COUNT": "${{ needs.divide.outputs.count }}"}
-    assert 'test_parts.py gather "$PART_COUNT" ' in gather_step["run"]
+    assert gather_step["env"] == {
+        "PART_COUNT": "${{ needs.divide.result == 'skipped' && '10' || needs.divide.outputs.count }}",
+        "GATHER": "${{ needs.divide.result == 'skipped' && 'gather-owner' || 'gather' }}",
+    }
+    assert 'test_parts.py "$GATHER" "$PART_COUNT" ' in gather_step["run"]
     scripts = {step["name"]: step["run"] for step in tests["steps"] if "run" in step and "name" in step}
-    # one place says who runs what, and a part runs and reports exactly that
-    assert tests["env"] == {"TEST_FILES": "${{ fromJSON(needs.divide.outputs.parts)[matrix.part] }}"}
+    assert tests["env"] == {
+        "TEST_FILES": "${{ needs.divide.result == 'success' && fromJSON(needs.divide.outputs.parts)[matrix.part] || '' }}"
+    }
     assert scripts["Run tests"].endswith(" code_intel/tests") and scripts["What ran"].endswith(" $TEST_FILES")
     assert tests["needs"] == "divide" and tests["strategy"]["fail-fast"] is False
     # the check has the name that main's rules ask for; left out it would count as passed, so it always runs and asks for "success"

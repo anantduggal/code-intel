@@ -127,10 +127,13 @@ jobs:
           changed=$(git status --porcelain -- ../static)
           [ -z "$changed" ] || { echo "::error::code_intel/explorer/static is not what its source builds. Run npm ci && npm run build in code_intel/explorer/frontend and commit it:"; echo "$changed"; exit 1; }
 
-  # Owner PRs run one Python in ten parts. The full suite runs five parts per Python within the shared runner capacity.
-  # One job assigns the files and the existing pytest check passes only after every file ran in exactly one part.
+  # Owner PRs run ten parts from the same checked-out timing snapshot. Full runs still use the latest main timings.
   divide:
     name: divide the tests
+    if: >-
+      ${{ !(github.event_name == 'pull_request' &&
+          github.event.pull_request.user.login == github.repository_owner &&
+          github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -145,18 +148,14 @@ jobs:
       - id: divide
         env:
           GH_TOKEN: ${{ github.token }}
-          PART_COUNT: >-
-            ${{ github.event_name == 'pull_request' &&
-                github.event.pull_request.user.login == github.repository_owner &&
-                github.event.pull_request.head.repo.full_name == github.repository &&
-                '10' || '5' }}
         run: |
-          python3 .github/scripts/test_parts.py divide "$PART_COUNT"
-          echo "count=$PART_COUNT" >> "$GITHUB_OUTPUT"
+          python3 .github/scripts/test_parts.py divide 5
+          echo "count=5" >> "$GITHUB_OUTPUT"
 
   tests:
     name: tests (Python ${{ matrix.python }}, part ${{ matrix.part }} of ${{ matrix.count }})
     needs: divide
+    if: ${{ !cancelled() && (needs.divide.result == 'skipped' || needs.divide.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -178,9 +177,13 @@ jobs:
               github.event.pull_request.head.repo.full_name == github.repository &&
               '["10"]' || '["5"]') }}
     env:
-      TEST_FILES: ${{ fromJSON(needs.divide.outputs.parts)[matrix.part] }}
+      TEST_FILES: ${{ needs.divide.result == 'success' && fromJSON(needs.divide.outputs.parts)[matrix.part] || '' }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Assign this owner's part
+        if: needs.divide.result == 'skipped'
+        run: python3 .github/scripts/test_parts.py owner-part ${{ matrix.count }} ${{ matrix.part }}
 
       - uses: astral-sh/setup-uv@v6
         with:
@@ -254,8 +257,9 @@ jobs:
       - name: Every test file ran, once
         if: ${{ !cancelled() }}
         env:
-          PART_COUNT: ${{ needs.divide.outputs.count }}
-        run: python3 .github/scripts/test_parts.py gather "$PART_COUNT" ${{ runner.temp }}/parts ${{ runner.temp }}/test-seconds.json
+          PART_COUNT: ${{ needs.divide.result == 'skipped' && '10' || needs.divide.outputs.count }}
+          GATHER: ${{ needs.divide.result == 'skipped' && 'gather-owner' || 'gather' }}
+        run: python3 .github/scripts/test_parts.py "$GATHER" "$PART_COUNT" ${{ runner.temp }}/parts ${{ runner.temp }}/test-seconds.json
 
       - uses: actions/upload-artifact@v4  # by these the next runs divide their files, once this commit is on main
         if: matrix.python == '3.13'
