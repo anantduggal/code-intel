@@ -757,3 +757,39 @@ def test_what_a_declaration_says_to_other_files(tmp_path: Path, read: list[str],
         assert stored_db_diff(db, fresh) == ""
         assert _kept(db) == _kept(fresh)
         assert seen - {path} == (everything - {path} if others == {"all"} else {f"src/{other}.rs" for other in others} - {path})
+
+
+def test_an_update_revisits_a_vec_loop_after_the_element_source_changes(tmp_path: Path, read: list[str]) -> None:
+    repo = _shop(tmp_path)
+    repo.write("src/cart.rs", PROJECT["src/cart.rs"] + "pub struct Parcel;\nimpl Parcel { pub fn add(&mut self, _: u32) {} }\n")
+    repo.write(
+        "src/gate.rs",
+        PROJECT["src/gate.rs"]
+        + """
+pub fn from_list() {
+    let value = crate::pay::start();
+    for mut item in vec![value] { item.add(1); }
+}
+""",
+    )
+    before = repo.commit("iterate the factory result")
+    inc = tmp_path / "incremental" / "graph.db"
+    build(repo.path, inc, incremental=False)
+    source = "src/gate.rs:from_list:Function"
+
+    def receiver_calls(db: Path) -> set[str]:
+        return {e.target_id for e in load(db).get_edges(edge_type=EdgeType.CALLS, source_id=source) if e.target_id.endswith(".add:Method")}
+
+    assert receiver_calls(inc) == {"src/cart.rs:Cart.add:Method"}
+    repo.write(
+        "src/pay.rs", PROJECT["src/pay.rs"].replace("start() -> Cart { made!() }", "start() -> crate::cart::Parcel { crate::cart::Parcel }")
+    )
+    after = repo.commit("change the factory result type")
+    assert len(repo.changed(before, after)) / len(repo.tracked()) < 0.3
+    read.clear()
+    _update(repo, inc)
+    assert "src/gate.rs" in read
+    assert receiver_calls(inc) == {"src/cart.rs:Parcel.add:Method"}
+    full = tmp_path / "full" / "graph.db"
+    build(repo.path, full, incremental=False)
+    assert not (difference := stored_db_diff(inc, full)), difference
