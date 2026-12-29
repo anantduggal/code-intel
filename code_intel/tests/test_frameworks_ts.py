@@ -19,6 +19,7 @@ import pytest
 pytest.importorskip("tree_sitter_typescript")
 
 from click.testing import CliRunner
+from tree_sitter import Language, Parser
 
 import pipeline
 from code_intel.cli import cli
@@ -33,6 +34,8 @@ from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.ts_express import ExpressPlugin
 from pipeline.frameworks.ts_next import NextPlugin
 from pipeline.frameworks.tsindex import TsIndex
+from pipeline.parse_cache import parse_session
+from pipeline.ts_parser import parse_file
 
 _GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
 
@@ -72,6 +75,95 @@ def _status(graph, node_id: str) -> tuple[str | None, str]:
 
 
 F = "frontend/"
+
+
+def _native_parses(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Language | None, bytes]]:
+    parsed: list[tuple[Language | None, bytes]] = []
+    parse = Parser.parse
+
+    def count(parser, source, *args, **kwargs):
+        parsed.append((parser.language, source))
+        return parse(parser, source, *args, **kwargs)
+
+    monkeypatch.setattr(Parser, "parse", count)
+    return parsed
+
+
+def test_routes_use_the_first_parse_even_when_the_file_is_edited(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = Repo(tmp_path / "repo")
+    repo.write("package.json", '{"dependencies":{"express":"5"}}')
+    first = 'import express from "express"; const app = express(); app.get("/cart", cart); function cart() {}\n'
+    second = first.replace("/cart", "/basket")
+    repo.write("shop.js", first)
+    repo.commit("shop")
+    db = tmp_path / "state" / "graph.db"
+    parsed = _native_parses(monkeypatch)
+    tree = FrameworkCtx.tree
+
+    def edit(ctx, graph_path, language="python"):
+        if graph_path == "shop.js" and language == "typescript":
+            repo.write(graph_path, second)
+        return tree(ctx, graph_path, language)
+
+    with monkeypatch.context() as changes:
+        changes.setattr(FrameworkCtx, "tree", edit)
+        build(repo.path, db, incremental=False)
+    assert _routes(load(db)) == {("GET", "/cart"): {"shop.js:cart:Function"}}
+    build(repo.path, db, incremental=False)
+    assert _routes(load(db)) == {("GET", "/basket"): {"shop.js:cart:Function"}}
+    versions = [first.encode(), second.encode()]
+    assert [source for _, source in parsed if source in versions] == versions
+
+
+def test_identical_routers_resolve_their_own_handlers(tmp_path: Path) -> None:
+    files = {
+        "package.json": '{"dependencies":{"express":"5"}}',
+        "app.ts": """
+            import express from "express";
+            import cart from "./cart/routes";
+            import orders from "./orders/routes";
+            const app = express();
+            app.use("/cart", cart);
+            app.use("/orders", orders);
+        """,
+    }
+    for folder in ("cart", "orders"):
+        files[f"{folder}/routes.ts"] = """
+            import { Router } from "express";
+            import { handle } from "./service";
+            const router = Router();
+            router.get("/", handle);
+            export function run() { return handle(); }
+            export default router;
+        """
+        files[f"{folder}/service.ts"] = f'export function handle() {{ return "{folder}"; }}'
+    graph = _build(tmp_path, files)
+    routes = _routes(graph)
+    for folder in ("cart", "orders"):
+        handler = f"{F}{folder}/service.ts:handle:Function"
+        caller = f"{F}{folder}/routes.ts:run:Function"
+        assert routes["GET", f"/{folder}"] == {handler}
+        assert {e.target_id for e in graph.iter_edges() if e.type == EdgeType.CALLS and e.source_id == caller} == {handler}
+
+
+def test_frameworks_see_original_typescript_and_component_syntax(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = FrameworkCtx(KnowledgeGraph(), [("", tmp_path)])
+    raw = b'export type Order = import("./orders").Order[];'
+    assertion = b"const item = <Order>value"
+    files = {"order.ts": raw, "cart.ts": assertion, "cart.tsx": assertion, "shop.vue": b'<script lang="ts">const cart = 1</script>'}
+    parsed = _native_parses(monkeypatch)
+    with parse_session():
+        for path, source in files.items():
+            (tmp_path / path).write_bytes(source)
+            result = parse_file(path, source)
+            tree = ctx.tree(path, "typescript")
+            assert tree.language == result.tree.language
+            assert tree.root_node.text == result.source
+            if path == "order.ts":
+                assert result.tree.root_node.text != raw
+            assert parsed.count((tree.language, result.source)) == 1
+        assert ctx.tree("cart.ts", "typescript").language != ctx.tree("cart.tsx", "typescript").language
+
 
 EXPRESS = {
     "package.json": '{"dependencies": {"express": "5.1.0"}}',

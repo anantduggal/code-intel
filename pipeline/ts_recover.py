@@ -26,6 +26,7 @@ from collections.abc import Iterator
 from tree_sitter import Language, Node, Parser, Query, Tree
 
 from pipeline.languages.ts_builtins import WRITES_FIRST_ARGUMENT
+from pipeline.parse_cache import cached_parse
 from pipeline.syntax_search import captures
 
 _CALL_SIGNATURE = re.compile(rb"^([ \t]*)[ \t](?=<[\s\w$])", re.MULTILINE)
@@ -56,7 +57,8 @@ _NAME, _ANY_NAME = b"$%05d", re.compile(rb"\$\d{5}")  # as long as ``import``, a
 
 def parse_ts(parser: Parser, source: bytes) -> Tree:
     """``parser.parse(source)``, or the tree of the edited source when that one has fewer errors, and names for the modules in types."""
-    tree = parser.parse(source)
+    # Frameworks read the original syntax. Only that first tree can be shared with them.
+    tree = cached_parse(parser, source)
     if tree.root_node.has_error:
         edited = _CALL_SIGNATURE.sub(rb"\1;", _EXPORT_TYPE_STAR.sub(rb"\1    ", source))
         if edited != source and _lost((again := parser.parse(edited)).root_node) < _lost(tree.root_node):
