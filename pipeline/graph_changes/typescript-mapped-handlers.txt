@@ -1,0 +1,1 @@
+TypeScript maps keep the function bodies that their callbacks can return, so calls of the mapped values link to those bodies.
