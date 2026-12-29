@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TypedDict
 from urllib.parse import unquote
 
-from code_intel.freshness.ask import _caches, _is_the_users
+from code_intel.freshness.ask import _caches, private_cache
 from code_intel.freshness.made_here import MANIFEST, _end_old, _git_folder, digests_of
 from code_intel.freshness.revisions import DATABASE, GRAPHS_DIR, OLD_HUBS, Revision, RevisionStore, clone_or_copy
 from code_intel.repo_top import _first_commits, _git
@@ -21,15 +21,7 @@ from pipeline.fingerprint import BuildManifest
 
 
 def _private(repo: Path) -> Path | None:
-    cache = next(iter(_caches()), None)
-    if cache is None or not cache.is_absolute() or cache.resolve().is_relative_to(repo):
-        return None
-    notes = cache / "builds"
-    notes.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for directory in (cache.parent, cache, notes):
-        if not _is_the_users(directory) or directory.stat().st_mode & 0o022:
-            return None
-    return notes if not notes.stat().st_mode & 0o077 else None
+    return private_cache(next(iter(_caches()), None), "builds", (repo,))
 
 
 def _keys(repo: Path, settings: str, common: Path, within: str) -> Iterator[str]:

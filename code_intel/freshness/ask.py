@@ -425,11 +425,15 @@ def _is_the_users(folder: Path) -> bool:
 
 def _caches() -> list[Path]:
     """The user's cache folder, and one of the user's among the temporary files, as far as there are any."""
-    temporary = [folder] if (folder := _temporary()) is not None else []
+    return [folder for folder in (_user_cache(), _temporary()) if folder is not None]
+
+
+def _user_cache() -> Path | None:
+    """The persistent cache only. Standard declarations never go into the temporary folder."""
     try:
-        return [Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "code-intel", *temporary]
+        return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "code-intel"
     except RuntimeError:  # a user without a home
-        return temporary
+        return None
 
 
 def _temporary() -> Path | None:
@@ -438,6 +442,21 @@ def _temporary() -> Path | None:
         return Path(tempfile.gettempdir()) / f"code-intel-{os.getuid()}"
     except FileNotFoundError:
         return None
+
+
+def private_cache(cache: Path | None, name: str, roots: Iterable[Path]) -> Path | None:
+    """Private records outside every input checkout. The checkout itself can be a child of the cache."""
+    if cache is None or not cache.is_absolute():
+        return None
+    folder = cache / name
+    final = folder.resolve()
+    if any(final.is_relative_to(root.resolve()) for root in roots):
+        return None
+    for directory in (cache.parent, cache, folder):
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not _is_the_users(directory) or directory.stat().st_mode & 0o022:
+            return None
+    return folder if not folder.stat().st_mode & 0o077 else None
 
 
 def _cache() -> Path:
