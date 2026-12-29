@@ -515,6 +515,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Callers and impact show where a function calls itself, separately from its callers. Sites confirms those calls at their source lines.
+  Community grouping counts calls between distinct symbols.
 - **Building a commit again gives the same reason why a method counts as used.** Where a class has two bases that each
   lead to another class outside the project, the reason (`may override a method of X`, or `overrides X.method`) could
   name the one or the other, by chance. Which methods count as used does not change.
