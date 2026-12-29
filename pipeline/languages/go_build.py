@@ -187,6 +187,29 @@ def _tags(condition: str) -> frozenset[str]:
     return frozenset(_TAG.findall(condition))
 
 
+@cache
+def test_tags(condition: str, system: str, arch: str) -> tuple[str, ...]:
+    """A compatible set of custom tags for the system that will run the test."""
+    if not condition:
+        return ()
+    builds = _Builds((condition,), 0)
+    if not builds.known:
+        return ()
+    platform = builds.of_port(system) if system in PORTS else builds.every
+    enabled = builds.compiling(condition) & platform & builds._having.get(arch, builds.every)
+    if not enabled or enabled & builds.plain:
+        return ()
+    added = []
+    for tag in sorted(_tags(condition)):
+        if not _is_host(tag) and _RELEASE.fullmatch(tag) is None:
+            without = enabled & ~builds._having[tag]
+            if without:
+                enabled = without
+            else:
+                added.append(tag)
+    return tuple(added)
+
+
 class _Builds:
     """The builds that some conditions tell apart, a set of them being the bits of a number: each has one system, one
     architecture in one of its settings, one compiler, one Go release, one of the programs of a folder at most (see `programs`)

@@ -94,6 +94,14 @@ RUNNERS = {
         ("x * 2", "x * 3"),
         "(cd server && go test ./pay -run '^(TestPrice)$')",
     ),
+    "go, an integration file excluded by default": (
+        _under(
+            "server", {"go.mod": "module shop\n\ngo 1.22\n", **GO, "pay/pay_test.go": "//go:build integration\n\n" + GO["pay/pay_test.go"]}
+        ),
+        "server/pay/pay.go",
+        ("x * 2", "x * 3"),
+        "(cd server && go test ./pay -tags integration -run '^(TestPrice)$')",
+    ),
     "go, a method is a test of a suite": (
         {"go.mod": "module shop\n\ngo 1.22\n", **GO, "pay/pay_test.go": SUITE},
         "pay/pay.go",
@@ -113,6 +121,35 @@ RUNNERS = {
         "cargo test --test pay",
     ),
     "rust": ({"Cargo.toml": CARGO, **RUST}, "src/lib.rs", ("x * 2", "x * 3"), "cargo test --test pay -- prices"),
+    "rust, a test file gated on a feature": (
+        {"Cargo.toml": CARGO + "\n[features]\nfull = []\n", **RUST, "tests/pay.rs": '#![cfg(feature = "full")]\n' + RUST["tests/pay.rs"]},
+        "src/lib.rs",
+        ("x * 2", "x * 3"),
+        "cargo test --test pay --features full -- prices",
+    ),
+    "rust, a named target gated in Cargo.toml": (
+        {
+            "Cargo.toml": CARGO
+            + """autotests = false
+[features]
+full = []
+
+[[test]]
+name = "pay-flow"
+path = "tests/pay.rs"
+required-features = ["full"]
+
+[[test]]
+name = "ordinary"
+path = "tests/ordinary.rs"
+""",
+            **RUST,
+            "tests/ordinary.rs": "#[test]\nfn ordinary() {}\n",
+        },
+        "src/lib.rs",
+        ("x * 2", "x * 3"),
+        "cargo test --test pay-flow --features full -- prices",
+    ),
     "rust, a crate in a folder": (
         {"Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n', **_under("crates/shop", {"Cargo.toml": CARGO, **RUST})},
         "crates/shop/src/lib.rs",
@@ -246,6 +283,30 @@ def test_what_its_reader_has_to_know_stands_outside_of_what_is_copied(tmp_path: 
 def test_a_test_in_a_language_without_a_runner_is_named_and_has_no_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _, report = _changed(tmp_path, {"tests/pay.c": "int main(void) { return 0; }\n"}, "tests/pay.c", ("return 0", "return 1"))
     assert _said(report, capsys) == ([], ["by hand: tests/pay.c"]) and "to run by hand: `tests/pay.c`" in render_markdown(report)
+
+
+def test_a_go_tag_fits_the_host_that_runs_the_suggested_command(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GOOS", "darwin")
+    monkeypatch.setenv("GOARCH", "arm64")
+    files = {
+        "go.mod": "module shop\n\ngo 1.22\n",
+        **GO,
+        "pay/pay_test.go": "//go:build (darwin && alpha) || (linux && beta)\n\n" + GO["pay/pay_test.go"],
+    }
+    _, report = _changed(tmp_path, files, "pay/pay.go", ("x * 2", "x * 3"))
+    command = "go test ./pay -tags alpha -run '^(TestPrice)$'"
+    assert _said(report, capsys) == ([command], [command])
+
+
+def test_an_edited_rust_file_retains_its_build_gate(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = "tests/pay.rs"
+    files = {"Cargo.toml": CARGO + "\n[features]\nfull = []\n", **RUST, path: '#![cfg(feature = "full")]\n' + RUST[path]}
+    _, report = _changed(tmp_path, files, path, ("price(1), 2", "price(2), 4"))
+    command = "cargo test --test pay --features full"
+    assert report["tests"] == [path]
+    assert _said(report, capsys) == ([command], [command])
 
 
 def test_what_a_test_reads_is_no_test(tmp_path: Path) -> None:

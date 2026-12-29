@@ -26,9 +26,12 @@ from __future__ import annotations
 import functools
 import json
 import os
+import platform
+import posixpath
 import re
 import subprocess
 import time
+import tomllib
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -52,7 +55,10 @@ from code_intel.constants import DEFINITION_KINDS, SCOPE_KINDS
 from code_intel.db import GraphStore
 from code_intel.mcp.formatting import notes_of, shell_word
 from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
+from pipeline.languages import go_build, rust_cfg
+from pipeline.languages.grammars import syntax_tree
 from pipeline.languages.of_file import suffix
+from pipeline.languages.rust import _gates as _rust_cfg_attributes
 from pipeline.py_imports import bound_by
 from pipeline.ts_import_resolver import files_behind
 from search.text_repr import resolve_source_path
@@ -89,6 +95,8 @@ class SelectedTest:
     may: bool = False  # the path holds an object of a class whose method reaches the target (an INSTANCE hop)
     named: bool = False  # the test file is named after the target's module or class (a tie-breaker in the ranking)
     target: str = ""  # the id of the target it reaches, of several the one its path starts from
+    rust_root: str = ""
+    rust_gates: tuple[str, ...] = ()
 
     @property
     def node_id(self) -> str:
@@ -264,17 +272,52 @@ def runner_id(node: NodeInfo) -> str:
     return f"{node.file_path}::{node.name}"
 
 
-def _rust_target(path: str, crate: str, source: Source) -> str:
+def _cargo_manifest(crate: str, source: Source) -> dict[str, Any]:
+    path = f"{crate}/Cargo.toml" if crate else "Cargo.toml"
+    try:
+        return tomllib.loads("\n".join(source.lines(path)))
+    except tomllib.TOMLDecodeError:
+        return {}
+
+
+def _rust_file_gates(path: str, source: Source) -> tuple[str, ...]:
+    text = "\n".join(source.lines(path))
+    if not text:
+        return ()
+    tree = syntax_tree(path, text.encode(), in_part=True)
+    if tree is None:
+        return ()
+    return _rust_cfg_attributes(
+        (attr.text or b"").decode()
+        for node in tree.root_node.named_children
+        if node.type == "inner_attribute_item"
+        for attr in node.named_children
+        if attr.type == "attribute"
+    )
+
+
+def _rust_target(path: str, crate: str, source: Source, manifest: dict[str, Any], root: str = "") -> tuple[str, frozenset[str]]:
     """The cargo test target a Rust test file builds into: ``--test <name>`` for tests/foo.rs and tests/foo/main.rs of its *crate*
     (https://doc.rust-lang.org/cargo/guide/project-layout.html), else none: the crate's own code, or a module that the tests share."""
     within = path[len(crate) + 1 :] if crate else path
+    targets = manifest.get("test")
+    for entry in targets if isinstance(targets, list) else ():
+        if isinstance(entry, dict) and isinstance(name := entry.get("name"), str):
+            target = entry.get("path", f"tests/{name}.rs")
+            if isinstance(target, str) and (
+                within == posixpath.normpath(target) or root == posixpath.join(crate, posixpath.normpath(target))
+            ):
+                features = entry.get("required-features", [])
+                return f"--test {shell_word(name)}", frozenset(
+                    f for f in (features if isinstance(features, list) else ()) if isinstance(f, str)
+                )
     if not source and "/tests/" in path:  # nobody knows where the crate begins
         within = path[path.rindex("/tests/") + 1 :]
     tests, _, rest = within.partition("/")
     name, _, deeper = rest.partition("/")
     if tests != "tests" or not name or (deeper and source and not source.has(path.removesuffix(deeper) + "main.rs")):
-        return ""
-    return f"--test {shell_word(name if deeper else name.removesuffix('.rs'))}"
+        return "", frozenset()
+    return f"--test {shell_word(name if deeper else name.removesuffix('.rs'))}", frozenset()
 
 
 class Source:
@@ -392,26 +435,43 @@ def run_commands(
         files = list(dict.fromkeys(h.node.file_path for h in py))
         out["pytest " + " ".join(map(shell_word, ids if len(ids) <= limit else files))] = ""
     if go:
-        packages: dict[tuple[str, str], list[NodeInfo]] = {}
+        machine = platform.machine().lower()
+        arch = os.environ.get("GOARCH") or {"x86_64": "amd64", "x86": "386", "i386": "386", "aarch64": "arm64"}.get(machine, machine)
+        system = os.environ.get("GOOS") or platform.system().lower()
+        packages: dict[tuple[str, str, tuple[str, ...]], list[NodeInfo]] = {}
         for h in go:
             module = _folder_with("go.mod", h.node.file_path, source)
-            packages.setdefault((module, os.path.dirname(h.node.file_path)[len(module) :].strip("/")), []).append(h.node)
-        for (module, folder), tests in packages.items():
+            head, _, cgo = go_build.head_of("\n".join(source.lines(h.node.file_path)))
+            tags = go_build.test_tags(go_build.build_condition(h.node.file_path, head, cgo), system, arch)
+            packages.setdefault((module, os.path.dirname(h.node.file_path)[len(module) :].strip("/"), tags), []).append(h.node)
+        for (module, folder, tags), tests in packages.items():
             cmd = f"go test {shell_word(f'./{folder}') if folder else '.'}"
+            if tags:
+                cmd += f" -tags {shell_word(','.join(tags))}"
             names = list(dict.fromkeys(t.name for t in tests if _GO_TEST.match(t.name)))
             # -run chooses functions, and a method is a test of the suite that one of them starts
             if names and all(t.kind == "Function" for t in tests):
                 cmd += f" -run '^({'|'.join(names)})$'"
             out[f"(cd {shell_word(module)} && {cmd})" if module else cmd] = ""  # go looks for the module from where it is started
     if rs:
-        groups: dict[tuple[str, str], list[NodeInfo]] = {}
+        groups: dict[tuple[str, str, tuple[str, ...]], list[NodeInfo]] = {}
+        manifests: dict[str, dict[str, Any]] = {}
         for h in rs:
             crate = _folder_with("Cargo.toml", h.node.file_path, source)
-            groups.setdefault((crate, _rust_target(h.node.file_path, crate, source)), []).append(h.node)
-        for (crate, target), tests in groups.items():
+            if crate not in manifests:
+                manifests[crate] = _cargo_manifest(crate, source)
+            manifest = manifests[crate]
+            target, implied = _rust_target(h.node.file_path, crate, source, manifest, h.rust_root)
+            default = rust_cfg.features_of(manifest.get("features")).get("default", frozenset()) | {"default"}
+            gates = h.rust_gates or (_rust_file_gates(h.node.file_path, source) if h.node.kind == "File" else ())
+            features = tuple(sorted((rust_cfg.needed_features(gates) | implied) - default))
+            groups.setdefault((crate, target, features), []).append(h.node)
+        for (crate, target, features), tests in groups.items():
             cmd = (
                 "cargo test" + (f" --manifest-path {shell_word(f'{crate}/Cargo.toml')}" if crate else "") + (f" {target}" if target else "")
             )
+            if features:
+                cmd += f" --features {shell_word(','.join(features))}"
             named = "" if any(t.kind == "File" for t in tests) else " -- " + " ".join(dict.fromkeys(t.name for t in tests))
             out[cmd + named] = ""  # libtest takes several name filters
     if js:
@@ -966,7 +1026,14 @@ class Selector:
         if self.source and self._typed:
             self._fixture_calls({**deps, **dict.fromkeys(seeds, (0, 1.0, "", False))}, starts, hits)
         self._name_guesses(targets, hits)
-        return hits.ranked(targets)
+        ranked = hits.ranked(targets)
+        rust = {h.node.id: h for h in ranked if h.node.file_path.endswith(".rs")}
+        if rust:
+            for node, stored in self.view.field(rust, "metadata").items():
+                data = json.loads(stored) if isinstance(stored, str) else {}
+                rust[node].rust_root = data.get("root", "")
+                rust[node].rust_gates = tuple(data.get("cfg", ()))
+        return ranked
 
     @cached_property
     def _rust(self) -> set[str]:
