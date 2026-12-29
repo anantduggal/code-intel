@@ -167,6 +167,55 @@ def test_only_an_edited_test_still_has_a_command(tmp_path: Path, capsys: pytest.
     assert _said(report, capsys) == ([command], [command])
 
 
+@pytest.mark.parametrize(
+    ("scripts", "test_source", "command"),
+    [
+        (
+            {"test": "npm run test:unit -- --run && npm run test:e2e", "test:unit": "vitest src", "test:e2e": "playwright test"},
+            "import { test } from 'vitest';",
+            "CI=true npm exec -- vitest --run src/pay.test.ts",
+        ),
+        (
+            {
+                "test": "npm run test:unit -- --run && npm run test:e2e",
+                "test:unit": "npm run prepare && NODE_ENV=unit vitest src",
+                "test:e2e": "playwright test",
+            },
+            "import { test } from 'vitest';",
+            "CI=true npm run prepare && CI=true NODE_ENV=unit npm exec -- vitest --run src/pay.test.ts",
+        ),
+        (
+            {"test": "npm run build && node --test 'dist/*.test.js'", "build": "tsc"},
+            "import test from 'node:test';",
+            "CI=true npm run build && CI=true node --test dist/pay.test.js",
+        ),
+        (
+            {"test": "npm run build && node --test 'dist/*.test.js'", "build": "node build.mjs"},
+            "import test from 'node:test';",
+            "CI=true npm run build && CI=true node --test dist/generated-pay.test.js",
+        ),
+    ],
+    ids=["unit-then-browser", "unit-with-setup-and-environment", "build-then-compiled-tests", "build-with-explicit-copy"],
+)
+def test_the_report_preserves_the_script_selection(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    scripts: dict[str, str],
+    test_source: str,
+    command: str,
+) -> None:
+    files = {
+        "package.json": json.dumps({"type": "module", "scripts": scripts}),
+        "tsconfig.json": '{"compilerOptions":{"rootDir":"src","outDir":"dist","module":"NodeNext"}}',
+        "build.mjs": "import {copyFileSync as copy} from 'node:fs';\ncopy('src/pay.test.ts', 'dist/generated-pay.test.js');\n",
+        "src/pay.ts": "export function price(x: number) { return 2 * x; }\n",
+        "src/pay.test.ts": test_source + "\nimport { price } from './pay.js';\ntest('unit price', () => price(2));\n",
+    }
+    _, report = _changed(tmp_path, files, "src/pay.ts", ("2 * x", "x * 2"))
+    assert report["tests"] == ["src/pay.test.ts"]
+    assert _said(report, capsys) == ([command], [command])
+
+
 def test_what_its_reader_has_to_know_stands_outside_of_what_is_copied(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     adapter, report = _changed(tmp_path, TS, "pay.ts", ("x * 2", "x * 3"))
     command, note = "npx vitest run pay.test.ts", "Or, if the project uses jest: `npx jest pay.test.ts`"
