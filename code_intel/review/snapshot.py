@@ -34,7 +34,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, NamedTuple, Self
 
 from code_intel.freshness.made_here import MadeHere, digest_of
-from code_intel.freshness.revisions import STATE_DIR, LinkedState, make_state_dir
+from code_intel.freshness.revisions import STATE_DIR, LinkedState, RevisionStore, graph_dir, make_state_dir
 from code_intel.git_settings import without_writing
 from code_intel.gitref import unknown
 from code_intel.graph import GraphReader, KnowledgeGraph
@@ -534,8 +534,12 @@ class SnapshotBuilder:
         cache_dir: Path | None = None,
         log: Callable[[str], None] = lambda _m: None,
         loading: Loading = contextlib.nullcontext,
+        *,
+        ready: Path | None = None,
     ):
+        """The caller may already have the head graph in the database at ``ready``."""
         self.repo = repo.resolve()
+        self._ready = ready
         self._loading = loading
         self.log = log
         self.cache_dir = cache_dir
@@ -553,7 +557,7 @@ class SnapshotBuilder:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
-    def at(self, ref: str, *, seed: Snapshot | None = None, judged: bool = True) -> Snapshot:
+    def at(self, ref: str, *, seed: Snapshot | None = None, judged: bool = True, ready: Path | None = None) -> Snapshot:
         """A side of the review, from *seed* where that is the other one. *judged*: whether the graph has to say who is dead, which takes seconds in a
         large project. One that does not say it is kept with that word, and who needs it finds it out once and keeps that."""
         if ref == WORKTREE:
@@ -561,7 +565,7 @@ class SnapshotBuilder:
             # what differs is asked last: what somebody saves meanwhile differs, too
             kept = root if self._open else None
             starts = _starts(self._start(seed, WORKTREE, judged, kept), self.repo, WORKTREE, self.cache_dir, self._version, root, files,
-                             _notes_for(self.repo, self.cache_dir), _refusing(self.log), kept)
+                             _notes_for(self.repo, self.cache_dir), _refusing(self.log), kept=kept, ready=ready)
             graph, asked = _derive(self.repo, WORKTREE, root, files, starts, self.log, judged)
             if self._open:  # the copy has of each file what is to be read, also of those that the user hides
                 return Snapshot(ref, WORKTREE, root, graph, files, asked=asked, kept=True, judged=judged)
@@ -570,7 +574,7 @@ class SnapshotBuilder:
         sha = resolve_ref(self.repo, ref)
         root = self._scratch.path / sha
         side = commit_side(
-            self.repo, sha, root, self.cache_dir, self._version, self.log, self._start(seed, sha, judged), judged, self._loading
+            self.repo, sha, root, self.cache_dir, self._version, self.log, self._start(seed, sha, judged), judged, self._loading, ready=ready
         )
         self._end_old_graphs(side)
         return self._snapshot(ref, sha, side)
@@ -652,9 +656,9 @@ class SnapshotBuilder:
     def _in_turn(self, base: str, head: str) -> tuple[Snapshot, Snapshot, dict[str, float]]:
         sides: list[Snapshot] = []
         secs: dict[str, float] = {"graphs_at_once": 0}
-        for name, ref in (("base", base), ("head", head)):
+        for name, ref, ready in (("base", base, None), ("head", head, self._ready)):
             t = time.perf_counter()
-            sides.append(self.at(ref, seed=sides[0] if sides else None))
+            sides.append(self.at(ref, seed=sides[0] if sides else None, ready=ready))
             secs[f"{name}_graph_s"] = round(time.perf_counter() - t, 3)
         return sides[0], sides[1], secs
 
@@ -677,7 +681,7 @@ def _refusing(log: Callable[[str], None]) -> Callable[[str], None]:
 
 def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, version: str,
                 log: Callable[[str], None] = _quiet, seed: _Seed | None = None, judged: bool = True,
-                loading: Loading = contextlib.nullcontext) -> Side:
+                loading: Loading = contextlib.nullcontext, *, ready: Path | None = None) -> Side:
     """One commit of *repo*: its files, its graph (read from *cache_dir*, or built from its files, which are extracted into *root*
     then) and the seconds that took. A module function, so a worker process can run it for one side of a review. *judged*: see
     :meth:`SnapshotBuilder.at`."""
@@ -729,7 +733,7 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
         starts: Iterable[_Seed] = [_Seed("the cache", kept.graph, RepoReads.from_json(kept.asked), frozenset(), judged=False)]
         kept_files, different = kept.files, kept.converted
     else:
-        starts = _starts(seed, repo, sha, cache_dir, version, root, files, notes, refuse)
+        starts = _starts(seed, repo, sha, cache_dir, version, root, files, notes, refuse, ready=ready)
         kept_files = files
         different = [f for f in files if written.get(f) != held[f]]
     graph, asked = _derive(repo, sha, root, files, starts, log, judged)
@@ -790,19 +794,35 @@ def _last_used(graph: Path) -> float:
 
 
 def _starts(seed: _Seed | None, repo: Path, sha: str, cache: Path | None, version: str, root: Path, files: list[str],
-            notes: MadeHere | None, refuse: Callable[[str], None], kept: Path | None = None) -> Iterator[_Seed]:
-    """What the graph can start from: the other side of the review, and where no update leads from that, the nearest that is kept."""
+            notes: MadeHere | None, refuse: Callable[[str], None], kept: Path | None = None, ready: Path | None = None) -> Iterator[_Seed]:
+    """What the graph can start from: the one that is handed over, if it is just this one, then the other side of the review, and where no
+    update leads from that, the nearest that is kept."""
+    if ready is not None and notes is not None and (handed := _handed_over(ready, root, files, notes, refuse)) is not None:
+        yield handed
     if seed is not None:
         yield seed
     if cache is not None and (near := _nearest(repo, sha, cache, version, root, files, notes, refuse, kept)) is not None:
         yield near
 
 
+def _handed_over(ready: Path, root: Path, files: list[str], notes: MadeHere, refuse: Callable[[str], None]) -> _Seed | None:
+    """The graph in the database *ready*, which ``pr`` has of the open code, if that is the code that it asks a review of. It counts no
+    more than any other that is kept: it was made here, with these options, and what it read is what the *files* under *root* hold. Only as
+    it is: no update starts from it."""
+    from code_intel.review.built import usable
+
+    for name, differ, load in usable([graph_dir(ready)], root, files, notes, refuse):
+        if not differ and (start := load()) is not None and not start[1].changed_folders(root):
+            graph, asked, judged = start
+            return _Seed(name, graph, asked, differ, judged)
+    return None
+
+
 def _nearest(repo: Path, sha: str, cache: Path, version: str, root: Path, files: list[str], notes: MadeHere | None,
              refuse: Callable[[str], None], kept: Path | None) -> _Seed | None:
     """Of all graphs kept for this repository, of reviews and of builds, the one from which the fewest files differ, whatever commit it is
     of: an update goes in any direction."""
-    from code_intel.review.built import kept_builds
+    from code_intel.review.built import usable
 
     found: list[tuple[str, set[str], Callable[[], tuple[KnowledgeGraph, RepoReads, bool] | None]]] = []
     for path in sorted(cache.glob(f"*-{version}.pickle"), key=_last_used, reverse=True):  # of two that are as near, the one used last
@@ -810,7 +830,8 @@ def _nearest(repo: Path, sha: str, cache: Path, version: str, root: Path, files:
         with contextlib.suppress(RuntimeError, subprocess.CalledProcessError):  # git holds that commit no more
             found.append((f"tree {tree[:12]}", differing(repo, tree, sha, kept), functools.partial(_loaded, path, repo, notes, refuse)))
     if notes is not None and _has_a_limit(repo, cache):
-        found += kept_builds(cache.parent, root, files, notes, refuse)
+        builds = RevisionStore(cache.parent).reuse_order() if cache.parent.is_dir() else []
+        found += usable(builds, root, files, notes, refuse)
     for name, differ, load in sorted(found, key=lambda each: len(each[1])):
         if (start := load()) is not None:
             graph, asked, judged = start
@@ -823,6 +844,7 @@ def _loaded(path: Path, repo: Path, notes: MadeHere | None, refuse: Callable[[st
     return (kept.graph, RepoReads.from_json(kept.asked), kept.judged) if kept is not None else None
 
 
+@build_collection_interval()  # a graph that is taken as it is, too: its links are made from the stored ones
 @noting_reads
 def _derive(repo: Path, sha: str, root: Path, files: list[str], seeds: Iterable[_Seed],
             log: Callable[[str], None], judged: bool = True) -> _Built:

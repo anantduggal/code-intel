@@ -35,17 +35,19 @@ def attach(
     description: str | None = None,
     description_source: str = "",
     log: Callable[[str], None] = lambda _m: None,
+    db: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run the graph checks on *spec* (a range, as :func:`code_intel.review.engine.parse_range` reads it) and add
     them to *report*: ``findings`` (ranked, ``code-intel.review/1`` finding dicts), ``checks`` (schema, verdict,
-    counts, tests_to_run, timings) and ``counts.check_errors`` / ``counts.check_warnings``. Returns *report*."""
+    counts, tests_to_run, timings) and ``counts.check_errors`` / ``counts.check_warnings``. *db*: the graph that the report is from, which
+    may be that of the head. Returns *report*."""
     from code_intel.review.engine import review
     from code_intel.review.snapshot import review_cache
 
     root = Path(repo).resolve()
     t0 = time.perf_counter()
     try:
-        rep = review(root, spec, cache_dir=review_cache(root) if cache else None, log=log)
+        rep = review(root, spec, cache_dir=review_cache(root) if cache else None, log=log, ready=db)
     except Exception as exc:  # noqa: BLE001 -- the dependency report stands on its own
         report["checks"] = {"schema": SCHEMA, "error": f"{type(exc).__name__}: {exc}"}
         return report
