@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, TypeGuard,
 
 from tree_sitter import Node
 
-from code_intel.constants import BUILT, MAY_RUN, EdgeType
+from code_intel.constants import BUILT, MAY_RUN, STRUCT_LITERALS, EdgeType
 from code_intel.graph import KnowledgeGraph, in_order, joined_places
 from code_intel.models import Edge
 from pipeline.languages.rust import (
@@ -51,6 +51,7 @@ from pipeline.languages.rust import (
     Resolved,
     Use,
     _flatten_use,
+    _gates,
     _Name,
     _RepoState,
     borrows,
@@ -738,6 +739,9 @@ class CallTracer:
         self.field_names = {name for item in st.items.values() for fields in (item.fields, *item.variants.values()) for name in fields}
         self.fields = FieldLinks(graph)
         self.type_uses: dict[tuple[str, str], tuple[set[int], set[int]]] = {}  # (user, type) -> its lines, those that build
+        self.struct_literals: dict[tuple[str, str], set[tuple[int, int]]] = defaultdict(set)
+        self.part_targets: dict[tuple[str, int, int], set[str]] = defaultdict(set)
+        self.unavailable_parts: dict[tuple[str, str, int, int], set[str]] = {}
         self.possible_types: set[tuple[str, str]] = set()  # (user, type) that is no more than possible
         self.body_types: dict[str, list[_BodyType]] = defaultdict(list)  # a macro -> the types that its rules' bodies name
         self.body_constants: dict[str, list[tuple[str, int]]] = defaultdict(list)  # a macro -> the paths in its rules' bodies that may name one
@@ -845,8 +849,8 @@ class CallTracer:
 
     def _under_a_cfg(self, attribute, src: bytes, w: _Walk) -> None:
         """What an attribute in a function stands on is read as code under its `cfg`, too: a statement, an arm, a field, an element of a list."""
-        gate = _t(attribute, src)[2:-1].strip()
-        if not re.match(r"cfg\s*\(", gate):
+        gates = _gates([_t(attribute, src)[2:-1].strip()])
+        if not gates:
             return
         on, first = attribute.next_named_sibling, attribute
         while on is not None and on.type in ("attribute_item", "line_comment", "block_comment"):
@@ -856,9 +860,9 @@ class CallTracer:
         if first.prev_sibling is None:  # the attributes begin an arm or a field: they stand on the whole of it
             on = attribute.parent
         if on is not None:
-            crate, package, gates = self.asker
+            crate, package, existing = self.asker
             w.under.append((on.end_byte, self.asker))
-            self._ask_as((crate, package, (*gates, gate)))
+            self._ask_as((crate, package, existing + gates))
 
     def walk(self, root, src: bytes, line0: int, spans, frame: Frame | None, units: list[_Unit] | None = None,
              brought_in: list[Use] | None = None, ahead: int = 0) -> None:
@@ -1760,7 +1764,8 @@ class CallTracer:
 
     def _use_type(self, node, src: bytes, line0: int, frame: Frame, *, built: bool) -> None:
         last = _t(node, src) if node.type == "identifier" else None  # most of them: a variable
-        if last is not None and (last not in self.type_names or (built and last in frame.env)):
+        literal = built and node.parent.type == "struct_expression"
+        if last is not None and (last not in self.type_names or (built and not literal and last in frame.env)):
             return
         written = node.parent.type in ("struct_expression", "struct_pattern", "tuple_struct_pattern", "call_expression")
         if last is not None and self.in_own_form and not written:
@@ -1775,18 +1780,31 @@ class CallTracer:
             if segs[0] != "Self":
                 self.body_types[frame.caller].append(named)
             return
-        linked = self._link_type(frame.caller, named, frame, sure=True)
+        at = self._place(node, src, line0) if literal and not self.in_macro else None
+        linked = self._link_type(frame.caller, named, frame, sure=True, literal_at=at)
         if linked is not None:
             item, variant, types = linked
             item = self._alike(item)[0]
             self._use_members(node, src, line0, frame, types, item.variants.get(variant, {}) if variant else item.fields, f"{variant}." if variant else "", built=built)
 
-    def _link_type(self, user: str, named: _BodyType, frame: Frame, *, sure: bool) -> tuple[Item, str, list[str]] | None:
+    def _link_type(
+        self, user: str, named: _BodyType, frame: Frame, *, sure: bool, literal_at: tuple[int, int] | None = None
+    ) -> tuple[Item, str, list[str]] | None:
         """Link a type to who names it. Gives the type, the variant where one is named, and the nodes of the type."""
-        item, variant = self._type_of_value(named.segs, frame, fields=named.fields)
+        item, variant, certain = self._type_of_value(named.segs, frame, fields=named.fields)
         if item is None or (item.kind != "enum" and named.no_struct):
+            if literal_at is not None:
+                self.part_targets[user, *literal_at].add("")
             return None
-        types = [target.node_id for target in self._alike(item) if target.node_id]
+        alike = self._alike(item)
+        types = [target.node_id for target in alike if target.node_id]
+        if literal_at is not None:
+            resolved = types if certain and sure and item.kind == "struct" else []
+            self.part_targets[user, *literal_at].update(resolved or [""])
+            if len(resolved) == 1:
+                key = user, resolved[0]
+                self.struct_literals[key].add(literal_at)
+                self._record_parts(key, literal_at, alike[0])
         for target in types:
             lines, building = self.type_uses.setdefault((user, target), (set(), set()))
             lines.add(named.line)
@@ -1795,6 +1813,16 @@ class CallTracer:
             if not sure:
                 self.possible_types.add((user, target))
         return item, variant, types
+
+    def _record_parts(self, link: tuple[str, str], place: tuple[int, int], item: Item) -> None:
+        """Parts absent in every build in which this source occurrence can reach this item."""
+        here = self.asker[1], self.asker[2]
+        can_build = self.res.fits(here, here)
+        unavailable = {
+            name for name, alternatives in item.part_gates.items()
+            if not can_build or all(gates and not self.res.fits(here, (item.module.crate.package, gates)) for gates in alternatives)
+        }
+        self.unavailable_parts.setdefault((*link, *place), unavailable).intersection_update(unavailable)
 
     def _users_of(self, macro: str) -> list[Frame]:
         """Where a macro is used; where another macro uses it, that one's users count."""
@@ -1926,26 +1954,33 @@ class CallTracer:
         if fields or segs == ["Self"]:
             ty = frame.scope.self_ty if segs == ["Self"] else self.ty_path(segs, frame.scope)
             if ty is not None and ty.kind == "item" and ty.item is not None and ty.item.kind in ("struct", "union"):
-                return ty.item, None
+                return ty.item, None, not (ty.likely or ty.either)
         if len(segs) > 1:
             enum = _enum_with_variant(self.ty_path(segs[:-1], frame.scope), segs[-1])
             if enum is not None:
-                return enum, segs[-1]
+                return enum, segs[-1], True
             target = self._walk_use(segs[0], segs, frame) or self.res.resolve(frame.module, tuple(segs), ns="value")
         else:
             target = self.value_target(segs[0], frame)
         match target:
             case ("variant", enum, variant):
-                return enum, variant
+                return enum, variant, True
             case ("item", item) if item.kind == "struct" and not fields and (not item.fields or "0" in item.fields):
-                return item, None  # one with named fields is no value: the name is a variable's
-        return None, None
+                return item, None, True  # one with named fields is no value: the name is a variable's
+        return None, None, False
 
     def _link_type_uses(self) -> None:
         """One USES_TYPE link for a user and a type, with all its lines, and in ``built`` those that build a value."""
         for (user, target), (lines, building) in self.type_uses.items():
             meta = {"context": "body", "language": "rust", "source_line": min(lines),
                     **({"places": in_order([line] for line in lines)} if len(lines) > 1 else {}), **({BUILT: sorted(building)} if building else {})}
+            literals = [
+                [line, column, sorted(self.unavailable_parts[user, target, line, column])]
+                for line, column in sorted(self.struct_literals.get((user, target), ()))
+                if self.part_targets[user, line, column] == {target}
+            ]
+            if literals:
+                meta[STRUCT_LITERALS] = literals
             self.graph.add_edge(Edge(source_id=user, target_id=target, type=EdgeType.USES_TYPE,
                                      confidence=MAY_RUN if (user, target) in self.possible_types else 1.0, metadata=meta))
         self.stats["type_uses"] = len(self.type_uses)

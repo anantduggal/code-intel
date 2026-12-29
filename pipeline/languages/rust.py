@@ -230,6 +230,7 @@ class Item(metaclass=Sealed):
     holds: tuple[int, int] | None = None  # what a function declares: the bytes of the block it stands in, where its name holds
     behind: int = 0  # and a macro there: only behind its own end (Rust Reference, textual scope)
     inner_attributes: list[tuple[str, int]] = field(default_factory=list)  # types: (attribute, line) of each on a field or a variant
+    part_gates: dict[str, list[tuple[str, ...]]] = field(default_factory=dict)  # each declaration of a field or variant under cfg
 
 
 def _noted(name: str) -> property:
@@ -300,8 +301,16 @@ def borrows(text: str | None) -> Borrows:
 
 
 def _gates(attributes: Iterable[str]) -> tuple[str, ...]:
-    """The `cfg(..)`s among these attributes: what has one stands in some builds only."""
-    return tuple(a for a in attributes if re.match(r"cfg\s*\(", a))
+    """The build conditions of the attributes, including cfgs applied by cfg_attr."""
+    out = []
+    for attribute in attributes:
+        if re.match(r"cfg\s*\(", attribute):
+            out.append(attribute)
+        elif (conditional := re.fullmatch(r"cfg_attr\s*\((.*)\)", attribute, re.DOTALL)) is not None:
+            parts = _args(conditional[1])
+            if len(parts) > 1 and (gates := _gates(parts[1:])):
+                out.append(f"cfg(any(not({parts[0]}), all({', '.join(gates)})))")
+    return tuple(out)
 
 
 def _any(test: Callable[[str], object], texts: Iterable[str]) -> bool:
@@ -768,7 +777,7 @@ class RustPlugin(BaseLanguagePlugin):
                         test = cfg_test or any(re.search(r"cfg\s*\(\s*test\s*\)", a) for a in attrs)
                         path_attr = next((m.group(1) for a in attrs
                                           if (m := re.search(r'#\[\s*path\s*=\s*"([^"]+)"', a))), None)
-                        gates = (*cfgs, *(m.group(1) for a in attrs if (m := re.match(r"#\[\s*(cfg\s*\(.*\))\s*\]$", a, re.DOTALL))))
+                        gates = (*cfgs, *_gates(a[2:-1].strip() for a in attrs))
                         body = child.child_by_field_name("body")
                         if body is None:
                             out.append((name, path_attr, inline, test, gates,
@@ -853,8 +862,7 @@ class RustPlugin(BaseLanguagePlugin):
             rf.module.crate.std_prelude = not any(
                 re.fullmatch(r"#!\[\s*no_implicit_prelude\s*\]", text(c, source))
                 for c in root.named_children if c.type == "inner_attribute_item")
-        emitter.file_cfg = [m.group(1) for c in root.named_children if c.type == "inner_attribute_item"
-                            if (m := re.match(r"#!\[\s*(cfg\s*\(.*\))\s*\]$", text(c, source), re.DOTALL))]
+        emitter.file_cfg = list(_gates(text(c, source)[3:-1].strip() for c in root.named_children if c.type == "inner_attribute_item"))
         rf.module.gates = (*rf.module.gates, *emitter.file_cfg)
         emitter.items(root, rf.module, prefix="", parent_id=fnode.id, is_test=rf.is_test)
 
@@ -1941,7 +1949,7 @@ class _Emitter:
         """cfg(...) gates on the item, the items around it, the file (``#![cfg]``) and the ``mod`` declarations."""
         assert self.rf.module is not None
         written = (*attrs, *(a for _kind, outer in around for a in outer))
-        gates = (*self.rf.module.cfg, *self.file_cfg, *(a for a in written if re.match(r"cfg\s*\(", a)))
+        gates = (*self.rf.module.cfg, *self.file_cfg, *_gates(written))
         return list(dict.fromkeys(gates))
 
     def _q(self, module: Module, prefix: str, tail: str) -> str:
@@ -2484,6 +2492,8 @@ class _Emitter:
             if fields.get(key, self.t(ty)) != self.t(ty):
                 item.either.add(inside + key)
             fields[key] = self.t(ty)
+            if not inside:
+                item.part_gates.setdefault(key, []).append(_gates(self._leading(fd)[0]))
             node_id = field_id(item.node_id, inside + key)
             if self.graph.get_node(node_id) is None:  # another build's twin of the field keeps the first one's place
                 self.graph.add_node(Node(
@@ -2503,7 +2513,9 @@ class _Emitter:
             for var in body.named_children:
                 name = var.child_by_field_name("name")
                 if var.type == "enum_variant" and name is not None:
-                    self._fields(var.child_by_field_name("body"), item, item.variants.setdefault(self.t(name), {}), f"{self.t(name)}.")
+                    key = self.t(name)
+                    item.part_gates.setdefault(key, []).append(_gates(self._leading(var)[0]))
+                    self._fields(var.child_by_field_name("body"), item, item.variants.setdefault(key, {}), f"{key}.")
         elif decl.type == "trait_item":
             bounds = decl.child_by_field_name("bounds")
             item.supertraits = [self.t(b) for b in bounds.named_children] if bounds is not None else []

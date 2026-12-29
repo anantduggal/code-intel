@@ -154,6 +154,8 @@ RUNS = (EdgeType.CALLS, EdgeType.RENDERS, EdgeType.USES_HOOK)
 #: ``Twig { .. }`` and ``Kind::Leaf(1)``), of all that name it.
 #: On a class: those of its own fields (TypeScript's ``static readonly ZERO = new Vec(0)``).
 BUILT = "built"
+#: On a USES_TYPE link: exact line and character column of each resolved Rust struct literal, followed by fields absent in its builds.
+STRUCT_LITERALS = "struct_literals"
 #: On a field of Go: it is a struct or an interface that its struct embeds, ``Cart`` alone, and no field ``Cart Cart`` (Go spec, "Struct types").
 EMBEDDED = "embedded"
 #: On a function of a Rust type: it takes no ``self`` and returns one, which is what Rust has for a constructor (Rust API

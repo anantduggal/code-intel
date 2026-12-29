@@ -1,0 +1,1 @@
+Rust type-use links retain the exact places of resolved struct literals, so review can read the fields each literal supplies.
