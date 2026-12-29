@@ -94,6 +94,14 @@ RUNNERS = {
         ("x * 2", "x * 3"),
         "(cd server && go test ./pay -run '^(TestPrice)$')",
     ),
+    "go, an integration file excluded by default": (
+        _under(
+            "server", {"go.mod": "module shop\n\ngo 1.22\n", **GO, "pay/pay_test.go": "//go:build integration\n\n" + GO["pay/pay_test.go"]}
+        ),
+        "server/pay/pay.go",
+        ("x * 2", "x * 3"),
+        "(cd server && go test ./pay -tags integration -run '^(TestPrice)$')",
+    ),
     "go, a method is a test of a suite": (
         {"go.mod": "module shop\n\ngo 1.22\n", **GO, "pay/pay_test.go": SUITE},
         "pay/pay.go",
@@ -113,6 +121,35 @@ RUNNERS = {
         "cargo test --test pay",
     ),
     "rust": ({"Cargo.toml": CARGO, **RUST}, "src/lib.rs", ("x * 2", "x * 3"), "cargo test --test pay -- prices"),
+    "rust, a test file gated on a feature": (
+        {"Cargo.toml": CARGO + "\n[features]\nfull = []\n", **RUST, "tests/pay.rs": '#![cfg(feature = "full")]\n' + RUST["tests/pay.rs"]},
+        "src/lib.rs",
+        ("x * 2", "x * 3"),
+        "cargo test --test pay --features full -- prices",
+    ),
+    "rust, a named target gated in Cargo.toml": (
+        {
+            "Cargo.toml": CARGO
+            + """autotests = false
+[features]
+full = []
+
+[[test]]
+name = "pay-flow"
+path = "tests/pay.rs"
+required-features = ["full"]
+
+[[test]]
+name = "ordinary"
+path = "tests/ordinary.rs"
+""",
+            **RUST,
+            "tests/ordinary.rs": "#[test]\nfn ordinary() {}\n",
+        },
+        "src/lib.rs",
+        ("x * 2", "x * 3"),
+        "cargo test --test pay-flow --features full -- prices",
+    ),
     "rust, a crate in a folder": (
         {"Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n', **_under("crates/shop", {"Cargo.toml": CARGO, **RUST})},
         "crates/shop/src/lib.rs",
@@ -154,6 +191,82 @@ def test_the_command_is_the_one_of_the_projects_own_runner(tmp_path: Path, capsy
     assert _said(report, capsys) == ([command], [command])
 
 
+@pytest.mark.parametrize("extension", ["js", "ts"])
+def test_only_an_edited_test_still_has_a_command(tmp_path: Path, capsys: pytest.CaptureFixture[str], extension: str) -> None:
+    path = f"src/pay.test.{extension}"
+    files = {
+        "package.json": '{"type": "module", "scripts": {"test": "node --test"}}',
+        path: "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('price', () => assert.equal(2 + 2, 4));\n",
+    }
+    _, report = _changed(tmp_path, files, path, ("2 + 2", "3 + 1"))
+    assert report["tests"] == [path] and report["changed"] == []
+    command = f"CI=true npm test -- {path}"
+    assert _said(report, capsys) == ([command], [command])
+
+
+@pytest.mark.parametrize(
+    ("scripts", "test_source", "command"),
+    [
+        (
+            {"test": "npm run test:unit -- --run && npm run test:e2e", "test:unit": "vitest src", "test:e2e": "playwright test"},
+            "import { test } from 'vitest';",
+            "CI=true npm exec -- vitest --run src/pay.test.ts",
+        ),
+        (
+            {
+                "test": "npm run test:unit -- --run && npm run test:e2e",
+                "test:unit": "npm run prepare && NODE_ENV=unit vitest src",
+                "test:e2e": "playwright test",
+            },
+            "import { test } from 'vitest';",
+            "CI=true npm run prepare && CI=true NODE_ENV=unit npm exec -- vitest --run src/pay.test.ts",
+        ),
+        (
+            {"test": "npm run build && node --test 'dist/*.test.js'", "build": "tsc"},
+            "import test from 'node:test';",
+            "CI=true npm run build && CI=true node --test dist/pay.test.js",
+        ),
+        (
+            {"test": "npm run build && node --test 'dist/*.test.js'", "build": "node build.mjs"},
+            "import test from 'node:test';",
+            "CI=true npm run build && CI=true node --test dist/generated-pay.test.js",
+        ),
+    ],
+    ids=["unit-then-browser", "unit-with-setup-and-environment", "build-then-compiled-tests", "build-with-explicit-copy"],
+)
+def test_the_report_preserves_the_script_selection(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    scripts: dict[str, str],
+    test_source: str,
+    command: str,
+) -> None:
+    files = {
+        "package.json": json.dumps({"type": "module", "scripts": scripts}),
+        "tsconfig.json": '{"compilerOptions":{"rootDir":"src","outDir":"dist","module":"NodeNext"}}',
+        "build.mjs": "import {copyFileSync as copy} from 'node:fs';\ncopy('src/pay.test.ts', 'dist/generated-pay.test.js');\n",
+        "src/pay.ts": "export function price(x: number) { return 2 * x; }\n",
+        "src/pay.test.ts": test_source + "\nimport { price } from './pay.js';\ntest('unit price', () => price(2));\n",
+    }
+    _, report = _changed(tmp_path, files, "src/pay.ts", ("2 * x", "x * 2"))
+    assert report["tests"] == ["src/pay.test.ts"]
+    assert _said(report, capsys) == ([command], [command])
+
+
+def test_the_report_runs_vitest_in_the_package_that_declares_it(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    files = {
+        "package.json": '{"name": "parent"}',
+        "app.py": "def health(): return True\n",
+        "frontend/package.json": '{"scripts":{"test:unit":"vitest run"},"devDependencies":{"vitest":"5.1.2"}}',
+        "frontend/src/pay.ts": "export function price(x: number) { return 2 * x; }\n",
+        "frontend/src/pay.test.ts": "import { test } from 'vitest';\nimport { price } from './pay';\ntest('unit price', () => price(2));\n",
+    }
+    _, report = _changed(tmp_path, files, "frontend/src/pay.ts", ("2 * x", "x * 2"))
+    assert report["tests"] == ["frontend/src/pay.test.ts"]
+    command = "(cd frontend && CI=true npm run test:unit -- src/pay.test.ts)"
+    assert _said(report, capsys) == ([command], [command])
+
+
 def test_what_its_reader_has_to_know_stands_outside_of_what_is_copied(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     adapter, report = _changed(tmp_path, TS, "pay.ts", ("x * 2", "x * 3"))
     command, note = "npx vitest run pay.test.ts", "Or, if the project uses jest: `npx jest pay.test.ts`"
@@ -170,6 +283,30 @@ def test_what_its_reader_has_to_know_stands_outside_of_what_is_copied(tmp_path: 
 def test_a_test_in_a_language_without_a_runner_is_named_and_has_no_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _, report = _changed(tmp_path, {"tests/pay.c": "int main(void) { return 0; }\n"}, "tests/pay.c", ("return 0", "return 1"))
     assert _said(report, capsys) == ([], ["by hand: tests/pay.c"]) and "to run by hand: `tests/pay.c`" in render_markdown(report)
+
+
+def test_a_go_tag_fits_the_host_that_runs_the_suggested_command(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GOOS", "darwin")
+    monkeypatch.setenv("GOARCH", "arm64")
+    files = {
+        "go.mod": "module shop\n\ngo 1.22\n",
+        **GO,
+        "pay/pay_test.go": "//go:build (darwin && alpha) || (linux && beta)\n\n" + GO["pay/pay_test.go"],
+    }
+    _, report = _changed(tmp_path, files, "pay/pay.go", ("x * 2", "x * 3"))
+    command = "go test ./pay -tags alpha -run '^(TestPrice)$'"
+    assert _said(report, capsys) == ([command], [command])
+
+
+def test_an_edited_rust_file_retains_its_build_gate(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = "tests/pay.rs"
+    files = {"Cargo.toml": CARGO + "\n[features]\nfull = []\n", **RUST, path: '#![cfg(feature = "full")]\n' + RUST[path]}
+    _, report = _changed(tmp_path, files, path, ("price(1), 2", "price(2), 4"))
+    command = "cargo test --test pay --features full"
+    assert report["tests"] == [path]
+    assert _said(report, capsys) == ([command], [command])
 
 
 def test_what_a_test_reads_is_no_test(tmp_path: Path) -> None:

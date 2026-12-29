@@ -24,8 +24,10 @@ from tree_sitter import Parser
 
 from code_intel.mcp.formatting import in_code, shell_word
 from pipeline.frameworks.tsast import as_call, string_value, walk
+from pipeline.globs import Glob
 from pipeline.languages.of_file import as_text_says
 from pipeline.ts_parser import language_of
+from pipeline.tsconfig import strip_jsonc
 
 if TYPE_CHECKING:
     from code_intel.review.ts_names import OthersRead
@@ -142,6 +144,8 @@ class Way(NamedTuple):
     named: bool = True  # False: the command runs without the name of the file
     together: bool = True  # False: one command for each file
     program: str = ""  # the one that reads the name, where it is known
+    target: str = ""  # an emitted test, relative to folder
+    after: str = ""  # a lifecycle hook after the names
 
 
 def commands(paths: Iterable[str], files: Files) -> dict[str, str]:
@@ -152,12 +156,14 @@ def commands(paths: Iterable[str], files: Files) -> dict[str, str]:
     others = files_once(lambda at: "\n".join(files.lines(at)))
     for path in paths:
         way = _way(path, files, others)
-        name = path[len(way.folder) + 1 :] if way.folder else path
+        name = way.target or (path[len(way.folder) + 1 :] if way.folder else path)
+        way = way._replace(target="")
         groups.setdefault((way, "" if way.together else name), []).append(name)
     out: dict[str, str] = {}
     for (way, _), names in groups.items():
         if way.command:
-            out[_from(way.folder, f"{way.command} {_given(names, way.program)}" if way.named else way.command)] = way.note
+            given = f"{way.command} {_given(names, way.program)}" if way.named else way.command
+            out[_from(way.folder, given + way.after)] = way.note
         else:  # where no script says it, one of the two that most projects have
             other = in_code(_from(way.folder, f"npx jest {_given(names, 'jest')}"))
             out[_from(way.folder, f"npx vitest run {_given(names, way.program)}")] = f"Or, if the project uses jest: {other}"
@@ -193,19 +199,38 @@ def _way(path: str, files: Files, others: OthersRead) -> Way:
     by_itself = Way((folders or [""])[0], own, program=_takes_files(own.split())) if own else Way("", "")
     if not _UNIT_TESTS & imported and _is_for_playwright(path, files, others, by_name="@playwright/test" in imported):
         by_itself = _with_settings(path, files) or Way((folders or [""])[0], _PLAYWRIGHT, program="playwright")
+    identified = (imported & _UNIT_TESTS) or (imported & NAMED.keys())
+    programs = {name for name, _ in _TAKES_FILES}
+    runner = by_itself.program or next(
+        (name for module in sorted(identified) if (name := module.partition("/")[0].removeprefix("@")) in programs),
+        "",
+    )
     for folder in folders:
         scripts = _scripts(_in(folder, "package.json"), files)
-        if (script := scripts.get("test", "")) in ("", _NONE):
-            continue
-        if folder != folders[0] and re.search(r"(?<![\w./-])test(?![\w./-])", script):
-            break  # ``turbo run test``, ``npm test --workspaces``: it starts the script of this name in each package, and here is none
         manager = next(
             (command for above in _folders(_in(folder, "x")) for lock, command in _LOCKS if files.has(_in(above, lock))), "npm test --"
         )
+        if (script := scripts.get("test", "")) in ("", _NONE):
+            if folder == folders[0] and not by_itself.command:
+                named = [
+                    (name, program)
+                    for name in scripts
+                    if name != "test" and (program := _takes_files(_last_command(scripts, name))) and runner in ("", program)
+                ]
+                if len(named) == 1:
+                    name, program = named[0]
+                    executable = manager.partition(" ")[0]
+                    end = " --" if executable == "npm" else ""
+                    return Way(folder, f"CI=true {executable} run {shell_word(name)}{end}", program=program)
+            continue
+        if folder != folders[0] and re.search(r"(?<![\w./-])test(?![\w./-])", script):
+            break  # ``turbo run test``, ``npm test --workspaces``: it starts the script of this name in each package, and here is none
         # with CI set vitest does not stay open and watch (https://vitest.dev/config/watch)
         whole = Way(folder, f"CI=true {manager}")
         last = _last_command(scripts)
         taken = _takes_files(last)
+        if plan := _compound_way(path, folder, runner, scripts, files, manager.partition(" ")[0]):
+            return plan
         if by_itself.program == "playwright" and taken not in ("", "playwright"):
             break  # the script starts the project's other tests
         # the shell that starts a script reads such a name as a pattern, too, so that nothing stands for itself in both
@@ -223,7 +248,137 @@ def _way(path: str, files: Files, others: OthersRead) -> Way:
             return by_itself._replace(folder=folder, note=note, together=False)
         why = "a name with [ in it is a pattern to it" if by_glob else "it takes no names of files"
         return whole._replace(note=f"This is the whole test script: {why}, so it says nothing of a file that it does not run")
+    if not by_itself.command and runner:
+        command = f"npx {runner}" + (" run" if runner == "vitest" else "")
+        return Way((folders or [""])[0], command, program=runner)
     return by_itself
+
+
+def _compound_way(path: str, folder: str, runner: str, scripts: dict[str, str], files: Files, manager: str) -> Way | None:
+    steps = _shell_steps(scripts["test"], only_sequence=True)
+    if len(steps) < 2 or not all(steps):
+        return None
+    commands = [_script_at(scripts, step, ("test",)) for step in steps]
+    runners = [_takes_files(command) for command in commands]
+    if runner and runners.count(runner) == 1 and sum(bool(name) for name in runners) > 1:
+        at = runners.index(runner)
+        prep = [step for step, name in zip(steps[:at], runners[:at]) if not name]
+        run = steps[at]
+        if runner == "vitest" and (planned := _narrow_vitest(path, folder, prep, run, commands[at], scripts, manager)):
+            return planned
+        words = _without_settings(run)
+        if words[0] == "npm" and "--" not in words:
+            run = [*run, "--"]
+        elif _takes_files(run):
+            run = _exec_runner(run, manager)
+        return Way(folder, _sequence([*prep, run]), program=runner)
+    if runners[-1] == "node" and steps[-1] == commands[-1]:
+        prefix, pattern = _node(steps[-1])
+        if pattern and steps[-1][-1] == pattern and (target := _compiled_test(path, folder, pattern, commands[:-1], files)):
+            return Way(folder, f"{_sequence(steps[:-1])} && CI=true {prefix}", program="node", target=target)
+    return None
+
+
+def _narrow_vitest(
+    path: str, folder: str, prep: list[list[str]], run: list[str], command: list[str], scripts: dict[str, str], manager: str
+) -> Way | None:
+    """Vitest combines path filters with OR, so its existing path selectors must be replaced."""
+    words = _without_settings(command)
+    if not words or words[0] != "vitest":
+        return None
+    start = 2 if words[1:2] == ["run"] else 1
+    end = next((at for at in range(start, len(words)) if words[at].startswith("-")), len(words))
+    if start == end:
+        return None
+    relative = path[len(folder) + 1 :] if folder else path
+    if not any(part.removeprefix("./") in relative for part in words[start:end]):
+        return None
+    narrowed = [*command[: len(command) - len(words)], *words[:start], *words[end:]]
+    invocation = _without_settings(run)
+    if invocation[:2] == ["npm", "run"] and len(invocation) > 2:
+        script = invocation[2]
+        internal = _shell_steps(scripts.get(script, ""), only_sequence=True)
+        if not internal or not all(internal):
+            return None
+        setting = run[: len(run) - len(invocation)]
+        if f"pre{script}" in scripts:
+            prep = [*prep, [*setting, "npm", "run", f"pre{script}"]]
+        post = f" && {_sequence([[*setting, 'npm', 'run', f'post{script}']])}" if f"post{script}" in scripts else ""
+        forwarded = invocation[invocation.index("--") + 1 :] if "--" in invocation else []
+        prep = [*prep, *([*setting, *step] for step in internal[:-1])]
+        call = _exec_runner([*narrowed, *forwarded], manager)
+        return Way(folder, _sequence([*prep, call]), program="vitest", after=post)
+    if run == command:
+        return Way(folder, _sequence([*prep, _exec_runner(narrowed, manager)]), program="vitest")
+    return None
+
+
+def _exec_runner(command: list[str], manager: str) -> list[str]:
+    words = _without_settings(command)
+    if not words or words[0] in ("node", "bun", *_LAUNCHERS) or "/" in words[0]:
+        return command
+    prefix = ("npm", "exec", "--") if manager == "npm" else (manager, "exec")
+    return [*command[: len(command) - len(words)], *prefix, *words]
+
+
+def _sequence(steps: list[list[str]]) -> str:
+    return " && ".join("CI=true " + " ".join(map(_quoted, terms)) for terms in steps)
+
+
+def _compiled_test(path: str, folder: str, pattern: str, preparation: list[list[str]], files: Files) -> str:
+    """The one emitted file that a recognized build maps into the final Node command."""
+    source = path[len(folder) + 1 :] if folder else path
+    targets = set()
+    for command in preparation:
+        if command and PurePosixPath(command[0]).name == "tsc":
+            targets.add(_typescript_output(source, folder, files))
+        elif (program := _node(command)[1]) and not _takes_files(command):
+            targets.update(_copied_outputs(source, _in(folder, program), files))
+    matches = {target for target in targets if target and Glob(pattern.removeprefix("./")).matches(target)}
+    return matches.pop() if len(matches) == 1 else ""
+
+
+def _typescript_output(path: str, folder: str, files: Files) -> str:
+    """A file path that an explicit TypeScript output layout maps into an output directory."""
+    try:
+        data = json.loads(strip_jsonc("\n".join(files.lines(_in(folder, "tsconfig.json")))))
+    except ValueError:
+        return ""
+    config = data.get("compilerOptions", {}) if isinstance(data, dict) else {}
+    if not isinstance(config, dict) or config.get("noEmit") or config.get("emitDeclarationOnly"):
+        return ""
+    root, output = config.get("rootDir"), config.get("outDir")
+    if not isinstance(root, str) or not isinstance(output, str):
+        return ""
+    source = PurePosixPath(path)
+    within = PurePosixPath(root)
+    extension = {".ts": ".js", ".tsx": ".jsx" if config.get("jsx") == "preserve" else ".js", ".mts": ".mjs", ".cts": ".cjs"}.get(
+        source.suffix
+    )
+    if not extension or not source.is_relative_to(within):
+        return ""
+    return str((PurePosixPath(output) / source.relative_to(within)).with_suffix(extension))
+
+
+def _copied_outputs(source: str, program: str, files: Files) -> set[str]:
+    if not program.endswith((".js", ".mjs", ".cjs")) or not files.has(program):
+        return set()
+    root, language = _tree(program, "\n".join(files.lines(program)))
+    copy = {
+        _text(one.child_by_field_name("alias") or one.child_by_field_name("name"))
+        for stmt in root.named_children
+        if stmt.type == "import_statement" and string_value(stmt.child_by_field_name("source")) in ("node:fs", "fs")
+        for one in walk(stmt, {"import_specifier"}, language)
+        if _text(one.child_by_field_name("name")) == "copyFileSync"
+    }
+    targets = set()
+    for stmt in root.named_children:
+        call = as_call(stmt.named_child(0)) if stmt.type == "expression_statement" else None
+        if call is not None and call.name in copy and len(call.args) >= 2:
+            origin, target = map(string_value, call.args[:2])
+            if origin is not None and posixpath.normpath(origin) == source and target:
+                targets.add(posixpath.normpath(target))
+    return targets
 
 
 def _is_for_playwright(path: str, files: Files, others: OthersRead, *, by_name: bool) -> bool:
@@ -275,23 +430,34 @@ def _test_dirs(settings: str, files: Files) -> list[str] | None:
 
 def _last_command(scripts: dict[str, str], name: str = "test", through: tuple[str, ...] = ()) -> list[str]:
     """The words of the command that gets what stands behind the script; [] where a shell would not read it either."""
-    reader = shlex.shlex(scripts[name], posix=True, punctuation_chars=True)
+    steps = _shell_steps(scripts[name])
+    return _script_at(scripts, steps[-1], (*through, name)) if steps else []
+
+
+def _shell_steps(script: str, *, only_sequence: bool = False) -> list[list[str]]:
+    reader = shlex.shlex(script, posix=True, punctuation_chars=True)
     reader.whitespace_split = True
     try:
         words = [*reader]
     except ValueError:  # an open quote
         return []
     ends = [at for at, word in enumerate(words) if word and set(word) <= set("|&;()")]
-    words = words[ends[-1] + 1 :] if ends else words
-    if words and words[0] in _MANAGERS and not any(_ELSEWHERE.fullmatch(word) for word in words):
-        called = [word for word in words[1:] if not word.startswith("-")]
+    if only_sequence and (any(words[at] != "&&" for at in ends) or any("$" in word or chr(96) in word for word in words)):
+        return []
+    return [words[left + 1 : right] for left, right in zip([-1, *ends], [*ends, len(words)])]
+
+
+def _script_at(scripts: dict[str, str], words: list[str], through: tuple[str, ...]) -> list[str]:
+    called_with = _without_settings(words)
+    if called_with and called_with[0] in _MANAGERS and not any(_ELSEWHERE.fullmatch(word) for word in called_with):
+        called = [word for word in called_with[1:] if not word.startswith("-")]
         if called[:1] in (["run"], ["run-script"]):
             called = called[1:]
-        elif words[0] == "bun":
+        elif called_with[0] == "bun":
             called = []  # ``bun test`` is a program of its own
         following = {"t": "test"}.get(called[0], called[0]) if called else ""
-        if following in scripts and following not in (*through, name):
-            return _last_command(scripts, following, (*through, name))
+        if following in scripts and following not in through:
+            return [*words[: len(words) - len(called_with)], *_last_command(scripts, following, through)]
     return words
 
 
