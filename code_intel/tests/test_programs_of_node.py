@@ -50,7 +50,17 @@ def _said(graph: KnowledgeGraph, path: str) -> list[str]:
 
 
 def _without(metadata: dict | None) -> dict:
-    return {key: value for key, value in (metadata or {}).items() if key != "language"}
+    result = {key: value for key, value in (metadata or {}).items() if key != "language"}
+    notes = result.get("framework_notes", {})
+    reader = "pipeline.frameworks.ts_route_inputs"
+    if reader in notes:
+        # Path substitution cannot reach paths inside a digest. Keep the complete payload for comparison.
+        variants = {}
+        for key, record in notes[reader].items():
+            variants[key], count = re.subn(r"^[0-9a-f]{64}:", "STAMP:", record)
+            assert count == 1
+        result["framework_notes"] = {**notes, reader: variants}
+    return result
 
 
 @pytest.mark.parametrize("path", ["bin/www", "bin/www.js"])
