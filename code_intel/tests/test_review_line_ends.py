@@ -34,7 +34,11 @@ CUTS = {
     "sandbox.py": (1, GIT),
 }
 #: File -> how many texts with three backticks it has: these read a fence, none writes one. A docstring counts, too.
-FENCES = {"describe.py": (1, "takes code out of the text of a pull request"), "llm.py": (1, "reads the answer of a model")}
+FENCES = {
+    "author_rules.py": (1, "tells an example from a sentence in what the author wrote"),
+    "describe.py": (1, "takes code out of the text of a pull request"),
+    "llm.py": (1, "reads the answer of a model"),
+}
 
 
 @pytest.mark.parametrize("open_edits", [False, True], ids=["two commits", "open edits"])

@@ -51,6 +51,7 @@ class Words(NamedTuple):
     lines: tuple[str, ...] = ()  # one below the other, from *at* on
     whole: str = ""  # of a quote: the sentences that it is from
     written: str = ""  # of a quote: the author's own text for it. *text* is the reader's copy, with the marks and the breaks of a comment
+    rule: str = ""  # the rule that it is, where a finding was held against the author's rules (code_intel.review.author_rules)
 
 
 def collected(ctx: Context, description: str) -> list[Words]:

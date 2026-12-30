@@ -79,6 +79,19 @@ def _codex() -> tuple[object, ...]:
     )
 
 
+def _program(command: Sequence[str]) -> list[tuple[object, ...]]:
+    """The words of a *command*, and each file or folder that one names by its whole path, also as ``--model=/path``, with all that it holds, as it is now: a program or a model that was
+    exchanged gives other answers."""
+    out = list[tuple[object, ...]]()
+    for word in command:
+        files = list[Path]()
+        for path in map(Path, (word, word.partition("=")[2])):
+            if path.is_absolute():
+                files += [path] if path.is_file() else sorted(one for one in path.rglob("*") if one.is_file())
+        out.append((word, [(str(one), (at := one.stat()).st_size, at.st_mtime_ns) for one in files]))
+    return out
+
+
 class Key(NamedTuple):
     name: str
     observed: str
@@ -107,6 +120,7 @@ def key(
     says: str,
     *,
     rules_off: Sequence[str] = (),
+    decider: Sequence[str] = (),
 ) -> Key | None:
     """Identity of what the public agent can see. Nothing from provider config or source is stored in the answer filename."""
     try:
@@ -151,6 +165,7 @@ def key(
             _codex(),
             hashlib.sha256(git_config).hexdigest(),
             settings,
+            _program(decider),
         )
         return Key(hashlib.sha256(json.dumps(inputs, sort_keys=True, default=str).encode()).hexdigest(), seen)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):

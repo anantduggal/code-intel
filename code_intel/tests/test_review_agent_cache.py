@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import shlex
+import sys
 
 import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
+from code_intel.review import author_rules
 from code_intel.tests.test_review_around import (
     CODEX,
     PLAYED,
@@ -15,6 +18,7 @@ from code_intel.tests.test_review_around import (
     _plays_codex,
     _review,
 )
+from code_intel.tests.test_review_author_rules import DECIDER, REFUSES
 from code_intel.tests.test_review_issues import FLAGGED
 from code_intel.tests.test_review_quick import shop, shop_template  # noqa: F401 -- fixtures
 
@@ -50,6 +54,116 @@ def test_reusing_a_finished_review_asks_the_played_model_once(shop, monkeypatch,
     kept[0].write_text("broken")
     _review(shop)
     assert calls.read_text().splitlines() == ["asked"] * 4
+
+
+SPEAKS = "An empty cart is refused at the checkout from now on."
+
+
+@pytest.fixture
+def decider(monkeypatch, tmp_path):
+    """A played Codex that also makes a rule of what the author says, and a small model of the user's: the command, what it plays, and how often each was asked."""
+    asks_no_tool = f"""
+import re
+
+def ends(said):
+    open(out, "w").write(json.dumps(said))
+    print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 1}}}}))
+    sys.exit()
+
+open({str(tmp_path / "model-calls")!r}, "a").write("asked\\n")
+if question.startswith({author_rules.BRIEF.split(chr(10))[0]!r}):
+    piece = int(re.search(r"^\\[(\\d+)\\] " + {SPEAKS!r}, question, re.M)[1])
+    ends({{"rules": [{REFUSES!r} | {{"from": piece, "quote": {SPEAKS!r}}}], "looked_at": [piece]}})
+if question.startswith({author_rules.READER.split(chr(10))[0]!r}):
+    ends({{"answers": dict.fromkeys(re.findall(r"^## (q\\d+)$", question, re.M), "yes")}})
+if given:"""
+    _plays_codex(PLAYED.replace("\nif given:", asks_no_tool), monkeypatch, tmp_path)
+    program, plays = tmp_path / "decider.py", tmp_path / "plays.json"
+    program.write_text(DECIDER)
+    (tmp_path / "says.md").write_text(f"Totals\n\n{SPEAKS}\n")
+
+    def play(how: str = "answers") -> None:
+        plays.write_text(
+            json.dumps(
+                {"how": how, "full": "answers", "then": "answers", "last": "answers", "of": {"checkout() fails": {"which": {"r1": 0.9}}}}
+            )
+        )
+
+    play()
+    return shlex.join([sys.executable, "-I", str(program), str(plays)]), play, tmp_path
+
+
+def _asked(folder) -> tuple[int, int]:
+    """How often the model was asked by now, and in how many rows the decider."""
+
+    def lines(name: str) -> int:
+        return len((folder / name).read_text().splitlines()) if (folder / name).exists() else 0
+
+    return lines("model-calls"), lines("plays.json.asked")
+
+
+def test_what_the_author_has_said_is_left_out_with_a_decider_and_that_answer_is_kept_for_who_asks_so(shop, decider):  # noqa: F811
+    command, play, folder = decider
+    says = ("--description", str(folder / "says.md"), "--format", "json")
+
+    def issues(*more: str) -> list[str]:
+        return [one["what"] for one in json.loads(_review(shop, *says, *more).stdout)["issues"]]
+
+    assert issues("--decider", command) == [] and (asked := _asked(folder))[0] == 4 and asked[1] > 0
+    assert issues("--decider", command) == [] and _asked(folder) == asked  # the kept answer
+    (shop.path / ".code-intel.toml").write_text(f"[review]\ndecider = {json.dumps(shlex.split(command))}\n")
+    assert issues() == ["checkout() fails for an empty cart."] and _asked(folder) == (5, asked[1])  # nor does the project choose a program
+    (shop.path / ".code-intel.toml").unlink()
+    whole = _asked(folder)
+    for n, how in enumerate(("rubbish", "", "says all and dies", ""), 1):
+        if how:
+            play(how)  # another program than before, by its files
+        assert issues("--decider", command) == ["checkout() fails for an empty cart."]
+        assert _asked(folder)[0] == whole[0] + 4 * n  # not every finding was held against the rules, so nobody keeps that
+
+
+@pytest.mark.parametrize("named", ["{}", "--model={}"], ids=["a word of its own", "behind a name"])
+def test_an_answer_of_a_decider_is_kept_for_the_files_that_it_was_made_with(shop, decider, named):  # noqa: F811
+    """Those of a folder that the command names, too, as of an engine or a model, however deep they lie."""
+    command, _, folder = decider
+    model = folder / "model" / "layers" / "1.bin"
+    model.parent.mkdir(parents=True)
+    model.write_text("one")
+    says = ("--description", str(folder / "says.md"), "--decider", f"{command} {named.format(folder / 'model')}")
+    asked = []
+    for text in ("one", "another one"):
+        if model.read_text() != text:
+            model.write_text(text)
+        for _ in range(2):
+            _review(shop, *says)
+            asked.append(_asked(folder)[0])
+    assert asked == [4, 4, 8, 8]
+
+
+def test_a_decider_can_be_set_for_every_review_and_is_no_file_of_the_project(shop, decider, monkeypatch):  # noqa: F811
+    command, _, folder = decider
+    monkeypatch.setenv("CODE_INTEL_DECIDER", command)
+    assert json.loads(_review(shop, "--description", str(folder / "says.md"), "--format", "json").stdout)["issues"] == []
+    (shop.path / "mine.sh").write_text("")
+    monkeypatch.chdir(shop.path)
+    for wrong, why in (
+        ("./mine.sh", "give the whole path of ./mine.sh"),
+        ("no-such-program", "there is no program"),
+        ("'", "No closing quotation"),
+    ):
+        assert why in _review(shop, "--decider", wrong, code=2).output
+        monkeypatch.setenv("CODE_INTEL_DECIDER", wrong)  # where no model is asked it is not needed
+        assert why not in _review(shop, "--no-model").output
+
+
+def test_a_word_for_the_decider_can_be_the_name_of_a_file_of_the_project(shop, decider, monkeypatch):  # noqa: F811
+    """``--model small`` with a file of that name in the project: the command is set for every review, and no project stops one. Who meant the file is told so before a model is asked."""
+    command, _, folder = decider
+    (shop.path / "small").write_text("")
+    monkeypatch.chdir(shop.path)
+    done = _review(shop, "--description", str(folder / "says.md"), "--format", "json", "--decider", f"{command} --model small")
+    assert json.loads(done.stdout)["issues"] == [] and _asked(folder)[1]
+    assert done.stderr.index("small is a file here") < done.stderr.index("reads this change")
 
 
 def test_worktree_review_cache_reads_open_edits_and_reasks_after_an_edit(shop, monkeypatch, tmp_path):  # noqa: F811

@@ -17,18 +17,20 @@ import json
 import os
 import signal
 import sys
+import tempfile
 import threading
 import time
-from collections.abc import Callable, Collection, Sequence
+from collections import defaultdict
+from collections.abc import Callable, Collection, Iterator, Sequence
 from concurrent.futures import Future
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any, NoReturn, TypeVar
 
 from code_intel.advanced.budget import estimate_tokens
-from code_intel.review import alone, graph_tools, kept_answer
+from code_intel.review import alone, author_rules, graph_tools, kept_answer, on_purpose
 from code_intel.review.after import one_row
 from code_intel.review.already_there import candidates
 from code_intel.review.around import ASKS, TELLS
@@ -60,10 +62,14 @@ from code_intel.review.flows import (
     _opened,
     _without_what_was_handed_in_as_meant,
     graphs,
+    leave_out_statements,
     left_after,
+    look_around,
     main,
+    named_by_the_reader,
     on_one_line,
     read_answer,
+    statements_of,
 )
 from code_intel.review.graph_tools import Clock, GraphTools
 from code_intel.review.issues import Cite, Issue, as_one
@@ -138,6 +144,7 @@ by letter>", "why": "<one sentence>", "issue": "<where it holds: "<file>:<line>"
 _T = TypeVar("_T")
 #: Seconds that a review waits, when the agent is through, for what is still being looked up beside him.
 LAST_LOOK = 5
+SAYS_EVERY = 60  # seconds
 NOT_KNOWN = "what the change alters in the graph was not looked up to its end before the agent was through"
 NOT_COMPARED = "Nobody has looked whether the project has some of the new code already: the agent was through before"
 
@@ -244,6 +251,133 @@ def _question(ctx: Context | None, text: str, leads: Sequence[Lead], missing: Co
     return f"{asked}\n", estimate_tokens(asked), reads
 
 
+def _said_alone(asked: str, model: str, seconds: float, out: Path | None, stopped: Children) -> str:
+    """The answer of one call of the model that has no tools. *out*: a folder that keeps the question, the answer, the events and codex's own record."""
+    begun = time.monotonic()
+    _keep(out, "question.txt", asked)
+    with tempfile.TemporaryDirectory(prefix="code-intel-review-rules-") as folder:
+        events, record = (out / "events.jsonl", out / "record") if out is not None else (Path(folder, "events.jsonl"), None)
+        answer = _without_a_shell(
+            asked,
+            model,
+            timeout=lambda: 0 if stopped.is_set() else begun + seconds - time.monotonic(),
+            mcp=_effort(model),
+            events=events,
+            record=record,
+        )
+    _keep(out, "answer.txt", answer)
+    return answer
+
+
+def _for_the_rules(ctx: Context, pieces: Sequence[author_rules.Piece], change: str, model: str) -> str:
+    """The question for the rules that the author's words are."""
+    return on_one_line(ctx, author_rules.question(pieces, alone.numbered(change), room(model)))
+
+
+class _AuthorRules:
+    """The rules that the author's words are (:mod:`code_intel.review.author_rules`), made beside the readers, and what they block of the findings in the end."""
+
+    def __init__(self, decider: Sequence[str], model: str, seconds: float, out: Path | None, stopped: Children, scratch: Path) -> None:
+        self._decider, self._model, self._seconds, self._stopped, self._scratch = decider, model, seconds, stopped, scratch
+        self._out, self._folder = out, out and out / "author-rules"
+        self.said = author_rules.Said()
+
+    def write(self, ctx: Context | None, says: str, change: str) -> None:
+        """The rules, by one call, and then two that say which of them may block, each blind to the other."""
+        said = self.said
+        if ctx is None:
+            said.not_held = "there is no code graph, so nobody knows which words the change adds"
+            return
+        try:
+            said.pieces = author_rules.pieces_of(ctx, says)
+            if said.pieces:
+                said.take(self._ask("writer", _for_the_rules(ctx, said.pieces, change, self._model)))
+        except Exception as exc:  # noqa: BLE001 -- told: without rules every finding stands
+            self._stopped.check()
+            said.why = _how_it_ended(exc, False)
+        for n in range(2) if said.rules else ():
+            try:
+                said.hear(n, self._ask(f"reader{n + 1}", said.packet()))
+            except Exception as exc:  # noqa: BLE001 -- told: without both of them no rule blocks
+                self._stopped.check()
+                said.none_may = f"one of the two who say which can gave no answer ({_how_it_ended(exc, False)})"
+
+    def _ask(self, who: str, asked: str) -> str:
+        begun, use = time.monotonic(), Use(self._model)
+        _say(ASKS)
+        try:
+            answer = _said_alone(asked, self._model, self._seconds, self._folder and self._folder / who, self._stopped)
+            use = getattr(answer, "use", None) or use
+            return answer
+        finally:
+            self.said.uses.append(use)
+            self.said.seconds[who] = time.monotonic() - begun
+
+    def leave_out(self, found: Flows, report: Report, says: str) -> None:
+        """Take out what the author has said already: what the reader handed in with the author's words, and what a rule blocks. Of a finding that several statements are each is held
+        by itself, and only the one goes of which the author speaks: the others stay the finding, with their own words and grade. Nothing else changes, whatever the decider does."""
+        said = self.said
+        statements = statements_of(found)
+        # one more than there are statements: the rules are read once, however few findings stand below them
+        until = time.monotonic() + min(author_rules.EACH * (len(statements) + 1), author_rules.MOST)
+        kept = defaultdict[str, str](str)  # what went in and what came, of both orders
+
+        def keep(name: str, text: str) -> None:
+            kept[name] += text if text.endswith("\n") or not text else f"{text}\n"  # who is ended can leave half a line
+            _keep(self._folder and self._folder / "decider", name, kept[name])
+
+        def ask(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], str]:
+            begun, asked = time.monotonic(), rows[0]["questions"]
+            how = (
+                "words that the reader named"
+                if [*asked] == ["guard"]
+                else "words alone"
+                if "said" in asked
+                else "rules in the other order"
+                if "guard" in asked
+                else "rules in full"
+                if "which 1" in asked
+                else "rules"
+            )
+            seconds = (until - begun) * (1 if "said" in asked else author_rules.FIRST)
+            with _says_on(f"holds {len({row['id'].partition(' ')[0] for row in rows})} findings against the author's {how}"):
+                answers = author_rules.decide(self._decider, rows, scratch=self._scratch, seconds=seconds, keep=keep)
+            said.seconds["decider"] = said.seconds.get("decider", 0) + time.monotonic() - begun
+            return answers
+
+        try:
+            look_around(report, [part for issue in found.issues for part in issue.parts])
+            blocked = said.hold(statements, ask, {} if said.not_held else named_by_the_reader(statements, report, says))
+            self._note_the_merged(found.issues)
+            words = {
+                n: one if isinstance(one, on_purpose.Words) else on_purpose.Words(said.findings[n]["at"], one.quote, rule=str(one))
+                for n, one in blocked.items()
+            }
+            leave_out_statements(found, report, statements, words)
+        except Exception as exc:  # noqa: BLE001 -- told, and every finding stands
+            said.not_held = f"{type(exc).__name__}: {exc}"
+            found.notes.append(f"The findings were not held against the author's rules ({said.not_held})")
+            return
+        said.pass_by([one.to_dict() for one in found.certain], "code-intel itself is certain of it")
+        found.notes.append(said.sums())
+
+    def _note_the_merged(self, issues: Sequence[Issue]) -> None:
+        """The record says which statements are one finding together."""
+        begins = 0
+        for many in (len(issue.parts or [issue]) for issue in issues):
+            for n in range(begins, begins + many) if many > 1 else ():
+                self.said.findings[n]["merged"] = {
+                    "with": [other + 1 for other in range(begins, begins + many) if other != n],
+                    "statement": n - begins + 1,
+                    "of": many,
+                }
+            begins += many
+
+    def keep(self) -> None:
+        """The record: every piece, every rule and every finding with what decided it."""
+        _keep(self._out, "author-rules.json", json.dumps(self.said.to_dict(), indent=1))
+
+
 def _run(
     report: Report,
     repo: Path,
@@ -316,6 +450,25 @@ def _say(what: str) -> None:
     say(what)
 
 
+@contextmanager
+def _says_on(what: str) -> Iterator[None]:
+    """Say what goes on, and once more from time to time: who waits for this program takes one that says nothing for long for one that hangs (:data:`code_intel.review.around.SILENT`)."""
+    over = threading.Event()
+
+    def go_on() -> None:
+        while not over.wait(SAYS_EVERY):
+            _say(f"still {what}")
+
+    _say(what)
+    says = threading.Thread(target=go_on, daemon=True)
+    says.start()
+    try:
+        yield
+    finally:
+        over.set()
+        says.join()
+
+
 def review(
     repo: Path,
     base: str,
@@ -330,12 +483,14 @@ def review(
     source: str | None = None,
     rules_off: Collection[str] = (),
     with_checks: bool = True,
+    decider: Sequence[str] = (),
     loading: Loading = nullcontext,
 ) -> Flows:
     """The review. Where the graph cannot be built, the model has the pull request alone, and that is told. *source*: where what the author *says* stands,
     if it is to be checked against the change. *rules_off*: the rules whose findings the agent does not get to check. *with_checks*: somebody reads what
     code-intel's own checks say of the change, so they run beside the agent and are waited for. They alone ask who is dead in the project: without them
-    nobody looks for that, and the agent begins sooner. *loading*: see :func:`code_intel.review.flows.graphs`."""
+    nobody looks for that, and the agent begins sooner. *decider*: the user's program with which what the author has said already is left out of the findings
+    (:mod:`code_intel.review.author_rules`). *loading*: see :func:`code_intel.review.flows.graphs`."""
     begun, stopped, failed = time.perf_counter(), Children(), list[str]()
     known: dict[str, Any] = {}
     with (
@@ -423,15 +578,27 @@ def review(
             except Exception as exc:  # noqa: BLE001 -- the same
                 return RuntimeError(_how_it_ended(exc, False))
 
+        rules = _AuthorRules(decider, model, seconds, out, stopped, scratch) if decider else None
         running = [pool.submit(run, n) for n in range(len(asked.texts))]
+        ruled = [pool.submit(rules.write, ctx, says, read.text)] if rules is not None else []
         wait_heard(running)
+        wait_heard(ruled)
         runs = [future.result() for future in running]
+        for one in ruled:
+            one.result()
         done = [one for one in runs if isinstance(one, Run)]
         if runs and not done:
+            if rules is not None:
+                rules.keep()
             rows = _checked(None, leads[: len(sure)], None, sure)
             notes = [*read.scope_notes(), *_apart([], rows, ctx, change)]
             raise Unread(
-                [one for one in runs if isinstance(one, Exception)], rows, notes, _spent(runs), checks_say(0), unread=read.scope_unread()
+                [one for one in runs if isinstance(one, Exception)],
+                rows,
+                notes,
+                [*_spent(runs), *(rules.said.uses if rules is not None else ())],
+                checks_say(0),
+                unread=read.scope_unread(),
             )
         said_of_it = checks_say(LAST_LOOK)
         there = (
@@ -441,6 +608,12 @@ def review(
             tried(failed, one.result, "") if is_there(one) else failed.append(NOT_KNOWN)
         failed += there.failed if there is not None else [] if is_there(of) else [NOT_KNOWN]
         found = _found(report, repo, read, asked, runs, done, sure, leads, [*([why] if why else []), *failed], says)
+        if rules is not None:
+            rules.leave_out(found, report, says)
+            rules.keep()
+            found.uses, found.steps = [*found.uses, *rules.said.uses], found.steps + len(rules.said.uses)
+        elif ctx is not None:
+            _without_what_was_handed_in_as_meant(found, ctx, says)
         found.repeated_code = tried(found.open, repeated.result, []) if is_there(repeated) else []
         found.notes += [] if is_there(repeated) else [NOT_COMPARED]
         found.examined = said_of_it
@@ -453,6 +626,7 @@ def review(
             and not any(note.startswith(NOT_MEANT) for note in found.notes)
             and cache is not None
             and out is None
+            and (rules is None or rules.said.is_whole)
             and bool(runs)
             and all(isinstance(run, Run) and run.complete for run in runs)
         ):
@@ -640,8 +814,6 @@ def _found(
                 _scope_answer(second, rows, report.context, lead, n, says)
     second.looked = len({place[0] for one in done for place in _opened(report, one.calls)}) if report.context is not None else 0
     found = _joined(read, asked.whole, second, sure, report, open_, problems, notes)
-    if report.context is not None:
-        _without_what_was_handed_in_as_meant(found, report.context, says)
     found.steps, found.ruled_out = len(runs), _ruled_out(done)
     return found
 

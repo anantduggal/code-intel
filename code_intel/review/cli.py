@@ -7,6 +7,7 @@ import functools
 import json
 import math
 import os
+import shlex
 import shutil
 import sys
 import tempfile
@@ -47,7 +48,7 @@ _WORKS_ON_THE_GRAPH = {"min_severity", "max_findings", "flags_last", "rules_off"
 #: prints. Any other option asks for what the agent does not do.
 _KEEPS_THE_AGENT = {
     "range_spec", "target", "number", "repo", "fmt", "out_path", "verbose", "cache", "backend", "review_model", "max_issues", "draws", "checker",
-    "description", "no_description", "quick", "speed", "refresh_review", *_WORKS_ON_THE_GRAPH,
+    "description", "no_description", "quick", "speed", "refresh_review", "decider", *_WORKS_ON_THE_GRAPH,
 }
 
 
@@ -62,6 +63,25 @@ def _asked_for(ctx: click.Context) -> set[str]:
     """The options with another value than their default: one that is typed out at its default asks for nothing."""
     typed = (p for p in ctx.command.params if p.name and ctx.get_parameter_source(p.name) is not click.core.ParameterSource.DEFAULT)
     return {str(p.name) for p in typed if ctx.params[str(p.name)] != p.process_value(ctx, p.get_default(ctx))}
+
+
+def _decider(command: str, note: Callable[[str], None]) -> tuple[str, ...]:
+    """The words of ``--decider``, with the program found. It is the user's, and set for every review: so no word of it means a file of the project that is under review, and none that
+    is called like one stops the review."""
+    try:
+        words = shlex.split(command)
+    except ValueError as e:
+        raise click.BadParameter(str(e), param_hint="--decider") from e
+    if not words:
+        return ()
+    if os.path.dirname(words[0]) and not os.path.isabs(words[0]):
+        raise click.BadParameter(f"it starts in a folder of its own, so give the whole path of {words[0]}", param_hint="--decider")
+    if (program := shutil.which(words[0])) is None:
+        raise click.BadParameter(f"there is no program {words[0]}", param_hint="--decider")
+    for word in words[1:]:
+        if not os.path.isabs(word) and os.path.isfile(word):
+            note(f"--decider: {word} is a file here, but the command starts in a folder of its own and does not see it. If you mean that file, give its whole path")
+    return program, *words[1:]
 
 
 def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -> tuple[str, ...]:
@@ -211,6 +231,10 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
               help="Drop the findings of this graph rule (repeatable). Codex as an agent does not get them to check, and can still find "
                    "the same in the graph; the facts that another review gives the model are made before that")
 @click.option("--refresh-review", is_flag=True, help="Ask the graph review agent anew and replace its saved answer on success.")
+@click.option("--decider", envvar="CODE_INTEL_DECIDER", default="", metavar="COMMAND",
+              help="Leave out what the author of the change has said already, in its description or in a comment beside the place. COMMAND is a program of yours that "
+                   "asks a small model whether an issue is one of these; the review by Codex with the code graph runs it at its end. CODE_INTEL_DECIDER names it "
+                   "for every review")
 @click.option("--quick", is_flag=True, default=False,
               help="A shorter review by Codex, without the code graph: it writes only the problems, and how each comes about and its fix "
                    "come after them")
@@ -259,7 +283,7 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
                    units: bool = False, no_graph_context: bool = False, dump_units: bool = False,
                    package_contracts: bool = False, site_packages: tuple[Path, ...] = (), peers: bool = False,
                    units_only: bool = False, flags_last: bool = False, number: int | None = None,
-                   quick: bool = False, speed: str | None = None, refresh_review: bool = False) -> None:
+                   quick: bool = False, speed: str | None = None, refresh_review: bool = False, decider: str = "") -> None:
     """Review a change: a model reads it with the code graph. ISSUES come first, the most severe on top, each with its
     severity, its place, one sentence and the evidence.
 
@@ -267,8 +291,8 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     outside of it. Its issues are shown as it says them, and it is asked for no fix. With --quick, and where there is no graph for your
     change, Codex reviews without the graph.
 
-    These options keep the agent: --base, --pr, --repo, --format, --out, --verbose, --cache, --refresh-review, --max-issues, --speed, --description,
-    --no-description, --context, --min-severity, --max-findings, --flags-last, --rules-off, --draws 1, --checker none, --fail-on high,
+    These options keep the agent: --base, --pr, --repo, --format, --out, --verbose, --cache, --refresh-review, --max-issues, --speed, --decider,
+    --description, --no-description, --context, --min-severity, --max-findings, --flags-last, --rules-off, --draws 1, --checker none, --fail-on high,
     medium, low or never, --backend codex and with it --model; and so does any other option at its default. Any other one gives another
     review. --model alone names a Claude model.
 
@@ -381,6 +405,7 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     def note(said: str) -> None:
         click.echo(f"Note: {said}", err=True)
 
+    decided_by = () if no_model or dump_units or verify_path else _decider(decider, note)
     pushed = _pull_request(repo_path, number, note) if number else None
     # a changed file the graphs will lack is said before they build (reviewed anyway, from its diff and text)
     report = _review(repo_path, range_spec, target=target, pushed=pushed, cache=cache, graphs=graphs, log=log, note=note)
@@ -509,7 +534,7 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     answer, without = (
         _with_the_graph(
             repo_path, report, by_graph, says, max_issues, cache, rules_off, fmt, out_path, started, note, source,
-            refresh=refresh_review, announce=announce_agent,
+            refresh=refresh_review, decider=decided_by, announce=announce_agent,
         )
         if with_graph else (None, "")
     )
@@ -523,6 +548,8 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     else:
         if with_graph:  # nobody could be asked with it: from here on this is the review without a graph
             with_graph = False
+        if decided_by:
+            note("--decider: only the review by Codex with the code graph leaves out what the author has said, and this is another one")
         with _or_no_review(report, fmt, out_path, started, units=units_ran is not None):
             try:
                 answer = _answer(repo_path, report, None if no_model else backend, model=review_model, reach=reach or "",
@@ -629,7 +656,7 @@ def _no_review(report: Report, exc: Unanswered, fmt: str, out_path: Path | None,
 
 def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issues: int | None, cache: bool, rules_off: tuple[str, ...], fmt: str,
                     out_path: Path | None, started: float, note: Callable[[str], None], source: str | None = None, *,
-                    refresh: bool = False, announce: Callable[[], None] = lambda: None) -> tuple[Answer | None, str]:
+                    refresh: bool = False, decider: tuple[str, ...] = (), announce: Callable[[], None] = lambda: None) -> tuple[Answer | None, str]:
     """The answer of the agent that searches the code graph; or None and a line that says why nobody was asked. A model that was asked and gives no answer ends
     the review, as without the graph: the change is not sent a second time. What the graph is certain of is shown. *source*: whose words *says* is, where they
     are checked against the change."""
@@ -640,7 +667,8 @@ def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issue
 
     has_json = fmt == "json" or out_path is not None  # the text and the markdown show nothing of what the checks say, so nobody waits for them there
     try:
-        around = Around.of(repo, report, model, review_cache(repo) if cache else None, says, source, rules_off, refresh=refresh, with_checks=has_json)
+        around = Around.of(repo, report, model, review_cache(repo) if cache else None, says, source, rules_off, refresh=refresh, with_checks=has_json,
+                           decider=decider)
         click.get_current_context().call_on_close(around.end)
         if not around.reused:
             announce()

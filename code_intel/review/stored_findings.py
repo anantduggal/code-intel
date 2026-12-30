@@ -51,6 +51,7 @@ def markdown(rows: list[dict[str, Any]] | None) -> str:
     for row in rows:  # every finding, each with every evidence row: none is cut for length
         lines.append(_head(row))
         lines += [f"    evidence: {_cite(c)}" for c in row.get("evidence") or []]
+        lines += [f"    the author says: {row['author_says']}"] if row.get("author_says") else []
     return "\n".join(lines)
 
 

@@ -116,8 +116,9 @@ def _proof(issue: Issue) -> str:
 
 
 def _also(issue: Issue, before: str, md: bool = False) -> list[str]:
-    """What another answer says of the same failure, a line each: wherever an issue is shown, all that was said of it is."""
-    return [before + (_shown(_flat(said)) if md else _flat(said)) for said in issue.also]
+    """What another answer says of the same failure, and what the author says of it, a line each: wherever an issue is shown, all that was said of it is."""
+    more = [*issue.also, *([f"the author says: {issue.author_says}"] if issue.author_says else [])]
+    return [before + (_shown(_flat(said)) if md else _flat(said)) for said in more]
 
 
 def _issue_text(n: int, issue: Issue) -> list[str]:
