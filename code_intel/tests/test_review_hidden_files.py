@@ -16,7 +16,9 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
+from code_intel.review import around
 from code_intel.tests.review_fixture import git
+from code_intel.tests.test_review_around import PLAYED, _plays_codex
 from code_intel.tests.test_review_issues import CALLER, _codex_and_claude
 
 CALL = "from shop.cart import order_total\n\n\ndef start():\n    return order_total([1], '{}')\n"
@@ -49,9 +51,44 @@ OUTSIDE |= {
     "found.json": json.dumps([{"path": "settings.py", "line": 5, "title": "It breaks", "body": "two values"}]),
 }
 
+SEES = around.Around.sees  # as it is: the tests go without the agent by themselves (code_intel/tests/conftest.py)
+#: A small model of the user's, which writes down what it is given. It is asked by the agent with the graph alone, so that one is played, too, with all that it hears: it takes each piece of the
+#: author's words for a rule, and finds what the call of the changed function in the settings does.
+OUTSIDE["decider.py"] = """import json, sys
+for line in sys.stdin:
+    open(sys.argv[1], "a").write(line)
+    row = json.loads(line)
+    said = {name: {one: 1 / len(asked["criteria"]) for one in asked["criteria"]} for name, asked in row["questions"].items()}
+    print(json.dumps({"id": row["id"], "p": said, "seconds": 1}))
+"""
+AGENT = PLAYED.replace('"symbol": "total"', '"symbol": "order_total"').replace("shop/api.py", "settings.py")
+AGENT = AGENT.replace('"5 |     return total(items) + 1"', '"settings.py"')
+AGENT = AGENT.replace(
+    "\nif given:",
+    """
+import re
+heard = open(HEARD, "a")
+heard.write(question)
+if not given:
+    pieces = re.findall(r"^\\[(\\d+)\\] (?:\\(\\S+:\\d+\\) )?(.+)$", question, re.M)
+    rule = {"kind": "knows", "seen": ["It is so.", "So it is."], "border": "It is not.", "names_harm": True}
+    rules = {"rules": [rule | {"from": int(n), "done": text, "quote": text} for n, text in pieces], "looked_at": [int(n) for n, _ in pieces]}
+    open(out, "w").write(json.dumps(rules if pieces else {"answers": dict.fromkeys(re.findall(r"^## (q\\d+)$", question, re.M), "yes")}))
+    print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 1}}))
+    sys.exit()
+else:""",
+)
+AGENT = AGENT.replace(
+    'return json.loads(tools.stdout.readline())["result"] if number else None',
+    """answer = tools.stdout.readline() if number else "{}"
+        heard.write(answer)
+        return json.loads(answer).get("result")""",
+)
+
 #: What an option that takes a value is given. A path: inside the project and outside of it.
 VALUES = {
     "--base": ["HEAD"],
+    "--decider": [f"{sys.executable} -I {{outside}}/decider.py {{outside}}/rows.jsonl"],
     "--repo": ["{repo}/shop"],
     "--format": ["json", "markdown"],
     "--min-severity": ["info"],
@@ -82,6 +119,7 @@ REACH, HERE, UNITS = ["--reach"], ["--run-tests-here"], ["--units"]
 BESIDE = {"--reach-tokens": REACH, "--reach-order": REACH, "--reach-sections": REACH, "--test-python": HERE, "--test-env": HERE}
 BESIDE |= {"--no-graph-context": UNITS, "--units-only": UNITS, "--dump-units": UNITS, "--rules-off": ["--rules"]}
 BESIDE |= {"--site-packages": ["--package-contracts", "--reach", "--reach-sections", "contracts"]}
+BESIDE["--decider"] = ["--description", "{outside}/text.md"]
 #: What shows that an option read the files it is for, hidden or not: words of git's version of them.
 READ = {"--docs-context": "adds up a cart", "--docs-root": "adds up a cart", "--site-packages": "doc: One rate."}
 #: What the control must show, where the call of the changed function is not the point.
@@ -90,6 +128,7 @@ SHOWN = {
     "--docs-context": "MINE-DOC",
     "--docs-root": "MINE-DOC",
     "--site-packages": "MINE-VENDOR",
+    "--decider": "MINE-DOC",
     "--no-graph-context": None,
     "--dump-units": None,
 }
@@ -122,16 +161,22 @@ def _write(folder: Path, files: dict[str, str]) -> None:
 
 
 def _said(projects: dict[str, Path], which: str, monkeypatch: pytest.MonkeyPatch, args: list[str]) -> tuple[int, int, str]:
-    """The exit code, how often a model was asked, and all that left the program: question, folder and settings of each call, the report."""
+    """The exit code, how often a model was asked, and all that left the program: question, folder and settings of each call, the report; and what the agent and a decider got."""
     calls: list[dict[str, Any]] = []
-    report = projects["outside"] / "report.txt"
-    report.unlink(missing_ok=True)
+    written = report, heard, rows = [projects["outside"] / name for name in ("report.txt", "heard.txt", "rows.jsonl")]
+    for path in written:
+        path.unlink(missing_ok=True)
     args = [a.format(repo=projects[which], outside=projects["outside"]) for a in args]
     with monkeypatch.context() as m:
         m.setenv("SHOP_SIZE", "1")
-        _codex_and_claude(m, calls, issues=[CALLER | {"path": "shop/cart.py", "line": 5, "evidence": []}])
+        if "--decider" in args:
+            m.setattr(around.Around, "sees", SEES)
+            _plays_codex(AGENT.replace("HEARD", repr(str(heard))), m, projects[which].parent)
+        else:
+            _codex_and_claude(m, calls, issues=[CALLER | {"path": "shop/cart.py", "line": 5, "evidence": []}])
         done = CliRunner().invoke(cli, ["review", *([] if "--repo" in args else ["--repo", str(projects[which])]), *args])
-    out = json.dumps(calls, default=str) + done.output + (report.read_text() if report.exists() else "")
+    assert ("--decider" in args) == rows.exists() == heard.exists(), f"the decider was not asked: {done.output[-600:]}"
+    out = json.dumps(calls, default=str) + done.output + "".join(path.read_text() for path in written if path.exists())
     assert done.exit_code in (0, 1), (args, done.output[-600:], done.exception)
     assert "IGNORED" not in out.replace("IGNORED = ", ""), args
     return done.exit_code, len(calls), out
@@ -144,11 +189,11 @@ def test_no_option_sends_what_the_user_hides(projects, monkeypatch, option):
     reader = (
         []
         if name in ("--backend", "--no-model")
-        else ["--backend", "codex" if name in ("--graph-tools", "--quick", "--speed", "--refresh-review") else "claude"]
+        else ["--backend", "codex" if name in ("--graph-tools", "--quick", "--speed", "--refresh-review", "--decider") else "claude"]
     )
     alone = (
         []
-        if name in ("--checker", "--no-model", "--backend", "--graph-tools")
+        if name in ("--checker", "--no-model", "--backend", "--graph-tools", "--decider")
         else ["--checker", "codex" if name == "--verify" else "none"]
     )
     for value in [[]] if option.is_flag else [[v] for v in VALUES[name]]:
@@ -159,6 +204,8 @@ def test_no_option_sends_what_the_user_hides(projects, monkeypatch, option):
         assert name not in READ or ("OUTSIDE" if outside else READ[name]) in out, f"{args} read nothing: this tries nothing"
         control = _said(projects, "control", monkeypatch, args)[2]
         want = "OUTSIDE" if outside and name in READ else SHOWN.get(name, "MINE-CALL")
+        if name == "--decider":  # the agent hears it as well: here it is what the user's program was given
+            control = (projects["outside"] / "rows.jsonl").read_text()
         assert want is None or want in control, f"{args} was not tried: the control does not show {want}"
 
 

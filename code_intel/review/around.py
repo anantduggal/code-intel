@@ -18,6 +18,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import fields
+from functools import partial
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, NamedTuple
 
@@ -105,11 +106,13 @@ class Around:
         *,
         refresh: bool = False,
         with_checks: bool = True,
+        decider: Sequence[str] = (),
     ) -> Around:
         """*says*: what the author writes about the change. *source*: where that stands, if it is to be checked against the change. *rules_off*: the rules
         whose findings the agent does not get to check. *checks_only*: ask nobody, for :meth:`checks`. *with_checks*: somebody reads what
-        they say, so they run beside the agent, too, and the answer waits for them."""
-        at = kept_answer.key(repo, report, model, says, rules_off=rules_off) if cache is not None and not checks_only else None
+        they say, so they run beside the agent, too, and the answer waits for them. *decider*: the user's program that holds each finding against what the author has said."""
+        of = partial(kept_answer.key, repo, report, model, says, rules_off=rules_off, decider=decider)
+        at = of() if cache is not None and not checks_only else None
         if cache is not None and at is not None and not refresh:
             if (kept := kept_answer.read(repo, cache, at.name)) is not None:
                 return cls([], model, kept=kept)
@@ -119,11 +122,12 @@ class Around:
         more = [*([f"--source={source}"] if source is not None else []), *(f"--rules-off={rule}" for rule in rules_off)]
         more += ["--checks-only"] if checks_only else []
         more += [] if with_checks else ["--no-checks"]
+        more += [f"--decider={json.dumps(list(decider))}"] if decider else []
         running = cls([*_command(repo, report, model, cache, Path(words.name)), *more], model, words)
         if cache is not None and at is not None:
 
             def save(said: dict[str, Any]) -> None:
-                if said.get("cacheable") == at.observed and kept_answer.key(repo, report, model, says, rules_off=rules_off) == at:
+                if said.get("cacheable") == at.observed and of() == at:
                     kept_answer.write(repo, cache, at.name, {name: value for name, value in said.items() if name != "examined"})
 
             running._save = save
@@ -389,7 +393,7 @@ def _issue(raw: dict[str, Any]) -> Issue:
     issue.source, issue.why, issue.side = _text(raw, "source") or issue.source, _text(raw, "why"), _text(raw, "side")
     issue.severity = severity if (severity := _text(raw, "severity")) in SEVERITIES else UNGRADED
     issue.severity_why, issue.how = _text(raw, "severity_why"), _text(raw, "how")
-    issue.also = [str(said) for said in raw.get("also") or ()]
+    issue.also, issue.author_says = [str(said) for said in raw.get("also") or ()], _text(raw, "author_says")
     issue.confidence = raw["confidence"] if isinstance(raw.get("confidence"), int) else None
     return issue
 

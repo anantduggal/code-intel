@@ -17,7 +17,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
-from functools import partial
+from functools import partial, reduce
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -41,7 +41,7 @@ from code_intel.review.coverage import coverage
 from code_intel.review.describe import parse
 from code_intel.review.engine import examined
 from code_intel.review.graph_tools import COST, ROOM, asked_as, shortly, unheard
-from code_intel.review.issues import SAME_PLACE, Issue, as_said
+from code_intel.review.issues import SAME_PLACE, Issue, as_one, as_said
 from code_intel.review.linemap import git_diff
 from code_intel.review.llm import _answer_object, _exact_answer_object, as_json, diff_text
 from code_intel.review.model import IN_A_REPORT, Report
@@ -606,6 +606,49 @@ def _leave_out(found: Flows, new: Sequence[Issue], meant: Mapping[int, on_purpos
     found.issues = [issue for issue in found.issues if id(issue) not in gone]
 
 
+def statements_of(found: Flows) -> list[Issue]:
+    """What the findings say, one by one: a finding that several are has as many."""
+    return [one for issue in found.issues for one in issue.parts or [issue]]
+
+
+def named_by_the_reader(statements: Sequence[Issue], report: Report, says: str) -> dict[int, on_purpose.Words]:
+    """The author's words that the *statements* were handed in with, by their place in the list, where these stand in the change or in *says*, its description."""
+    new = {n: one for n, one in enumerate(statements) if one.meant and not one.older}
+    if report.context is None or not new:
+        return {}
+    return {[*new][n]: words for n, words in on_purpose.as_handed_in(report.context, [*new.values()], says).items()}
+
+
+def look_around(report: Report, issues: Sequence[Issue]) -> None:
+    """What stands around each place that the *issues* name."""
+    if issues and report.context is not None:
+        around = _Around(report.context, report.change)
+        around.fill(issues)
+        around.fill_places(issues)
+
+
+def leave_out_statements(found: Flows, report: Report, statements: Sequence[Issue], meant: Mapping[int, on_purpose.Words]) -> None:
+    """Take out those of the *statements* of the findings that are *meant*, by their place in the list. What is left of a finding that several are is put together by the function
+    that made one of them: with their own words and grade."""
+    gone, left = {id(statements[n]) for n in meant}, list[Issue]()
+    for issue in found.issues:
+        parts = issue.parts or [issue]
+        rest = [one for one in parts if id(one) not in gone]
+        if not rest:
+            continue
+        says = "; ".join(dict.fromkeys(one.author_says for one in rest if one.author_says))
+        if len(rest) < len(parts):
+            issue = reduce(as_one, rest)
+            look_around(report, [issue])
+        issue.author_says = says
+        left.append(issue)
+    for n, one in meant.items():
+        by = {"by": BY_THE_AUTHOR, "at": one.at, "in": "", "why": one.written or one.text} | ({"rule": one.rule} if one.rule else {})
+        if (row := statements[n].to_dict() | by) not in found.dropped:  # two readers can say the same in the same words
+            found.dropped.append(row)
+    found.issues = severity.worst_first([*(one for one in left if not one.older), *(one for one in left if one.older)])
+
+
 def _joined(
     read: Read,
     whole: Whole,
@@ -730,6 +773,13 @@ def main(
         help="a rule whose findings the agent does not get to check (repeatable)",
     )
     ap.add_argument("--strict", action="store_true", help="ask nobody where the graph lacks a changed file")
+    ap.add_argument(
+        "--decider",
+        type=json.loads,
+        default=[],
+        metavar="JSON",
+        help="leave out what the author has said already: their words become rules, and this command, a list of words, holds each finding against them",
+    )
     ap.add_argument("--stays", action="store_true", help="go on when the standard input is closed")
     args = ap.parse_args(argv)
     if args.effort:
@@ -754,7 +804,7 @@ def main(
                     )
                 return
             more = {"seconds": args.seconds, "out": args.out, "strict": args.strict, "source": args.source, "rules_off": args.rules_off}
-            more["with_checks"] = not args.no_checks
+            more |= {"with_checks": not args.no_checks, "decider": args.decider}
             found = run(repo, base, head, model, says=says, cache=args.cache, loading=loading, **more)
     except Exception as exc:
         why = str(exc) if isinstance(exc, Unread) else f"{type(exc).__name__}: {exc}"[:600]

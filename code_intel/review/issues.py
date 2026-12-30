@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import PurePosixPath
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -102,7 +102,9 @@ class Issue:
     asking: int = field(default=0, repr=False, compare=False)  # which of several answers named it
     #: the author's words that say that this is wanted, as the reader copied them: a review takes it out only where they stand (code_intel.review.on_purpose)
     meant: str = field(default="", repr=False, compare=False)
+    parts: list[Issue] = field(default_factory=list, repr=False, compare=False)  # of one that several are (:func:`as_one`): each as it was
 
+    author_says: str = ""  # what the author says of it elsewhere in the change, with its place (code_intel.review.author_rules)
     input_claim: object = field(default=None, repr=False, compare=False)
 
     @property
@@ -114,6 +116,7 @@ class Issue:
         row = asdict(self)
         row.pop("asking")
         row.pop("meant")
+        row.pop("parts")
         if self.input_claim is None:
             row.pop("input_claim")
         if not self.side:
@@ -121,7 +124,7 @@ class Issue:
         for cite in row["evidence"]:
             if not cite["side"]:
                 cite.pop("side")
-        for name in ("fix_at", "also", "how"):
+        for name in ("fix_at", "also", "how", "author_says"):
             if not row[name]:
                 row.pop(name)
         if self.older:
@@ -346,7 +349,9 @@ def as_one(first: Issue, other: Issue) -> Issue:
     """Two that report one failure, as the checker says, shown as one: in the words, with the grade and at the place of the graver, of two
     alike of the better proven, then of the *first*. What the other one says stands in it as well, since either can name a case that the
     other does not; so does its evidence. The better proof stays."""
+    parts = [part for one in (first, other) for part in one.parts or [replace(one, evidence=[*one.evidence], also=[*one.also])]]
     shown, aside = (other, first) if _worst(other) < _worst(first) else (first, other)
+    shown.parts = parts
     fix = f"; fix: {aside.fix}" if aside.fix and shown.fix and aside.fix != shown.fix else ""
     if fix or (aside.what, _place(aside)) != (shown.what, _place(shown)):
         shown.also.append(f"{aside.what} ({_place(aside)}, {aside.severity}{fix})")

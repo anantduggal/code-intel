@@ -225,6 +225,26 @@ refused, cut-off, and otherwise incomplete reviews are never saved.
 backend other than Codex. For a docs-only change, Codex reviews without the
 graph and is asked on every run.
 
+### Leaving out what the author has said
+
+`--decider COMMAND` leaves an issue out of the review by Codex with the code graph when the author of the change has already said that very thing, in the description or in a comment beside
+the place. The issue is then listed as meant, with the author's words. If the words stand elsewhere, the issue stays and shows them. An issue stays, too, where the small model
+sees that it is about access, secrets or lost data.
+
+COMMAND is a program of yours that asks a small model. code-intel brings none. To use it in every review, set `CODE_INTEL_DECIDER` to the same command. Give whole paths: it starts in an empty
+folder, and code-intel never takes it from the project under review. It reads one JSON object a line and writes one a line:
+
+```json
+{"id": "1", "state": "...", "blocks": ["...", "..."], "questions": {"which 1": {"type": "choice", "instructions": "...", "criteria": {"r1": "...", "none": "..."}}}}
+{"id": "1", "p": {"which 1": {"r1": 0.9, "none": 0.1}}}
+```
+
+`state` is the text that the questions are about. Where a row has `blocks`, they are the parts of that text; the first is the same in all these rows, so a program can read it once.
+`p` has the chance of every option of every question, and those of one question add up to one. A question of the type `noul` has the options `true` and `false`. The
+review waits for the program, at most 30 minutes, and asks the main model a few short questions more. An issue on which it has not answered by then stays; what it has answered counts. A program
+that ends with an error, and an answer that is broken, leave nothing out. A note says so each time.
+A completed answer is kept as described above, for the same command with the same files; if its model changes in another way, use `--refresh-review`.
+
 ### Choosing the model
 
 - `--speed standard`, `--speed fast` or `--speed ultrafast` says how quickly Codex answers in this one review, also where it only checks what Claude found. Without it a review answers at the
